@@ -160,7 +160,7 @@ priv fn prepare_sound(mut live: MediaState, show: freemix.engine.ShowState, proj
     match (try mixer.reconcile_patches(patches)) {
         .Ok(_) => (),
         // The edit changes what a mix-minus output excludes.
-        .Err(.Topology) => match (try mixer.rebuild_patched(project, show, patches)) {
+        .Err(.Topology) => match (try rebuild_mixer(live.plugins, mixer, project, show, patches)) {
             .Ok(next) => mixer = move next,
             .Err(error) => problem = .Some(error),
         },

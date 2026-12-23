@@ -1,0 +1,157 @@
+namespace freemixd_main
+
+/// The guest lobby in wire terms (RC-001, RC-003). `LobbyGuests` in
+/// guest_lobby_bridge.blood connects it to `freemix.guest`.
+///
+/// `manage` serves the control session, which knows the caller's role. The
+/// rest serves the guest page, which has only its seat token.
+pub service GuestDesk default GuestDesk.Off {
+    fn manage(role: freemix.protocol.Role, action: freemix.protocol.GuestLobbyAction) -> freemix.protocol.GuestLobbyReply
+    fn claim(claim: freemix.protocol.GuestClaimRequest) -> freemix.protocol.GuestSeatReply fails { freemix.protocol.GuestRefusal }
+    fn link(token: str) -> freemix.protocol.GuestLinkReply fails { freemix.protocol.GuestRefusal }
+    fn poll(token: str, poll: freemix.protocol.GuestPollRequest) -> freemix.protocol.GuestPollReply fails { freemix.protocol.GuestRefusal }
+    fn act(token: str, request: freemix.protocol.GuestActRequest) -> freemix.protocol.GuestActReply fails { freemix.protocol.GuestRefusal }
+    /// Call it from the daemon's ticker.
+    fn tick()
+}
+
+/// No guests, which is the default.
+pub layer GuestDesk.Off: GuestDesk {
+    fn manage(_role: freemix.protocol.Role, _action: freemix.protocol.GuestLobbyAction) -> freemix.protocol.GuestLobbyReply {
+        .Refused { refusal: .Unavailable }
+    }
+    fn claim(_claim: freemix.protocol.GuestClaimRequest) -> freemix.protocol.GuestSeatReply fails { freemix.protocol.GuestRefusal } {
+        fail freemix.protocol.GuestRefusal.Unavailable
+    }
+    fn link(_token: str) -> freemix.protocol.GuestLinkReply fails { freemix.protocol.GuestRefusal } {
+        fail freemix.protocol.GuestRefusal.Unavailable
+    }
+    fn poll(_token: str, _poll: freemix.protocol.GuestPollRequest) -> freemix.protocol.GuestPollReply fails { freemix.protocol.GuestRefusal } {
+        fail freemix.protocol.GuestRefusal.Unavailable
+    }
+    fn act(_token: str, _request: freemix.protocol.GuestActRequest) -> freemix.protocol.GuestActReply fails { freemix.protocol.GuestRefusal } {
+        fail freemix.protocol.GuestRefusal.Unavailable
+    }
+    fn tick() {}
+}
+
+priv const GUEST_PATHS: [str; 4] = ["/v1/guest/claim", "/v1/guest/link", "/v1/guest/poll", "/v1/guest/act"]
+
+priv fn guest_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+/// 401 means the seat is over, 409 that the page is out of date, and 429 and
+/// 503 that trying again later may work.
+priv fn guest_status(refusal: freemix.protocol.GuestRefusal) -> u16 {
+    match refusal {
+        .Malformed | .Unknown => 400,
+        .BadSeat | .Declined | .Removed | .Left | .TimedOut | .Expired | .LobbyClosed | .Closed => 401,
+        .PermissionDenied | .BadInvite | .BadPin | .NotAdmitted | .NotAllowed | .NotReady => 403,
+        .StaleLobby | .StaleLink | .StaleMedia => 409,
+        .RateLimited | .QueueFull => 429,
+        .Unavailable | .Full => 503,
+    }
+}
+
+priv fn guest_refusal(refusal: freemix.protocol.GuestRefusal) -> http.Response {
+    guest_json(guest_status(refusal), std.json.encode(freemix.protocol.GuestRefusalReply { refusal }))
+}
+
+/// The seat token, only from `Authorization`. A page cannot be made to send
+/// that header from another site, unlike a cookie.
+priv fn guest_token(req: http.Request) -> str fails { freemix.protocol.GuestRefusal } {
+    let token = req.bearer() ?? ""
+    if !freemix.protocol.valid_guest_secret(token, "fms1_") { fail freemix.protocol.GuestRefusal.BadSeat }
+    token
+}
+
+priv fn guest_read<T: std.Json>(req: http.Request) -> T fails { freemix.protocol.GuestRefusal } {
+    try { std.json.decode<T>(std.text.from_utf8_slice(req.body_bytes())?)? } catch { _ => fail freemix.protocol.GuestRefusal.Malformed }
+}
+
+priv fn guest_answer(path: str, req: http.Request) -> str needs { GuestDesk } fails { freemix.protocol.GuestRefusal } {
+    match path {
+        "/v1/guest/claim" => {
+            let claim = guest_read<freemix.protocol.GuestClaimRequest>(req)?
+            claim.validate() catch { _ => fail freemix.protocol.GuestRefusal.Malformed }
+            std.json.encode(GuestDesk.claim(claim)?)
+        }
+        "/v1/guest/link" => std.json.encode(GuestDesk.link(guest_token(req)?)?),
+        "/v1/guest/poll" => {
+            let token = guest_token(req)?
+            let poll = guest_read<freemix.protocol.GuestPollRequest>(req)?
+            poll.validate() catch { _ => fail freemix.protocol.GuestRefusal.Malformed }
+            std.json.encode(GuestDesk.poll(token, poll)?)
+        }
+        _ => {
+            let token = guest_token(req)?
+            let request = guest_read<freemix.protocol.GuestActRequest>(req)?
+            request.validate() catch { _ => fail freemix.protocol.GuestRefusal.Malformed }
+            std.json.encode(GuestDesk.act(token, request)?)
+        }
+    }
+}
+
+/// The answer to a request that did not come from our own page.
+priv fn guest_blocked(req: http.Request) -> Option<http.Response> {
+    if req.method() != .Post { return .Some(http.Response.wrong_method("POST")) }
+    // The page is the only client, so an Origin must be there and ours.
+    if !freemix.server.web_same_origin(req.header("Host"), req.header("Origin"), true, true)
+        || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin" { return .Some(guest_refusal(.PermissionDenied)) }
+    // Another site cannot send this type without asking first.
+    let kind = std.text.split(req.header("Content-Type") ?? "", ";")
+    if std.text.ascii_lower_str(std.text.trim(kind[0])) != "application/json" { return .Some(guest_json(415, "{\"refusal\":\"Malformed\"}")) }
+    if req.body_bytes().len() > freemix.protocol.MAX_GUEST_BODY_BYTES { return .Some(guest_json(413, "{\"refusal\":\"Malformed\"}")) }
+    .None
+}
+
+priv fn guest_route(path: str, req: http.Request) -> http.Response needs { GuestDesk } {
+    if guest_blocked(req) is .Some(answer) { return answer }
+    match (try guest_answer(path, req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
+}
+
+/// Serves the guest page's requests. Mount it directly inside `WebBoundary`,
+/// which checks Host, and outside everything with sessions of its own, so a
+/// guest's request never gets there. `tls` comes from the listener. Without
+/// TLS the routes answer 503 and read nothing.
+priv layer GuestRoutes(tls: bool): http.App needs { http.App, GuestDesk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        for path in GUEST_PATHS { b.add(.Post, path, b.len().to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        for known in GUEST_PATHS {
+            if path != known { continue }
+            if !tls { return guest_refusal(.Unavailable) }
+            return guest_route(path, req)
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// Answers a producer's request from a control session that already passed
+/// the server's rate limits. The role is checked here and, as grants, again
+/// in the lobby. The answer may hold a secret: send it to this session only.
+priv fn manage_guests(role: freemix.protocol.Role, tls: bool, request: freemix.protocol.GuestLobbyRequest)
+    -> freemix.protocol.GuestLobbyMessage needs { GuestDesk } {
+    let reply: freemix.protocol.GuestLobbyReply = if (try request.validate()).is_err() {
+        .Refused { refusal: .Malformed }
+    } else if !guest_role_allows(role, request.action.role()) {
+        .Refused { refusal: .PermissionDenied }
+    } else if !tls {
+        .Refused { refusal: .Unavailable }
+    } else { GuestDesk.manage(role, request.action) }
+    freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply }
+}
+
+/// The specialist roles (graphics, audio, replay) do not run the lobby.
+priv fn guest_role_allows(role: freemix.protocol.Role, need: freemix.protocol.Role) -> bool {
+    role == .Admin || (role == .Operator && need == .Operator)
+}

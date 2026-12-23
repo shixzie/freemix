@@ -1,0 +1,82 @@
+namespace freemixd_main
+
+// What a control surface may show: the committed mixer, the picture that is on
+// Program, and outputs that really run. Call it with the authority lock held.
+
+priv fn surface_level(show: freemix.engine.ShowState, target: freemix.automation.SurfaceFader)
+    -> Option<freemix.automation.SurfaceLevel> {
+    let gain: i64 = 0
+    let muted = false
+    match target {
+        .Strip(input) => {
+            let .Some(i) = show.input_index(input) else { return .None }
+            gain = show.inputs[i].strip.gain_millidb
+            muted = show.inputs[i].strip.muted
+        }
+        .Bus(bus) => {
+            let .Some(i) = show.bus_index(bus) else { return .None }
+            gain = show.buses[i].gain_millidb
+            muted = show.buses[i].muted
+        }
+        .Master => {
+            gain = show.master_gain_millidb
+            muted = show.master_muted
+        }
+        .Aux(aux) => {
+            let .Some(row) = show.aux_bus(aux) else { return .None }
+            gain = row.gain_millidb
+            muted = row.muted
+        }
+    }
+    let low = freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64()
+    let high = freemix.protocol.MAX_MIXER_SEND_MILLIDB.to_i64()
+    .Some(freemix.automation.SurfaceLevel { target, gain_millidb: std.num.max(low, std.num.min(gain, high)).to_i32(), muted })
+}
+
+priv fn surface_add(mut out: Vec<freemix.types.InputId>, source: freemix.switcher.MixSource) {
+    if source is .Input(id) && !out.contains(id) { out.push(id) }
+}
+
+pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>,
+    targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let server = core.server
+    let view = freemix.automation.SurfaceView {
+        show: "${server.engine_id}/${server.project_id}/${server.state_epoch}/${server.log_id}",
+        revision: core.revision(), frame: show.current_frame,
+        program: show.current_program(), preview: show.current_preview(),
+    }
+    if show.switcher.mix(1) is .Some(main) {
+        surface_add(mut view.on_air, main.program)
+        if main.transition is .Some(run) {
+            surface_add(mut view.on_air, run.from)
+            surface_add(mut view.on_air, run.to)
+        }
+        if main.t_bar is .Some(bar) {
+            surface_add(mut view.on_air, bar.from)
+            surface_add(mut view.on_air, bar.to)
+        }
+    }
+    for channel in show.switcher.overlays {
+        // Still seen while it fades out, and not yet on the first frame in.
+        if channel.opacity == 0 { continue }
+        if channel.source is .Some(id) {
+            if !view.overlays.contains(id) { view.overlays.push(id) }
+            surface_add(mut view.on_air, .Input(id))
+        }
+    }
+    for target in targets { if surface_level(show, target) is .Some(level) { view.levels.push(level) } }
+    media.with { live =>
+        for slot in live.destinations {
+            if slot.status.kind == "recorder" && recorder_sample(slot.status).realized == .Recording { view.recording = true }
+            if slot.status.kind == "stream" && stream_state(slot.status) is .Live | .Congested { view.streaming = true }
+        }
+        for meter in live.meters.inputs {
+            if meter.muted { continue }
+            view.peaks.push(freemix.automation.SurfacePeak {
+                input: freemix.types.InputId { value: meter.input }, peak_dbfs: meter.peak_dbfs.to_f64(),
+            })
+        }
+    }
+    view
+}

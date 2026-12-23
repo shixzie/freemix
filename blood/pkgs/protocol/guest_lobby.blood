@@ -1,0 +1,524 @@
+namespace freemix.protocol
+
+// Guest lobby on the wire (RC-001, RC-003): the producer's requests over the
+// control session, and the guest page's JSON over HTTPS. The page's session
+// token travels in `Authorization` and is in no record but `GuestSeatReply`.
+//
+// Records with a secret have no `Show`, so none reaches a log by accident.
+
+pub const MAX_GUEST_SLOTS: u8 = 8
+pub const MAX_GUEST_NAME_BYTES: u64 = 128
+pub const MAX_GUEST_CHAT_BYTES: u64 = 2_000
+pub const MAX_GUEST_SIGNAL_BYTES: u64 = 16_384
+pub const GUEST_SECRET_BYTES: u64 = 69
+pub const MIN_GUEST_INVITE_MS: u64 = 60_000
+pub const MAX_GUEST_INVITE_MS: u64 = 86_400_000
+/// Largest request body of the guest page, escapes included.
+pub const MAX_GUEST_BODY_BYTES: u64 = 40 * 1024
+/// The producer in chat, and the group with everyone on air.
+pub const GUEST_PRODUCER_ID: u64 = 1
+pub const GUEST_EVERYONE_ID: u64 = 1
+priv const MAX_GUEST_ROWS: u64 = 16
+priv const MAX_GUEST_GROUP_ROWS: u64 = 64
+priv const MAX_GUEST_SIGNAL_ROWS: u64 = 32
+
+/// What the producer lets a guest do. The guest's own mute always wins.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestGrantSet {
+    pub audio: bool = false
+    pub video: bool = false
+    pub chat: bool = true
+}
+
+/// Reads `none`, or `mic`, `camera` and `chat` once each, joined by commas.
+/// What is not named is not allowed.
+pub fn parse_guest_grant(text: str) -> Option<GuestGrantSet> {
+    let out = GuestGrantSet { audio: false, video: false, chat: false }
+    if text == "none" { return .Some(out) }
+    if text.len() > 32 { return .None }
+    for word in text.split(",") {
+        match word {
+            "mic" if !out.audio => out.audio = true,
+            "camera" if !out.video => out.video = true,
+            "chat" if !out.chat => out.chat = true,
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+pub fn GuestGrantSet.text(grant: GuestGrantSet) -> str {
+    let words: Vec<str> = []
+    if grant.audio { words.push("mic") }
+    if grant.video { words.push("camera") }
+    if grant.chat { words.push("chat") }
+    if words.is_empty() { "none" } else { std.text.join(words, ",") }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestReturnPicture { None, Program, Preview, Input { input: WireInputId } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestReturnSound {
+    Master
+    Headphones
+    Output { number: u8 }
+    /// 1 to 7 for buses A to G.
+    Aux { number: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestAddress { Guest { guest: u64 }, Group { group: u64 } }
+
+// ---- Producer ------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum GuestLobbyCommand {
+    Close
+    Invite { label: str, slot: Option<u8>, lifetime_ms: u64, pin: bool }
+    Revoke { invite: u64 }
+    Admit { guest: u64, grant: GuestGrantSet }
+    /// Also declines a guest who still waits.
+    Remove { guest: u64 }
+    Allow { guest: u64, grant: GuestGrantSet }
+    Return { guest: u64, video: GuestReturnPicture, audio: GuestReturnSound }
+    Talkback { guest: u64, on: bool }
+    Say { to: GuestAddress, body: str }
+    MakeGroup { members: Vec<u64> }
+    DropGroup { group: u64 }
+    Withdraw { message: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum GuestLobbyAction {
+    Open
+    /// `after` is the chat cursor of the last status, or 0.
+    Status { after: u64 }
+    /// `lobby` comes from the status the operator was looking at.
+    Run { lobby: u64, command: GuestLobbyCommand }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestLobbyRequest {
+    pub request_id: str
+    pub action: GuestLobbyAction
+}
+
+/// The least role. Letting people in from outside is an administrator's
+/// decision; running the show with those who came is an operator's. A viewer
+/// may not even look, since the status carries private messages.
+pub fn GuestLobbyAction.role(action: GuestLobbyAction) -> Role {
+    match action {
+        .Open => .Admin,
+        .Run { command, .. } => match command { .Close | .Invite { .. } | .Revoke { .. } => .Admin, _ => .Operator },
+        .Status { .. } => .Operator,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestRefusal {
+    PermissionDenied
+    /// Guests are switched off, or the listener has no TLS.
+    Unavailable
+    Closed
+    StaleLobby
+    StaleLink
+    StaleMedia
+    BadInvite
+    BadPin
+    BadSeat
+    Malformed
+    RateLimited
+    QueueFull
+    Full
+    NotAdmitted
+    NotAllowed
+    NotReady
+    Unknown
+    Declined
+    Removed
+    Left
+    TimedOut
+    Expired
+    LobbyClosed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestDevice { Unknown, Ready, Disabled, PermissionDenied, Unavailable }
+
+/// Reported by the guest's browser. Echo return loss is in tenths of a dB.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestDeviceReport {
+    pub camera: GuestDevice
+    pub microphone: GuestDevice
+    pub speaker: GuestDevice
+    pub audio_on: bool
+    pub video_on: bool
+    pub round_trip_ms: Option<u32> = .None
+    pub echo_loss_db10: Option<u32> = .None
+    pub jitter_ms: Option<u32> = .None
+    pub loss_permille: Option<u32> = .None
+    pub send_kbps: Option<u32> = .None
+    pub receive_kbps: Option<u32> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestChatRow {
+    pub id: u64
+    pub sender: u64
+    pub sender_name: str
+    pub to: GuestAddress
+    pub sent_at_ms: u64
+    /// Absent once the producer withdrew it. Replace the earlier row.
+    pub body: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestChatPage {
+    pub rows: Vec<GuestChatRow>
+    pub cursor: u64
+    pub more: bool
+    pub gap: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestPerson {
+    pub guest: u64
+    pub name: str
+    /// Absent while the guest waits to be admitted.
+    pub slot: Option<u8>
+    pub connected: bool
+    pub grant: GuestGrantSet
+    pub talkback: bool
+    pub video: GuestReturnPicture
+    pub audio: GuestReturnSound
+    pub report: Option<GuestDeviceReport>
+    pub report_age_ms: Option<u64>
+    /// Measured by the server, unlike the report.
+    pub lag_ms: Option<u32>
+    pub media: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestInviteRow {
+    pub invite: u64
+    pub label: str
+    pub slot: Option<u8>
+    pub pin: bool
+    pub locked: bool
+    pub expires_in_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestGroupRow {
+    pub group: u64
+    pub members: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestLobbyStatus {
+    /// Absent while no lobby is open; then everything else is empty.
+    pub lobby: Option<u64>
+    pub people: Vec<GuestPerson>
+    /// Empty for a session that may not invite.
+    pub invites: Vec<GuestInviteRow>
+    pub groups: Vec<GuestGroupRow>
+    pub chat: GuestChatPage
+}
+
+/// Shown once to the session that asked. Never store or broadcast it.
+@derive(Eq, std.Json)
+pub struct GuestInviteSecret {
+    pub invite: u64
+    /// Goes behind `#` in the link, where no server or referrer sees it.
+    pub code: str
+    pub pin: Option<str>
+    pub expires_in_ms: u64
+}
+
+@derive(Eq, std.Json)
+pub enum GuestLobbyReply {
+    Opened { lobby: u64 }
+    Status { status: GuestLobbyStatus }
+    Invited { secret: GuestInviteSecret }
+    Done
+    Refused { refusal: GuestRefusal }
+}
+
+/// Answers only the requester.
+@derive(Eq, std.Json)
+pub struct GuestLobbyMessage {
+    pub request_id: str
+    pub reply: GuestLobbyReply
+}
+
+// ---- Guest page ----------------------------------------------------------
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestClaimRequest {
+    pub code: str
+    pub pin: Option<str> = .None
+    pub name: str
+    /// 32 to 64 random URL-safe characters, repeated if the answer got lost.
+    pub key: str
+}
+
+@derive(Eq, std.Json)
+pub struct GuestSeatReply {
+    pub guest: u64
+    pub token: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GuestLinkReply { pub epoch: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestPollRequest {
+    pub epoch: u64
+    pub after: u64 = 0
+    /// Acknowledges negotiation messages up to this one.
+    pub signals_after: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuestSignalKind { Offer, Answer, Candidate, CandidatesDone }
+
+@derive(Eq, Show, std.Json)
+pub struct GuestSignalRow {
+    pub seq: u64
+    pub generation: u64
+    pub kind: GuestSignalKind
+    pub body: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestPollReply {
+    pub guest: u64
+    pub name: str
+    pub generation: u64
+    pub slot: Option<u8>
+    pub grant: GuestGrantSet
+    pub talkback: bool
+    pub groups: Vec<u64>
+    pub chat: GuestChatPage
+    pub signals: Vec<GuestSignalRow>
+    /// Send it back at once with `Pong`.
+    pub probe: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum GuestAct {
+    Pong { probe: u64 }
+    Report { report: GuestDeviceReport }
+    Say { to: GuestAddress, body: str }
+    Signal { generation: u64, kind: GuestSignalKind, body: str }
+    Ticket
+    Leave
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuestActRequest {
+    pub epoch: u64
+    pub act: GuestAct
+}
+
+@derive(Eq, std.Json)
+pub struct GuestTicketReply {
+    pub token: str
+    pub generation: u64
+    pub expires_in_ms: u64
+}
+
+@derive(Eq, std.Json)
+pub enum GuestActReply { Done, Ticket { ticket: GuestTicketReply } }
+
+/// The body of every refusal to the guest page.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GuestRefusalReply { pub refusal: GuestRefusal }
+
+// ---- Checks --------------------------------------------------------------
+
+priv fn bad_guest(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid guest lobby value" } }
+
+/// One of `fmg1_`, `fms1_` or `fmt1_` with 32 bytes in lowercase hex.
+pub fn valid_guest_secret(text: str, prefix: str) -> bool {
+    text.len() == GUEST_SECRET_BYTES && text.starts_with(prefix) && std.enc.is_lower_hex(text[prefix.len()..].clone())
+}
+
+priv fn guest_pin(text: str) -> bool { text.len() == 6 && bytes_in_range(text, '0', '9') }
+
+/// Rejects control characters and invisible direction changes.
+priv fn guest_text(text: str, limit: u64, lines: bool) -> bool {
+    if text.len() > limit || text.trim().is_empty() { return false }
+    for c in text.chars() {
+        if c == 10 && lines { continue }
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn check_guest_slot(slot: Option<u8>) fails { WireError } {
+    if slot is .Some(n) && (n == 0 || n > MAX_GUEST_SLOTS) { fail bad_guest("slot") }
+}
+
+priv fn check_guest_address(to: GuestAddress) fails { WireError } {
+    let id = match to { .Guest { guest } => guest, .Group { group } => group }
+    if id == 0 { fail bad_guest("to") }
+}
+
+priv fn check_guest_return(video: GuestReturnPicture, audio: GuestReturnSound) fails { WireError } {
+    if video is .Input { input } && input.value == 0 { fail bad_guest("video") }
+    let fits = match audio {
+        .Output { number } => number >= 1 && number <= 4,
+        .Aux { number } => number >= 1 && number <= 7,
+        _ => true,
+    }
+    if !fits { fail bad_guest("audio") }
+}
+
+pub fn GuestLobbyCommand.validate(command: GuestLobbyCommand) fails { WireError } {
+    match command {
+        .Close => {}
+        .Invite { label, slot, lifetime_ms, .. } => {
+            if !guest_text(label, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("label") }
+            check_guest_slot(slot)?
+            if lifetime_ms < MIN_GUEST_INVITE_MS || lifetime_ms > MAX_GUEST_INVITE_MS { fail bad_guest("lifetime_ms") }
+        }
+        .Revoke { invite } => if invite == 0 { fail bad_guest("invite") },
+        .Admit { guest, .. } | .Remove { guest } | .Allow { guest, .. } | .Talkback { guest, .. } => {
+            if guest <= GUEST_PRODUCER_ID { fail bad_guest("guest") }
+        }
+        .Return { guest, video, audio } => {
+            if guest <= GUEST_PRODUCER_ID { fail bad_guest("guest") }
+            check_guest_return(video, audio)?
+        }
+        .Say { to, body } => {
+            check_guest_address(to)?
+            if to is .Guest { guest } && guest == GUEST_PRODUCER_ID { fail bad_guest("to") }
+            if !guest_text(body, MAX_GUEST_CHAT_BYTES, true) { fail bad_guest("body") }
+        }
+        .MakeGroup { members } => {
+            if members.is_empty() || members.len() > MAX_GUEST_SLOTS.to_u64() { fail bad_guest("members") }
+            for i in 0..members.len() {
+                if members[i] <= GUEST_PRODUCER_ID { fail bad_guest("members") }
+                for j in 0..i { if members[j] == members[i] { fail bad_guest("members") } }
+            }
+        }
+        .DropGroup { group } => if group <= GUEST_EVERYONE_ID { fail bad_guest("group") },
+        .Withdraw { message } => if message == 0 { fail bad_guest("message") },
+    }
+}
+
+pub fn GuestLobbyRequest.validate(request: GuestLobbyRequest) fails { WireError } {
+    validate_request_id(request.request_id)?
+    if request.action is .Run { lobby, command } {
+        if lobby == 0 { fail bad_guest("lobby") }
+        command.validate()?
+    }
+}
+
+pub fn GuestDeviceReport.validate(report: GuestDeviceReport) fails { WireError } {
+    if (report.loss_permille ?? 0) > 1_000 { fail bad_guest("loss_permille") }
+    if (report.echo_loss_db10 ?? 0) > 2_000 { fail bad_guest("echo_loss_db10") }
+    if (report.round_trip_ms ?? 0) > 600_000 || (report.jitter_ms ?? 0) > 600_000 { fail bad_guest("round_trip_ms") }
+    if (report.send_kbps ?? 0) > 10_000_000 || (report.receive_kbps ?? 0) > 10_000_000 { fail bad_guest("kbps") }
+}
+
+pub fn GuestChatPage.validate(page: GuestChatPage) fails { WireError } {
+    if page.rows.len() > MAX_GUEST_ROWS {
+        fail WireError.TooManyItems { field: "chat", count: page.rows.len(), maximum: MAX_GUEST_ROWS }
+    }
+    for row in page.rows {
+        if row.id == 0 || row.sender == 0 || !guest_text(row.sender_name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("chat") }
+        check_guest_address(row.to)?
+        if row.body is .Some(body) && !guest_text(body, MAX_GUEST_CHAT_BYTES, true) { fail bad_guest("chat") }
+    }
+}
+
+pub fn GuestLobbyStatus.validate(status: GuestLobbyStatus) fails { WireError } {
+    status.chat.validate()?
+    if status.lobby is .None {
+        if !status.people.is_empty() || !status.invites.is_empty() || !status.groups.is_empty() || !status.chat.rows.is_empty() {
+            fail bad_guest("lobby")
+        }
+        return
+    }
+    if status.lobby == .Some(0) { fail bad_guest("lobby") }
+    if status.people.len() > 2 * MAX_GUEST_SLOTS.to_u64() || status.invites.len() > MAX_GUEST_ROWS || status.groups.len() > MAX_GUEST_GROUP_ROWS {
+        fail bad_guest("rows")
+    }
+    for i in 0..status.people.len() {
+        let p = status.people[i]
+        if p.guest <= GUEST_PRODUCER_ID || !guest_text(p.name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("people") }
+        check_guest_slot(p.slot)?
+        check_guest_return(p.video, p.audio)?
+        if p.report.is_some() != p.report_age_ms.is_some() { fail bad_guest("report") }
+        if p.report is .Some(report) { report.validate()? }
+        for j in 0..i {
+            if status.people[j].guest == p.guest || (p.slot.is_some() && status.people[j].slot == p.slot) { fail bad_guest("people") }
+        }
+    }
+    for row in status.invites {
+        if row.invite == 0 || !guest_text(row.label, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("invites") }
+        check_guest_slot(row.slot)?
+    }
+    for row in status.groups { if row.group == 0 || row.members.len() > MAX_GUEST_SLOTS.to_u64() + 1 { fail bad_guest("groups") } }
+}
+
+pub fn GuestLobbyMessage.validate(message: GuestLobbyMessage) fails { WireError } {
+    validate_request_id(message.request_id)?
+    match message.reply {
+        .Opened { lobby } => if lobby == 0 { fail bad_guest("lobby") },
+        .Status { status } => status.validate()?,
+        .Invited { secret } => {
+            if secret.invite == 0 || !valid_guest_secret(secret.code, "fmg1_") { fail bad_guest("secret") }
+            if secret.pin is .Some(pin) && !guest_pin(pin) { fail bad_guest("secret") }
+        }
+        .Done | .Refused { .. } => {}
+    }
+}
+
+pub fn GuestClaimRequest.validate(claim: GuestClaimRequest) fails { WireError } {
+    if !valid_guest_secret(claim.code, "fmg1_") { fail bad_guest("code") }
+    if claim.pin is .Some(pin) && !guest_pin(pin) { fail bad_guest("pin") }
+    if !guest_text(claim.name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("name") }
+    if claim.key.len() < 32 || claim.key.len() > 64 { fail bad_guest("key") }
+    for i in 0..claim.key.len() {
+        let b = claim.key.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { fail bad_guest("key") }
+    }
+}
+
+pub fn GuestPollRequest.validate(poll: GuestPollRequest) fails { WireError } { if poll.epoch == 0 { fail bad_guest("epoch") } }
+
+pub fn GuestActRequest.validate(request: GuestActRequest) fails { WireError } {
+    if request.epoch == 0 { fail bad_guest("epoch") }
+    match request.act {
+        .Report { report } => report.validate()?,
+        .Say { to, body } => {
+            check_guest_address(to)?
+            if !guest_text(body, MAX_GUEST_CHAT_BYTES, true) { fail bad_guest("body") }
+        }
+        .Signal { generation, kind, body } => {
+            if generation == 0 { fail bad_guest("generation") }
+            if body.len() > MAX_GUEST_SIGNAL_BYTES || (kind == .CandidatesDone) != body.is_empty() { fail bad_guest("body") }
+        }
+        .Pong { probe } => if probe == 0 { fail bad_guest("probe") },
+        .Ticket | .Leave => {}
+    }
+}
+
+pub fn GuestPollReply.validate(reply: GuestPollReply) fails { WireError } {
+    if reply.guest <= GUEST_PRODUCER_ID || !guest_text(reply.name, MAX_GUEST_NAME_BYTES, false) { fail bad_guest("guest") }
+    check_guest_slot(reply.slot)?
+    reply.chat.validate()?
+    if reply.signals.len() > MAX_GUEST_SIGNAL_ROWS || reply.groups.len() > MAX_GUEST_GROUP_ROWS { fail bad_guest("signals") }
+    for row in reply.signals {
+        if row.generation != reply.generation || row.body.len() > MAX_GUEST_SIGNAL_BYTES { fail bad_guest("signals") }
+    }
+}

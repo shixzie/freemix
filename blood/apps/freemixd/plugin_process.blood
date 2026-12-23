@@ -1,0 +1,302 @@
+namespace freemixd_main
+
+// One audio plugin of one strip, in its own process. Nothing here waits: the
+// show hands over a block and carries on, and later turns collect the answer.
+
+priv const PLUGIN_START_MS: u64 = 5_000
+priv const PLUGIN_BLOCK_MS: u64 = 1_000
+/// Unanswered blocks at which a plugin is behind. It gets no more until it has
+/// caught up, so its delay cannot grow without end.
+priv const PLUGIN_PENDING: u64 = 4
+priv const PLUGIN_OUTBOX_BYTES: u64 = 393_216
+
+/// The child's own text is never repeated: it can hold anything.
+@derive(Copy, Eq, Show)
+pub enum PluginFault {
+    /// The program is not the one that was approved. It is not started again.
+    Changed
+    Launch
+    Transport
+    Exited
+    Protocol
+    Handshake
+    Stalled
+    /// The plugin refused its saved settings.
+    Rejected
+    /// The plugin needs more delay than it was approved for.
+    Latency
+}
+
+pub fn PluginFault.token(fault: PluginFault) -> str {
+    match fault {
+        .Changed => "program_changed", .Launch => "launch", .Transport => "transport", .Exited => "exited",
+        .Protocol => "protocol", .Handshake => "handshake", .Stalled => "stalled",
+        .Rejected => "settings_refused", .Latency => "latency",
+    }
+}
+
+priv struct PluginJob {
+    id: u64
+    /// The strip's chain when the block set out.
+    revision: u64
+    position: u64
+    frames: u64
+    sent_ms: u64
+}
+
+priv struct PluginReply {
+    revision: u64
+    /// Already moved back by the plugin's latency.
+    position: u64
+    samples: Vec<f32>
+}
+
+priv enum PluginOffer { Dropped, Queued { fresh: bool } }
+
+priv struct PluginWorker {
+    program: HelperProgram
+    latency_limit: u64
+    setup: freemix.plugins.AudioPluginSetup
+    /// Settings to send, those under way, and the last ones it accepted.
+    unsent: bool = true
+    trying: Option<(u64, u64, freemix.plugins.AudioPluginSetup)> = .None
+    accepted: Option<freemix.plugins.AudioPluginSetup> = .None
+    edit_refused: bool = false
+    /// The strip must take its settings back from `setup`.
+    reverted: bool = false
+    gate: freemix.plugins.CrashGate
+    refused: bool = false
+    child: Option<u64> = .None
+    greeted: bool = false
+    live: bool = false
+    started_ms: u64 = 0
+    latency: u64 = 0
+    next_id: u64 = 1
+    input: freemix.plugins.IpcStream
+    buffer: Vec<u8> = Vec.zeroed_u8(16_384)
+    outbox: Vec<u8> = []
+    jobs: Vec<PluginJob> = []
+    behind: bool = false
+    /// Where the next block must start to follow the last one.
+    expected: Option<u64> = .None
+    fault: Option<PluginFault> = .None
+    starts: u64 = 0
+    dropped: u64 = 0
+}
+
+priv fn new_plugin_worker(program: HelperProgram, setup: freemix.plugins.AudioPluginSetup) -> PluginWorker fails { MediaError } {
+    let gate = freemix.plugins.CrashGate.new(freemix.plugins.SupervisorPolicy.default_policy()) catch {
+        _ => fail MediaError { message: "audio plugin restart policy" }
+    }
+    let input = freemix.plugins.IpcStream.new(freemix.plugins.audio_ipc_limits()) catch {
+        _ => fail MediaError { message: "audio plugin message limits" }
+    }
+    PluginWorker { program: program.clone(), latency_limit: setup.latency_limit.to_u64(), setup: setup.clone(), gate: move gate, input: move input }
+}
+
+/// Closes the pipes now; later turns enforce the deadlines and reap it.
+priv fn end_plugin(mut w: PluginWorker, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if w.child.take() is .Some(child) {
+        let _ = try freemix.process.Processes.close(child, .Stdout)
+        let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 250, terminate_ms: 250 })
+        retiring.push(child)
+    }
+    w.greeted = false
+    w.live = false
+    w.unsent = true
+    w.trying = .None
+    w.input.reset()
+    w.outbox.clear()
+    w.jobs.clear()
+    w.behind = false
+    w.expected = .None
+}
+
+priv fn reap_plugins(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < retiring.len() {
+        if (try freemix.process.Processes.poll_once(retiring[i])) is .Ok(status) {
+            if !(status.phase is .Exited { .. }) {
+                i += 1
+                continue
+            }
+            let _ = try freemix.process.Processes.release(retiring[i])
+        }
+        let _ = retiring.try_remove(i)
+    }
+}
+
+priv fn crash_plugin(mut w: PluginWorker, mut retiring: Vec<u64>, fault: PluginFault, now_ms: u64)
+    needs { freemix.process.Processes } {
+    end_plugin(mut w, mut retiring)
+    w.fault = .Some(fault)
+    match fault {
+        // Starting it again would end the same way.
+        .Changed | .Rejected | .Latency => w.refused = true,
+        _ => w.gate.crash(now_ms),
+    }
+}
+
+/// An operator's restart. Lifts a quarantine, but not a changed program.
+priv fn restart_plugin(mut w: PluginWorker, mut retiring: Vec<u64>) -> bool needs { freemix.process.Processes } {
+    if w.fault == .Some(.Changed) { return false }
+    end_plugin(mut w, mut retiring)
+    w.gate.release()
+    w.refused = false
+    w.edit_refused = false
+    w.fault = .None
+    true
+}
+
+priv fn post_plugin(mut w: PluginWorker, move payload: Vec<u8>) -> u64 fails { PluginFault } {
+    let id = w.next_id
+    let frame = freemix.plugins.encode_frame(freemix.plugins.IpcMessage { id, payload: move payload }, freemix.plugins.audio_ipc_limits()) catch {
+        _ => fail PluginFault.Protocol
+    }
+    if w.outbox.len() + frame.len() > PLUGIN_OUTBOX_BYTES { fail PluginFault.Stalled }
+    w.next_id += 1
+    w.outbox.push_bytes(frame.view_of())
+    id
+}
+
+priv fn flush_plugin(mut w: PluginWorker) needs { freemix.process.Processes } fails { PluginFault } {
+    let .Some(child) = w.child else { return }
+    if w.outbox.is_empty() { return }
+    let sent = freemix.process.Processes.write(child, .Stdin, w.outbox.view_of()) catch { _ => fail PluginFault.Transport }
+    match sent {
+        .Moved { bytes } => w.outbox.consume(bytes),
+        .Blocked => (),
+        .Closed => fail PluginFault.Exited,
+    }
+}
+
+/// Hands over one stereo block. `fresh` when it does not follow the last one,
+/// so whatever the plugin still holds from before must not be heard.
+priv fn offer_plugin(mut w: PluginWorker, revision: u64, position: u64, stereo: [f32], now_ms: u64) -> PluginOffer
+    needs { freemix.process.Processes } {
+    if w.jobs.is_empty() { w.behind = false }
+    if w.jobs.len() >= PLUGIN_PENDING { w.behind = true }
+    if w.behind {
+        w.dropped = w.dropped.saturating_add(1)
+        return .Dropped
+    }
+    let id = post_plugin(mut w, freemix.plugins.encode_audio_block(stereo)) catch {
+        _ => {
+            w.dropped = w.dropped.saturating_add(1)
+            return .Dropped
+        }
+    }
+    let frames = stereo.len() / 2
+    let fresh = w.expected != .Some(position)
+    w.expected = .Some(position + frames)
+    w.jobs.push(PluginJob { id, revision, position, frames, sent_ms: now_ms })
+    // A broken pipe is found again, and handled, on the next turn.
+    let _ = try flush_plugin(mut w)
+    .Queued { fresh }
+}
+
+priv fn start_plugin(mut w: PluginWorker, now_ms: u64)
+    needs { std.sys.Fs, freemix.process.Processes } fails { PluginFault } {
+    // Checked at every start, so a replaced file is not run.
+    if (try std.sys.Fs.lstat(w.program.path)) != .Ok(w.program.stamp) { fail PluginFault.Changed }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: w.program.path.clone(), args: ["--mode", "native"], cwd: .Some("/"),
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdin: true, stdout: true, stderr_limit: 4096,
+    }) catch { _ => fail PluginFault.Launch }
+    w.child = .Some(child)
+    w.starts += 1
+    w.started_ms = now_ms
+    let hello = freemix.plugins.encode_host_hello(freemix.plugins.AUDIO_API_MAJOR, freemix.plugins.AUDIO_API_MINOR)
+    let _ = post_plugin(mut w, move hello)?
+}
+
+priv fn take_setup_answer(mut w: PluginWorker, id: u64, ok: bool, text: str) fails { PluginFault } {
+    let .Some((sent, _, setup)) = w.trying.take() else { fail PluginFault.Protocol }
+    if sent != id { fail PluginFault.Protocol }
+    if ok {
+        let .Some(latency) = freemix.plugins.parse_audio_latency(text) else { fail PluginFault.Protocol }
+        if latency.to_u64() > w.latency_limit { fail PluginFault.Latency }
+        w.latency = latency.to_u64()
+        w.accepted = .Some(setup)
+        w.live = true
+        return
+    }
+    let .Some(before) = w.accepted.clone() else { fail PluginFault.Rejected }
+    // After a restart nothing is in force yet, so go back to the last good settings.
+    if !w.live && before == setup { fail PluginFault.Rejected }
+    w.edit_refused = true
+    if !w.unsent {
+        w.setup = before
+        w.reverted = true
+        w.unsent = !w.live
+    }
+}
+
+priv fn take_plugin_message(mut w: PluginWorker, message: freemix.plugins.IpcMessage, mut replies: Vec<PluginReply>)
+    fails { PluginFault } {
+    match freemix.plugins.decode_child_signal(message.payload) {
+        .Ready => {
+            if w.greeted { fail PluginFault.Protocol }
+            w.greeted = true
+        }
+        .Reply { request_tag, ok, text } => {
+            if request_tag != freemix.plugins.HOST_MSG_AUDIO_SETUP.to_u32() { fail PluginFault.Protocol }
+            take_setup_answer(mut w, message.id, ok, text)?
+        }
+        .RackSamples { samples } => {
+            let .Some(job) = w.jobs.try_remove(0) else { fail PluginFault.Protocol }
+            if job.id != message.id || samples.len() != job.frames * 2 { fail PluginFault.Protocol }
+            for v in samples { if !std.f32.is_finite(v) { fail PluginFault.Protocol } }
+            replies.push(PluginReply {
+                revision: job.revision, position: job.position.saturating_sub(w.latency), samples: samples.clone(),
+            })
+        }
+        .Heartbeat { .. } => (),
+        .Fatal { .. } | .Malformed { .. } => {
+            if w.greeted { fail PluginFault.Protocol }
+            fail PluginFault.Handshake
+        }
+    }
+}
+
+priv fn receive_plugin(mut w: PluginWorker, child: u64, mut replies: Vec<PluginReply>)
+    needs { freemix.process.Processes } fails { PluginFault } {
+    for _ in 0..8 {
+        let got = freemix.process.Processes.read(child, .Stdout, mut w.buffer[0..]) catch { _ => fail PluginFault.Transport }
+        match got {
+            .Moved { bytes } => w.input.push(w.buffer.view_of()[0..bytes]),
+            .Blocked => return,
+            .Closed => fail PluginFault.Exited,
+        }
+        loop {
+            let next = w.input.next_frame() catch { _ => fail PluginFault.Protocol }
+            let .Some(message) = next else { break }
+            take_plugin_message(mut w, message, mut replies)?
+        }
+    }
+}
+
+/// One turn: start it when it may run, then exchange whatever is ready.
+priv fn drive_plugin(mut w: PluginWorker, now_ms: u64, mut replies: Vec<PluginReply>)
+    needs { std.sys.Fs, freemix.process.Processes } fails { PluginFault } {
+    if w.refused { return }
+    if w.child.is_none() {
+        if !w.gate.may_start(now_ms) { return }
+        start_plugin(mut w, now_ms)?
+    }
+    let .Some(child) = w.child else { return }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail PluginFault.Transport }
+    // Read first: it may have answered before it ended.
+    receive_plugin(mut w, child, mut replies)?
+    if status.phase is .Exited { .. } { fail PluginFault.Exited }
+    if w.greeted && w.unsent && w.trying.is_none() {
+        let setup = w.setup.clone()
+        let id = post_plugin(mut w, freemix.plugins.encode_audio_setup(setup))?
+        w.trying = .Some((id, now_ms, setup))
+        w.unsent = false
+    }
+    if !w.live && now_ms.saturating_sub(w.started_ms) >= PLUGIN_START_MS { fail PluginFault.Handshake }
+    if w.trying is .Some((_, at, _)) && now_ms.saturating_sub(at) >= PLUGIN_START_MS { fail PluginFault.Stalled }
+    if !w.jobs.is_empty() && now_ms.saturating_sub(w.jobs[0].sent_ms) >= PLUGIN_BLOCK_MS { fail PluginFault.Stalled }
+    flush_plugin(mut w)?
+}

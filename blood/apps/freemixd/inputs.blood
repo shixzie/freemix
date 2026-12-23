@@ -315,7 +315,8 @@ priv fn open_network(
 priv fn prepare_inputs(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig,
-) needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
+) needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.live_source.KitFeeds,
+    freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { MediaError } {
     let canvas = native_canvas(p)?
     prepare_cameras(mut live, p, config, canvas)?

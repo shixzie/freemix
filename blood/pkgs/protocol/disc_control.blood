@@ -1,0 +1,57 @@
+namespace freemix.protocol
+
+// The operations of `CommandPayload.Disc`, which drives an input that plays a granted DVD
+// folder. Every operation has exactly one spelling, so two texts never mean the same thing
+// and a request key cannot be answered for a different text.
+
+/// A plain decimal of `low` to `high`: no sign, no space and no leading zero.
+priv fn disc_number(text: str, low: u64, high: u64) -> bool {
+    if text.len() == 0 || text.len() > 3 || (text.len() > 1 && text.byte(0) == 48) { return false }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return false }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    n >= low && n <= high
+}
+
+/// `play`, `pause`, `stop`, `next`, `previous`, `resume`, `up`, `press`, `skip-still`,
+/// `menu:title|root|subtitles|audio|angle|chapters`, `move:up|down|left|right`,
+/// `title:1-99`, `title:1-99:2-999` (chapter 1 is written without its number),
+/// `chapter:1-999`, `button:1-36`, `point:0-719:0-575`, `audio:1-8|off` and
+/// `subtitles:1-32|off`. Lower case only.
+pub fn valid_disc_operation(text: str) -> bool {
+    if text.len() == 0 || text.len() > 16 { return false }
+    let parts = std.text.split(text, ":")
+    if parts.len() == 1 {
+        return match text {
+            "play" | "pause" | "stop" | "next" | "previous" | "resume" | "up" | "press" | "skip-still" => true,
+            _ => false,
+        }
+    }
+    if parts.len() == 2 {
+        return match parts[0] {
+            "menu" => match parts[1] {
+                "title" | "root" | "subtitles" | "audio" | "angle" | "chapters" => true,
+                _ => false,
+            },
+            "move" => match parts[1] {
+                "up" | "down" | "left" | "right" => true,
+                _ => false,
+            },
+            "title" => disc_number(parts[1], 1, 99),
+            "chapter" => disc_number(parts[1], 1, 999),
+            "button" => disc_number(parts[1], 1, 36),
+            "audio" => parts[1] == "off" || disc_number(parts[1], 1, 8),
+            "subtitles" => parts[1] == "off" || disc_number(parts[1], 1, 32),
+            _ => false,
+        }
+    }
+    if parts.len() != 3 { return false }
+    match parts[0] {
+        "title" => disc_number(parts[1], 1, 99) && disc_number(parts[2], 2, 999),
+        "point" => disc_number(parts[1], 0, 719) && disc_number(parts[2], 0, 575),
+        _ => false,
+    }
+}

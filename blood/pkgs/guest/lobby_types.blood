@@ -1,0 +1,308 @@
+namespace freemix.guest
+
+// Live guest lobby records (RC-001, RC-003). Secrets appear only in
+// `LobbyInvite`, `LobbySeat` and `LobbyTicket`, which have no `Show`, so none
+// can be interpolated into a log. The authority keeps SHA-256 digests.
+
+pub const LOBBY_INVITE_PREFIX: str = "fmg1_"
+pub const LOBBY_SEAT_PREFIX: str = "fms1_"
+pub const LOBBY_TICKET_PREFIX: str = "fmt1_"
+/// A prefix and 32 random bytes in lowercase hex.
+pub const LOBBY_SECRET_BYTES: u64 = 69
+pub const LOBBY_PIN_DIGITS: u64 = 6
+
+pub const MAX_LOBBY_INVITES: u64 = 16
+pub const MAX_LOBBY_WAITING: u64 = 8
+pub const MIN_LOBBY_INVITE_MS: u64 = 60_000
+pub const MAX_LOBBY_INVITE_MS: u64 = 86_400_000
+/// Wrong PINs before an invitation is locked for good.
+pub const MAX_LOBBY_PIN_FAILURES: u32 = 5
+/// How long a claim may be repeated when its answer was lost.
+pub const LOBBY_CLAIM_RETRY_MS: u64 = 60_000
+/// Silence after which a connection counts as lost.
+pub const LOBBY_SILENCE_MS: u64 = 15_000
+/// How long a lost guest keeps the seat.
+pub const LOBBY_RECONNECT_MS: u64 = 60_000
+/// No seat outlives this, connected or not.
+pub const MAX_LOBBY_SEAT_MS: u64 = 43_200_000
+pub const LOBBY_TICKET_MS: u64 = 30_000
+/// Waiting negotiation messages for one guest, per direction.
+pub const MAX_LOBBY_SIGNALS: u64 = 32
+pub const MAX_LOBBY_SIGNAL_BYTES: u64 = 16_384
+pub const MAX_LOBBY_SIGNAL_QUEUE_BYTES: u64 = 65_536
+/// Chat rows in one answer, few enough for a full status to fit one line.
+pub const MAX_LOBBY_CHAT_PAGE: u64 = 8
+priv const MAX_LOBBY_ENDED: u64 = 16
+
+/// The producer in chat. Guests are numbered from 2 and never reused.
+pub const LOBBY_PRODUCER: GuestId = GuestId { value: 1 }
+/// The producer and every admitted guest.
+pub const LOBBY_EVERYONE: ChatGroupId = ChatGroupId { value: 1 }
+
+/// What the producer lets a guest do. The guest's own mute always wins.
+@derive(Copy, Eq, Show)
+pub struct LobbyAllows {
+    pub audio: bool = false
+    pub video: bool = false
+    pub chat: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum LobbyEnd {
+    Declined
+    Removed
+    Left
+    TimedOut
+    Expired
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LobbyRefusal {
+    /// The lobby is not open.
+    Closed
+    /// The command was meant for an earlier opening of the lobby.
+    StaleLobby
+    /// A newer connection of the same guest took over.
+    StaleLink
+    /// Negotiation restarted since this message was made.
+    StaleMedia
+    Ended(LobbyEnd)
+    /// Unknown, used, revoked or expired. A caller learns no more than that.
+    BadInvite
+    BadPin
+    BadSeat
+    BadTicket
+    Malformed
+    RateLimited
+    QueueFull
+    Full
+    NotAdmitted
+    NotAllowed
+    Unavailable
+    Domain(GuestError)
+}
+
+/// Shown to the producer once.
+pub struct LobbyInvite {
+    pub id: InvitationId
+    pub code: str
+    pub pin: Option<str>
+    pub expires_in_ms: u64
+}
+
+/// Given to the guest's browser once.
+pub struct LobbySeat {
+    pub guest: GuestId
+    pub token: str
+}
+
+/// One connection of one guest. Only the authority makes a valid one, so a
+/// transport may hold on to it after `connect`.
+@derive(Copy, Eq, Show)
+pub struct LobbyLink {
+    pub lobby: u64
+    pub guest: GuestId
+    pub epoch: u64
+}
+
+/// Opens the guest's return and contribution path once, within 30 seconds.
+pub struct LobbyTicket {
+    pub token: str
+    pub generation: u64
+    pub expires_in_ms: u64
+}
+
+/// What media may flow for one guest now. A media host asks again with
+/// `media`, because the producer can change it at any time.
+@derive(Copy, Eq, Show)
+pub struct LobbyMedia {
+    pub guest: GuestId
+    pub slot: GuestSlot
+    pub epoch: u64
+    pub generation: u64
+    pub audio_in: bool
+    pub video_in: bool
+    pub return_video: ReturnVideoSelection
+    pub return_audio: ReturnAudioSource
+    pub talkback: TalkbackState
+}
+
+/// What a guest's browser says about itself. Nothing is decided on the
+/// numbers; they are shown to the producer as reported.
+@derive(Copy, Show)
+pub struct LobbyReport {
+    pub preflight: LobbyPreflight
+    /// The guest's own switches.
+    pub audio_on: bool
+    pub video_on: bool
+    pub jitter_ms: Option<u32> = .None
+    pub loss_permille: Option<u32> = .None
+    pub send_kbps: Option<u32> = .None
+    pub receive_kbps: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum LobbySignalKind { Offer, Answer, Candidate, CandidatesDone }
+
+/// SDP or ICE text. Its content is checked by the media host.
+@derive(Eq, Show)
+pub struct LobbySignal {
+    pub seq: u64
+    pub generation: u64
+    pub kind: LobbySignalKind
+    pub body: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum LobbyStage { Waiting, Live { slot: GuestSlot } }
+
+@derive(Eq, Show)
+pub struct LobbyChatRow {
+    pub id: ChatMessageId
+    /// Moves when the message is withdrawn, so that it is sent again.
+    pub rev: u64
+    pub sender: GuestId
+    pub sender_name: str
+    pub audience: ChatAudience
+    pub sent_at_ms: u64
+    /// `None` once withdrawn.
+    pub body: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct LobbyChatPage {
+    pub rows: Vec<LobbyChatRow>
+    /// Pass this as `after` next time.
+    pub cursor: u64
+    /// More rows are ready now.
+    pub more: bool
+    /// Rows this reader had not seen may have been dropped.
+    pub gap: bool
+}
+
+@derive(Eq, Show)
+pub struct LobbyGuestView {
+    pub guest: GuestId
+    pub name: str
+    pub epoch: u64
+    pub generation: u64
+    pub stage: LobbyStage
+    pub allows: LobbyAllows
+    pub talkback: TalkbackState
+    pub groups: Vec<ChatGroupId>
+    pub chat: LobbyChatPage
+    pub signals: Vec<LobbySignal>
+    /// Send it back at once with `pong`, to measure lag.
+    pub probe: u64
+}
+
+@derive(Show)
+pub struct LobbyPerson {
+    pub guest: GuestId
+    pub name: str
+    pub invite: InvitationId
+    pub stage: LobbyStage
+    pub connected: bool
+    pub allows: LobbyAllows
+    pub talkback: TalkbackState
+    pub return_video: ReturnVideoSelection
+    pub return_audio: ReturnAudioSource
+    pub report: Option<LobbyReport>
+    pub report_age_ms: Option<u64>
+    /// Measured here, not reported by the guest.
+    pub lag_ms: Option<u32>
+    pub media: bool
+}
+
+@derive(Eq, Show)
+pub struct LobbyInviteRow {
+    pub id: InvitationId
+    pub label: str
+    pub slot: Option<GuestSlot>
+    pub pin: bool
+    pub locked: bool
+    pub expires_in_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct LobbyGroupRow {
+    pub id: ChatGroupId
+    pub members: Vec<GuestId>
+}
+
+@derive(Show)
+pub struct LobbyDesk {
+    pub lobby: u64
+    pub people: Vec<LobbyPerson>
+    pub invites: Vec<LobbyInviteRow>
+    pub groups: Vec<LobbyGroupRow>
+    pub chat: LobbyChatPage
+}
+
+@derive(Copy, Eq, Show)
+pub enum LobbyAudience {
+    Guest(GuestId)
+    Group(ChatGroupId)
+}
+
+@derive(Eq, Show)
+pub enum LobbyCommand {
+    Revoke { invite: InvitationId }
+    Admit { guest: GuestId, allows: LobbyAllows }
+    /// Also declines a guest who still waits. The link cannot be used again.
+    Remove { guest: GuestId }
+    Allow { guest: GuestId, allows: LobbyAllows }
+    Return { guest: GuestId, video: ReturnVideoSelection, audio: ReturnAudioSource }
+    Talkback { guest: GuestId, state: TalkbackState }
+    Say { to: LobbyAudience, body: str }
+    MakeGroup { members: Vec<GuestId> }
+    DropGroup { group: ChatGroupId }
+    Withdraw { message: ChatMessageId }
+}
+
+/// The permission a command takes. The lobby checks it itself.
+pub fn LobbyCommand.needs(command: LobbyCommand) -> GuestManagerPermission {
+    match command {
+        .Revoke { .. } => .ManageInvitations,
+        .Admit { .. } => .ManageLobby,
+        .Remove { guest } | .Allow { guest, .. } => .ManageSession { scope: .Guest { guest_id: guest } },
+        .Return { guest, .. } => .SelectReturnVideo { scope: .Guest { guest_id: guest } },
+        .Talkback { guest, .. } => .UseTalkback { scope: .Guest { guest_id: guest } },
+        .Say { to, .. } => .ModerateChat { scope: match to {
+            .Guest(guest_id) => .PrivateWith { guest_id },
+            .Group(group_id) => .Group { group_id },
+        } },
+        .MakeGroup { .. } | .DropGroup { .. } | .Withdraw { .. } => .ModerateChat { scope: .All },
+    }
+}
+
+/// Everything but opening the lobby and handing out invitations.
+pub fn lobby_operator_grants() -> Vec<GuestManagerPermission> {
+    [
+        GuestManagerPermission.ManageLobby,
+        GuestManagerPermission.ManageSession { scope: .All },
+        GuestManagerPermission.SelectReturnVideo { scope: .All },
+        GuestManagerPermission.UseTalkback { scope: .All },
+        GuestManagerPermission.ModerateChat { scope: .All },
+        GuestManagerPermission.ViewHealth { scope: .All },
+    ].to_vec()
+}
+
+pub fn lobby_admin_grants() -> Vec<GuestManagerPermission> {
+    let out = lobby_operator_grants()
+    out.push(.ManageInvitations)
+    out
+}
+
+/// Whether text has the form of one of the lobby's secrets.
+pub fn lobby_secret_formed(text: str, prefix: str) -> bool {
+    if text.len() != LOBBY_SECRET_BYTES || !text.starts_with(prefix) { return false }
+    std.enc.is_lower_hex(text[prefix.len()..].clone())
+}
+
+pub fn lobby_pin_formed(text: str) -> bool {
+    if text.len() != LOBBY_PIN_DIGITS { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}

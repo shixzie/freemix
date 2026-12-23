@@ -1,0 +1,157 @@
+namespace freemixd_main
+
+// ScreenCaptureKit behind the daemon's one screen service. Startup resolves
+// each grant to one window, application or display; from then on the daemon
+// uses `ScreenFeeds` and does not know which system captures.
+//
+// A granted window or application travels in a `ScreenWindow` whose `display`
+// says so and whose `app` is the owner's bundle, not its name. No identity is
+// lost on the way: ID, process, process start and bundle all come back.
+
+priv const SCREENKIT_WINDOW: str = "screenkit"
+/// Followed by the key of the display the application is captured on.
+priv const SCREENKIT_APP: str = "screenkit:app:"
+
+priv fn screenkit_window(app: freemix.devices.KitApp, display: str, id: u64, title: str, width: u64, height: u64, visible: bool)
+    -> freemix.devices.ScreenWindow {
+    freemix.devices.ScreenWindow { display: display.clone(), id, app: app.bundle.clone(), title: title.clone(),
+        pid: app.pid, started: app.started, x: 0, y: 0, width, height, visible }
+}
+
+/// The target `ScreenKitFeeds` understands. A display has no such form: it
+/// is the CoreGraphics device with the same key.
+priv fn screenkit_pack(target: freemix.devices.KitTarget) -> Option<freemix.devices.ScreenTarget> {
+    match target {
+        .Display { .. } => .None,
+        .App { app, display } => .Some(.Window(screenkit_window(app, "${SCREENKIT_APP}${display}", 0, app.name, 0, 0, true))),
+        .Window { window } => .Some(.Window(screenkit_window(window.app, SCREENKIT_WINDOW, window.id, window.title,
+            window.width, window.height, window.visible))),
+    }
+}
+
+/// Refuses a target of another capture system, and one without an owner.
+priv fn screenkit_unpack(target: freemix.devices.ScreenTarget) -> freemix.devices.KitTarget
+    fails { freemix.live_source.SourceError } {
+    match target {
+        .Display(d) => {
+            if d.backend == .CoreGraphics && d.kind == .Screen { return .Display { key: d.key.clone() } }
+        }
+        .Window(w) => {
+            let app = freemix.devices.KitApp { pid: w.pid, started: w.started, bundle: w.app.clone(), name: w.app.clone() }
+            let owned = w.pid > 1 && w.started > 0
+            if owned && w.display == SCREENKIT_WINDOW && w.id != 0 {
+                return .Window { window: freemix.devices.KitWindow { id: w.id, app, title: w.title.clone(),
+                    width: w.width, height: w.height, visible: w.visible, normal: true } }
+            }
+            if owned && w.id == 0 && w.display.starts_with(SCREENKIT_APP) && w.display.len() > SCREENKIT_APP.len() {
+                return .App { app, display: w.display[SCREENKIT_APP.len()..].clone() }
+            }
+        }
+    }
+    fail freemix.live_source.SourceError.Device(.InvalidSelection)
+}
+
+/// A selector that names an application and nothing else.
+priv fn screenkit_whole_app(rule: freemix.io.WindowRule) -> bool {
+    rule.title_match == .Any && rule.window_id.is_none() && rule.app.len() > 0
+}
+
+/// The display a configuration numbers from 1 in `keys`, or the only one.
+priv fn screenkit_display(screen: u64, inventory: freemix.devices.KitInventory, keys: Vec<str>)
+    -> str fails { freemix.devices.DeviceError } {
+    let key = "".clone()
+    if screen > 0 {
+        if screen > keys.len() { fail freemix.devices.DeviceError.Lost }
+        key = keys[screen - 1].clone()
+    } else {
+        if inventory.displays.is_empty() { fail freemix.devices.DeviceError.Lost }
+        if inventory.displays.len() > 1 { fail freemix.devices.DeviceError.Ambiguous }
+        key = inventory.displays[0].key.clone()
+    }
+    let found = 0u64
+    for d in inventory.displays { if d.key == key { found += 1 } }
+    if found == 0 { fail freemix.devices.DeviceError.Lost }
+    if found > 1 { fail freemix.devices.DeviceError.Ambiguous }
+    key
+}
+
+/// The one target a saved configuration means now. Several candidates are
+/// refused, never ordered. `keys` lists the displays by their number.
+priv fn screenkit_choose(config: freemix.model.ScreenCaptureConfig, inventory: freemix.devices.KitInventory, keys: Vec<str>)
+    -> freemix.devices.KitTarget fails { freemix.devices.DeviceError } {
+    if config.window.trim().is_empty() {
+        if config.screen == 0 { fail freemix.devices.DeviceError.InvalidSelection }
+        return .Display { key: screenkit_display(config.screen, inventory, keys)? }
+    }
+    let rule = freemix.io.screen_live_rule(config.window) catch { _ => fail freemix.devices.DeviceError.InvalidSelection }
+    if screenkit_whole_app(rule) {
+        let found: Option<freemix.devices.KitApp> = .None
+        for a in inventory.apps {
+            if !rule.matches_app(a.name) { continue }
+            if found.is_some() { fail freemix.devices.DeviceError.Ambiguous }
+            found = .Some(a.clone())
+        }
+        let .Some(app) = found else { fail freemix.devices.DeviceError.Lost }
+        return .App { app, display: screenkit_display(config.screen, inventory, keys)? }
+    }
+    // Hidden windows count, so that a second match is noticed. Menus and
+    // panels do not.
+    let rows: Vec<freemix.devices.ScreenWindow> = []
+    for w in inventory.windows {
+        if !w.normal { continue }
+        let row = screenkit_window(w.app, SCREENKIT_WINDOW, w.id, w.title, w.width, w.height, w.visible)
+        row.app = w.app.name.clone()
+        rows.push(row)
+    }
+    let chosen = pick_screen_window(rows, config.window)?
+    for w in inventory.windows { if w.id == chosen.id { return .Window { window: w.clone() } } }
+    fail freemix.devices.DeviceError.Lost
+}
+
+/// Resolves one launch grant. Waits for the system, up to three seconds.
+priv fn screenkit_target(id: freemix.types.InputId, config: freemix.model.ScreenCaptureConfig) -> freemix.devices.ScreenTarget
+    needs { freemix.live_source.KitFeeds, freemix.devices.Displays } fails { MediaError } {
+    let inventory = freemix.live_source.KitFeeds.list() catch {
+        freemix.live_source.SourceError.Device(.Denied) => fail MediaError {
+            message: "input ${id.value}: Denied; allow Screen Recording for freemixd in System Settings, then start it again",
+            offline: .Some(screen_reason(.Denied)),
+        },
+        freemix.live_source.SourceError.Device(e) => fail screen_refusal(id, e),
+        e => fail input_error(id, std.text.show(e)),
+    }
+    try {
+        let screens: Vec<freemix.devices.Device> = if config.screen > 0 { freemix.devices.displays()? } else { [] }
+        let chosen = screenkit_choose(config, inventory, screens.map { d => d.key.clone() })?
+        if chosen is .Display { key } {
+            freemix.devices.ScreenTarget.Display(freemix.devices.resolve(screens, .Screen, key)?)
+        } else {
+            let .Some(target) = screenkit_pack(chosen) else { fail freemix.devices.DeviceError.InvalidSelection }
+            target
+        }
+    } catch { e => fail screen_refusal(id, e) }
+}
+
+/// Keeps no state of its own: every number is a `KitFeeds` number, and
+/// closing or leaving `KitFeeds` ends the captures.
+pub layer ScreenKitFeeds: freemix.live_source.ScreenFeeds needs { freemix.live_source.KitFeeds } {
+    fn open(spec: freemix.live_source.ScreenSpec) -> u64 fails { freemix.live_source.SourceError } {
+        freemix.live_source.KitFeeds.open(freemix.live_source.KitSpec {
+            target: screenkit_unpack(spec.target)?, canvas: spec.canvas, crop: spec.crop, cursor: spec.cursor,
+            fps: spec.fps, sound: spec.sound, paused: spec.paused,
+        })?
+    }
+    fn poll() { freemix.live_source.KitFeeds.poll() }
+    fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock fails { freemix.live_source.SourceError } {
+        freemix.live_source.KitFeeds.read(id, frames)?
+    }
+    fn pause(id: u64, paused: bool) fails { freemix.live_source.SourceError } {
+        freemix.live_source.KitFeeds.pause(id, paused)?
+    }
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { freemix.live_source.SourceError } {
+        freemix.live_source.KitFeeds.grant(id, screenkit_unpack(target)?)?
+    }
+    fn status(id: u64) -> freemix.live_source.ScreenStatus fails { freemix.live_source.SourceError } {
+        freemix.live_source.KitFeeds.status(id)?
+    }
+    fn close(id: u64) fails { freemix.live_source.SourceError } { freemix.live_source.KitFeeds.close(id)? }
+}

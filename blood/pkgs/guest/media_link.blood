@@ -1,0 +1,423 @@
+namespace freemix.guest
+
+// A guest's sound and picture over the page's own HTTPS connection (RC-002,
+// IN-029). This is not WebRTC: the page asks again and again, sending short
+// pieces of PCM and single JPEG pictures and getting the studio's back. It
+// needs no other port, but has more delay and fewer pictures.
+//
+// A ticket from the lobby is used once and becomes a key for one guest and one
+// generation. The key grants nothing by itself. The lobby is asked again with
+// every request, before anything taken from here is used, and before anything
+// is given to a guest. What it no longer allows is dropped, also what waited.
+//
+// Everything here is bounded per guest, and no guest can see another's row.
+
+pub const MEDIA_KEY_PREFIX: str = "fmm1_"
+/// A page that asks for nothing this long has gone.
+pub const MEDIA_IDLE_MS: u64 = 10_000
+/// Sound for one guest that waits to be fetched: 500 ms. Older is dropped.
+pub const MAX_MEDIA_RETURN: u64 = 24_000
+/// A guest's sound starts once this much waits, 120 ms, or more when it
+/// arrives in larger pieces.
+pub const MEDIA_VOICE_START: u64 = 5760
+/// Samples accepted for each passing ms. A little over 48, for clocks that
+/// run fast.
+priv const MEDIA_VOICE_RATE: u64 = 50
+
+/// Given to the guest's browser once. It has no `Show`, like the lobby's.
+pub struct MediaKey {
+    pub token: str
+    pub media: LobbyMedia
+}
+
+/// The studio's sound for one guest: interleaved stereo at 48 kHz.
+pub struct MediaSound {
+    pub media: LobbyMedia
+    /// It jumps where sound was dropped.
+    pub first_frame: u64
+    pub samples: Vec<f32>
+}
+
+/// Empty when there is no new picture.
+pub struct MediaPicture {
+    pub media: LobbyMedia
+    pub number: u64
+    pub jpeg: Vec<u8>
+}
+
+/// One guest's connection, for the producer.
+@derive(Copy, Eq, Show)
+pub struct MediaLinkStatus {
+    pub guest: GuestId
+    pub slot: GuestSlot
+    pub generation: u64
+    pub audio_in: bool
+    pub video_in: bool
+    pub return_video: ReturnVideoSelection
+    pub idle_ms: u64
+    pub voice_ms: u64
+    pub return_ms: u64
+    pub samples: u64
+    pub pictures: u64
+    pub screens: u64
+    /// Samples and pictures that came without permission and were not kept.
+    pub refused: u64
+    /// Samples dropped for being late, both ways.
+    pub dropped: u64
+    /// How often the guest's sound ran out.
+    pub gaps: u64
+}
+
+priv struct MediaRow {
+    media: LobbyMedia
+    digest: [u8; 32]
+    seen_ms: u64
+    sound_seq: u64 = 0
+    picture_seq: u64 = 0
+    sound_limit: GuestRateLimiter
+    picture_limit: GuestRateLimiter
+    credit: u64 = MAX_MEDIA_SAMPLES
+    credit_ms: u64
+    voice: Vec<f32> = []
+    playing: bool = false
+    /// The largest recent piece, which says how unevenly sound arrives.
+    piece: u64 = 0
+    photo: Option<Vec<u8>> = .None
+    back: Vec<f32> = []
+    back_first: u64 = 0
+    screen: Vec<u8> = []
+    samples: u64 = 0
+    pictures: u64 = 0
+    screens: u64 = 0
+    refused: u64 = 0
+    dropped: u64 = 0
+    gaps: u64 = 0
+}
+
+priv struct MediaCore { rows: Vec<MediaRow> = [] }
+
+priv fn media_core() -> MediaCore { MediaCore {} }
+
+// ---- State ---------------------------------------------------------------
+
+priv fn media_row(s: MediaCore, guest: GuestId, generation: u64) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].media.guest == guest && s.rows[i].media.generation == generation { return .Some(i) } }
+    .None
+}
+
+priv fn media_need(s: MediaCore, guest: GuestId, generation: u64) -> u64 fails { LobbyRefusal } {
+    let .Some(i) = media_row(s, guest, generation) else { fail LobbyRefusal.StaleMedia }
+    i
+}
+
+priv fn media_drop(mut s: MediaCore, guest: GuestId, generation: u64) {
+    s.rows.retain { r => r.media.guest != guest || r.media.generation != generation }
+}
+
+/// Compares every row, whichever matches.
+priv fn media_find(s: MediaCore, token: str) -> (GuestId, u64) fails { LobbyRefusal } {
+    if !lobby_secret_formed(token, MEDIA_KEY_PREFIX) { fail LobbyRefusal.StaleMedia }
+    let digest = std.crypto.sha256(token)
+    let found: Option<u64> = .None
+    for i in 0..s.rows.len() { if lobby_same(s.rows[i].digest, digest) { found = .Some(i) } }
+    let .Some(i) = found else { fail LobbyRefusal.StaleMedia }
+    (s.rows[i].media.guest, s.rows[i].media.generation)
+}
+
+priv fn media_quiet(mut row: MediaRow) {
+    row.voice.clear()
+    row.playing = false
+}
+
+/// Takes over what the lobby says now, and drops what it no longer allows.
+priv fn media_apply(mut row: MediaRow, now: LobbyMedia) {
+    if !now.audio_in { media_quiet(mut row) }
+    if !now.video_in { row.photo = .None }
+    if now.return_audio != row.media.return_audio {
+        row.back_first += row.back.len() / 2
+        row.back.clear()
+    }
+    if now.return_video != row.media.return_video { row.screen = [] }
+    row.media = now
+}
+
+/// One connection per guest: a newer one replaces it.
+priv fn media_add(mut s: MediaCore, media: LobbyMedia, token: str, now: u64) fails { LobbyRefusal } {
+    let guest = media.guest
+    s.rows.retain { r => r.media.guest != guest }
+    if s.rows.len() >= MAX_GUEST_SESSIONS { fail LobbyRefusal.Full }
+    let sound_limit = GuestRateLimiter.new(100, 4) catch { e => fail LobbyRefusal.Domain(e) }
+    let picture_limit = GuestRateLimiter.new(500, 6) catch { e => fail LobbyRefusal.Domain(e) }
+    s.rows.push(MediaRow { media, digest: std.crypto.sha256(token), seen_ms: now, credit_ms: now, sound_limit, picture_limit })
+}
+
+priv fn media_voice_target(row: MediaRow) -> u64 {
+    std.num.min(std.num.max(MEDIA_VOICE_START, row.piece * 3 / 2), MAX_MEDIA_SAMPLES)
+}
+
+priv fn media_hear(mut row: MediaRow, samples: [f32], now: u64) fails { LobbyRefusal } {
+    let earned = now.saturating_sub(row.credit_ms).saturating_mul(MEDIA_VOICE_RATE)
+    row.credit = std.num.min(row.credit.saturating_add(earned), 48_000)
+    row.credit_ms = now
+    if samples.is_empty() { return }
+    if samples.len() > MAX_MEDIA_SAMPLES { fail LobbyRefusal.Malformed }
+    if samples.len() > row.credit { fail LobbyRefusal.RateLimited }
+    row.credit -= samples.len()
+    if !row.media.audio_in {
+        // The page may not know yet that it was muted.
+        row.refused += samples.len()
+        return
+    }
+    row.samples += samples.len()
+    row.piece = std.num.max(samples.len(), row.piece * 15 / 16)
+    for v in samples { row.voice.push(v) }
+    let target = media_voice_target(row)
+    if row.voice.len() > std.num.max(target * 2, 14_400) {
+        // Catch up in one step, so that delay does not stay.
+        let late = row.voice.len() - target
+        row.voice.drop_front(late)
+        row.dropped += late
+    }
+}
+
+priv fn media_sound(mut row: MediaRow, seq: u64, samples: [f32], now: u64) -> MediaSound fails { LobbyRefusal } {
+    if seq <= row.sound_seq { fail LobbyRefusal.Malformed }
+    if !row.sound_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    media_hear(mut row, samples, now)?
+    row.sound_seq = seq
+    row.seen_ms = now
+    let first_frame = row.back_first
+    let back = std.mem.replace(mut row.back, [])
+    row.back_first += back.len() / 2
+    MediaSound { media: row.media, first_frame, samples: move back }
+}
+
+priv fn media_picture(mut row: MediaRow, seq: u64, jpeg: [u8], now: u64) -> MediaPicture fails { LobbyRefusal } {
+    if seq <= row.picture_seq { fail LobbyRefusal.Malformed }
+    if !row.picture_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    if !jpeg.is_empty() {
+        if !row.media.video_in { row.refused += 1 }
+        else {
+            if media_jpeg_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
+            // A picture nobody took yet is out of date.
+            row.photo = .Some(jpeg.to_vec())
+            row.pictures += 1
+        }
+    }
+    row.picture_seq = seq
+    row.seen_ms = now
+    let screen = std.mem.replace(mut row.screen, [])
+    MediaPicture { media: row.media, number: row.screens, jpeg: move screen }
+}
+
+/// Exactly `frames` samples, or none while too few wait.
+priv fn media_voice(mut row: MediaRow, frames: u64) -> Vec<f32> {
+    if !row.playing && row.voice.len() < media_voice_target(row) { return [] }
+    row.playing = true
+    let n = std.num.min(frames, row.voice.len())
+    let out = row.voice[0..n].to_vec()
+    row.voice.drop_front(n)
+    if n < frames {
+        row.playing = false
+        row.gaps += 1
+        while out.len() < frames { out.push(0.0) }
+    }
+    out
+}
+
+priv fn media_return(mut row: MediaRow, samples: [f32]) {
+    for i in 0..samples.len() / 2 * 2 { row.back.push(samples[i]) }
+    let frames = row.back.len() / 2
+    if frames <= MAX_MEDIA_RETURN { return }
+    let late = frames - MAX_MEDIA_RETURN
+    row.back.drop_front(late * 2)
+    row.back_first += late
+    row.dropped += late
+}
+
+priv fn media_give_sound(mut s: MediaCore, guest: GuestId, generation: u64, samples: [f32]) -> bool {
+    let .Some(i) = media_row(s, guest, generation) else { return false }
+    media_return(mut s.rows[i], samples)
+    true
+}
+
+priv fn media_give_screen(mut s: MediaCore, guest: GuestId, generation: u64, source: ReturnVideoSelection, jpeg: [u8]) -> bool {
+    let .Some(i) = media_row(s, guest, generation) else { return false }
+    if source == .None || s.rows[i].media.return_video != source { return false }
+    s.rows[i].screen = jpeg.to_vec()
+    s.rows[i].screens += 1
+    true
+}
+
+// ---- Service -------------------------------------------------------------
+
+pub service MediaLinks default MediaLinks.Off {
+    // For the guest's page.
+
+    /// Uses the ticket. `seat` must be the token of the guest it was made for.
+    fn open(seat: str, ticket: str) -> MediaKey fails { LobbyRefusal }
+    /// Sends mono at 48 kHz and takes what waits for this guest.
+    fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal }
+    fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal }
+    fn close(token: str)
+
+    // For the media host. `false`, `None` and empty also mean not allowed.
+
+    /// The open connections, asked again now, by slot.
+    fn lines() -> Vec<LobbyMedia>
+    fn take_voice(guest: GuestId, generation: u64, frames: u64) -> Vec<f32>
+    /// The newest picture, a checked JPEG header with unchecked content.
+    fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>>
+    /// Interleaved stereo at 48 kHz, already without the guest's own voice.
+    fn give_sound(guest: GuestId, generation: u64, samples: Vec<f32>) -> bool
+    /// Refused unless `source` is what this guest may see now.
+    fn give_screen(guest: GuestId, generation: u64, source: ReturnVideoSelection, jpeg: Vec<u8>) -> bool
+    fn status(grants: Vec<GuestManagerPermission>) -> Vec<MediaLinkStatus> fails { LobbyRefusal }
+    fn shut()
+}
+
+pub layer MediaLinks.Off: MediaLinks {
+    fn open(_seat: str, _ticket: str) -> MediaKey fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn sound(_token: str, _seq: u64, _samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn picture(_token: str, _seq: u64, _jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } { fail LobbyRefusal.Unavailable }
+    fn close(_token: str) {}
+    fn lines() -> Vec<LobbyMedia> { [] }
+    fn take_voice(_guest: GuestId, _generation: u64, _frames: u64) -> Vec<f32> { [] }
+    fn take_photo(_guest: GuestId, _generation: u64) -> Option<Vec<u8>> { .None }
+    fn give_sound(_guest: GuestId, _generation: u64, _samples: Vec<f32>) -> bool { false }
+    fn give_screen(_guest: GuestId, _generation: u64, _source: ReturnVideoSelection, _jpeg: Vec<u8>) -> bool { false }
+    fn status(_grants: Vec<GuestManagerPermission>) -> Vec<MediaLinkStatus> fails { LobbyRefusal } { [] }
+    fn shut() {}
+}
+
+/// Asks the lobby about one connection. A refusal ends it. The two locks are
+/// never held together.
+priv fn media_check(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64) needs { GuestLobby } fails { LobbyRefusal } {
+    let now = GuestLobby.media(guest, generation) catch {
+        e => {
+            state.with { mut s => media_drop(mut s, guest, generation) }
+            fail e
+        }
+    }
+    state.with { mut s => if media_row(s, guest, generation) is .Some(i) { media_apply(mut s.rows[i], now) } }
+}
+
+priv fn media_allowed(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64) -> bool needs { GuestLobby } {
+    let known = state.with { s => media_row(s, guest, generation).is_some() }
+    known && (try media_check(state, guest, generation)).is_ok()
+}
+
+priv fn media_refresh(state: std.sync.Mutex<MediaCore>, now: u64) needs { GuestLobby } {
+    let open = state.with { mut s =>
+        s.rows.retain { r => now.saturating_sub(r.seen_ms) < MEDIA_IDLE_MS }
+        s.rows.map { r => (r.media.guest, r.media.generation) }
+    }
+    for (guest, generation) in open { let _ = try media_check(state, guest, generation) }
+}
+
+pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<MediaCore> = std.sync.Mutex.new(media_core())
+
+    fn open(seat: str, ticket: str) -> MediaKey fails { LobbyRefusal } {
+        if !lobby_secret_formed(seat, LOBBY_SEAT_PREFIX) { fail LobbyRefusal.BadSeat }
+        let token = lobby_secret(MEDIA_KEY_PREFIX)?
+        let media = GuestLobby.redeem(ticket)?
+        // Somebody else's ticket is used up, and opens nothing.
+        if GuestLobby.resolve(seat, media.epoch)?.guest != media.guest { fail LobbyRefusal.BadTicket }
+        let now = lobby_now()
+        media_refresh(state, now)
+        state.with_try { mut s => media_add(mut s, media, token, now)? }
+        MediaKey { token, media }
+    }
+
+    fn sound(token: str, seq: u64, samples: Vec<f32>) -> MediaSound fails { LobbyRefusal } {
+        let (guest, generation) = state.with_try { s => media_find(s, token)? }
+        media_check(state, guest, generation)?
+        let now = lobby_now()
+        state.with_try { mut s =>
+            let i = media_need(s, guest, generation)?
+            media_sound(mut s.rows[i], seq, samples, now)?
+        }
+    }
+
+    fn picture(token: str, seq: u64, jpeg: Vec<u8>) -> MediaPicture fails { LobbyRefusal } {
+        let (guest, generation) = state.with_try { s => media_find(s, token)? }
+        media_check(state, guest, generation)?
+        let now = lobby_now()
+        state.with_try { mut s =>
+            let i = media_need(s, guest, generation)?
+            media_picture(mut s.rows[i], seq, jpeg, now)?
+        }
+    }
+
+    fn close(token: str) {
+        state.with { mut s =>
+            if (try media_find(s, token)) is .Ok((guest, generation)) { media_drop(mut s, guest, generation) }
+        }
+    }
+
+    fn lines() -> Vec<LobbyMedia> {
+        media_refresh(state, lobby_now())
+        let open = state.with { s => s.rows.map { r => r.media } }
+        let out: Vec<LobbyMedia> = []
+        for number in 1..=MAX_GUEST_SESSIONS {
+            for media in open { if media.slot.number.to_u64() == number { out.push(media) } }
+        }
+        out
+    }
+
+    fn take_voice(guest: GuestId, generation: u64, frames: u64) -> Vec<f32> {
+        if !media_allowed(state, guest, generation) { return [] }
+        state.with { mut s =>
+            if media_row(s, guest, generation) is .Some(i) { media_voice(mut s.rows[i], frames) } else { [] }
+        }
+    }
+
+    fn take_photo(guest: GuestId, generation: u64) -> Option<Vec<u8>> {
+        if !media_allowed(state, guest, generation) { return .None }
+        state.with { mut s =>
+            if media_row(s, guest, generation) is .Some(i) { s.rows[i].photo.take() } else { .None }
+        }
+    }
+
+    fn give_sound(guest: GuestId, generation: u64, samples: Vec<f32>) -> bool {
+        if !media_allowed(state, guest, generation) { return false }
+        state.with { mut s => media_give_sound(mut s, guest, generation, samples) }
+    }
+
+    fn give_screen(guest: GuestId, generation: u64, source: ReturnVideoSelection, jpeg: Vec<u8>) -> bool {
+        if jpeg.is_empty() || jpeg.len() > MAX_MEDIA_JPEG || !media_allowed(state, guest, generation) { return false }
+        state.with { mut s => media_give_screen(mut s, guest, generation, source, jpeg) }
+    }
+
+    fn status(grants: Vec<GuestManagerPermission>) -> Vec<MediaLinkStatus> fails { LobbyRefusal } {
+        lobby_granted(grants, .ViewHealth { scope: .All })?
+        let now = lobby_now()
+        media_refresh(state, now)
+        state.with { s => s.rows.map { r => MediaLinkStatus {
+            guest: r.media.guest, slot: r.media.slot, generation: r.media.generation, audio_in: r.media.audio_in,
+            video_in: r.media.video_in, return_video: r.media.return_video, idle_ms: now.saturating_sub(r.seen_ms),
+            voice_ms: r.voice.len() / 48, return_ms: r.back.len() / 96, samples: r.samples, pictures: r.pictures,
+            screens: r.screens, refused: r.refused, dropped: r.dropped, gaps: r.gaps,
+        } } }
+    }
+
+    fn shut() { state.with { mut s => s.rows.clear() } }
+}
+
+/// Opens a guest's line in the return mix for a connection whose ticket was
+/// already redeemed here. Repeating it changes nothing.
+pub fn adopt_guest_return(mut r: GuestReturns, guest: GuestId, generation: u64) -> bool needs { GuestLobby } {
+    let .Ok(media) = (try GuestLobby.media(guest, generation)) else { return false }
+    if return_row(r, guest) is .Some(i) {
+        if !r.rows[i].open || r.rows[i].media.generation != generation { r.rows[i].listen = false }
+        r.rows[i].media = media
+        r.rows[i].open = true
+        return true
+    }
+    // Rows of guests who left are only cleared by asking.
+    refresh_guest_returns(mut r)
+    if r.rows.len() >= MAX_GUEST_SESSIONS { return false }
+    r.rows.push(GuestReturnRow { media, open: true })
+    true
+}

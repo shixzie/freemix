@@ -37,6 +37,7 @@ pub struct DaemonRuntimeOptions {
     pub keys: StaticDigests
     /// The optional UDP listener is always on 127.0.0.1.
     osc_listen: Option<u16> = .None
+    surface_file: Option<str> = .None
     pub advertise: bool = false
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
@@ -52,9 +53,12 @@ pub struct DaemonRuntimeOptions {
     direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
+    discs: DiscLaunch = DiscLaunch {}
+    guests: GuestLaunch = GuestLaunch {}
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
     mic_automix: Option<MicLaunch> = .None
+    plugins: PluginLaunch = PluginLaunch {}
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
     ptz: Vec<freemix.ptz.PtzGrant> = []
     device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
@@ -104,6 +108,7 @@ priv struct Credentials {
     direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
+    discs: DiscLaunch = DiscLaunch {}
     key_fill: KeyFillLaunch = KeyFillLaunch {}
     linear_video: bool = false
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
@@ -141,7 +146,7 @@ priv fn extract_extra_tokens(
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
             name != "--data-feeds" && name != "--input-triggers" && !is_iso_option(name) && !is_headphone_option(name) &&
             !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
-            !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) {
+            !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) && !is_disc_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -173,6 +178,10 @@ priv fn extract_extra_tokens(
         }
         if is_presentation_option(name) {
             presentation_option(mut secrets.decks, name, value)?
+            continue
+        }
+        if is_disc_option(name) {
+            disc_option(mut secrets.discs, name, value)?
             continue
         }
         if is_key_fill_option(name) {
@@ -232,6 +241,7 @@ pub fn daemon_help_text() -> str {
     out.push("  --admin-token TOKEN            enable paired devices and local control TCP Admin\n")
     out.push("  Prefer FREEMIX_ADMIN_TOKEN (distinct random 32+ bytes); requires --control-listen.\n")
     out.push(OSC_HELP)
+    out.push(SURFACE_HELP)
     out.push(freemix.ptz.PTZ_HELP)
     out.push("                                requires --native-media, a 32+ byte operator token and a\n")
     out.push("                                trusted camera network (VISCA does not authenticate peers)\n")
@@ -247,8 +257,11 @@ pub fn daemon_help_text() -> str {
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
     out.push(PRESENTATION_HELP)
+    out.push(DISC_HELP)
+    out.push(GUEST_VOICE_HELP)
     out.push(KEY_FILL_HELP)
     out.push(MIC_AUTOMIX_HELP)
+    out.push(PLUGIN_HELP)
     out.push(VIRTUAL_DEVICE_HELP)
     out.push(DEVICE_PORT_HELP)
     out.push(RELAY_HELP)
@@ -486,7 +499,8 @@ pub fn resolve_options(
 priv fn resolve_options_with_tokens(
     args: Vec<str>, operator: Option<str>, viewer: Option<str>, admin: Option<str> = .None,
 ) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
-    let (remaining, osc) = take_osc_option(args)?
+    let (controllers, osc) = take_osc_option(args)?
+    let (remaining, surface) = take_surface_option(controllers)?
     let (rest, mic) = take_mic_option(remaining)?
     let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
         error => fail freemix.daemon_arguments.ArgError { message: error.message.clone() }
@@ -495,7 +509,9 @@ priv fn resolve_options_with_tokens(
     let (peers, omt) = take_omt_options(local)?
     let (pages, srt) = take_srt_options(peers)?
     let (recorders, browser) = take_browser_options(pages)?
-    let (ordinary, formats) = take_recorder_formats(recorders)?
+    let (sound, formats) = take_recorder_formats(recorders)?
+    let (voices, plugins) = take_plugin_options(sound)?
+    let (ordinary, guests) = take_guest_options(voices)?
     let (filtered, secrets) = extract_extra_tokens(ordinary)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
@@ -511,7 +527,12 @@ priv fn resolve_options_with_tokens(
                 fail freemix.daemon_arguments.ArgError { message: "--osc-listen requires an operator token of at least 32 bytes" }
             }
             options.osc_listen = osc
+            options.surface_file = move surface
             options.mic_automix = move mic
+            if plugins.file.is_some() && options.native.is_none() {
+                fail freemix.daemon_arguments.ArgError { message: "--audio-plugins requires --native-media" }
+            }
+            options.plugins = move plugins
             if !ptz.is_empty() {
                 if options.native.is_none() || (secrets.operator ?? "").len() < 32 {
                     fail freemix.daemon_arguments.ArgError { message: "--ptz requires --native-media and an operator token of at least 32 bytes" }
@@ -564,6 +585,21 @@ priv fn resolve_options_with_tokens(
             options.relay_file = move relay
             check_presentation_launch(secrets.decks, options.native.is_some())?
             options.decks = move secrets.decks
+            check_disc_launch(secrets.discs, options.native.is_some())?
+            for disc in secrets.discs.grants {
+                if (options.decks.any { deck => deck.input == disc.input }) {
+                    fail disc_refuse("a presentation and a DVD need different inputs")
+                }
+            }
+            options.discs = move secrets.discs
+            check_guest_launch(guests, options.native.is_some(), options.web.tls != .Off, options.keys.admin.is_some())?
+            for number in guests.inputs {
+                if (options.discs.grants.any { disc => disc.input == number }) ||
+                    (options.decks.any { deck => deck.input == number }) {
+                    fail talk_option_error("guest voices, DVDs and presentations need different inputs")
+                }
+            }
+            options.guests = move guests
             check_launch_files(options)?
             if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
                 let .Some(native) = options.native else {

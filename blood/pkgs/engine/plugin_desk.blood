@@ -1,0 +1,139 @@
+namespace freemix.engine
+
+// Edits of an input's saved plugin chain (AU-006). An edit names a plugin that
+// is already in the chain and cannot carry another one, so no command, undo or
+// client can bring a new program into a show.
+
+@derive(Eq, Show)
+pub enum PluginChainChange {
+    Bypass { bypassed: bool }
+    /// The plugin's whole parameter list, in its saved order.
+    Parameters { parameters: Vec<freemix.model.PluginParam> }
+    /// Unpadded base64url, as saved. Empty is the plugin's own default.
+    State { state_code: str }
+    /// A new place in the chain, counted from zero.
+    Move { to: u64 }
+}
+
+@derive(Eq, Show)
+pub struct PluginChainEdit {
+    pub input: freemix.types.InputId
+    /// Of the row it was made for. Undo and redo do not look at it.
+    pub generation: u64
+    pub plugin: str
+    pub change: PluginChainChange
+}
+
+@derive(Eq, Show)
+pub struct PluginChainOutcome {
+    pub chain: freemix.model.PluginChain
+    /// False for an edit that says what is already so.
+    pub changed: bool
+}
+
+/// The chain saved for a row, empty when there is none.
+pub fn saved_plugin_chain(row: ShowInput) -> freemix.model.PluginChain {
+    let .Some(strip) = row.saved_strip else { return freemix.model.PluginChain {} }
+    strip.plugins.clone()
+}
+
+priv fn plugin_place(chain: freemix.model.PluginChain, plugin: str) -> Option<u64> {
+    chain.slots.find_index { slot => slot.plugin == plugin }
+}
+
+priv fn changed_chain(chain: freemix.model.PluginChain, at: u64, change: PluginChainChange) -> freemix.model.PluginChain {
+    let out = chain.clone()
+    match change {
+        .Bypass { bypassed } => out.slots[at].bypassed = bypassed,
+        .Parameters { parameters } => out.slots[at].parameters = parameters.clone(),
+        .State { state_code } => out.slots[at].state_code = state_code.clone(),
+        .Move { to } => {
+            let i = at
+            while i < to { out.slots.swap(i, i + 1); i += 1 }
+            while i > to { out.slots.swap(i, i - 1); i -= 1 }
+        },
+    }
+    move out
+}
+
+priv fn finite_bits(bits: u32) -> bool { (bits & 0x7f80_0000) != 0x7f80_0000 }
+
+/// Checks an edit and changes nothing. Both padlocks hold it.
+pub fn check_plugin_chain(show: ShowState, edit: PluginChainEdit) -> Result<PluginChainOutcome, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(index) = show.input_index(edit.input) else { return .Err(reject_unknown_input(edit.input)) }
+    if show.inputs[index].locked { return .Err(reject_input_locked(edit.input)) }
+    if show.inputs[index].generation != edit.generation {
+        return .Err(reject_conflict("generation", "input_changed", "the input was replaced or reopened; read its plugins again"))
+    }
+    let old = saved_plugin_chain(show.inputs[index])
+    let .Some(at) = plugin_place(old, edit.plugin) else {
+        return .Err(reject_not_found("plugin", "unknown_plugin", "the plugin is not in this input's saved chain"))
+    }
+    match edit.change {
+        .Bypass { .. } => {},
+        .Parameters { parameters } => for p in parameters {
+            // A value that was already saved may stay.
+            if !finite_bits(p.bits) && !old.slots[at].parameters.contains(p) {
+                return .Err(reject_invalid("parameters", "invalid_parameter", "a plugin parameter must be a finite number"))
+            }
+        },
+        .State { state_code } => if (try std.enc.base64_decode_vec(std.bytes.of_str(state_code), .UrlNoPad)).is_err() {
+            return .Err(reject_invalid("state", "invalid_plugin_state", "the plugin state is not unpadded base64url"))
+        },
+        .Move { to } => if to >= old.slots.len() {
+            return .Err(reject_invalid("to", "out_of_range", "the chain has no such place"))
+        },
+    }
+    let next = changed_chain(old, at, edit.change)
+    if (try next.validate()).is_err() {
+        return .Err(reject_invalid("plugins", "invalid_plugin_chain", "the plugin settings are out of range"))
+    }
+    .Ok(PluginChainOutcome { changed: next != old, chain: move next })
+}
+
+priv fn set_plugin_chain(mut row: ShowInput, chain: freemix.model.PluginChain) {
+    let saved = row.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: row.id }
+    saved.plugins = chain.clone()
+    row.saved_strip = .Some(move saved)
+}
+
+/// Returns whether the chain changed. Without a change there is no event and
+/// nothing to undo.
+pub fn apply_plugin_chain(mut show: ShowState, edit: PluginChainEdit) -> Result<bool, freemix.command.Rejection> {
+    let outcome = check_plugin_chain(show, edit)?
+    if outcome.changed && show.input_index(edit.input) is .Some(index) {
+        set_plugin_chain(mut show.inputs[index], outcome.chain)
+    }
+    .Ok(outcome.changed)
+}
+
+/// Undo and redo. The input may have been reopened since. After a project was
+/// replaced the plugin may be gone: the step then changes nothing, because a
+/// refusal would block every older one.
+pub fn replay_plugin_chain(mut show: ShowState, edit: PluginChainEdit) -> Result<bool, freemix.command.Rejection> {
+    if show.project_locked { return .Err(reject_project_locked()) }
+    let .Some(index) = show.input_index(edit.input) else { return .Ok(false) }
+    if show.inputs[index].locked { return .Err(reject_input_locked(edit.input)) }
+    let old = saved_plugin_chain(show.inputs[index])
+    let .Some(at) = plugin_place(old, edit.plugin) else { return .Ok(false) }
+    if edit.change is .Move { to } && to >= old.slots.len() { return .Ok(false) }
+    let next = changed_chain(old, at, edit.change)
+    if next == old || (try next.validate()).is_err() { return .Ok(false) }
+    set_plugin_chain(mut show.inputs[index], next)
+    .Ok(true)
+}
+
+/// The edit that takes `edit` back, from the show before it.
+pub fn plugin_chain_inverse(show: ShowState, edit: PluginChainEdit) -> Option<PluginChainEdit> {
+    let index = show.input_index(edit.input)?
+    let chain = saved_plugin_chain(show.inputs[index])
+    let at = plugin_place(chain, edit.plugin)?
+    let change: PluginChainChange = match edit.change {
+        .Bypass { .. } => .Bypass { bypassed: chain.slots[at].bypassed },
+        .Parameters { .. } => .Parameters { parameters: chain.slots[at].parameters.clone() },
+        .State { .. } => .State { state_code: chain.slots[at].state_code.clone() },
+        .Move { .. } => .Move { to: at },
+    }
+    .Some(PluginChainEdit { input: edit.input, generation: edit.generation, plugin: edit.plugin.clone(), change })
+}

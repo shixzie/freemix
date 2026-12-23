@@ -1,0 +1,218 @@
+namespace freemixd_main
+
+priv struct MacDesk {
+    serial: u64 = 0
+    asked: bool = false
+    answering: bool = true
+    allowed: bool = true
+    list: freemix.devices.KitInventory = freemix.devices.KitInventory { serial: 0 }
+    starts: Vec<freemix.devices.KitStart> = []
+    stops: u64 = 0
+    picture: Option<Vec<u8>> = .None
+}
+
+/// A Mac made of values. It cannot reach the system.
+priv service MacDesks {
+    fn show(list: freemix.devices.KitInventory)
+    fn answer(yes: bool)
+    fn allow(yes: bool)
+    fn draw(picture: Vec<u8>)
+    fn starts() -> Vec<freemix.devices.KitStart>
+    fn stops() -> u64
+    fn asked() -> u64
+}
+
+priv layer FixtureMac: freemix.devices.ScreenKit, MacDesks {
+    let desk: std.sync.Mutex<MacDesk> = std.sync.Mutex.new(MacDesk {})
+    fn show(list: freemix.devices.KitInventory) { desk.with { mut d => d.list = list.clone() } }
+    fn answer(yes: bool) { desk.with { mut d => d.answering = yes } }
+    fn allow(yes: bool) { desk.with { mut d => d.allowed = yes } }
+    fn draw(picture: Vec<u8>) { desk.with { mut d => d.picture = .Some(picture.clone()) } }
+    fn starts() -> Vec<freemix.devices.KitStart> { desk.with { mut d => d.starts.clone() } }
+    fn stops() -> u64 { desk.with { mut d => d.stops } }
+    fn asked() -> u64 { desk.with { mut d => d.serial } }
+
+    fn ready() -> bool fails { freemix.devices.DeviceError } {
+        let allowed = desk.with { mut d => d.allowed }
+        if !allowed { fail freemix.devices.DeviceError.Denied }
+        true
+    }
+    fn refresh() -> u64 fails { freemix.devices.DeviceError } {
+        desk.with { mut d =>
+            if !d.asked { d.serial += 1 }
+            d.asked = true
+            d.serial
+        }
+    }
+    fn inventory() -> Option<freemix.devices.KitInventory> fails { freemix.devices.DeviceError } {
+        desk.with { mut d =>
+            if !d.asked || !d.answering { return .None }
+            d.asked = false
+            let list = d.list.clone()
+            list.serial = d.serial
+            .Some(list)
+        }
+    }
+    fn running(app: freemix.devices.KitApp) -> bool { false }
+    fn start(spec: freemix.devices.KitStart) -> u64 fails { freemix.devices.DeviceError } {
+        desk.with { mut d =>
+            d.starts.push(spec.clone())
+            d.starts.len()
+        }
+    }
+    fn take(id: u64) -> freemix.devices.KitDelivery fails { freemix.devices.DeviceError } {
+        desk.with { mut d => freemix.devices.KitDelivery { picture: d.picture.take() } }
+    }
+    fn stop(id: u64) { desk.with { mut d => d.stops += 1 } }
+}
+
+priv fn mac_app(pid: u64, name: str) -> freemix.devices.KitApp {
+    freemix.devices.KitApp { pid, started: 7000, bundle: "org.example.${name}", name: name.clone() }
+}
+
+priv fn mac_window(id: u64, title: str, app: freemix.devices.KitApp) -> freemix.devices.KitWindow {
+    freemix.devices.KitWindow { id, app: app.clone(), title: title.clone(), width: 800, height: 600, visible: true, normal: true }
+}
+
+priv fn mac_desk() -> freemix.devices.KitInventory {
+    let deck = mac_app(40, "Deck")
+    freemix.devices.KitInventory {
+        serial: 0, displays: [freemix.devices.KitDisplay { key: "cg:1:2:3", id: 5, width: 1920, height: 1080 }],
+        apps: [deck.clone(), mac_app(50, "Mail")],
+        windows: [mac_window(7, "Intro", deck), mac_window(8, "Notes", deck), mac_window(9, "Inbox", mac_app(50, "Mail"))],
+    }
+}
+
+priv fn mac_config(window: str, screen: u64 = 0) -> freemix.model.ScreenCaptureConfig {
+    freemix.model.ScreenCaptureConfig { screen, window: window.clone(), audio: true, fps: 30, cursor: false }
+}
+
+test "screenkit routing: a selector names one window, one application or one display" {
+    let desk = mac_desk()
+    let keys: Vec<str> = ["cg:1:2:3"]
+    assert screenkit_choose(mac_config("intro"), desk, keys)? == (freemix.devices.KitTarget.Window { window: desk.windows[0].clone() })
+    assert screenkit_choose(mac_config("window~exact~8~4~5:DeckNotes"), desk, keys)? ==
+        (freemix.devices.KitTarget.Window { window: desk.windows[1].clone() })
+    assert (try screenkit_choose(mac_config("Slides"), desk, keys)) == .Err(freemix.devices.DeviceError.Lost)
+    let whole = "window~any~-~4~0:Deck"
+    assert screenkit_choose(mac_config(whole), desk, keys)? ==
+        (freemix.devices.KitTarget.App { app: mac_app(40, "Deck"), display: "cg:1:2:3" })
+    assert screenkit_choose(mac_config("", 1), desk, keys)? == (freemix.devices.KitTarget.Display { key: "cg:1:2:3" })
+    assert (try screenkit_choose(mac_config("", 2), desk, keys)) == .Err(freemix.devices.DeviceError.Lost)
+
+    // A hidden namesake still makes the choice unclear; a menu does not.
+    let twin = mac_window(10, "Intro", mac_app(50, "Mail"))
+    twin.visible = false
+    desk.windows.push(twin.clone())
+    assert (try screenkit_choose(mac_config("intro"), desk, keys)) == .Err(freemix.devices.DeviceError.Ambiguous)
+    desk.windows[3].normal = false
+    assert screenkit_choose(mac_config("intro"), desk, keys)? is .Window { window } && window.id == 7
+    desk.apps.push(mac_app(60, "Deck"))
+    assert (try screenkit_choose(mac_config(whole), desk, keys)) == .Err(freemix.devices.DeviceError.Ambiguous)
+    desk.displays.push(freemix.devices.KitDisplay { key: "cg:4:5:6", id: 6, width: 800, height: 600 })
+    let mail = "window~any~-~4~0:Mail"
+    assert (try screenkit_choose(mac_config(mail), desk, keys)) == .Err(freemix.devices.DeviceError.Ambiguous)
+    keys.push("cg:4:5:6")
+    assert screenkit_choose(mac_config(mail, 2), desk, keys)? is .App { display, .. } && display == "cg:4:5:6"
+}
+
+test "screenkit routing: targets keep the whole identity and foreign ones are refused" {
+    let desk = mac_desk()
+    let .Some(window) = screenkit_pack(.Window { window: desk.windows[0].clone() }) else { assert false; return }
+    assert screenkit_unpack(window)? is .Window { window } && window.app.same(desk.apps[0]) && window.id == 7
+    let .Some(app) = screenkit_pack(.App { app: desk.apps[0].clone(), display: "cg:1:2:3" }) else { assert false; return }
+    assert screenkit_unpack(app)? is .App { app, display } && app.same(desk.apps[0]) && display == "cg:1:2:3"
+    let refused = freemix.live_source.SourceError.Device(.InvalidSelection)
+    assert (try screenkit_unpack(.Window(screen_window(7, "Intro")))) == .Err(refused)
+    let orphan = desk.windows[0].clone()
+    orphan.app.started = 0
+    let .Some(loose) = screenkit_pack(.Window { window: orphan }) else { assert false; return }
+    assert (try screenkit_unpack(loose)) == .Err(refused)
+}
+
+test "screenkit routing: startup binds one window and the show ends with its owner" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, FixtureMac } {
+        provide { freemix.live_source.KitFeeds.Live } { provide { ScreenKitFeeds } {
+            let project = default_demo_project()?
+            project.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+            project.inputs[0].kind = .ScreenCapture { config: mac_config("Intro") }
+            let show = freemix.engine.from_project(project)?
+            let row = project.inputs[0].clone()
+            let ticket = input_ticket(show.inputs[0])
+            let host = ScreenLive {}
+            let desk = mac_desk()
+            MacDesks.show(desk)
+            grant_screen(mut host, row, ticket)?
+            assert host.grants.len() == 1 && host.grants[0].ticket == ticket && MacDesks.starts().is_empty()
+            // A window that comes later under the same title changes nothing.
+            let later = mac_window(11, "Intro", desk.apps[0])
+            desk.windows.push(later)
+            MacDesks.show(desk)
+            register_screen(mut host, show, row, ticket, native_canvas(project)?)?
+
+            let frames: Vec<freemix.render.SourceFrame> = []
+            let audio: Vec<freemix.live_audio.SourceBlock> = []
+            for i in 0..6 {
+                if i == 3 { MacDesks.draw(Vec.filled(16 * 16 * 4, 82u8)) }
+                std.sys.Clock.Test.advance(std.time.millis(600))
+                freemix.live_source.ScreenFeeds.poll()
+                screen_tick(mut host, show, 800, mut frames, mut audio)
+            }
+            let starts = MacDesks.starts()
+            assert starts.len() == 1 && starts[0].sound && !starts[0].cursor
+            assert starts[0].target is .Window { window } && window.id == 7
+            assert frames.len() == 1 && frames[0].frame.data[0] == 82 && screen_statuses(host)[0].state == "playing"
+
+            // The same window ID under a later process.
+            desk.windows[0].app.started = 9000
+            MacDesks.show(desk)
+            for _ in 0..3 {
+                std.sys.Clock.Test.advance(std.time.millis(600))
+                freemix.live_source.ScreenFeeds.poll()
+                screen_tick(mut host, show, 800, mut frames, mut audio)
+            }
+            let status = screen_statuses(host)[0].clone()
+            assert frames.is_empty() && status.state == "failed" && status.fault == .Some("target_gone")
+            assert MacDesks.starts().len() == 1 && MacDesks.stops() == 1
+
+            let .Some(next) = screenkit_pack(.Window { window: desk.windows[0].clone() }) else { assert false; return }
+            regrant_screen(mut host, row, next)?
+            for _ in 0..2 {
+                std.sys.Clock.Test.advance(std.time.millis(600))
+                freemix.live_source.ScreenFeeds.poll()
+            }
+            assert MacDesks.starts().len() == 2
+            close_screen_live(mut host)
+            assert MacDesks.stops() == 2
+        } }
+    }
+}
+
+test "screenkit routing: a refusal or a silent system ends startup soon and leaves nothing asking" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, FixtureMac } {
+        provide { freemix.live_source.KitFeeds.Live } {
+            let project = default_demo_project()?
+            project.inputs[0].kind = .ScreenCapture { config: mac_config("Intro") }
+            let show = freemix.engine.from_project(project)?
+            let row = project.inputs[0].clone()
+            let ticket = input_ticket(show.inputs[0])
+            let host = ScreenLive {}
+            MacDesks.show(mac_desk())
+            MacDesks.allow(false)
+            assert (try grant_screen(mut host, row, ticket)) is .Err(error) && error.message.contains("Screen Recording")
+            assert MacDesks.asked() == 0
+
+            MacDesks.allow(true)
+            MacDesks.answer(false)
+            assert (try grant_screen(mut host, row, ticket)) is .Err(error) && error.message.contains("TimedOut")
+            assert std.sys.Clock.now() == 3_000_000_000 && MacDesks.asked() == 1
+            MacDesks.answer(true)
+            for _ in 0..5 {
+                std.sys.Clock.Test.advance(std.time.millis(600))
+                freemix.live_source.KitFeeds.poll()
+            }
+            assert MacDesks.asked() == 1 && host.grants.is_empty() && MacDesks.starts().is_empty()
+        }
+        provide { freemix.live_source.KitFeeds.Off } { assert !freemix.live_source.KitFeeds.available() }
+    }
+}

@@ -446,6 +446,8 @@ pub enum HostRequest {
     PluginLine { line: str }
     InvalidPluginLineUtf8
     ProcessRack { stages: Vec<RackStageSpec>, samples_bits: Vec<u32> }
+    AudioSetup { setup: AudioPluginSetup }
+    AudioBlock { samples_bits: Vec<u32> }
     Malformed { detail: str }
 }
 
@@ -662,6 +664,18 @@ pub fn decode_host_request(payload: Vec<u8>) -> HostRequest {
             i += 1
         }
         return .ProcessRack { stages, samples_bits }
+    }
+    if tag == HOST_MSG_AUDIO_SETUP {
+        if decode_audio_setup(payload.view_of()[1..payload.len()]) is .Some(setup) { return .AudioSetup { setup: setup.clone() } }
+        return .Malformed { detail: "audio setup is invalid" }
+    }
+    if tag == HOST_MSG_AUDIO_BLOCK {
+        if decode_audio_block(payload.view_of()[1..payload.len()]) is .Some(samples) {
+            let bits: Vec<u32> = Vec.with_capacity(samples.len())
+            for sample in samples { bits.push(std.f32.to_bits(sample)) }
+            return .AudioBlock { samples_bits: bits }
+        }
+        return .Malformed { detail: "audio block length is invalid" }
     }
     .Malformed { detail: "unknown host request tag" }
 }
@@ -994,6 +1008,8 @@ pub struct ChildHostState {
     pub now_ms: u64
     pub shutdown: bool
     pub rack_stages: Vec<freemix.plugin_api.ReferenceStage>
+    /// The live audio plugin this child was set up as.
+    pub audio: Option<freemix.plugin_api.ReferenceStage> = .None
 }
 
 pub fn ChildHostState.new(
@@ -1192,6 +1208,29 @@ fn handle_request(
                 payload: encode_child_rack(samples.clone()),
             }
             reply
+        }
+        .AudioSetup { setup } => {
+            if state.lifecycle.state != .Ready {
+                return HostReply { message_id, payload: encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "host is not ready") }
+            }
+            let stage = child_audio_stage(setup)
+            if stage.is_none() {
+                return HostReply { message_id, payload: encode_child_reply(HOST_MSG_AUDIO_SETUP, false, "unsupported plugin or state") }
+            }
+            state.audio = stage
+            HostReply { message_id, payload: encode_child_reply(HOST_MSG_AUDIO_SETUP, true, audio_latency_text(0)) }
+        }
+        .AudioBlock { samples_bits } => {
+            let stage = state.audio.clone()
+            match stage {
+                .None => HostReply { message_id, payload: encode_child_reply(HOST_MSG_AUDIO_BLOCK, false, "no audio plugin is set up") },
+                .Some(ready) => {
+                    let samples: Vec<f32> = Vec.with_capacity(samples_bits.len())
+                    for bits in samples_bits { samples.push(std.f32.from_bits(bits)) }
+                    freemix.plugin_api.process_samples(ready.processor, mut samples)
+                    HostReply { message_id, payload: encode_child_rack(samples) }
+                }
+            }
         }
         .Malformed { detail } => {
             let reply = HostReply {

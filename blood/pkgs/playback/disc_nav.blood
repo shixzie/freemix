@@ -1,0 +1,416 @@
+namespace freemix.playback
+
+// Where the disc is and where it goes next. Requests return a new navigator, so a refused one
+// changes nothing. One request follows at most MAX_DISC_HOPS links.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscState { Stopped, Playing }
+
+@derive(Copy, Eq, Show)
+pub struct DiscNavigator {
+    pub state: DiscState = .Stopped
+    pub place: DiscPlace = DiscPlace { domain: .DiscMenu, set: 0, chain: 1 }
+    /// One-based title of the disc, kept while a menu is up; 0 before any.
+    pub title: u64 = 0
+    /// Logical streams. None mutes or hides.
+    pub audio: Option<u64> = .Some(0)
+    pub subtitle: Option<u64> = .None
+    pub button: u64 = 1
+    pub resume: Option<DiscPlace> = .None
+    /// The newest instruction skipped because this player lacks it.
+    pub skipped: Option<DiscFeature> = .None
+    /// Rises whenever playback goes somewhere, even to the same place.
+    pub serial: u64 = 0
+}
+
+/// Cells that play without a pause, a command or a gap between them.
+@derive(Copy, Eq, Show)
+pub struct DiscRun {
+    pub place: DiscPlace
+    /// One-based and inclusive.
+    pub last_cell: u64
+    /// Seconds to hold the last picture; 255 waits.
+    pub still: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscStart { First, Menu, Title { number: u64, chapter: u64 } }
+
+/// Bits of the disc's mask of forbidden requests.
+priv const NO_TITLE: u64 = 0b101
+priv const NO_CHAPTER: u64 = 0b10_0010
+priv const NO_UP: u64 = 1 << 4
+priv const NO_PREVIOUS: u64 = 1 << 6
+priv const NO_NEXT: u64 = 1 << 7
+priv const NO_RESUME: u64 = 1 << 16
+priv const NO_BUTTON: u64 = 1 << 17
+priv const NO_STILL_OFF: u64 = 1 << 18
+priv const NO_PAUSE: u64 = 1 << 19
+priv const NO_AUDIO: u64 = 1 << 20
+priv const NO_SUBTITLE: u64 = 1 << 21
+
+@derive(Copy)
+priv enum DiscGo {
+    /// From the chain's own first instructions.
+    Enter(DiscPlace)
+    Play(DiscPlace)
+    /// The chain's last instructions, then its successor.
+    Leave
+    FirstPlay
+    Follow(DiscLink)
+    Halt
+}
+
+priv fn DiscNavigator.allow(n: DiscNavigator, book: DiscBook, mask: u64) fails { DiscFault } {
+    if n.state == .Playing && book.chain(n.place)?.prohibited & mask != 0 { fail DiscFault.Prohibited }
+}
+
+priv fn DiscNavigator.choose(mut n: DiscNavigator, choice: DiscChoice) {
+    if choice.audio is .Some(a) { n.audio = if a < 8 { .Some(a) } else { .None } }
+    if choice.subtitle is .Some(s) { n.subtitle = if s & 64 != 0 && s & 63 < 32 { .Some(s & 63) } else { .None } }
+    if choice.button is .Some(b) { n.button = b }
+}
+
+priv fn DiscNavigator.remember(mut n: DiscNavigator, call: DiscCall) {
+    // A menu calling another menu keeps the title's place.
+    if n.place.domain != .Titles { return }
+    let back = n.place
+    if call.cell != 0 { back.cell = call.cell }
+    n.resume = .Some(back)
+}
+
+/// None when the list ran out or broke off.
+priv fn DiscNavigator.execute(mut n: DiscNavigator, codes: Vec<DiscCode>) -> Option<DiscLink> fails { DiscFault } {
+    let line: u64 = 1
+    for _ in 0..MAX_DISC_HOPS {
+        if line > codes.len() { return .None }
+        match codes[line - 1].decode() {
+            .Nothing => line += 1,
+            .Break => return .None,
+            .Goto { line: to } => {
+                if to == 0 { fail DiscFault.Table }
+                line = to
+            }
+            .Act { choice, link, call } => {
+                n.choose(choice)
+                if call is .Some(c) { n.remember(c) }
+                if link.is_some() { return link }
+                line += 1
+            }
+            // What follows may depend on it, so the rest of the list is not guessed at.
+            .Unavailable(feature) => {
+                n.skipped = .Some(feature)
+                return .None
+            }
+        }
+    }
+    fail DiscFault.Endless
+}
+
+priv fn disc_entry(menus: DiscMenus, menu: DiscMenu) -> u64 fails { DiscFault } {
+    for e in menus.entries { if e.menu == menu { return e.chain } }
+    fail DiscFault.Missing
+}
+
+/// The disc's title for a set's own title number.
+priv fn disc_title_of(book: DiscBook, set: u64, number: u64) -> u64 fails { DiscFault } {
+    for i in 0..book.index.titles.len() {
+        let t = book.index.titles[i]
+        if t.set == set && t.number == number { return i + 1 }
+    }
+    fail DiscFault.Missing
+}
+
+/// Chapter one enters the chain; later ones go straight to their cell.
+priv fn DiscNavigator.chapter_go(mut n: DiscNavigator, book: DiscBook, title: u64, chapter: u64) -> DiscGo fails { DiscFault } {
+    if title == 0 || title > book.index.titles.len() || chapter == 0 { fail DiscFault.Missing }
+    let t = book.index.titles[title - 1]
+    if t.set > book.sets.len() || t.number > book.sets[t.set - 1].titles.len() { fail DiscFault.Missing }
+    let chapters = book.sets[t.set - 1].titles[t.number - 1]
+    if chapter > chapters.len() { fail DiscFault.Missing }
+    let c = chapters[chapter - 1]
+    let place = DiscPlace { domain: .Titles, set: t.set, chain: c.chain }
+    place.cell = book.chain(place)?.programs[c.program - 1]
+    n.title = title
+    n.resume = .None
+    if chapter == 1 && place.cell == 1 { .Enter(place) } else { .Play(place) }
+}
+
+priv fn disc_program(chain: DiscChain, cell: u64) -> u64 {
+    let found: u64 = 1
+    for i in 0..chain.programs.len() { if chain.programs[i] <= cell { found = i + 1 } }
+    found
+}
+
+/// Past the other angles of a block.
+priv fn disc_after(chain: DiscChain, cell: u64) -> Option<u64> {
+    for i in cell..chain.cells.len() { if !chain.cells[i].other_angle { return .Some(i + 1) } }
+    .None
+}
+
+priv fn disc_neighbour(here: DiscPlace, number: u64) -> DiscGo {
+    if number == 0 { .Halt } else { .Enter(DiscPlace { chain: number, cell: 1, ..here }) }
+}
+
+priv fn DiscNavigator.follow(mut n: DiscNavigator, book: DiscBook, link: DiscLink) -> DiscGo fails { DiscFault } {
+    let here = n.place
+    let chain = book.chain(here)?
+    let program = disc_program(chain, here.cell)
+    match link {
+        .TopCell => .Play(here),
+        .NextCell => if disc_after(chain, here.cell) is .Some(cell) { .Play(DiscPlace { cell, ..here }) } else { .Leave },
+        .PreviousCell => {
+            let cell = here.cell
+            while cell > 1 {
+                cell -= 1
+                if !chain.cells[cell - 1].other_angle { break }
+            }
+            .Play(DiscPlace { cell, ..here })
+        }
+        .TopProgram | .NextProgram | .PreviousProgram | .Program { .. } => {
+            let number = match link {
+                .NextProgram => program + 1, .PreviousProgram => std.num.max<u64>(program, 2) - 1, .Program { number } => number, _ => program,
+            }
+            if number == 0 { fail DiscFault.Missing }
+            if number > chain.programs.len() { .Leave } else { .Play(DiscPlace { cell: chain.programs[number - 1], ..here }) }
+        }
+        .TopChain => .Enter(DiscPlace { cell: 1, ..here }),
+        .NextChain => disc_neighbour(here, chain.next),
+        .PreviousChain => disc_neighbour(here, chain.previous),
+        .Up => disc_neighbour(here, chain.up),
+        .Tail => .Leave,
+        .Resume => {
+            let .Some(back) = n.resume else { fail DiscFault.Missing }
+            n.resume = .None
+            .Play(back)
+        }
+        .Chain { number } => if number == 0 { fail DiscFault.Missing } else { disc_neighbour(here, number) },
+        .Chapter { number } => n.chapter_go(book, n.title, number)?,
+        .Cell { number } => .Play(DiscPlace { cell: number, ..here }),
+        .Stop => .Halt,
+        .First => .FirstPlay,
+        .Title { number } => n.chapter_go(book, number, 1)?,
+        .SetTitle { number, chapter } => n.chapter_go(book, disc_title_of(book, here.set, number)?, chapter)?,
+        .DiscMenu { menu } => .Enter(DiscPlace { domain: .DiscMenu, set: 0, chain: disc_entry(book.index.menus, menu)? }),
+        .DiscChain { number } => .Enter(DiscPlace { domain: .DiscMenu, set: 0, chain: number }),
+        .SetMenu { set, menu } => {
+            let s = if set == 0 { here.set } else { set }
+            if s == 0 { fail DiscFault.Missing }
+            .Enter(DiscPlace { domain: .SetMenu, set: s, chain: disc_entry(book.menus(s)?, menu)? })
+        }
+    }
+}
+
+priv fn DiscNavigator.travel(n: DiscNavigator, book: DiscBook, start: DiscGo) -> DiscNavigator fails { DiscFault } {
+    let out = n
+    let go = start
+    for _ in 0..MAX_DISC_HOPS {
+        match go {
+            .Halt => {
+                out.state = .Stopped
+                out.serial += 1
+                return out
+            }
+            .Play(place) => {
+                let chain = book.chain(place)?
+                if place.cell == 0 || place.cell > chain.cells.len() { fail DiscFault.Missing }
+                if chain.cells[place.cell - 1].interleaved { fail DiscFault.Unavailable(.Interleaved) }
+                out.place = place
+                out.state = .Playing
+                out.serial += 1
+                return out
+            }
+            .Enter(place) => {
+                let chain = book.chain(place)?
+                out.place = place
+                out.button = 1
+                go = if out.execute(chain.before)? is .Some(link) { .Follow(link) }
+                    else if chain.cells.is_empty() { .Leave } else { .Play(DiscPlace { cell: 1, ..place }) }
+            }
+            .Leave => {
+                let chain = book.chain(out.place)?
+                go = if out.execute(chain.after)? is .Some(link) { .Follow(link) }
+                    else if chain.next != 0 { .Enter(DiscPlace { chain: chain.next, cell: 1, ..out.place }) } else { .Halt }
+            }
+            .FirstPlay => {
+                let .Some(first) = book.index.first else { fail DiscFault.Missing }
+                out.place = DiscPlace { domain: .DiscMenu, set: 0, chain: 1 }
+                let link = out.execute(first.before)?
+                if link is .Some(l) {
+                    // There may be no menu chain to stand on, and only these make sense without one.
+                    go = match l {
+                        .Title { .. } | .DiscMenu { .. } | .DiscChain { .. } | .SetMenu { .. } | .Stop => disc_first(mut out, book, l)?,
+                        _ => fail DiscFault.Table,
+                    }
+                } else { go = if out.skipped is .Some(f) { fail DiscFault.Unavailable(f) } else { .Halt } }
+            }
+            .Follow(link) => go = out.follow(book, link)?,
+        }
+    }
+    fail DiscFault.Endless
+}
+
+priv fn disc_first(mut n: DiscNavigator, book: DiscBook, link: DiscLink) -> DiscGo fails { DiscFault } {
+    match link {
+        .Title { number } => n.chapter_go(book, number, 1)?,
+        .DiscMenu { menu } => .Enter(DiscPlace { domain: .DiscMenu, set: 0, chain: disc_entry(book.index.menus, menu)? }),
+        .DiscChain { number } => .Enter(DiscPlace { domain: .DiscMenu, set: 0, chain: number }),
+        .SetMenu { set, menu } => .Enter(DiscPlace { domain: .SetMenu, set, chain: disc_entry(book.menus(set)?, menu)? }),
+        _ => .Halt,
+    }
+}
+
+pub fn DiscNavigator.open(book: DiscBook, start: DiscStart) -> DiscNavigator fails { DiscFault } {
+    let n = DiscNavigator {}
+    match start {
+        .First => n.travel(book, .FirstPlay)?,
+        .Menu => n.menu(book, .Title)?,
+        .Title { number, chapter } => n.play_title(book, number, chapter)?,
+    }
+}
+
+pub fn DiscNavigator.play_title(n: DiscNavigator, book: DiscBook, title: u64, chapter: u64) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_TITLE)?
+    let out = n
+    let go = out.chapter_go(book, title, chapter)?
+    out.travel(book, go)?
+}
+
+/// The title and chapter on air; None in a menu or outside the title's chapters.
+pub fn DiscNavigator.chapter(n: DiscNavigator, book: DiscBook) -> Option<(u64, u64)> {
+    if n.state != .Playing || n.place.domain != .Titles || n.title == 0 || n.title > book.index.titles.len() { return .None }
+    let t = book.index.titles[n.title - 1]
+    let chapters = book.sets[t.set - 1].titles[t.number - 1]
+    let .Ok(chain) = (try book.chain(n.place)) else { return .None }
+    let program = disc_program(chain, n.place.cell)
+    let found: Option<(u64, u64)> = .None
+    for i in 0..chapters.len() {
+        if chapters[i].chain == n.place.chain && chapters[i].program <= program { found = .Some((n.title, i + 1)) }
+    }
+    found
+}
+
+pub fn DiscNavigator.go_chapter(n: DiscNavigator, book: DiscBook, chapter: u64) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_CHAPTER)?
+    let out = n
+    let go = out.chapter_go(book, n.title, chapter)?
+    out.travel(book, go)?
+}
+
+/// One chapter on or back. At either end nothing moves and the answer is `Missing`.
+pub fn DiscNavigator.step_chapter(n: DiscNavigator, book: DiscBook, forward: bool) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, if forward { NO_NEXT } else { NO_PREVIOUS })?
+    let .Some((title, chapter)) = n.chapter(book) else { fail DiscFault.Missing }
+    let out = n
+    let go = out.chapter_go(book, title, if forward { chapter + 1 } else { chapter - 1 })?
+    out.travel(book, go)?
+}
+
+/// Opens a menu and remembers the title's place. A root menu needs a title set; the title menu
+/// falls back to it, as many discs have only one of the two.
+pub fn DiscNavigator.menu(n: DiscNavigator, book: DiscBook, menu: DiscMenu) -> DiscNavigator fails { DiscFault } {
+    let bit: u64 = match menu { .Title => 10, .Root => 11, .Subtitles => 12, .Audio => 13, .Angle => 14, .Chapters => 15 }
+    n.allow(book, 1u64 << bit)?
+    let out = n
+    if n.state == .Playing { out.remember(DiscCall { cell: 0 }) }
+    if menu == .Title && (try disc_entry(book.index.menus, menu)) is .Ok(chain) {
+        return out.travel(book, .Enter(DiscPlace { domain: .DiscMenu, set: 0, chain }))?
+    }
+    let set = if n.place.set == 0 { 1 } else { n.place.set }
+    let chain = disc_entry(book.menus(set)?, if menu == .Title { .Root } else { menu })?
+    out.travel(book, .Enter(DiscPlace { domain: .SetMenu, set, chain }))?
+}
+
+/// Back from a menu to where the title was, at the start of that cell.
+pub fn DiscNavigator.leave_menu(n: DiscNavigator, book: DiscBook) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_RESUME)?
+    if n.place.domain == .Titles { fail DiscFault.Missing }
+    n.travel(book, .Follow(.Resume))?
+}
+
+pub fn DiscNavigator.go_up(n: DiscNavigator, book: DiscBook) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_UP)?
+    if n.state != .Playing || book.chain(n.place)?.up == 0 { fail DiscFault.Missing }
+    n.travel(book, .Follow(.Up))?
+}
+
+pub fn DiscNavigator.stop(n: DiscNavigator) -> DiscNavigator { DiscNavigator { state: .Stopped, serial: n.serial + 1, ..n } }
+
+pub fn DiscNavigator.may_pause(n: DiscNavigator, book: DiscBook) -> bool { (try n.allow(book, NO_PAUSE)).is_ok() }
+
+/// Logical streams the current chain really has.
+pub fn DiscNavigator.pick_audio(n: DiscNavigator, book: DiscBook, stream: Option<u64>) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_AUDIO)?
+    if stream is .Some(s) && (s >= 8 || DiscNavigator { audio: stream, ..n }.sound(book)? is .None) { fail DiscFault.Missing }
+    DiscNavigator { audio: stream, ..n }
+}
+
+pub fn DiscNavigator.pick_subtitle(n: DiscNavigator, book: DiscBook, stream: Option<u64>) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_SUBTITLE)?
+    if stream is .Some(s) && (s >= 32 || n.place.domain != .Titles ||
+        DiscNavigator { subtitle: stream, ..n }.text(book)? is .None) { fail DiscFault.Missing }
+    DiscNavigator { subtitle: stream, ..n }
+}
+
+/// The packet stream and coding of the chosen audio; None is silence. Menus have one stream.
+pub fn DiscNavigator.sound(n: DiscNavigator, book: DiscBook) -> Option<(DiscSound, u64)> fails { DiscFault } {
+    let streams = book.streams(n.place)?
+    let logical = if n.place.domain == .Titles { n.audio } else { Option.Some(0u64) }
+    let .Some(a) = logical else { return .None }
+    if a >= streams.audio.len() { return .None }
+    let .Some(physical) = book.chain(n.place)?.audio[a] else { return .None }
+    .Some((streams.audio[a].sound, physical))
+}
+
+/// The subpicture stream to show. A menu's buttons are always drawn on its first.
+pub fn DiscNavigator.text(n: DiscNavigator, book: DiscBook) -> Option<u64> fails { DiscFault } {
+    let streams = book.streams(n.place)?
+    let logical = if n.place.domain == .Titles { n.subtitle } else { Option.Some(0u64) }
+    let .Some(s) = logical else { return .None }
+    if s >= streams.subtitles.len() { return .None }
+    let .Some((normal, wide)) = book.chain(n.place)?.subtitles[s] else { return .None }
+    .Some(if streams.video.wide { wide } else { normal })
+}
+
+/// What to decode next without stopping.
+pub fn DiscNavigator.run(n: DiscNavigator, book: DiscBook) -> DiscRun fails { DiscFault } {
+    if n.state != .Playing { fail DiscFault.Missing }
+    let chain = book.chain(n.place)?
+    let cell = n.place.cell
+    while true {
+        let at = chain.cells[cell - 1]
+        let next = disc_after(chain, cell)
+        if at.still != 0 || at.command != 0 { return DiscRun { place: n.place, last_cell: cell, still: at.still } }
+        let .Some(to) = next else { return DiscRun { place: n.place, last_cell: cell, still: chain.still } }
+        // A skipped angle or a cell that cannot be read starts a run of its own.
+        if to != cell + 1 || chain.cells[to - 1].interleaved { return DiscRun { place: n.place, last_cell: cell, still: 0 } }
+        cell = to
+    }
+    fail DiscFault.Table
+}
+
+/// After `run` has played out, with its still over.
+pub fn DiscNavigator.finished(n: DiscNavigator, book: DiscBook, run: DiscRun) -> DiscNavigator fails { DiscFault } {
+    let out = n
+    out.place = DiscPlace { cell: run.last_cell, ..run.place }
+    let chain = book.chain(out.place)?
+    let command = chain.cells[run.last_cell - 1].command
+    if command != 0 && out.execute([chain.cell_codes[command - 1]])? is .Some(link) { return out.travel(book, .Follow(link))? }
+    out.travel(book, .Follow(.NextCell))?
+}
+
+/// The operator ends a still early.
+pub fn DiscNavigator.skip_still(n: DiscNavigator, book: DiscBook, run: DiscRun) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_STILL_OFF)?
+    n.finished(book, run)?
+}
+
+/// Runs a button's instruction. Unlike a list, an instruction this player lacks is refused.
+pub fn DiscNavigator.press(n: DiscNavigator, book: DiscBook, code: DiscCode) -> DiscNavigator fails { DiscFault } {
+    n.allow(book, NO_BUTTON)?
+    if n.state != .Playing { fail DiscFault.Missing }
+    if code.decode() is .Unavailable(feature) { fail DiscFault.Unavailable(feature) }
+    let out = n
+    if out.execute([code])? is .Some(link) { return out.travel(book, .Follow(link))? }
+    out
+}

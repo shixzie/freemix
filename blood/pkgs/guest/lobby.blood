@@ -1,0 +1,683 @@
+namespace freemix.guest
+
+// The lobby's state and every change to it, over `GuestManager`. Time and
+// secrets come from the caller, so each step is deterministic.
+//
+// Nothing is pushed to a guest: a guest reads its present state, the chat
+// rows newer than its cursor, and a bounded queue of negotiation messages.
+// A slow guest can therefore not make this grow.
+
+priv struct LobbyOffer {
+    id: InvitationId
+    label: str
+    digest: [u8; 32]
+    pin: Option<str>
+    failures: u32 = 0
+}
+
+priv struct LobbyPass {
+    digest: [u8; 32]
+    expires_at_ms: u64
+}
+
+priv struct LobbyMember {
+    id: GuestId
+    invite: InvitationId
+    /// Of the seat token, of the used invitation, and of the browser's claim
+    /// key. The last two let a lost claim answer be asked for again.
+    digest: [u8; 32]
+    code: [u8; 32]
+    claim: [u8; 32]
+    claimed_at_ms: u64
+    expires_at_ms: u64
+    /// Counts connections; 0 before the first.
+    epoch: u64 = 0
+    linked: bool = false
+    seen_ms: u64
+    /// While not linked, when the seat is given up.
+    until_ms: u64
+    allows: LobbyAllows
+    report: Option<LobbyReport> = .None
+    reported_at_ms: u64 = 0
+    probe: u64 = 0
+    probe_at_ms: u64 = 0
+    lag_ms: Option<u32> = .None
+    /// Group messages from this number on are this guest's to read.
+    chat_from: u64 = 0
+    chat_limit: GuestRateLimiter
+    ticket_limit: GuestRateLimiter
+    /// Counts negotiations. Messages and media of an older one are refused.
+    generation: u64 = 0
+    pass: Option<LobbyPass> = .None
+    media: bool = false
+    seq: u64 = 0
+    to_guest: Vec<LobbySignal> = []
+    to_host: Vec<LobbySignal> = []
+}
+
+@derive(Copy)
+priv struct LobbyGone {
+    id: GuestId
+    digest: [u8; 32]
+    why: LobbyEnd
+}
+
+/// Beside each retained message: its last change and the name it was sent
+/// under, which outlives the guest.
+priv struct LobbyChatMark {
+    id: ChatMessageId
+    rev: u64
+    name: str
+}
+
+priv struct LobbyCore {
+    open: bool = false
+    lobby: u64 = 0
+    manager: GuestManager
+    offers: Vec<LobbyOffer> = []
+    members: Vec<LobbyMember> = []
+    gone: Vec<LobbyGone> = []
+    marks: Vec<LobbyChatMark> = []
+    /// The newest change among messages no longer kept.
+    dropped_rev: u64 = 0
+    /// Numbers guests, invitations, sessions, messages, groups and probes.
+    /// It never goes back, so a late command cannot hit a newer object.
+    next: u64 = 2
+    rev: u64 = 0
+    clock_ms: u64 = 0
+}
+
+priv fn lobby_state() -> LobbyCore { LobbyCore { manager: GuestManager.new() } }
+
+priv fn lobby_number(mut s: LobbyCore) -> u64 {
+    let n = s.next
+    s.next += 1
+    n
+}
+
+priv fn lobby_same(a: [u8; 32], b: [u8; 32]) -> bool { std.crypto.ct_eq_fixed(a, b) }
+
+/// Text a person reads: no control characters and no invisible direction
+/// changes, which could disguise a name.
+priv fn lobby_plain(text: str, lines: bool) -> bool {
+    for c in text.chars() {
+        if c == 10 && lines { continue }
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+// ---- Time ----------------------------------------------------------------
+
+/// Brings the lobby to `now_ms` and returns the time to use, which never
+/// goes back. Every operation begins with this.
+priv fn lobby_sweep(mut s: LobbyCore, now_ms: u64) -> u64 {
+    let now = std.num.max(now_ms, s.clock_ms)
+    s.clock_ms = now
+    if !s.open { return now }
+    let i: u64 = 0
+    while i < s.offers.len() {
+        let id = s.offers[i].id
+        let live = s.manager.invitation(id) is .Some(kept) && Invitation.status_at(kept, now) == .Available
+        if live {
+            i += 1
+            continue
+        }
+        let _ = s.manager.invitations.remove(id.value)
+        let _ = s.offers.try_remove(i)
+    }
+    i = 0
+    while i < s.members.len() {
+        if now >= s.members[i].expires_at_ms {
+            lobby_end(mut s, i, .Expired)
+            continue
+        }
+        let lost_at = s.members[i].seen_ms.saturating_add(LOBBY_SILENCE_MS)
+        if s.members[i].linked && now >= lost_at { lobby_unlink(mut s, i, now, lost_at.saturating_add(LOBBY_RECONNECT_MS)) }
+        if !s.members[i].linked && now >= s.members[i].until_ms {
+            lobby_end(mut s, i, .TimedOut)
+            continue
+        }
+        i += 1
+    }
+    now
+}
+
+priv fn lobby_reset_media(mut m: LobbyMember) {
+    m.generation += 1
+    m.pass = .None
+    m.media = false
+    m.to_guest = []
+    m.to_host = []
+}
+
+priv fn lobby_unlink(mut s: LobbyCore, i: u64, now: u64, until_ms: u64) {
+    s.members[i].linked = false
+    s.members[i].until_ms = until_ms
+    s.members[i].lag_ms = .None
+    lobby_reset_media(mut s.members[i])
+    // Only an admitted guest has a session. A window already over is ended
+    // by the caller.
+    let guest = s.members[i].id
+    let _ = try s.manager.disconnect_guest(guest, now, until_ms)
+}
+
+/// Forgets a guest, except that the browser may still ask why.
+priv fn lobby_end(mut s: LobbyCore, i: u64, why: LobbyEnd) {
+    let .Some(member) = s.members.try_remove(i) else { return }
+    let key = member.id.value
+    let _ = s.manager.sessions.remove(key)
+    let _ = s.manager.lobby.remove(key)
+    let _ = s.manager.identities.remove(key)
+    let _ = s.manager.invitations.remove(member.invite.value)
+    let groups = s.manager.chat_groups.keys_view().to_vec()
+    for id in groups {
+        let members = s.manager.chat_groups.lookup(id) ?? []
+        if !members.contains(member.id) { continue }
+        members.retain { g => g != member.id }
+        // The producer alone is no group.
+        if members.len() < 2 && id != LOBBY_EVERYONE.value {
+            let _ = s.manager.chat_groups.remove(id)
+        } else { s.manager.chat_groups.insert(id, members) }
+    }
+    if s.gone.len() >= MAX_LOBBY_ENDED { let _ = s.gone.try_remove(0) }
+    s.gone.push(LobbyGone { id: member.id, digest: member.digest, why })
+}
+
+// ---- Finding -------------------------------------------------------------
+
+priv fn lobby_member(s: LobbyCore, guest: GuestId) -> Option<u64> {
+    for i in 0..s.members.len() { if s.members[i].id == guest { return .Some(i) } }
+    .None
+}
+
+priv fn lobby_need(s: LobbyCore, guest: GuestId) -> u64 fails { LobbyRefusal } {
+    let .Some(i) = lobby_member(s, guest) else { fail LobbyRefusal.Domain(.GuestNotFound) }
+    i
+}
+
+/// Compares every seat, whichever matches.
+priv fn lobby_by_token(s: LobbyCore, token: str) -> u64 fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    if !lobby_secret_formed(token, LOBBY_SEAT_PREFIX) { fail LobbyRefusal.BadSeat }
+    let digest = std.crypto.sha256(token)
+    let found: Option<u64> = .None
+    for i in 0..s.members.len() { if lobby_same(s.members[i].digest, digest) { found = .Some(i) } }
+    if found is .Some(i) { return i }
+    for old in s.gone { if lobby_same(old.digest, digest) { fail LobbyRefusal.Ended(old.why) } }
+    fail LobbyRefusal.BadSeat
+}
+
+/// The guest behind a link that is still the current one. Counts as a sign
+/// of life.
+priv fn lobby_linked(mut s: LobbyCore, link: LobbyLink, now: u64) -> u64 fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    if link.lobby != s.lobby { fail LobbyRefusal.StaleLobby }
+    let .Some(i) = lobby_member(s, link.guest) else {
+        for old in s.gone { if old.id == link.guest { fail LobbyRefusal.Ended(old.why) } }
+        fail LobbyRefusal.BadSeat
+    }
+    if !s.members[i].linked || s.members[i].epoch != link.epoch { fail LobbyRefusal.StaleLink }
+    s.members[i].seen_ms = now
+    i
+}
+
+priv fn lobby_permit(s: LobbyCore, grants: [GuestManagerPermission], lobby: u64, need: GuestManagerPermission) fails { LobbyRefusal } {
+    lobby_granted(grants, need)?
+    if !s.open { fail LobbyRefusal.Closed }
+    if lobby != s.lobby { fail LobbyRefusal.StaleLobby }
+}
+
+priv fn lobby_has(grants: [GuestManagerPermission], need: GuestManagerPermission) -> bool {
+    for grant in grants { if grant.allows(need) { return true } }
+    false
+}
+
+priv fn lobby_granted(grants: [GuestManagerPermission], need: GuestManagerPermission) fails { LobbyRefusal } {
+    if !lobby_has(grants, need) { fail LobbyRefusal.Domain(.PermissionDenied { permission: need }) }
+}
+
+// ---- Opening and invitations ---------------------------------------------
+
+/// `instance` names this opening. An open lobby stays as it is.
+priv fn lobby_open(mut s: LobbyCore, instance: u64) -> u64 {
+    if s.open { return s.lobby }
+    s.open = true
+    s.lobby = instance
+    s.manager = GuestManager.new()
+    s.manager.identities.insert(LOBBY_PRODUCER.value, GuestIdentity { id: LOBBY_PRODUCER, display_name: "Producer" })
+    s.manager.chat_groups.insert(LOBBY_EVERYONE.value, [LOBBY_PRODUCER].to_vec())
+    s.lobby
+}
+
+/// Ends every seat, invitation, ticket and message at once.
+priv fn lobby_shut(mut s: LobbyCore) {
+    s.open = false
+    s.manager = GuestManager.new()
+    s.offers = []
+    s.members = []
+    s.gone = []
+    s.marks = []
+    s.dropped_rev = s.rev
+}
+
+priv fn lobby_invite(mut s: LobbyCore, label: str, slot: Option<GuestSlot>, lifetime_ms: u64, code: str, pin: Option<str>,
+    now: u64) -> InvitationId fails { LobbyRefusal } {
+    if lifetime_ms < MIN_LOBBY_INVITE_MS || lifetime_ms > MAX_LOBBY_INVITE_MS { fail LobbyRefusal.Domain(.InvalidExpiry) }
+    if slot is .Some(place) && (place.number == 0 || place.number.to_u64() > MAX_GUEST_SESSIONS) {
+        fail LobbyRefusal.Domain(.InvalidSlot { number: place.number })
+    }
+    let name = validate_display_name(label) catch { e => fail LobbyRefusal.Domain(e) }
+    if !lobby_plain(name, false) { fail LobbyRefusal.Malformed }
+    if s.offers.len() >= MAX_LOBBY_INVITES { fail LobbyRefusal.Full }
+    let id = InvitationId { value: lobby_number(mut s) }
+    s.manager.create_invitation(id, now.saturating_add(lifetime_ms), slot, now) catch { e => fail LobbyRefusal.Domain(e) }
+    s.offers.push(LobbyOffer { id, label: name, digest: std.crypto.sha256(code), pin: pin.clone() })
+    id
+}
+
+/// Random text the browser makes up for one claim and repeats when the
+/// answer got lost.
+priv fn lobby_claim_key(text: str) -> bool {
+    if text.len() < 32 || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// Uses an invitation once and puts the guest in the waiting room. `token`
+/// becomes the seat's secret.
+priv fn lobby_claim(mut s: LobbyCore, code: str, pin: Option<str>, name: str, key: str, token: str,
+    now: u64) -> GuestId fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    if !lobby_secret_formed(code, LOBBY_INVITE_PREFIX) || !lobby_claim_key(key) { fail LobbyRefusal.Malformed }
+    if pin is .Some(text) && !lobby_pin_formed(text) { fail LobbyRefusal.Malformed }
+    let label = validate_display_name(name) catch { e => fail LobbyRefusal.Domain(e) }
+    if !lobby_plain(label, false) { fail LobbyRefusal.Domain(.DisplayNameControlChar) }
+    let digest = std.crypto.sha256(code)
+    let claim = std.crypto.sha256(key)
+    let found: Option<u64> = .None
+    for i in 0..s.offers.len() { if lobby_same(s.offers[i].digest, digest) { found = .Some(i) } }
+    let .Some(at) = found else {
+        for i in 0..s.members.len() {
+            let retry = lobby_same(s.members[i].code, digest) && lobby_same(s.members[i].claim, claim)
+            if retry && s.members[i].epoch == 0 && now.saturating_sub(s.members[i].claimed_at_ms) < LOBBY_CLAIM_RETRY_MS {
+                // The token of the lost answer stops working.
+                s.members[i].digest = std.crypto.sha256(token)
+                return s.members[i].id
+            }
+        }
+        // Not limited by address: 256 random bits cannot be guessed, and a
+        // shared address must not let a stranger lock real guests out.
+        fail LobbyRefusal.BadInvite
+    }
+    if s.offers[at].failures >= MAX_LOBBY_PIN_FAILURES { fail LobbyRefusal.BadInvite }
+    if s.offers[at].pin.clone() is .Some(expected) {
+        // Asking whether a PIN is needed costs no attempt.
+        let .Some(given) = pin else { fail LobbyRefusal.BadPin }
+        if !std.crypto.ct_eq(expected, given) {
+            s.offers[at].failures += 1
+            fail LobbyRefusal.BadPin
+        }
+    }
+    let waiting = s.manager.lobby.len()
+    if waiting >= MAX_LOBBY_WAITING { fail LobbyRefusal.Full }
+    let chat_limit = GuestRateLimiter.new(10_000, 5) catch { e => fail LobbyRefusal.Domain(e) }
+    let ticket_limit = GuestRateLimiter.new(10_000, 4) catch { e => fail LobbyRefusal.Domain(e) }
+    let id = GuestId { value: lobby_number(mut s) }
+    let invite = s.offers[at].id
+    let identity = GuestIdentity.new(id, label) catch { e => fail LobbyRefusal.Domain(e) }
+    let unknown = LobbyPreflight { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, signal: LatencyEchoHealth.default() }
+    s.manager.enter_lobby(invite, identity, unknown, now) catch { e => fail LobbyRefusal.Domain(e) }
+    let _ = s.offers.try_remove(at)
+    s.members.push(LobbyMember {
+        id, invite, digest: std.crypto.sha256(token), code: digest, claim, claimed_at_ms: now,
+        expires_at_ms: now.saturating_add(MAX_LOBBY_SEAT_MS), seen_ms: now, until_ms: now.saturating_add(LOBBY_RECONNECT_MS),
+        allows: LobbyAllows {}, chat_limit, ticket_limit,
+    })
+    id
+}
+
+// ---- The guest's connection ----------------------------------------------
+
+/// Starts a connection. The one before it, if any, stops working.
+priv fn lobby_connect(mut s: LobbyCore, token: str, now: u64) -> LobbyLink fails { LobbyRefusal } {
+    let i = lobby_by_token(s, token)?
+    let guest = s.members[i].id
+    if !s.members[i].linked && s.manager.sessions.contains(guest.value) {
+        s.manager.reconnect_guest(guest, now) catch { e => fail LobbyRefusal.Domain(e) }
+    }
+    s.members[i].epoch += 1
+    s.members[i].linked = true
+    s.members[i].seen_ms = now
+    s.members[i].lag_ms = .None
+    s.members[i].probe = 0
+    lobby_reset_media(mut s.members[i])
+    LobbyLink { lobby: s.lobby, guest, epoch: s.members[i].epoch }
+}
+
+/// For a transport that carries the token on every request.
+priv fn lobby_resolve(s: LobbyCore, token: str, epoch: u64) -> LobbyLink fails { LobbyRefusal } {
+    let i = lobby_by_token(s, token)?
+    if !s.members[i].linked || s.members[i].epoch != epoch { fail LobbyRefusal.StaleLink }
+    LobbyLink { lobby: s.lobby, guest: s.members[i].id, epoch }
+}
+
+/// Applies the producer's and the guest's switches to the mix.
+priv fn lobby_sync_audio(mut s: LobbyCore, i: u64) {
+    let own = s.members[i].report is .Some(r) && r.audio_on
+    let muted = !(s.members[i].allows.audio && own)
+    let guest = s.members[i].id
+    let _ = try s.manager.set_guest_audio(guest, GuestAudioControl { microphone_muted: muted, microphone_gain_millidb: 0 })
+}
+
+priv fn lobby_report(mut s: LobbyCore, i: u64, report: LobbyReport, now: u64) fails { LobbyRefusal } {
+    let signal = LatencyEchoHealth.new(report.preflight.signal.round_trip_ms, report.preflight.signal.echo_return_loss_db) catch { e => fail LobbyRefusal.Domain(e) }
+    if (report.loss_permille ?? 0) > 1000 { fail LobbyRefusal.Malformed }
+    let id = s.members[i].id
+    if s.manager.sessions.contains(id.value) {
+        s.manager.update_session_health(id, signal) catch { e => fail LobbyRefusal.Domain(e) }
+    } else {
+        s.manager.update_preflight(id, report.preflight) catch { e => fail LobbyRefusal.Domain(e) }
+    }
+    s.members[i].report = .Some(report)
+    s.members[i].reported_at_ms = now
+    lobby_sync_audio(mut s, i)
+}
+
+priv fn lobby_pong(mut s: LobbyCore, i: u64, probe: u64, now: u64) {
+    if probe == 0 || probe != s.members[i].probe { return }
+    s.members[i].probe = 0
+    s.members[i].lag_ms = .Some(std.num.min(now.saturating_sub(s.members[i].probe_at_ms), 60_000).to_u32())
+}
+
+// ---- Chat ----------------------------------------------------------------
+
+priv fn lobby_say(mut s: LobbyCore, sender: GuestId, audience: ChatAudience, body: str, now: u64) fails { LobbyRefusal } {
+    if !lobby_plain(body, true) { fail LobbyRefusal.Domain(.InvalidChatBody) }
+    let id = ChatMessageId { value: s.next }
+    s.manager.send_chat(id, sender, audience, body, now) catch { e => fail LobbyRefusal.Domain(e) }
+    let _ = lobby_number(mut s)
+    let name = match s.manager.identities.get_view(sender.value) { .Some(who) => who.display_name(), .None => "" }
+    s.rev += 1
+    s.marks.push(LobbyChatMark { id, rev: s.rev, name })
+    // The manager keeps the newest messages, in the same order.
+    while s.marks.len() > s.manager.chat_messages.len() {
+        s.dropped_rev = std.num.max(s.dropped_rev, s.marks[0].rev)
+        let _ = s.marks.try_remove(0)
+    }
+}
+
+priv fn lobby_guest_say(mut s: LobbyCore, i: u64, to: LobbyAudience, body: str, now: u64) fails { LobbyRefusal } {
+    if !s.members[i].allows.chat { fail LobbyRefusal.NotAllowed }
+    let id = s.members[i].id
+    let audience: ChatAudience = match to {
+        // Two guests talk in a group the producer made, never behind it.
+        .Guest(other) => {
+            if other != LOBBY_PRODUCER { fail LobbyRefusal.NotAllowed }
+            .Private { first: LOBBY_PRODUCER, second: id }
+        }
+        .Group(group_id) => .Group { group_id },
+    }
+    if !s.members[i].chat_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    lobby_say(mut s, id, audience, body, now)?
+}
+
+priv fn lobby_can_read(s: LobbyCore, reader: LobbyMember, message: ChatMessage) -> bool {
+    match message.audience {
+        .Private { .. } => message.audience.contains_private_guest(reader.id),
+        .Group { group_id } => {
+            let member = s.manager.chat_groups.get_view(group_id.value) is .Some(members) && members.contains(reader.id)
+            member && (group_id != LOBBY_EVERYONE || message.id.value >= reader.chat_from)
+        }
+    }
+}
+
+/// Rows changed after the cursor, oldest change first. Without a reader, for
+/// the producer, who sees everything.
+priv fn lobby_chat(s: LobbyCore, reader: Option<u64>, after: u64) -> LobbyChatPage {
+    // A cursor from the future belongs to another lobby.
+    let from = if after > s.rev { 0 } else { after }
+    let picked: Vec<u64> = []
+    for i in 0..s.marks.len() {
+        if s.marks[i].rev <= from { continue }
+        if reader is .Some(m) && !lobby_can_read(s, s.members[m], s.manager.chat_messages[i]) { continue }
+        picked.push(i)
+        let at = picked.len() - 1
+        while at > 0 && s.marks[picked[at]].rev < s.marks[picked[at - 1]].rev {
+            picked.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    let more = picked.len() > MAX_LOBBY_CHAT_PAGE
+    if more { picked.truncate(MAX_LOBBY_CHAT_PAGE) }
+    let rows: Vec<LobbyChatRow> = []
+    for i in picked {
+        let message = s.manager.chat_messages[i].clone()
+        rows.push(LobbyChatRow {
+            id: message.id, rev: s.marks[i].rev, sender: message.sender, sender_name: s.marks[i].name.clone(),
+            audience: message.audience, sent_at_ms: message.sent_at_ms, body: message.body(),
+        })
+    }
+    let cursor = if more { rows[rows.len() - 1].rev } else { s.rev }
+    LobbyChatPage { rows, cursor, more, gap: from > 0 && from < s.dropped_rev }
+}
+
+// ---- Media negotiation ---------------------------------------------------
+
+priv fn lobby_ticket(mut s: LobbyCore, i: u64, token: str, now: u64) -> u64 fails { LobbyRefusal } {
+    if !s.manager.sessions.contains(s.members[i].id.value) { fail LobbyRefusal.NotAdmitted }
+    if !s.members[i].ticket_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
+    lobby_reset_media(mut s.members[i])
+    s.members[i].pass = .Some(LobbyPass { digest: std.crypto.sha256(token), expires_at_ms: now.saturating_add(LOBBY_TICKET_MS) })
+    s.members[i].generation
+}
+
+priv fn lobby_media_of(s: LobbyCore, i: u64) -> LobbyMedia fails { LobbyRefusal } {
+    let .Some(session) = s.manager.session(s.members[i].id) else { fail LobbyRefusal.NotAdmitted }
+    let own = s.members[i].report
+    LobbyMedia {
+        guest: s.members[i].id, slot: session.slot, epoch: s.members[i].epoch, generation: s.members[i].generation,
+        audio_in: s.members[i].allows.audio && own is .Some(r) && r.audio_on,
+        video_in: s.members[i].allows.video && own is .Some(q) && q.video_on,
+        return_video: session.return_video, return_audio: session.return_audio, talkback: session.talkback,
+    }
+}
+
+priv fn lobby_redeem(mut s: LobbyCore, token: str, now: u64) -> LobbyMedia fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    if !lobby_secret_formed(token, LOBBY_TICKET_PREFIX) { fail LobbyRefusal.BadTicket }
+    let digest = std.crypto.sha256(token)
+    let found: Option<u64> = .None
+    for i in 0..s.members.len() {
+        if s.members[i].pass is .Some(pass) && lobby_same(pass.digest, digest) && now < pass.expires_at_ms { found = .Some(i) }
+    }
+    let .Some(i) = found else { fail LobbyRefusal.BadTicket }
+    let media = lobby_media_of(s, i)?
+    s.members[i].pass = .None
+    s.members[i].media = true
+    media
+}
+
+/// The guest whose media path of this generation is open.
+priv fn lobby_path(s: LobbyCore, guest: GuestId, generation: u64) -> u64 fails { LobbyRefusal } {
+    if !s.open { fail LobbyRefusal.Closed }
+    let i = lobby_need(s, guest)?
+    if !s.members[i].linked || !s.members[i].media || s.members[i].generation != generation { fail LobbyRefusal.StaleMedia }
+    i
+}
+
+priv fn lobby_signal_formed(kind: LobbySignalKind, body: str) -> bool {
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 { return false }
+    }
+    match kind {
+        .Offer | .Answer => body.len() <= MAX_LOBBY_SIGNAL_BYTES && body.starts_with("v=0"),
+        .Candidate => !body.is_empty() && body.len() <= 1024,
+        .CandidatesDone => body.is_empty(),
+    }
+}
+
+/// Refuses when the queue is full. Dropping a message silently would leave
+/// both sides waiting; the sender can ask for a new ticket instead.
+priv fn lobby_queue(mut queue: Vec<LobbySignal>, signal: LobbySignal) fails { LobbyRefusal } {
+    if !lobby_signal_formed(signal.kind, signal.body) { fail LobbyRefusal.Malformed }
+    let bytes = signal.body.len()
+    for waiting in queue { bytes += waiting.body.len() }
+    if queue.len() >= MAX_LOBBY_SIGNALS || bytes > MAX_LOBBY_SIGNAL_QUEUE_BYTES { fail LobbyRefusal.QueueFull }
+    queue.push(signal.clone())
+}
+
+priv fn lobby_signal_in(mut s: LobbyCore, i: u64, generation: u64, kind: LobbySignalKind, body: str) fails { LobbyRefusal } {
+    if generation != s.members[i].generation || (!s.members[i].media && s.members[i].pass is .None) { fail LobbyRefusal.StaleMedia }
+    s.members[i].seq += 1
+    let signal = LobbySignal { seq: s.members[i].seq, generation, kind, body: body.clone() }
+    lobby_queue(mut s.members[i].to_host, signal)?
+}
+
+priv fn lobby_signal_out(mut s: LobbyCore, guest: GuestId, generation: u64, kind: LobbySignalKind, body: str) fails { LobbyRefusal } {
+    let i = lobby_path(s, guest, generation)?
+    s.members[i].seq += 1
+    let signal = LobbySignal { seq: s.members[i].seq, generation, kind, body: body.clone() }
+    lobby_queue(mut s.members[i].to_guest, signal)?
+}
+
+// ---- Producer ------------------------------------------------------------
+
+priv fn lobby_run(mut s: LobbyCore, command: LobbyCommand, now: u64) fails { LobbyRefusal } {
+    match command {
+        .Revoke { invite } => {
+            s.manager.revoke_invitation(invite) catch { e => fail LobbyRefusal.Domain(e) }
+            let _ = lobby_sweep(mut s, now)
+        }
+        .Admit { guest, allows } => {
+            let i = lobby_need(s, guest)?
+            if !s.members[i].linked { fail LobbyRefusal.Domain(.SessionDisconnected) }
+            let session = GuestSessionId { value: s.next }
+            let _ = s.manager.admit_lobby_guest(guest, session, now) catch { e => fail LobbyRefusal.Domain(e) }
+            let _ = lobby_number(mut s)
+            s.members[i].allows = allows
+            s.members[i].chat_from = s.next
+            // Nine with the producer, which `create_chat_group` has no room for.
+            let everyone = s.manager.chat_groups.lookup(LOBBY_EVERYONE.value) ?? []
+            everyone.push(guest)
+            s.manager.chat_groups.insert(LOBBY_EVERYONE.value, everyone)
+            lobby_sync_audio(mut s, i)
+        }
+        .Remove { guest } => {
+            let i = lobby_need(s, guest)?
+            let why: LobbyEnd = if s.manager.sessions.contains(guest.value) { .Removed } else { .Declined }
+            lobby_end(mut s, i, why)
+        }
+        .Allow { guest, allows } => {
+            let i = lobby_need(s, guest)?
+            s.members[i].allows = allows
+            lobby_sync_audio(mut s, i)
+        }
+        .Return { guest, video, audio } => {
+            if video is .Input { input } && input.value == 0 { fail LobbyRefusal.Malformed }
+            s.manager.set_return_video(guest, video) catch { e => fail LobbyRefusal.Domain(e) }
+            s.manager.set_return_audio(guest, audio) catch { e => fail LobbyRefusal.Domain(e) }
+        }
+        .Talkback { guest, state } => s.manager.set_talkback(guest, state) catch { e => fail LobbyRefusal.Domain(e) },
+        .Say { to, body } => {
+            let audience: ChatAudience = match to {
+                .Guest(guest) => ChatAudience.private(LOBBY_PRODUCER, guest) catch { e => fail LobbyRefusal.Domain(e) },
+                .Group(group_id) => .Group { group_id },
+            }
+            lobby_say(mut s, LOBBY_PRODUCER, audience, body, now)?
+        }
+        .MakeGroup { members } => {
+            for id in members { if !s.manager.sessions.contains(id.value) { fail LobbyRefusal.NotAdmitted } }
+            let id = ChatGroupId { value: s.next }
+            s.manager.create_chat_group(id, members.clone()) catch { e => fail LobbyRefusal.Domain(e) }
+            let _ = lobby_number(mut s)
+            let all = s.manager.chat_groups.lookup(id.value) ?? []
+            all.push(LOBBY_PRODUCER)
+            s.manager.chat_groups.insert(id.value, all)
+        }
+        .DropGroup { group } => {
+            if group == LOBBY_EVERYONE { fail LobbyRefusal.NotAllowed }
+            if s.manager.chat_groups.remove(group.value) is .None { fail LobbyRefusal.Domain(.ChatGroupNotFound) }
+        }
+        .Withdraw { message } => {
+            s.manager.redact_chat(message, .Moderator) catch { e => fail LobbyRefusal.Domain(e) }
+            s.rev += 1
+            for i in 0..s.marks.len() { if s.marks[i].id == message { s.marks[i].rev = s.rev } }
+        }
+    }
+}
+
+priv fn lobby_stage(s: LobbyCore, guest: GuestId) -> LobbyStage {
+    match s.manager.sessions.get_view(guest.value) {
+        .Some(session) => .Live { slot: session.slot },
+        .None => .Waiting,
+    }
+}
+
+priv fn lobby_groups(s: LobbyCore) -> Vec<LobbyGroupRow> {
+    let out: Vec<LobbyGroupRow> = []
+    let ids = s.manager.chat_groups.keys_view().to_vec()
+    ids.sort()
+    for id in ids { out.push(LobbyGroupRow { id: ChatGroupId { value: id }, members: s.manager.chat_groups.lookup(id) ?? [] }) }
+    out
+}
+
+priv fn lobby_view(mut s: LobbyCore, i: u64, after: u64, signals_after: u64, now: u64) -> LobbyGuestView {
+    let waiting = s.members[i].to_guest.clone()
+    waiting.retain { signal => signal.seq > signals_after }
+    s.members[i].to_guest = waiting
+    let probe = lobby_number(mut s)
+    s.members[i].probe = probe
+    s.members[i].probe_at_ms = now
+    let id = s.members[i].id
+    let talkback: TalkbackState = match s.manager.sessions.get_view(id.value) { .Some(session) => session.talkback, .None => .Off }
+    let groups: Vec<ChatGroupId> = []
+    for row in lobby_groups(s) { if row.members.contains(id) { groups.push(row.id) } }
+    LobbyGuestView {
+        guest: id, epoch: s.members[i].epoch, generation: s.members[i].generation,
+        name: match s.manager.identities.get_view(id.value) { .Some(who) => who.display_name(), .None => "" },
+        stage: lobby_stage(s, id), allows: s.members[i].allows, talkback, groups,
+        chat: lobby_chat(s, .Some(i), after), signals: s.members[i].to_guest.clone(), probe: s.members[i].probe,
+    }
+}
+
+priv fn lobby_desk(s: LobbyCore, grants: [GuestManagerPermission], after: u64, now: u64) -> LobbyDesk {
+    let people: Vec<LobbyPerson> = []
+    for m in s.members {
+        let session = s.manager.session(m.id)
+        let video: ReturnVideoSelection = .None
+        let audio: ReturnAudioSource = .Master
+        let talkback: TalkbackState = .Off
+        if session is .Some(live) {
+            video = live.return_video
+            audio = live.return_audio
+            talkback = live.talkback
+        }
+        let age: Option<u64> = if m.report is .Some(_) { .Some(now.saturating_sub(m.reported_at_ms)) } else { .None }
+        people.push(LobbyPerson {
+            guest: m.id, invite: m.invite, stage: lobby_stage(s, m.id), connected: m.linked, allows: m.allows,
+            name: match s.manager.identities.get_view(m.id.value) { .Some(who) => who.display_name(), .None => "" },
+            talkback, return_video: video, return_audio: audio, report: m.report, report_age_ms: age, lag_ms: m.lag_ms, media: m.media,
+        })
+    }
+    let invites: Vec<LobbyInviteRow> = []
+    if lobby_has(grants, .ManageInvitations) {
+        for o in s.offers {
+            let .Some(kept) = s.manager.invitation(o.id) else { continue }
+            invites.push(LobbyInviteRow {
+                id: o.id, label: o.label.clone(), slot: kept.reserved_slot, pin: o.pin.is_some(),
+                locked: o.failures >= MAX_LOBBY_PIN_FAILURES, expires_in_ms: kept.expires_at_ms.saturating_sub(now),
+            })
+        }
+    }
+    let reads = lobby_has(grants, .ModerateChat { scope: .All })
+    let nothing = LobbyChatPage { rows: [], cursor: after, more: false, gap: false }
+    LobbyDesk {
+        lobby: s.lobby, people, invites, groups: if reads { lobby_groups(s) } else { [] },
+        chat: if reads { lobby_chat(s, .None, after) } else { nothing },
+    }
+}

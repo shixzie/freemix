@@ -650,6 +650,7 @@ pub enum EngineCommand {
     /// Which source channels the strip hears. `None` is an unpatched strip.
     /// Unlike a fader this is wiring: a padlocked, undoable project edit.
     SetInputChannelMap { input: freemix.types.InputId, map: Option<freemix.model.InputChannelMap> }
+    SetInputPlugins { edit: PluginChainEdit }
     SetStripGain { input: freemix.types.InputId, gain_millidb: i64 }
     SetStripBalance { input: freemix.types.InputId, balance_bp: i64 }
     SetStripPan { input: freemix.types.InputId, pan_bp: i64 }
@@ -770,6 +771,7 @@ pub enum EngineEvent {
     MasterChanged
     /// Also when an input leaves its group because it was removed.
     MicAutomixChanged
+    InputPluginsChanged { input: freemix.types.InputId }
     /// `edit` is absent only for a whole-layer replacement.
     SceneLayerChanged {
         scene: freemix.types.SceneId

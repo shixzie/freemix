@@ -65,7 +65,7 @@ test "screen live: a selector picks one window or refuses" {
 }
 
 test "screen routing: registered pictures and application audio end at the original grant" {
-    provide { FixtureScreens, FixtureInputs, CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
+    provide { FixtureScreens, FixtureInputs, DetachedGuestsAndDiscs, CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
         let project = default_demo_project()?
         project.settings.frame_rate = freemix.types.FPS_30
         project.settings.video.rate = freemix.types.FPS_30

@@ -1,0 +1,327 @@
+namespace freemixd_main
+
+// The real lobby, links, desk and mixer with constant sound, a test clock and
+// counted bytes for randomness. No device, socket, process, file or host.
+// `gm_*` and `tb_*` come from `guest_media_tests` and `talkback_tests`.
+
+/// Different bytes on every call, the same on every run.
+priv layer GuestDice: std.sys.Random {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call = calls.with { mut c =>
+            c += 1
+            c
+        }
+        std.rand.stream_bytes(call, n)
+    }
+}
+
+/// Inputs 1 to 3 are colour in the project; 1 and 2 are granted.
+priv struct GuestStage {
+    live: MediaState
+    show: freemix.engine.ShowState
+    project: freemix.model.Project
+    now: u64 = 0
+    seq: u64 = 0
+}
+
+priv struct StageGuest {
+    key: str
+    guest: freemix.protocol.TalkGuest
+}
+
+priv fn gs_stage() -> GuestStage fails { MediaError, freemix.live_audio.RenderError } {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FrameRate { num: 50, den: 1 }
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+    for i in 0..3 { project.inputs.push(freemix.model.Input { id: show.inputs[i].id, name: "Guest ${i}", kind: .Color }) }
+    let live = new_media()
+    live.audio = .Some(freemix.live_audio.LiveAudio.new(project, show)?)
+    live.guests = prepare_guests(gs_launch(show), show, project, 3, 7)?
+    GuestStage { live: move live, show: move show, project: move project }
+}
+
+priv fn gs_launch(show: freemix.engine.ShowState) -> GuestLaunch {
+    GuestLaunch { inputs: [show.inputs[0].id.value, show.inputs[1].id.value] }
+}
+
+priv fn gs_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 3, log_id: "l" }
+}
+
+priv fn gs_input(s: GuestStage, i: u64) -> freemix.protocol.TalkInput { guest_talk_input(input_ticket(s.show.inputs[i])) }
+
+/// One mix as `render_audio` does it, with the second attempt after a
+/// structural change.
+priv fn gs_mix(mut s: GuestStage, blocks: [freemix.live_audio.SourceBlock]) -> u64 fails { freemix.live_audio.RenderError } {
+    let .Some(mixer) = s.live.audio.take() else { fail freemix.live_audio.RenderError.Topology }
+    let tries = 1u64
+    let first = try guest_render(mut s.live, mut mixer, s.show, s.project, blocks)
+    if first is .Err(.Topology) {
+        mixer = mixer.rebuild_patched(s.project, s.show, [])?
+        tries += 1
+        let _ = guest_render(mut s.live, mut mixer, s.show, s.project, blocks)?
+    } else { let _ = first? }
+    s.live.audio = .Some(move mixer)
+    tries
+}
+
+priv fn gs_hear(mut s: GuestStage) -> Vec<freemix.live_audio.SourceBlock> needs { GuestStudio } {
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    let samples = if s.live.audio is .Some(mixer) { mixer.next_frames() } else { 960 }
+    GuestStudio.hear(mut s.live, s.show, s.project, s.now, samples, mut blocks)
+    move blocks
+}
+
+priv fn gs_send(mut s: GuestStage) needs { GuestStudio } {
+    GuestStudio.send(mut s.live, s.show, s.project, s.now)
+    s.show.current_frame += 1
+    s.now += 20
+}
+
+priv fn gs_tick(mut s: GuestStage) needs { GuestStudio } fails { freemix.live_audio.RenderError } {
+    let blocks = gs_hear(mut s)
+    let _ = gs_mix(mut s, blocks)?
+    gs_send(mut s)
+}
+
+/// With no worker running, each accepted offer is still waiting in the
+/// channel. A source can be unavailable for the optional return render.
+/// Never block on a second job unless the renderer actually queued one.
+priv fn gs_pictures(s: GuestStage) needs { GuestPictureQueue, std.test.Asserts } {
+    let .Some(g) = s.live.guests else { return assert false }
+    assert g.pictures.decoding.len() == 1
+    let jobs = g.pictures.decoding.len()
+    for screen in g.pictures.screens { if screen.busy { jobs += 1 } }
+    for _ in 0..jobs { assert guest_picture_step() }
+}
+
+priv fn gs_ask(mut s: GuestStage, action: freemix.protocol.TalkbackAction) -> Option<freemix.protocol.TalkbackAnswer> needs { GuestStudio } {
+    let request = freemix.protocol.TalkbackRequest { request_id: "r", action: action.clone() }
+    let .Some(message) = GuestStudio.talk(mut s.live, s.show, td_caller(9, .Operator), gs_server(), request, s.now) else { return .None }
+    .Some(message.answer.clone())
+}
+
+priv fn gs_bind(mut s: GuestStage, who: StageGuest, input: freemix.protocol.TalkInput) -> Option<freemix.protocol.TalkbackAnswer> needs { GuestStudio } {
+    gs_ask(mut s, .Bind { run: 7, authority: 3, guest: who.guest, input: .Some(input) })
+}
+
+/// An admitted guest with an open link.
+priv fn gs_join(lobby: u64, name: str) -> StageGuest needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let (link, seat) = gm_join(lobby, name)?
+    let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?
+    StageGuest { key: key.token.clone(), guest: freemix.protocol.TalkGuest {
+        slot: key.media.slot.number, guest: key.media.guest.value, generation: key.media.generation } }
+}
+
+/// Every guest sends 40 ms at their level, and two ticks pass. Returns the
+/// last sample each has heard, or -1.
+priv fn gs_talk(mut s: GuestStage, guests: [StageGuest], levels: [f32], rounds: u64) -> Vec<f32>
+    needs { GuestStudio, freemix.guest.MediaLinks, std.sys.Clock.TestControl } fails { freemix.guest.LobbyRefusal, freemix.live_audio.RenderError } {
+    let heard: Vec<f32> = Vec.filled(guests.len(), -1.0f32)
+    for _ in 0..rounds {
+        s.seq += 1
+        for i in 0..guests.len() {
+            let back = freemix.guest.MediaLinks.sound(guests[i].key, s.seq, Vec.filled(1920, levels[i]))?
+            if !back.samples.is_empty() { heard[i] = back.samples[back.samples.len() - 1] }
+        }
+        for _ in 0..2 { gs_tick(mut s)? }
+        gm_wait(40)
+    }
+    move heard
+}
+
+priv fn gs_on_air(s: GuestStage) -> f32 {
+    if s.live.audio is .Some(mixer) { mixer.program()[mixer.program().len() - 1] } else { -1.0 }
+}
+
+priv fn gs_waiting() -> (u64, u64) needs { freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let rows = freemix.guest.MediaLinks.status(freemix.guest.lobby_operator_grants())?
+    (rows[0].voice_ms, rows[0].return_ms)
+}
+
+priv fn gs_refused(launch: GuestLaunch, show: freemix.engine.ShowState, project: freemix.model.Project, run: u64) -> str {
+    match (try prepare_guests(launch, show, project, 3, run)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "guest routing: guests need the option, native media, TLS and an administrator" {
+    let words = opt_strings(["serve", "show.freemix", "--guest-voice", "4,8", "--port=8130"])
+    let (rest, launch) = take_guest_options(words)?
+    assert rest == opt_strings(["serve", "show.freemix", "--port=8130"]) && guest_enabled(launch) && launch.inputs == [4u64, 8]
+    let (_, none) = take_guest_options(rest)?
+    assert !guest_enabled(none) && (try check_guest_launch(none, false, false, false)).is_ok()
+    check_guest_launch(launch, true, true, true)?
+    let gaps: Vec<(bool, bool, bool)> = [(false, true, true), (true, false, true), (true, true, false)]
+    for gap in gaps { assert (try check_guest_launch(launch, gap.0, gap.1, gap.2)).is_err() }
+    let bad: Vec<Vec<str>> = [["--guest-voice"], ["--guest-voice="], ["--guest-voice", "--sim"], ["--guest-voice=4,4"], ["--guest-voice=0"],
+        ["--guest-voice=4", "--guest-voice=5"]]
+    for args in bad { assert (try take_guest_options(args)).is_err() }
+}
+
+test "guest routing: only an open colour or silent test pattern can be granted" {
+    let s = gs_stage()?
+    let launch = gs_launch(s.show)
+    assert (try prepare_guests(GuestLaunch {}, s.show, s.project, 3, 0)).is_ok()
+    assert !gs_refused(launch, s.show, s.project, 0).is_empty() && gs_refused(launch, s.show, s.project, 7).is_empty()
+    assert gs_refused(GuestLaunch { inputs: [999] }, s.show, s.project, 7).contains("999")
+    let format = freemix.model.SimulatedVideoFormat {}
+    s.project.inputs[0].kind = .Simulated { video: .Bars, audio: .Silence, video_format: format }
+    assert gs_refused(launch, s.show, s.project, 7).is_empty()
+    s.project.inputs[0].kind = .Simulated { video: .Bars, audio: .Sine { frequency_hz: 1000 }, video_format: format }
+    assert gs_refused(launch, s.show, s.project, 7).contains("silent")
+    s.project.inputs[0].kind = .Media { asset_uri: "a.mov", playback: freemix.model.MediaPlaybackSettings {} }
+    assert gs_refused(launch, s.show, s.project, 7).contains("silent")
+    s.project.inputs[0].kind = .Color
+    s.show.inputs[0].lifecycle.closed = true
+    assert gs_refused(launch, s.show, s.project, 7).contains("open")
+}
+
+test "guest routing: a second mix after a rebuild takes no sound twice, and a tick without a mix is silent" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let guests: Vec<StageGuest> = []
+            for name in ["Ana", "Bo"] { guests.push(gs_join(lobby, name)?) }
+            gs_tick(mut s)?
+            for i in 0..2 {
+                let input = gs_input(s, i)
+                assert gs_bind(mut s, guests[i], input) is .Some(.Status(_))
+            }
+            let heard = gs_talk(mut s, guests, [0.5, 0.25], 30)?
+            assert tb_near(gs_on_air(s), 0.75) && tb_near(heard[0], 0.25) && tb_near(heard[1], 0.5)
+
+            // An input nobody granted is replaced: the first mix is refused.
+            let before = gs_waiting()?
+            let blocks = gs_hear(mut s)
+            let taken = gs_waiting()?
+            assert blocks.len() == 2 && before.0 == taken.0 + 20 && before.1 == taken.1
+            s.show.inputs[3].generation += 1
+            assert gs_mix(mut s, blocks)? == 2
+            gs_send(mut s)
+            assert gs_waiting()? == (taken.0, taken.1 + 20) && gs_on_air(s) > 0.25
+
+            // The mixer never got to the returns: 20 ms of silence, not the
+            // block from before.
+            gm_wait(40)
+            s.seq += 1
+            let _ = freemix.guest.MediaLinks.sound(guests[0].key, s.seq, [])?
+            let _ = gs_hear(mut s)
+            gs_send(mut s)
+            gm_wait(40)
+            s.seq += 1
+            let quiet = freemix.guest.MediaLinks.sound(guests[0].key, s.seq, [])?
+            assert quiet.samples.len() == 1920 && !(quiet.samples.any { v => v != 0.0 })
+        } } }
+    } }
+}
+
+test "guest routing: a closed or replaced input ends its guest for good and keeps the new picture" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let ana = gs_join(lobby, "Ana")?
+            gs_tick(mut s)?
+            let first = gs_input(s, 0)
+            let second = gs_input(s, 1)
+            let other = gs_input(s, 2)
+            assert gs_bind(mut s, ana, other) == .Some(.Refused(.NotGranted))
+            assert gs_bind(mut s, ana, first) is .Some(.Status(_))
+            let _ = freemix.guest.MediaLinks.picture(ana.key, 1, gm_jpeg(200)?)?
+            gs_tick(mut s)?
+            gs_pictures(s)
+            gs_tick(mut s)?
+            assert s.live.frames.len() == 1 && s.live.frames[0].input == first.input.value
+            let picture = s.live.frames[0].frame.clone()
+
+            s.show.inputs[0].generation += 1
+            retire_guests(mut s.live, s.show)
+            assert s.live.frames.is_empty()
+            put_picture(mut s.live.frames, first.input.value, move picture)
+            gs_tick(mut s)?
+            assert s.live.frames.len() == 1
+            let replaced = gs_input(s, 0)
+            assert gs_bind(mut s, ana, replaced) == .Some(.Refused(.Stale)) && gs_bind(mut s, ana, first) == .Some(.Refused(.Stale))
+            // An undo that brings the old generation back brings no approval.
+            s.show.inputs[0].generation -= 1
+            retire_guests(mut s.live, s.show)
+            assert gs_bind(mut s, ana, first) == .Some(.Refused(.Stale))
+
+            // Closed after the last tick: the request itself notices.
+            assert gs_bind(mut s, ana, second) is .Some(.Status(_))
+            s.show.inputs[1].lifecycle.closed = true
+            let .Some(.Status(status)) = gs_ask(mut s, .Status) else { assert false; return }
+            assert status.lines[0].input.is_none() && status.inputs.len() == 2 && !(status.inputs.any { row => row.generation.is_some() })
+            s.show.inputs[1].lifecycle.closed = false
+            assert gs_bind(mut s, ana, second) == .Some(.Refused(.Stale))
+            GuestPictureQueue.close()
+        } } }
+    } }
+}
+
+test "guest routing: a picture stays only with permission, and closing takes everything away" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let ana = gs_join(lobby, "Ana")?
+            let who = freemix.guest.GuestId { value: ana.guest.guest }
+            gs_tick(mut s)?
+            let input = gs_input(s, 0)
+            assert gs_bind(mut s, ana, input) is .Some(.Status(_))
+            let _ = freemix.guest.MediaLinks.picture(ana.key, 1, gm_jpeg(200)?)?
+            gs_tick(mut s)?
+            gs_pictures(s)
+            gs_tick(mut s)?
+            assert s.live.frames.len() == 1
+            let operator = freemix.guest.lobby_operator_grants()
+            freemix.guest.GuestLobby.run(operator, lobby, .Allow { guest: who, allows: freemix.guest.LobbyAllows { audio: true } })?
+            gs_tick(mut s)?
+            assert s.live.frames.is_empty()
+
+            // Talking ends with the session.
+            let .Some(.Status(held)) = gs_ask(mut s, .Claim { run: 7 }) else { assert false; return }
+            let .Some(lease) = held.lease else { assert false; return }
+            assert gs_ask(mut s, .Talk { lease, guest: ana.guest, on: true }) is .Some(.Status(_))
+            GuestStudio.leave(mut s.live, 10)
+            assert freemix.guest.GuestLobby.media(who, ana.guest.generation)?.talkback == .On
+            GuestStudio.leave(mut s.live, 9)
+            assert freemix.guest.GuestLobby.media(who, ana.guest.generation)?.talkback == .Off
+
+            GuestStudio.close(mut s.live)
+            GuestStudio.close(mut s.live)
+            assert s.live.guests.is_none() && freemix.guest.MediaLinks.lines().is_empty()
+            assert (try freemix.guest.GuestLobby.desk(operator, 0)) is .Err(.Closed) && gs_ask(mut s, .Status).is_none()
+            gs_tick(mut s)?
+            GuestPictureQueue.close()
+        } } }
+    } }
+}
+
+test "guest routing: the lobby answers native producers only, and nothing answers when guests are off" {
+    let open = freemix.protocol.GuestLobbyRequest { request_id: "open", action: .Open }
+    let look = freemix.protocol.GuestLobbyRequest { request_id: "look", action: .Status { after: 0 } }
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let web = td_caller(1, .Admin)
+            web.web = true
+            for caller in [web, td_caller(2, .Operator), td_caller(3, .Viewer), td_caller(4, .Audio)] {
+                let .Some(answer) = GuestStudio.lobby(s.live, caller, open) else { assert false; return }
+                assert answer.request_id == "open" && answer.reply is .Refused { refusal: .PermissionDenied }
+            }
+            assert GuestStudio.lobby(s.live, td_caller(1, .Admin), open) is .Some(made) && made.reply is .Opened { .. }
+            assert GuestStudio.lobby(s.live, td_caller(2, .Operator), look) is .Some(seen) && seen.reply is .Status { .. }
+            // Not launched with guests.
+            s.live.guests = .None
+            assert GuestStudio.lobby(s.live, td_caller(1, .Admin), open).is_none() && gs_ask(mut s, .Status).is_none()
+        } } }
+    } }
+    provide { GuestStudio.Off } {
+        let s = gs_stage()?
+        assert GuestStudio.lobby(s.live, td_caller(1, .Admin), open).is_none() && gs_ask(mut s, .Status).is_none()
+        assert gs_hear(mut s).is_empty() && s.live.guests.is_some()
+    }
+}

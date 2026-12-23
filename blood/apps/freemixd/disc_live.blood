@@ -1,0 +1,678 @@
+namespace freemixd_main
+
+// Playing granted DVD folders. This process reads and demultiplexes the disc and draws its
+// subpictures and buttons. One FFmpeg child per run only decodes: it gets clear picture and
+// sound packets on its standard input and never learns of the folder. FFmpeg's own DVD demuxer
+// is not used, because the library under it can load a decryption library.
+
+priv const DISC_BUFFER_FRAMES: u64 = 8
+/// Pictures may pile up this far while the sound beside them is still awaited.
+priv const DISC_MOST_FRAMES: u64 = 24
+priv const DISC_RATE: u64 = 48_000
+priv const DISC_MAX_BYTES: u64 = 1_073_741_824
+priv const DISC_FEED_BYTES: u64 = 262_144
+priv const DISC_READ_SECTORS: u64 = 32
+priv const DISC_STALL_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscCommand {
+    Play
+    Pause
+    Stop
+    Title { number: u64, chapter: u64 }
+    Chapter { number: u64 }
+    NextChapter
+    PreviousChapter
+    Menu(freemix.playback.DiscMenu)
+    /// From a menu back to the title.
+    Resume
+    Up
+    Move(freemix.playback.DiscMove)
+    Button { number: u64 }
+    /// A point of the 720-column picture.
+    Point { x: u64, y: u64 }
+    Press
+    SkipStill
+    /// One-based; 0 is off.
+    Audio { stream: u64 }
+    Subtitles { stream: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiscHealth {
+    /// off, stopped, buffering, playing, paused, still or failed.
+    pub state: str = "off"
+    pub fault: Option<str> = .None
+    pub menu: bool = false
+    pub title: u64 = 0
+    pub chapter: u64 = 0
+    pub button: u64 = 0
+    pub buttons: u64 = 0
+    pub audio: u64 = 0
+    pub subtitles: u64 = 0
+    /// Something the disc asked for that this player lacks. Playback went on without it.
+    pub skipped: Option<freemix.playback.DiscFeature> = .None
+    /// Rises with every jump.
+    pub generation: u64 = 0
+    pub pictures: u64 = 0
+    pub underruns: u64 = 0
+    pub bad_subtitles: u64 = 0
+    pub buffered: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct DiscTick {
+    pub picture: Option<freemix.types.RawVideo> = .None
+    /// Interleaved stereo at 48 kHz.
+    pub sound: Option<Vec<f32>> = .None
+}
+
+priv struct DiscPlan { grant: DiscGrant, canvas: freemix.live_source.Canvas }
+
+/// The DVD folders approved for this launch.
+pub service DiscFeeds default DiscFeeds.Off {
+    /// Reads and checks the tables of every disc.
+    fn start(plans: Vec<DiscPlan>) fails { MediaError }
+    fn pump_once(now_ms: u64)
+    /// The next picture with `samples` sample frames, or nothing new. `repeat` asks for the
+    /// held picture again during a pause or still.
+    fn take(input: u64, samples: u64, repeat: bool, now_ms: u64) -> Option<DiscTick>
+    /// A refused command changes nothing.
+    fn control(input: u64, command: DiscCommand, now_ms: u64) fails { freemix.playback.DiscFault }
+    fn catalogue(input: u64) -> Vec<DiscTitleRow>
+    fn health(input: u64) -> DiscHealth
+    /// Ends one input for the rest of the launch.
+    fn revoke(input: u64)
+    fn close()
+}
+
+pub layer DiscFeeds.Off: DiscFeeds {
+    fn start(_plans: Vec<DiscPlan>) fails { MediaError } {}
+    fn pump_once(_now_ms: u64) {}
+    fn take(_input: u64, _samples: u64, _repeat: bool, _now_ms: u64) -> Option<DiscTick> { .None }
+    fn control(_input: u64, _command: DiscCommand, _now_ms: u64) fails { freemix.playback.DiscFault } { fail freemix.playback.DiscFault.Missing }
+    fn catalogue(_input: u64) -> Vec<DiscTitleRow> { [] }
+    fn health(_input: u64) -> DiscHealth { DiscHealth {} }
+    fn revoke(_input: u64) {}
+    fn close() {}
+}
+
+/// One child and what it was given.
+priv struct DiscRunning {
+    run: freemix.playback.DiscRun
+    packs: freemix.playback.DiscPacks
+    cells: Vec<freemix.playback.DiscCell>
+    palette: Vec<u32>
+    lines: u64
+    fit: freemix.playback.DiscFit
+    child: Option<u64>
+    cell: u64
+    sector: u64
+    /// The next sector must open a picture group.
+    opens: bool = true
+    read_all: bool = false
+    feed: Vec<u8> = []
+    feed_open: bool = true
+    sounding: bool
+    video_done: bool = false
+    audio_done: bool = false
+    partial: Vec<u8> = []
+    filled: u64 = 0
+    frames: Vec<Vec<u8>> = []
+    sound: Vec<u8> = []
+    frames_out: u64 = 0
+    moved_ms: u64
+    still_from: Option<u64> = .None
+}
+
+priv struct DiscReader {
+    plan: DiscPlan
+    volume: DiscVolume
+    nav: freemix.playback.DiscNavigator
+    running: Option<DiscRunning> = .None
+    /// Where a new run begins when only a stream changed.
+    from: Option<freemix.playback.DiscMark> = .None
+    here: Option<freemix.playback.DiscMark> = .None
+    paused: bool = false
+    fault: Option<str> = .None
+    text: Option<(u64, freemix.playback.DiscPicture)> = .None
+    buttons: Option<freemix.playback.DiscButtons> = .None
+    /// The picture on air without what is drawn over it.
+    last: Vec<u8> = []
+    clock: u64 = 0
+    /// The held picture has to be drawn again.
+    redraw: bool = false
+    shown: u64 = 0
+    underruns: u64 = 0
+    bad_text: u64 = 0
+}
+
+priv struct DiscTable {
+    readers: Vec<DiscReader> = []
+    /// Killed children the system had not ended yet.
+    dead: Vec<u64> = []
+}
+
+priv fn disc_frame_bytes(c: freemix.live_source.Canvas) -> u64 { c.width * c.height * 4 }
+
+/// Output time of a run's picture `n`.
+priv fn disc_tick_at(c: freemix.live_source.Canvas, n: u64) -> u64 {
+    freemix.playback.DISC_ORIGIN + n * freemix.playback.DISC_CLOCK * c.rate.den / c.rate.num
+}
+
+/// FFmpeg's complete arguments. `-copyts` keeps the clock the packets were given, so picture `n`
+/// is exactly at `disc_tick_at`.
+priv fn disc_decode_args(c: freemix.live_source.Canvas, fit: freemix.playback.DiscFit, sounding: bool) -> Vec<str> {
+    let start = freemix.playback.DISC_ORIGIN / freemix.playback.DISC_CLOCK
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2", "-copyts",
+        "-protocol_whitelist", "pipe", "-format_whitelist", "mpeg", "-probesize", "4000000", "-f", "mpeg", "-i", "pipe:0",
+        "-map", "0:v:0", "-vf",
+        "bwdif=mode=send_frame:deint=interlaced,fps=${c.rate.num}/${c.rate.den}:start_time=${start},scale=${fit.width}:${fit.height},setsar=1,format=rgba,pad=${c.width}:${c.height}:${fit.x}:${fit.y}:color=black@0",
+        "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"]
+    if sounding {
+        for a in ["-map", "0:a:0", "-af", "aresample=48000:async=1:first_pts=${start * DISC_RATE}", "-ar", "48000", "-ac", "2",
+            "-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"] { args.push(a.clone()) }
+    }
+    args
+}
+
+/// A small fixed environment, without FFREPORT.
+priv fn disc_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR"] { if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") } }
+    env
+}
+
+priv fn disc_end_run(mut r: DiscReader, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if r.running.take() is .Some(run) && run.child is .Some(id) {
+        if (try freemix.process.Processes.abort(id)) is .Err(.StillRunning { .. }) { dead.push(id) }
+    }
+}
+
+priv fn disc_fail(mut r: DiscReader, mut dead: Vec<u64>, fault: str) needs { freemix.process.Processes } {
+    disc_end_run(mut r, mut dead)
+    r.nav = r.nav.stop()
+    r.fault = .Some(fault.clone())
+}
+
+/// Follows the navigator somewhere else. The old picture stays up until the new one is ready.
+priv fn disc_go(mut r: DiscReader, mut dead: Vec<u64>, nav: freemix.playback.DiscNavigator) needs { freemix.process.Processes } {
+    disc_end_run(mut r, mut dead)
+    r.nav = nav
+    r.from = .None
+    r.here = .None
+    r.text = .None
+    r.buttons = .None
+    r.fault = .None
+}
+
+priv fn disc_begin(mut r: DiscReader, now_ms: u64) needs { freemix.process.Processes, std.sys.Env } fails { MediaError } {
+    let start = r.from
+    r.from = .None
+    let book = r.volume.book
+    let c = r.plan.canvas
+    let run = r.nav.run(book) catch { e => fail MediaError { message: e.token() } }
+    let place = r.nav.place
+    let streams = book.streams(place) catch { e => fail MediaError { message: e.token() } }
+    let sound = r.nav.sound(book) catch { e => fail MediaError { message: e.token() } }
+    let text = r.nav.text(book) catch { e => fail MediaError { message: e.token() } }
+    let chain = book.chain(place) catch { e => fail MediaError { message: e.token() } }
+    let sector = chain.cells[place.cell - 1].first
+    if start is .Some(m) && m.cell == place.cell { sector = m.sector }
+    let fit = freemix.playback.disc_fit(c.width, c.height, streams.video.wide)
+    let spec = freemix.process.ProcSpec {
+        program: "ffmpeg", args: disc_decode_args(c, fit, sound.is_some()), env: .Some(disc_child_env()), stdin: true, stdout: true
+        extra: if sound.is_some() { .FromChild } else { .Off }
+    }
+    let id = freemix.process.Processes.start(spec) catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail MediaError { message: "missing_tool" },
+        _ => fail MediaError { message: "process" },
+    }
+    r.running = .Some(DiscRunning {
+        run, packs: freemix.playback.DiscPacks.new(streams, sound, text), cells: chain.cells.clone(), palette: chain.palette.clone()
+        lines: streams.video.lines(), fit, child: .Some(id), cell: place.cell, sector, sounding: sound.is_some()
+        audio_done: sound.is_none(), moved_ms: now_ms
+    })
+}
+
+/// Reads and demultiplexes until enough waits for the child.
+priv fn disc_fill(mut run: DiscRunning, volume: DiscVolume) needs { std.sys.Fs } fails { MediaError } {
+    while !run.read_all && run.feed.len() < DISC_FEED_BYTES {
+        let last = run.cells[run.cell - 1].last
+        let bytes = std.bytes.Bytes.new()
+        let count = disc_read(volume, run.run.place, run.sector, std.num.min<u64>(DISC_READ_SECTORS, last + 1 - run.sector), mut bytes)?
+        for i in 0..count {
+            let at = i * freemix.playback.DISC_SECTOR
+            run.packs.push(bytes.view_range(at, at + freemix.playback.DISC_SECTOR), run.sector + i, run.cell, last, run.opens && i == 0, mut run.feed) catch {
+                e => fail MediaError { message: e.token() }
+            }
+        }
+        run.sector += count
+        run.opens = false
+        if run.sector <= last { continue }
+        if run.cell >= run.run.last_cell { run.read_all = true; break }
+        run.cell += 1
+        run.sector = run.cells[run.cell - 1].first
+        run.opens = true
+    }
+}
+
+priv fn disc_write(mut run: DiscRunning, id: u64, volume: DiscVolume, now_ms: u64)
+    needs { freemix.process.Processes, std.sys.Fs } fails { MediaError, freemix.process.ProcError } {
+    for _ in 0..16 {
+        if !run.feed_open { return }
+        disc_fill(mut run, volume)?
+        if run.feed.is_empty() {
+            freemix.process.Processes.close(id, .Stdin)?
+            run.feed_open = false
+            return
+        }
+        match freemix.process.Processes.write(id, .Stdin, run.feed.view_of())? {
+            .Moved { bytes } => { run.feed.consume(bytes); run.moved_ms = now_ms }
+            .Blocked => return,
+            // The exit status will say why.
+            .Closed => { run.feed_open = false; return }
+        }
+    }
+}
+
+priv fn disc_held(run: DiscRunning) -> u64 { run.sound.len() / 8 }
+
+priv fn disc_read_pictures(mut run: DiscRunning, id: u64, size: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    for _ in 0..64 {
+        // A file can wait, so nothing is ever dropped.
+        let most = if run.audio_done || disc_held(run) >= DISC_RATE / 10 { DISC_BUFFER_FRAMES } else { DISC_MOST_FRAMES }
+        if run.video_done || run.frames.len() >= most { return }
+        if run.partial.is_empty() { run.partial = Vec.zeroed_u8(size) }
+        match freemix.process.Processes.read(id, .Stdout, mut run.partial[run.filled..])? {
+            .Blocked => return,
+            .Closed => run.video_done = true,
+            .Moved { bytes } => {
+                run.moved_ms = now_ms
+                run.filled += bytes
+                if run.filled < size { continue }
+                run.filled = 0
+                let done: Vec<u8> = []
+                std.mem.swap(mut done, mut run.partial)
+                run.frames.push(move done)
+            }
+        }
+    }
+}
+
+priv fn disc_read_sound(mut run: DiscRunning, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let buf: [u8; 32768] = [0u8; 32768]
+    for _ in 0..32 {
+        let most = if run.frames.is_empty() { DISC_RATE * 4 } else { DISC_RATE }
+        if run.audio_done || disc_held(run) >= most { return }
+        match freemix.process.Processes.read(id, .Extra, mut buf)? {
+            .Blocked => return,
+            .Closed => run.audio_done = true,
+            .Moved { bytes } => { run.sound.push_bytes(buf[0..bytes]); run.moved_ms = now_ms }
+        }
+    }
+}
+
+priv fn disc_step(mut run: DiscRunning, id: u64, volume: DiscVolume, size: u64, paused: bool, now_ms: u64)
+    needs { freemix.process.Processes, std.sys.Fs } fails { MediaError, freemix.process.ProcError } {
+    disc_write(mut run, id, volume, now_ms)?
+    disc_read_pictures(mut run, id, size, now_ms)?
+    disc_read_sound(mut run, id, now_ms)?
+    let status = freemix.process.Processes.poll_once(id)?
+    if status.phase is .Exited { exit } && run.video_done && run.audio_done {
+        if exit != (freemix.process.ProcExit.Code { code: 0 }) || run.filled != 0 { fail MediaError { message: "decoder" } }
+        freemix.process.Processes.release(id)?
+        run.child = .None
+        return
+    }
+    // A reader that has what it needs is not waiting for the child.
+    let sounds = run.audio_done || disc_held(run) >= DISC_RATE / 10
+    if paused || (run.frames.len() >= DISC_BUFFER_FRAMES && sounds) { run.moved_ms = now_ms }
+    if now_ms.saturating_sub(run.moved_ms) > DISC_STALL_MS { fail MediaError { message: "stalled" } }
+}
+
+priv fn disc_pump(mut r: DiscReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    if r.nav.state != .Playing { return }
+    if r.running.is_none() {
+        if (try disc_begin(mut r, now_ms)) is .Err(e) { disc_fail(mut r, mut dead, e.message); return }
+    }
+    let .Some(run) = r.running.take() else { return }
+    if run.child is .Some(id) {
+        let size = disc_frame_bytes(r.plan.canvas)
+        let fault: Option<str> = try {
+            disc_step(mut run, id, r.volume, size, r.paused, now_ms)?
+            Option<str>.None
+        } catch {
+            MediaError { message, .. } => .Some(if message.contains(" ") { "source_changed" } else { message.clone() }),
+            _ => .Some("process"),
+        }
+        r.running = .Some(move run)
+        if fault is .Some(token) { disc_fail(mut r, mut dead, token) }
+        return
+    }
+    r.running = .Some(move run)
+}
+
+/// Takes in what the disc says up to the time on air.
+priv fn disc_catch_up(mut r: DiscReader, mut run: DiscRunning, until: u64) {
+    while !run.packs.marks.is_empty() && run.packs.marks[0].at <= until {
+        let mark = run.packs.marks[0]
+        let _ = run.packs.marks.try_remove(0)
+        r.here = .Some(mark)
+        r.nav.place.cell = mark.cell
+    }
+    while !run.packs.events.is_empty() && run.packs.events[0].at <= until {
+        let .Some(event) = run.packs.events.try_remove(0) else { return }
+        r.redraw = true
+        let at = event.at
+        match move event.news {
+            .Buttons(found) => {
+                if found is .Some(b) {
+                    if b.forced != 0 { r.nav.button = b.forced }
+                    if r.nav.button == 0 || r.nav.button > b.buttons.len() { r.nav.button = 1 }
+                }
+                r.buttons = move found
+            }
+            .Text(unit) => match (try freemix.playback.disc_picture(unit.view_of())) {
+                .Ok(p) => r.text = .Some((at, move p)),
+                // One damaged subtitle is no reason to stop.
+                .Err(_) => r.bad_text += 1,
+            },
+        }
+    }
+}
+
+/// The clean picture with the subtitle and the lit button over it.
+priv fn disc_compose(r: DiscReader, run: DiscRunning) -> freemix.types.RawVideo {
+    let c = r.plan.canvas
+    let data = r.last.clone()
+    if r.text is .Some(t) {
+        let glow: Option<freemix.playback.DiscGlow> = .None
+        if r.buttons is .Some(b) && r.nav.button > 0 && r.nav.button <= b.buttons.len() {
+            let button = b.buttons[r.nav.button - 1]
+            if button.colours > 0 { glow = .Some(freemix.playback.DiscGlow { button, look: b.looks[button.colours - 1].0 }) }
+        }
+        let look = if r.clock >= t.0 { t.1.look(r.clock - t.0) } else { Option<freemix.playback.DiscLook>.None }
+        t.1.draw(look, glow, run.palette, run.lines, run.fit, c.width, mut data)
+    }
+    let pts = c.rate.pts_ns(r.shown)
+    freemix.types.RawVideo {
+        data: move data
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+            rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: pts
+        duration_ns: (c.rate.pts_ns(r.shown + 1) - pts).to_u64()
+    }
+}
+
+/// NaN and infinity become silence, as does sound past the end.
+priv fn disc_take_sound(mut run: DiscRunning, n: u64) -> Vec<f32> {
+    let have = std.num.min<u64>(n, disc_held(run))
+    let out: Vec<f32> = Vec.with_capacity(n * 2)
+    for i in 0..have * 2 {
+        let bits = std.bytes.load_u32_le(run.sound, i * 4)
+        out.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
+    }
+    while out.len() < n * 2 { out.push(0.0) }
+    run.sound.consume(have * 8)
+    out
+}
+
+priv fn disc_hold(mut r: DiscReader, run: DiscRunning, repeat: bool) -> Option<DiscTick> {
+    if r.last.is_empty() || (!repeat && !r.redraw) { return .None }
+    r.redraw = false
+    .Some(DiscTick { picture: .Some(disc_compose(r, run)) })
+}
+
+/// The answer, and whether the run and its still are over.
+priv fn disc_play(mut r: DiscReader, mut run: DiscRunning, samples: u64, repeat: bool, now_ms: u64) -> (Option<DiscTick>, bool) {
+    if r.paused { return (disc_hold(mut r, run, repeat), false) }
+    let ended = run.child.is_none()
+    if !run.frames.is_empty() && (ended || run.audio_done || disc_held(run) >= samples) {
+        let .Some(data) = run.frames.try_remove(0) else { return (.None, false) }
+        r.clock = disc_tick_at(r.plan.canvas, run.frames_out)
+        run.frames_out += 1
+        r.last = move data
+        disc_catch_up(mut r, mut run, r.clock)
+        r.redraw = false
+        r.shown += 1
+        let tick = DiscTick { picture: .Some(disc_compose(r, run)) }
+        if run.sounding { tick.sound = .Some(disc_take_sound(mut run, samples)) }
+        return (.Some(move tick), false)
+    }
+    if !ended || !run.frames.is_empty() {
+        if run.frames_out > 0 { r.underruns += 1 }
+        return (.None, false)
+    }
+    // Played out. A still keeps the picture, its buttons and any subtitle timing going.
+    let from = run.still_from ?? now_ms
+    if run.still_from.is_none() { run.still_from = .Some(now_ms) }
+    let passed = now_ms.saturating_sub(from)
+    if run.run.still != 255 && passed >= run.run.still * 1000 { return (.None, true) }
+    let clock = disc_tick_at(r.plan.canvas, run.frames_out) + passed * 90
+    if r.text is .Some(t) && clock >= t.0 && r.clock >= t.0 && t.1.look(clock - t.0) != t.1.look(r.clock - t.0) { r.redraw = true }
+    r.clock = clock
+    disc_catch_up(mut r, mut run, clock)
+    (disc_hold(mut r, run, repeat), false)
+}
+
+priv fn disc_take(mut r: DiscReader, mut dead: Vec<u64>, samples: u64, repeat: bool, now_ms: u64) -> Option<DiscTick>
+    needs { freemix.process.Processes } {
+    if samples > DISC_RATE / 2 { return .None }
+    let .Some(run) = r.running.take() else { return .None }
+    let (tick, over) = disc_play(mut r, mut run, samples, repeat, now_ms)
+    let played = run.run
+    let pictures = run.frames_out
+    r.running = .Some(move run)
+    if over { disc_over(mut r, mut dead, played, pictures) }
+    tick
+}
+
+priv fn disc_over(mut r: DiscReader, mut dead: Vec<u64>, played: freemix.playback.DiscRun, pictures: u64) needs { freemix.process.Processes } {
+    // A disc looping over cells without a picture would start children for ever.
+    if pictures == 0 { disc_fail(mut r, mut dead, "no_picture"); return }
+    match (try r.nav.finished(r.volume.book, played)) {
+        .Ok(nav) => disc_go(mut r, mut dead, nav),
+        .Err(e) => disc_fail(mut r, mut dead, e.token()),
+    }
+}
+
+/// Runs a button. Choosing a stream without a link stays in the menu.
+priv fn disc_press(mut r: DiscReader, mut dead: Vec<u64>, number: u64) needs { freemix.process.Processes } fails { freemix.playback.DiscFault } {
+    let .Some(b) = r.buttons else { fail freemix.playback.DiscFault.Missing }
+    if number == 0 || number > b.buttons.len() { fail freemix.playback.DiscFault.Missing }
+    let nav = r.nav.press(r.volume.book, freemix.playback.DiscCode { word: b.buttons[number - 1].code })?
+    if nav.serial != r.nav.serial { disc_go(mut r, mut dead, nav) } else { r.nav = nav }
+}
+
+priv fn disc_select(mut r: DiscReader, mut dead: Vec<u64>, number: u64) needs { freemix.process.Processes } fails { freemix.playback.DiscFault } {
+    let .Some(b) = r.buttons else { fail freemix.playback.DiscFault.Missing }
+    if number == 0 || number > b.buttons.len() { fail freemix.playback.DiscFault.Missing }
+    if b.buttons[number - 1].auto { return disc_press(mut r, mut dead, number)? }
+    r.nav.button = number
+    r.redraw = true
+}
+
+/// Starts decoding again from the picture group on air with other streams.
+priv fn disc_restream(mut r: DiscReader, mut dead: Vec<u64>, nav: freemix.playback.DiscNavigator) needs { freemix.process.Processes } {
+    let mark = r.here
+    disc_go(mut r, mut dead, nav)
+    r.from = mark
+}
+
+priv fn disc_apply(mut r: DiscReader, mut dead: Vec<u64>, command: DiscCommand, now_ms: u64)
+    needs { freemix.process.Processes } fails { freemix.playback.DiscFault } {
+    let book = r.volume.book
+    match command {
+        .Play => {
+            // After the end or a stop, the disc starts as it did at launch.
+            if r.nav.state != .Playing {
+                let nav = freemix.playback.DiscNavigator.open(book, r.plan.grant.start)?
+                nav.audio = r.nav.audio
+                nav.subtitle = r.nav.subtitle
+                disc_go(mut r, mut dead, nav)
+            }
+            r.paused = false
+            return
+        }
+        .Pause => {
+            if !r.nav.may_pause(book) { fail freemix.playback.DiscFault.Prohibited }
+            r.paused = true
+            return
+        }
+        .Move(to) => {
+            let .Some(b) = r.buttons else { fail freemix.playback.DiscFault.Missing }
+            let next = b.move_from(r.nav.button, to)
+            if next != r.nav.button { disc_select(mut r, mut dead, next)? }
+            return
+        }
+        .Button { number } => return disc_select(mut r, mut dead, number)?,
+        .Point { x, y } => {
+            let .Some(b) = r.buttons else { fail freemix.playback.DiscFault.Missing }
+            let .Some(number) = b.hit(x, y) else { fail freemix.playback.DiscFault.Missing }
+            return disc_select(mut r, mut dead, number)?
+        }
+        .Press => {
+            let number = r.nav.button
+            return disc_press(mut r, mut dead, number)?
+        }
+        .Audio { stream } => {
+            let nav = r.nav.pick_audio(book, if stream == 0 { .None } else { .Some(stream - 1) })?
+            if nav.audio != r.nav.audio { disc_restream(mut r, mut dead, nav) }
+            return
+        }
+        .Subtitles { stream } => {
+            let nav = r.nav.pick_subtitle(book, if stream == 0 { .None } else { .Some(stream - 1) })?
+            if nav.subtitle != r.nav.subtitle { disc_restream(mut r, mut dead, nav) }
+            return
+        }
+        _ => (),
+    }
+    let nav = match command {
+        .Stop => r.nav.stop(),
+        .Title { number, chapter } => r.nav.play_title(book, number, chapter)?,
+        .Chapter { number } => r.nav.go_chapter(book, number)?,
+        .NextChapter => r.nav.step_chapter(book, true)?,
+        .PreviousChapter => r.nav.step_chapter(book, false)?,
+        .Menu(menu) => r.nav.menu(book, menu)?,
+        .Resume => r.nav.leave_menu(book)?,
+        .Up => r.nav.go_up(book)?,
+        _ => {
+            let .Some(run) = r.running else { fail freemix.playback.DiscFault.Missing }
+            if run.still_from.is_none() { fail freemix.playback.DiscFault.Missing }
+            r.nav.skip_still(book, run.run)?
+        }
+    }
+    disc_go(mut r, mut dead, nav)
+    r.paused = false
+}
+
+priv fn disc_state(r: DiscReader) -> str {
+    if r.fault.is_some() { return "failed" }
+    if r.nav.state != .Playing { return "stopped" }
+    if r.paused { return "paused" }
+    let .Some(run) = r.running else { return "buffering" }
+    if run.still_from.is_some() { "still" } else if run.frames_out > 0 { "playing" } else { "buffering" }
+}
+
+priv fn disc_health(r: DiscReader) -> DiscHealth {
+    let chapter = r.nav.chapter(r.volume.book)
+    DiscHealth {
+        state: disc_state(r), fault: r.fault.clone(), menu: r.nav.state == .Playing && r.nav.place.domain != .Titles
+        title: r.nav.title, chapter: if chapter is .Some(c) { c.1 } else { 0 }
+        button: if r.buttons.is_some() { r.nav.button } else { 0 }
+        buttons: if r.buttons is .Some(b) { b.buttons.len() } else { 0 }
+        audio: if r.nav.audio is .Some(a) { a + 1 } else { 0 }, subtitles: if r.nav.subtitle is .Some(s) { s + 1 } else { 0 }
+        skipped: r.nav.skipped, generation: r.nav.serial, pictures: r.shown, underruns: r.underruns, bad_subtitles: r.bad_text
+        buffered: if r.running is .Some(run) { run.frames.len() } else { 0 }
+    }
+}
+
+priv fn disc_end_all(mut t: DiscTable) needs { freemix.process.Processes } {
+    for r in mut t.readers { disc_end_run(mut r, mut t.dead) }
+    t.readers = []
+}
+
+priv fn disc_shut(state: std.sync.Mutex<DiscTable>) needs { freemix.process.Processes } {
+    state.with { mut t => disc_end_all(mut t) }
+}
+
+/// Leaving the scope kills every child.
+pub layer DiscFeeds.Live: DiscFeeds needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    let state: std.sync.Mutex<DiscTable> = std.sync.Mutex.new(DiscTable {})
+    defer disc_shut(state)
+
+    fn start(plans: Vec<DiscPlan>) fails { MediaError } {
+        let readers: Vec<DiscReader> = []
+        let bytes: u64 = 0
+        for p in plans {
+            // The queue, the one arriving and the one on air.
+            bytes += disc_frame_bytes(p.canvas) * (DISC_MOST_FRAMES + 2)
+            if bytes > DISC_MAX_BYTES { fail disc_error("the discs need too much memory at this picture size") }
+            let volume = disc_load(p.grant.folder)?
+            // A stream no title has is a typing error, not silence. The first sound is only a default.
+            let rows = disc_catalogue(volume.book)
+            if (p.grant.audio > 1 && !(rows.any { row => row.audio.len() >= p.grant.audio })) ||
+                (p.grant.subtitle > 0 && !(rows.any { row => row.subtitles.len() >= p.grant.subtitle })) {
+                fail disc_error("no title has the chosen audio or subtitle stream")
+            }
+            let nav = freemix.playback.DiscNavigator.open(volume.book, p.grant.start) catch { e => fail disc_parsed("start", e) }
+            nav.audio = if p.grant.audio == 0 { .None } else { .Some(p.grant.audio - 1) }
+            nav.subtitle = if p.grant.subtitle == 0 { .None } else { .Some(p.grant.subtitle - 1) }
+            readers.push(DiscReader { plan: DiscPlan { grant: p.grant.clone(), canvas: p.canvas }, volume: move volume, nav })
+        }
+        state.with { mut t =>
+            disc_end_all(mut t)
+            t.readers = move readers
+        }
+    }
+    fn pump_once(now_ms: u64) {
+        state.with { mut t =>
+            for r in mut t.readers { disc_pump(mut r, mut t.dead, now_ms) }
+            let i: u64 = 0
+            while i < t.dead.len() {
+                if (try freemix.process.Processes.abort(t.dead[i])) is .Err(.StillRunning { .. }) { i += 1 }
+                else { let _ = t.dead.try_remove(i) }
+            }
+        }
+    }
+    fn take(input: u64, samples: u64, repeat: bool, now_ms: u64) -> Option<DiscTick> {
+        state.with { mut t =>
+            for r in mut t.readers { if r.plan.grant.input == input { return disc_take(mut r, mut t.dead, samples, repeat, now_ms) } }
+            .None
+        }
+    }
+    fn control(input: u64, command: DiscCommand, now_ms: u64) fails { freemix.playback.DiscFault } {
+        state.with_try { mut t =>
+            for r in mut t.readers { if r.plan.grant.input == input { return disc_apply(mut r, mut t.dead, command, now_ms)? } }
+            fail freemix.playback.DiscFault.Missing
+        }
+    }
+    fn catalogue(input: u64) -> Vec<DiscTitleRow> {
+        state.with { mut t =>
+            for r in t.readers { if r.plan.grant.input == input { return disc_catalogue(r.volume.book) } }
+            []
+        }
+    }
+    fn health(input: u64) -> DiscHealth {
+        state.with { mut t =>
+            for r in t.readers { if r.plan.grant.input == input { return disc_health(r) } }
+            DiscHealth {}
+        }
+    }
+    fn revoke(input: u64) {
+        state.with { mut t =>
+            for i in 0..t.readers.len() {
+                if t.readers[i].plan.grant.input != input { continue }
+                disc_end_run(mut t.readers[i], mut t.dead)
+                let _ = t.readers.try_remove(i)
+                break
+            }
+        }
+    }
+    fn close() { state.with { mut t => disc_end_all(mut t) } }
+}

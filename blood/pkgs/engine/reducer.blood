@@ -95,7 +95,8 @@ pub fn reduce_command(
             record_appended(mut show, edit, old_count)
         } else if command is .EditSceneLayer { edit } {
             record_layer_edit(mut show, edit, inverse)
-        } else if command is .SetMicAutomix { .. } | .SetSceneAnimation { .. } | .SetTitleAnimation { .. } | .SetVirtualSet { .. } && events.len() == old_events {
+        } else if (command is .SetMicAutomix { .. } | .SetInputPlugins { .. } | .SetSceneAnimation { .. } |
+            .SetTitleAnimation { .. } | .SetVirtualSet { .. }) && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -1320,6 +1321,10 @@ fn apply_command_body(
         }
         .ControlClock { name, operation } => {
             apply_clock_operation(mut show, name, operation, mut events)?
+            .Ok(.None)
+        }
+        .SetInputPlugins { edit } => {
+            if apply_plugin_chain(mut show, edit)? { events.push(.InputPluginsChanged { input: edit.input }) }
             .Ok(.None)
         }
         .SetMicAutomix { config } => {

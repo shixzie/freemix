@@ -1059,6 +1059,9 @@ pub enum CommandPayload {
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
     MicAutomix { operation: MicDeskCommand }
+    /// These two always name the revision they were planned against.
+    Animation { change: AnimationChange }
+    Plugins { operation: PluginDeskCommand }
     Cue { operation: CueDeskCommand }
     ProductionClock { operation: ClockDeskCommand }
     Shortcut { operation: ShortcutCommand }
@@ -1082,6 +1085,8 @@ pub enum CommandPayload {
     StreamStart { target: WireStreamTargetId }
     StreamStop { target: WireStreamTargetId }
     PageNavigate { input: WireInputId, navigation: PagedNavigation }
+    /// One `valid_disc_operation` for an input that plays a granted DVD folder.
+    Disc { input: WireInputId, operation: str }
     Playlist { operation: PlaylistOperation }
     Replay { operation: ReplayOperation }
     Reel { operation: ReelOperation }
@@ -1110,6 +1115,8 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Title { operation } => operation.token(),
         .Mixer { operation } => operation.token(),
         .MicAutomix { operation } => operation.token(),
+        .Animation { .. } => "animation_edit",
+        .Plugins { operation } => operation.token(),
         .Cue { operation } => operation.token(),
         .ProductionClock { operation } => operation.token(),
         .Shortcut { operation } => operation.token(),
@@ -1128,6 +1135,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .StreamStart { .. } => "stream_start",
         .StreamStop { .. } => "stream_stop",
         .PageNavigate { .. } => "page_navigate",
+        .Disc { .. } => "disc",
         .Playlist { operation: .Set { .. } } => "playlist_set",
         .Playlist { .. } => "playlist",
         .Replay { .. } => "replay",
@@ -1178,12 +1186,19 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     {
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
+    if command.payload is .Animation { .. } | .Plugins { .. } {
+        if command.expected_revision.is_none() {
+            fail WireError.InvalidField { field: "expected_revision", value: "missing" }
+        }
+    }
     match command.payload {
         .Inputs { operation } => operation.validate()?,
         .Scene { edit } => edit.validate()?,
         .Title { operation } => operation.validate()?,
         .Mixer { operation } => operation.validate()?,
         .MicAutomix { operation } => operation.validate()?,
+        .Animation { change } => change.validate()?,
+        .Plugins { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
         .ProductionClock { operation } => operation.validate()?,
         .ScriptRecovery { operation } => operation.validate()?,
@@ -1207,6 +1222,12 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Shortcut { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
+        .Disc { input, operation } => {
+            if input.value == 0 { fail WireError.InvalidField { field: "input", value: "0" } }
+            if !valid_disc_operation(operation) {
+                fail WireError.InvalidField { field: "operation", value: "unknown disc operation" }
+            }
+        },
         .Replay { operation } => if !operation.is_valid() {
             fail WireError.InvalidField { field: "replay", value: operation.token() }
         },
@@ -1342,6 +1363,9 @@ pub enum EventPayload {
     TitleChanged { change: TitleChange, history: EditHistoryStatus }
     MixerChanged { change: MixerChange, history: EditHistoryStatus }
     MicAutomixChanged { change: MicDeskChange, history: EditHistoryStatus }
+    PluginDeskChanged { change: PluginDeskChange, history: EditHistoryStatus }
+    /// Names whose keyframes changed and nothing else, as it reaches every role.
+    AnimationChanged { owner: AnimationOwner, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
     CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
@@ -1386,6 +1410,8 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .TitleChanged { .. } => "title_changed",
         .MixerChanged { .. } => "mixer_changed",
         .MicAutomixChanged { .. } => "mic_automix_changed",
+        .PluginDeskChanged { .. } => "plugin_desk_changed",
+        .AnimationChanged { .. } => "animation_changed",
         .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
@@ -1453,7 +1479,8 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
         }
         let kind = batch.events[i].event_type
         if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" ||
-            kind == "mic_automix_changed" || kind == "cue_changed" {
+            kind == "mic_automix_changed" || kind == "plugin_desk_changed" ||
+            kind == "animation_changed" || kind == "cue_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
                 fail WireError.InvalidStructure { detail: "invalid editor event" }
             }
@@ -1798,6 +1825,11 @@ pub enum ClientMessage {
     IsoControlRequest(IsoControlRequest)
     LiveDelayRequest(LiveDelayRequest)
     LiveDelayStatusRequest(LiveDelayStatusRequest)
+    GuestLobby(GuestLobbyRequest)
+    Talkback(TalkbackRequest)
+    AnimationRequest(AnimationRequest)
+    PluginDeskRequest(PluginDeskRequest)
+    PluginRestartRequest(PluginRestartRequest)
     TitlePreviewRequest(TitlePreviewRequest)
     ScreenCaptureTargetsRequest(ScreenCaptureTargetsRequest)
     WebAccessRequest(WebAccessRequest)
@@ -1848,6 +1880,10 @@ pub enum ServerMessage {
     ClockDesk(ClockDeskResponse)
     IsoDesk(IsoDeskStatus)
     LiveDelayStatus(LiveDelayStatusMessage)
+    GuestLobby(GuestLobbyMessage)
+    Talkback(TalkbackMessage)
+    Animation(AnimationMessage)
+    PluginDesk(PluginDeskMessage)
     TitlePreviewPart(TitlePreviewPart)
     DisplayOutputStatus(DisplayStatusMessage)
     SecondaryMixStatus(MixStatusMessage)

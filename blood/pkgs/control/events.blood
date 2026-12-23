@@ -92,6 +92,7 @@ pub fn engine_event_to_payload(
         | .BusChanged { .. }
         | .MasterChanged
         | .MicAutomixChanged
+        | .InputPluginsChanged { .. }
         | .SceneLayerChanged { .. }
         | .SceneFlattenChanged { .. }
         | .VirtualSetChanged { .. }
@@ -157,6 +158,15 @@ pub fn engine_event_to_payload_in(
         .CueStateChanged { list } => .Some(.CueChanged { status: cue_desk_status(show, list), frame: show.current_frame }),
         .MicAutomixChanged => .Some(.MicAutomixChanged {
             change: mic_desk_change(show.mic_automix), history: edit_history_from_show(show, revision),
+        }),
+        .InputPluginsChanged { input } => .Some(.PluginDeskChanged {
+            change: plugin_desk_change(input), history: edit_history_from_show(show, revision),
+        }),
+        .SceneAnimationChanged { scene } => .Some(.AnimationChanged {
+            owner: .Scene { scene: scene.value }, history: edit_history_from_show(show, revision),
+        }),
+        .TitleAnimationChanged { input } => .Some(.AnimationChanged {
+            owner: .Title { input: input.value }, history: edit_history_from_show(show, revision),
         }),
         .SecondaryMixChanged { number } => .Some(bank_change(show, number)),
         .Switcher(.StingerConfigured { .. }) | .Switcher(.StingerRemoved { .. }) | .Switcher(.StingerPreloadChanged { .. }) =>
@@ -269,6 +279,7 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .BusChanged { .. } => "bus_changed".clone(),
         .MasterChanged => "master_changed".clone(),
         .MicAutomixChanged => "mic_automix_changed".clone(),
+        .InputPluginsChanged { .. } => "plugin_desk_changed",
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
         .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
         .VirtualSetChanged { .. } => "virtual_set_changed".clone(),

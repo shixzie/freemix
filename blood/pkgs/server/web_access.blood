@@ -191,7 +191,9 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     }
 
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
-        session_submit_managed(state, session_id, line, now_ms)
+        let report = session_submit_managed(state, session_id, line, now_ms)
+        settle_talkback(state)
+        report
     }
 
     fn tick(now_ms: u64) -> TickReport {
@@ -205,6 +207,7 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         }
         let report = session_tick(state, now_ms)
         state.with { mut current => complete_import(mut current, now_ms) }
+        settle_talkback(state)
         report
     }
 
@@ -221,7 +224,9 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
     }
 
     fn take_outbound(session_id: u64) -> OutboundBatch {
-        session_take_outbound(state, session_id)
+        let report = session_take_outbound(state, session_id)
+        settle_talkback(state)
+        report
     }
 
     fn enqueue_message(
@@ -229,7 +234,9 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         message: freemix.protocol.ServerMessage,
         now_ms: u64,
     ) -> EnqueueReport {
-        session_enqueue_message(state, session_id, message, now_ms)
+        let report = session_enqueue_message(state, session_id, message, now_ms)
+        settle_talkback(state)
+        report
     }
 
     fn enqueue_command_result(
@@ -237,11 +244,15 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
         result: freemix.protocol.CommandResult,
         now_ms: u64,
     ) -> EnqueueReport {
-        session_enqueue_result(state, session_id, result, now_ms)
+        let report = session_enqueue_result(state, session_id, result, now_ms)
+        settle_talkback(state)
+        report
     }
 
     fn disconnect(session_id: u64, reason: CloseReason) -> DisconnectReport {
-        session_disconnect(state, session_id, reason)
+        let report = session_disconnect(state, session_id, reason)
+        settle_talkback(state)
+        report
     }
 
     fn metrics() -> ServerMetrics {

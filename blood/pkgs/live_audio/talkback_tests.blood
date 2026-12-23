@@ -1,0 +1,205 @@
+namespace freemix.live_audio
+
+priv struct Call {
+    a: LiveAudio
+    show: freemix.engine.ShowState
+    p: freemix.model.Project
+    phones: Vec<Headphones> = []
+    r: Returns
+}
+
+priv fn call_with(p: freemix.model.Project, show: freemix.engine.ShowState) -> Call fails { RenderError } {
+    Call { a: LiveAudio.new(p, show)?, show: show.clone(), p: p.clone(), r: Returns.new() }
+}
+
+/// One tick, with inputs 1 to 3 at these levels.
+priv fn ring(mut c: Call, levels: [f32; 3], talk: [TalkBlock]) fails { RenderError } {
+    c.a.reconcile_outputs(c.p)?
+    let blocks = [constant(1, levels[0]), constant(2, levels[1]), constant(3, levels[2])]
+    let _ = c.a.render_with_returns(c.p, c.show, blocks, [], mut c.phones, mut c.r, talk)?
+    c.show.current_frame += 1
+}
+
+priv fn voice_of(key: u64, level: f32) -> TalkBlock { TalkBlock { key, samples: Vec.filled(4, level) } }
+
+/// Left samples of a line; empty without a block.
+priv fn back(c: Call, key: u64) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    if c.r.block(key, 0) is .Some(block) { for f in 0..block.len() / 2 { xs.push(block[2*f]) } }
+    xs
+}
+
+priv fn guest(key: u64, input: u64, source: ReturnSource) -> ReturnPlan {
+    ReturnPlan { key, voice: .Some(iid(input)), source, dim: false }
+}
+
+test "talkback live: mix-minus is exact through a compressor and talk changes no bus, output or listener" {
+    let show = left_show()
+    show.inputs[1].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
+    let p = routed([(.Program, .Master), (.Input { input: iid(3) }, .FollowVideo)])
+    p.master_audio_dsp.compressor.enabled = true
+    let c = call_with(p, show)?
+    c.phones.push(worn()?)
+    c.r.set([guest(2, 1, .Master), guest(3, 2, .Master)], [TalkRoute { talker: 1, line: 2 }])?
+    let plain = LiveAudio.new(p, show)?
+    let others: Vec<Headphones> = []
+    others.push(worn()?)
+    // The same exclusions, made by the mixer's own mix-minus outputs.
+    let refs: Vec<LiveAudio> = []
+    for id in 1..=2 {
+        let q = p.clone()
+        q.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(1), input: iid(id) }]
+        refs.push(LiveAudio.new(q, show)?)
+    }
+    for i in 0..30 {
+        let xs = [0.1 + (i % 7).to_f32() / 10.0, 0.05 + (i % 5).to_f32() / 20.0, 0.02]
+        let blocks = [constant(1, xs[0]), constant(2, xs[1]), constant(3, xs[2])]
+        show.current_frame = i
+        ring(mut c, xs, [voice_of(1, 0.25)])?
+        let _ = plain.render_with_headphones(show, blocks, [], mut others)?
+        for k in 0..2 { let _ = refs[k].render(show, blocks)? }
+        assert same_bits(c.a.master(), plain.master()) && same_bits(c.a.program(), plain.program())
+        assert same_bits(c.a.monitor(), plain.monitor()) && same_bits(c.phones[0].block(), others[0].block())
+        for bus in 1..=7 { assert c.a.aux(bus) is .Some(x) && plain.aux(bus) is .Some(y) && same_bits(x, y) }
+        for id in 1..=2 { assert c.a.output(oid(id)) is .Some(x) && plain.output(oid(id)) is .Some(y) && same_bits(x, y) }
+        assert c.phones.len() == 1
+        if i < 2 { continue }
+        assert all_near(back(c, 3), left(refs[1], 1))
+        let want: Vec<f32> = []
+        for v in left(refs[0], 1) { want.push(v + 0.25) }
+        assert all_near(back(c, 2), want)
+    }
+    assert c.r.report(2) is .Some(x) && x.talking && x.fault.is_none() && c.r.report(3) is .Some(y) && !y.talking
+}
+
+test "talkback live: every source is the bus it names, and what cannot be served is silent" {
+    let show = left_show()
+    show.inputs[1].strip.aux_sends[6] = freemix.engine.EngineStripSend { enabled: true }
+    let p = routed([(.Program, .Master), (.Input { input: iid(1) }, .FollowVideo), (.Program, .Master)])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(3), input: iid(3) }]
+    let c = call_with(p, show)?
+    let cases: Vec<(ReturnSource, f32, Option<ReturnFault>)> = [
+        (.Master, 0.1875, .None), (.Aux { bus: 7 }, 0.125, .None), (.Aux { bus: 1 }, 0.0, .None),
+        (.Output { output: oid(1) }, 0.1875, .None), (.Output { output: oid(2) }, 0.0, .None),
+        (.Output { output: oid(3) }, 0.0, .Some(.Excluded)), (.Output { output: oid(9) }, 0.0, .Some(.Missing)),
+        (.Headphones, 0.1875, .None), (.Silent, 0.0, .None),
+    ]
+    for (source, level, fault) in cases {
+        c.r.set([guest(2, 1, source)], [])?
+        for _ in 0..4 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+        assert all_near(back(c, 2), [level; 4])
+        assert c.r.report(2) is .Some(x) && x.fault == fault
+        assert all_near(left(c.a, 1), [0.6875f32; 4]) && all_near(left(c.a, 2), [0.5f32; 4]) && all_near(left(c.a, 3), [0.625f32; 4])
+    }
+    // Input 3's own guest may hear the output that leaves input 3 out.
+    c.r.set([guest(4, 3, .Output { output: oid(3) })], [])?
+    for _ in 0..3 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 4), [0.625f32; 4]) && c.a.mixes.len() == 2
+    // An output return fades with the output; Master stays for the guest.
+    c.show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    c.r.set([guest(2, 1, .Output { output: oid(1) }), guest(4, 3, .Master)], [])?
+    for _ in 0..3 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.0f32; 4]) && all_near(back(c, 4), [0.625f32; 4])
+}
+
+test "talkback live: a cue in the headphones reaches the return, but never the guest's own voice" {
+    let show = left_show()
+    show.inputs[2].strip.master_send = false
+    let c = call_with(freemix.model.Project {}, show)?
+    c.phones.push(worn()?)
+    let controls = c.phones[0].controls()
+    controls.dimmed = true
+    c.phones[0].set(controls)?
+    c.r.set([guest(2, 1, .Headphones)], [])?
+    for _ in 0..3 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.125f32; 4])
+    c.phones[0].cue(c.show, iid(3))?
+    for _ in 0..2 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.0625f32; 4])
+    // Both cued: the producer hears two voices, the guest only the other.
+    c.phones[0].cue(c.show, iid(1))?
+    for _ in 0..2 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.0625f32; 4])
+    c.phones[0].uncue(iid(3))
+    for _ in 0..2 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert all_near(back(c, 2), [0.0f32; 4]) && c.phones[0].cueing() && c.phones.len() == 1
+}
+
+test "talkback live: a Program feed brings no guest back to themselves" {
+    let show = bus_show()
+    no_returns(mut show)
+    show.inputs[row_of(show, 40)].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    let c = call_with(freemix.model.Project {}, show)?
+    c.r.set([guest(2, 1, .Aux { bus: 1 })], [])?
+    for _ in 0..4 { ring(mut c, [0.5, 0.125, 0.0625], [])? }
+    assert c.a.aux(1) is .Some(full) && near(full[0], 0.6875)
+    assert all_near(back(c, 2), [0.1875f32; 4])
+}
+
+test "talkback live: a new connection starts silent, and a line that ends takes its group along" {
+    let show = left_show()
+    let c = call_with(routed([(.Program, .Master)]), show)?
+    let plan = guest(2, 1, .Output { output: oid(1) })
+    c.r.set([plan], [TalkRoute { talker: 1, line: 2 }])?
+    ring(mut c, [0.5, 0.125, 0.0], [voice_of(1, 0.25)])?
+    assert all_near(back(c, 2), [0.09375, 0.1875, 0.28125, 0.375])
+    ring(mut c, [0.5, 0.125, 0.0], [voice_of(1, 0.25)])?
+    assert all_near(back(c, 2), [0.375f32; 4]) && c.a.mixes.len() == 2 && c.a.destinations.len() == 2
+    // Key up: the talker fades within one block.
+    c.r.set([plan], [])?
+    ring(mut c, [0.5, 0.125, 0.0], [voice_of(1, 0.25)])?
+    assert all_near(back(c, 2), [0.3125, 0.25, 0.1875, 0.125])
+    // An edit of the outputs and a rebuild both drop the mixer's copies.
+    c.p.outputs.push(freemix.model.Output { id: oid(5) })
+    ring(mut c, [0.5, 0.125, 0.0], [])?
+    assert all_near(back(c, 2), [0.125f32; 4]) && c.a.destinations.len() == 3
+    add_row(mut c.show, 30, alias_of(1))
+    assert (try ring(mut c, [0.5, 0.125, 0.0], [])) is .Err(.Topology) && c.r.block(2, 0).is_none()
+    c.a = c.a.rebuild(c.p, c.show)?
+    ring(mut c, [0.25, 0.125, 0.0], [])?
+    assert near(c.a.master()[0], 0.625) && all_near(back(c, 2), [0.125f32; 4])
+    // The same guest again: the old connection has no block any more.
+    plan.epoch = 1
+    c.r.set([plan], [])?
+    assert c.r.block(2, 0).is_none() && c.r.block(2, 1).is_none()
+    ring(mut c, [0.25, 0.125, 0.0], [])?
+    assert c.r.block(2, 1) is .Some(block) && near(block[0], 0.03125) && c.r.block(2, 0).is_none()
+    c.r.clear()
+    ring(mut c, [0.25, 0.125, 0.0], [])?
+    assert c.a.mixes.len() == 1 && c.a.destinations.len() == 2
+}
+
+test "talkback live: mute and dim lower the source and leave the talker alone" {
+    let c = call_with(freemix.model.Project {}, left_show())?
+    let plan = ReturnPlan { key: 2, voice: .Some(iid(1)) }
+    let routes = [TalkRoute { talker: 1, line: 2 }]
+    c.r.set([plan], routes)?
+    for _ in 0..3000 { ring(mut c, [0.5, 0.5, 0.0], [voice_of(1, 0.25)])? }
+    assert all_near(back(c, 2), [0.3f32; 4]) && c.r.report(2) is .Some(x) && x.dimmed
+    plan.muted = true
+    c.r.set([plan], routes)?
+    for _ in 0..3000 { ring(mut c, [0.5, 0.5, 0.0], [voice_of(1, 0.25)])? }
+    assert all_near(back(c, 2), [0.25f32; 4])
+    // Broken samples and a block of the wrong length are not heard.
+    ring(mut c, [0.5, 0.5, 0.0], [voice_of(1, std.f32.NAN)])?
+    assert all_near(back(c, 2), [0.0f32; 4])
+    ring(mut c, [0.5, 0.5, 0.0], [TalkBlock { key: 1, samples: [1.0f32, 1.0] }])?
+    assert all_near(back(c, 2), [0.0f32; 4]) && c.r.report(2) is .Some(y) && !y.talking
+}
+
+test "talkback live: a bad plan is refused whole" {
+    let r = Returns.new()
+    let good = ReturnPlan { key: 2 }
+    r.set([good], [])?
+    assert (try r.set([good, good], [])) is .Err(.Controls)
+    assert (try r.set([ReturnPlan { key: 0 }], [])) is .Err(.Controls)
+    assert (try r.set([ReturnPlan { key: 3, source: .Aux { bus: 8 } }], [])) is .Err(.Controls)
+    assert (try r.set([ReturnPlan { key: 3, gain_millidb: 12_001 }], [])) is .Err(.Controls)
+    // Nobody is routed to themselves, or to a line that does not exist.
+    assert (try r.set([good], [TalkRoute { talker: 2, line: 2 }])) is .Err(.Routing)
+    assert (try r.set([good], [TalkRoute { talker: 1, line: 3 }])) is .Err(.Routing)
+    let many: Vec<ReturnPlan> = []
+    for i in 0..=MAX_RETURN_LINES { many.push(ReturnPlan { key: i + 1 }) }
+    assert (try r.set(many, [])) is .Err(.Capacity)
+    assert r.lines.len() == 1 && r.lines[0].plan == good
+}

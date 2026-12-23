@@ -1,0 +1,178 @@
+namespace freemix.routing
+
+// The native producer's end of the talkback: microphone sound in, monitor
+// sound out, over the control session that is already there. It has no device
+// and no socket. The application gives it samples and answers, and sends the
+// requests it returns.
+//
+// It sends microphone sound only while the daemon said that a guest hears it.
+// Whatever was recorded before that, or could not be sent in time, is dropped.
+
+/// Exchanges without an answer. More would only add delay.
+pub const TALK_IN_FLIGHT: u64 = 12
+/// Microphone sound waiting to be sent: 120 ms.
+priv const TALK_MIC_WAIT: u64 = 5_760
+/// Monitor sound: starts with 40 ms, holds 200 ms.
+priv const TALK_EAR_START: u64 = 1_920
+priv const TALK_EAR_MOST: u64 = 9_600
+/// Other requests waiting for an answer.
+priv const TALK_ASKED_MOST: u64 = 32
+
+priv struct TalkAsk { id: str, sound: bool }
+
+pub struct TalkLink {
+    priv prefix: str
+    priv serial: u64 = 0
+    priv block: u64
+    priv lease: Option<freemix.protocol.TalkLease> = .None
+    priv key: u64 = 0
+    priv talking: bool = false
+    priv muted: bool = false
+    priv asked: Vec<TalkAsk> = []
+    priv sent_ms: Option<u64> = .None
+    priv mic: Vec<f32> = []
+    /// Position of the first sample in `mic`.
+    priv mic_frame: u64 = 0
+    priv ear: Vec<f32> = []
+    priv ear_on: bool = false
+}
+
+/// `prefix` starts every request ID and must be the link's own in the
+/// session. Blocks of 20 ms are best on a local network; 40 and 60 ms take
+/// fewer requests.
+pub fn TalkLink.new(prefix: str, block_ms: u64) -> TalkLink {
+    let packets = std.num.min<u64>(std.num.max<u64>(block_ms / 20, 1), 3)
+    TalkLink { prefix: prefix.clone(), block: packets * freemix.protocol.TALKBACK_PACKET_FRAMES }
+}
+
+pub fn TalkLink.lease(link: TalkLink) -> Option<freemix.protocol.TalkLease> { link.lease }
+/// The producer can be heard now.
+pub fn TalkLink.live(link: TalkLink) -> bool { link.lease.is_some() && link.talking && !link.muted }
+
+priv fn talk_drop_mic(mut link: TalkLink) {
+    link.mic_frame += link.mic.len()
+    link.mic.clear()
+}
+
+priv fn talk_end_lease(mut link: TalkLink) {
+    link.lease = .None
+    link.talking = false
+    link.sent_ms = .None
+    link.ear.clear()
+    link.ear_on = false
+    talk_drop_mic(mut link)
+}
+
+/// The session ended. Nothing that was waiting is sent on the next one, and
+/// the lease has to be claimed again.
+pub fn TalkLink.disconnected(mut link: TalkLink) {
+    talk_end_lease(mut link)
+    link.asked.clear()
+}
+
+/// Takes effect at once, before the daemon knows. Mute as the key goes up,
+/// then ask for `Talk` off.
+pub fn TalkLink.mute(mut link: TalkLink, on: bool) {
+    link.muted = on
+    if on { talk_drop_mic(mut link) }
+}
+
+priv fn talk_ask(mut link: TalkLink, action: freemix.protocol.TalkbackAction) -> freemix.protocol.TalkbackRequest {
+    link.serial += 1
+    let id = "${link.prefix}-${link.serial}"
+    link.asked.push(TalkAsk { id: id.clone(), sound: action is .Exchange { .. } })
+    freemix.protocol.TalkbackRequest { request_id: id, action: action.clone() }
+}
+
+/// Everything but an exchange. None if too many wait for an answer.
+pub fn TalkLink.ask(mut link: TalkLink, action: freemix.protocol.TalkbackAction) -> Option<freemix.protocol.TalkbackRequest> {
+    if action is .Exchange { .. } || link.asked.len() >= TALK_ASKED_MOST { return .None }
+    .Some(talk_ask(mut link, action))
+}
+
+/// Mono at 48 kHz from the microphone, in blocks of any size.
+pub fn TalkLink.hear(mut link: TalkLink, samples: [f32]) {
+    if !link.live() {
+        link.mic_frame += samples.len()
+        return
+    }
+    for v in samples { link.mic.push(v) }
+    if link.mic.len() > TALK_MIC_WAIT {
+        let late = link.mic.len() - TALK_MIC_WAIT
+        link.mic.drop_front(late)
+        link.mic_frame += late
+    }
+}
+
+/// The next exchange to send now. Call until it returns None, whenever sound
+/// or an answer came and at least every 20 ms. It keeps the lease alive also
+/// while nobody talks.
+pub fn TalkLink.next(mut link: TalkLink, now_ms: u64) -> Option<freemix.protocol.TalkbackRequest> {
+    let .Some(lease) = link.lease else { return .None }
+    let waiting = 0u64
+    for ask in link.asked { if ask.sound { waiting += 1 } }
+    if waiting >= TALK_IN_FLIGHT { return .None }
+    let sound = freemix.protocol.TalkSound.none(link.mic_frame)
+    if link.live() && link.mic.len() >= link.block {
+        sound.pcm = freemix.protocol.TalkPcm.from_samples(link.mic[0..link.block])
+        link.mic.drop_front(link.block)
+        link.mic_frame += link.block
+    } else {
+        // A live microphone paces the exchanges itself, unless it is stuck.
+        let pause = link.block / 48 * (if link.live() { 3u64 } else { 1u64 })
+        if link.sent_ms is .Some(sent) && now_ms < sent.saturating_add(pause) { return .None }
+    }
+    link.sent_ms = .Some(now_ms)
+    .Some(talk_ask(mut link, .Exchange { lease, key: link.key, sound }))
+}
+
+/// Takes one answer. False if it is not for this link, or is from before a
+/// reconnect. The caller may still show a status or a refusal in it.
+pub fn TalkLink.answer(mut link: TalkLink, message: freemix.protocol.TalkbackMessage) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..link.asked.len() { if link.asked[i].id == message.request_id { found = .Some(i) } }
+    let .Some(at) = found else { return false }
+    let sound = link.asked[at].sound
+    let _ = link.asked.try_remove(at)
+    if (try message.validate()).is_err() {
+        talk_end_lease(mut link)
+        return true
+    }
+    match message.answer {
+        .Status(status) => {
+            let .Some(lease) = status.lease else {
+                talk_end_lease(mut link)
+                return true
+            }
+            if link.lease != .Some(lease) || link.key != status.key { talk_drop_mic(mut link) }
+            link.lease = .Some(lease)
+            link.key = status.key
+            link.talking = false
+            for line in status.lines { if line.talking { link.talking = true } }
+        },
+        .Sound(reply) => {
+            if link.lease != .Some(reply.lease) { return true }
+            // Only a status turns the microphone on.
+            if reply.key != link.key || !reply.talking {
+                link.talking = false
+                talk_drop_mic(mut link)
+            }
+            for v in reply.sound.pcm.samples() { link.ear.push(v) }
+            if link.ear.len() > TALK_EAR_MOST { link.ear.drop_front(link.ear.len() - TALK_EAR_MOST) }
+        },
+        .Refused(why) => if sound || why == .Lapsed { talk_end_lease(mut link) },
+    }
+    true
+}
+
+/// Exactly `frames` mono samples for the producer's headphones, with silence
+/// where nothing came.
+pub fn TalkLink.monitor(mut link: TalkLink, frames: u64) -> Vec<f32> {
+    let out = Vec.filled(frames, 0.0f32)
+    if !link.ear_on && link.ear.len() < TALK_EAR_START { return out }
+    let n = std.num.min<u64>(frames, link.ear.len())
+    for i in 0..n { out[i] = link.ear[i] }
+    link.ear.drop_front(n)
+    link.ear_on = n == frames
+    out
+}

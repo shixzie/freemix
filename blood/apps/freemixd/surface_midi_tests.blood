@@ -1,0 +1,92 @@
+namespace freemixd_main
+
+priv fn mt_end(id: u32, name: str, input: bool) -> MidiEndpoint { MidiEndpoint { id, name: name.clone(), input, owners: [90, 91] } }
+priv fn mt_desk() -> Vec<MidiEndpoint> { [mt_end(1, "Desk", true), mt_end(2, "Desk", false)] }
+priv fn mt_wait() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(500)) }
+
+test "surface midi: packets give whole channel messages and fixed records" {
+    let mixed = [0xF8u8, 0xE1, 1, 2, 0xC0, 5, 0xF2, 1, 2, 0xB0, 7, 127, 0x90, 60]
+    assert midi_next(mixed, 0) == .Some((1, 3)) && midi_next(mixed, 4) == .Some((4, 2)) && midi_next(mixed, 6) == .Some((9, 3))
+    assert midi_next(mixed, 12).is_none() && midi_next([], 0).is_none() && midi_next([0xE1u8, 1, 0x90], 0).is_none()
+    // System exclusive data, its later packets and its end.
+    assert midi_next([0xF0u8, 0x7D, 1, 0xF7], 0).is_none() && midi_next([1u8, 0x90, 60, 1], 0).is_none() && midi_next([0xF7u8, 0x90, 60, 1], 0).is_none()
+
+    let tag = midi_tag(3, 0x1234_5678_9A)
+    let record = midi_short_record(mixed, 1, 3, tag)
+    assert midi_event(record) == .Some(.Short { tag, count: 3, first: 0xE1, second: 1, third: 2 })
+    assert midi_event(midi_record(MIDI_KIND_CHANGED, 0, [0u8; 3], 91)) == .Some(.Changed { object: 91 })
+    assert midi_event(record[0..15]).is_none() && midi_event([0u8; 16]).is_none()
+
+    let .Some(list) = midi_packet_list([0x90u8, 60, 127]) else { assert false; return }
+    assert list[0] == 1 && list[1] == 0 && list[2] == 0 && list[3] == 0x3C90_0003 && list[4] == 127
+    assert midi_packet_list([]).is_none() && midi_packet_list([0u8; 257]).is_none() && midi_packet_list([1u8; 256]).is_some()
+}
+
+test "surface midi: only the one device with exactly the granted name is used" {
+    provide { MidiSystem.Sim, std.sys.Clock.Test } { provide { SurfaceMidi.Live } {
+        assert !SurfaceMidi.open([]) && !MidiSim.is_open()
+        MidiSim.plug([mt_end(5, "Desk 2", true), mt_end(6, "desk", true), mt_end(7, "Desk 2", false)])
+        assert SurfaceMidi.open([(4, "Desk")]) && !SurfaceMidi.open([(4, "Desk")])
+        assert SurfaceMidi.connection(4).is_none() && MidiSim.links().is_empty()
+        // Two devices with the name: neither.
+        MidiSim.plug([mt_end(1, "Desk", true), mt_end(2, "Desk", false), mt_end(3, "Desk", true)])
+        mt_wait()
+        assert SurfaceMidi.connection(4).is_none() && MidiSim.links().is_empty()
+        MidiSim.plug(mt_desk())
+        assert SurfaceMidi.connection(4).is_none()
+        mt_wait()
+        let .Some(now) = SurfaceMidi.connection(4) else { assert false; return }
+        assert MidiSim.links() == [(1u32, midi_tag(4, now))].to_vec() && SurfaceMidi.connection(0).is_none()
+        MidiSim.play(1, [0xB0u8, 7, 1, 0xC0, 9, 0xB0, 7, 2])
+        assert SurfaceMidi.connection(4) == .Some(now)
+        // Only whole messages, within the limit.
+        assert SurfaceMidi.read(4, now, 7) == [0xB0u8, 7, 1, 0xC0, 9].to_vec() && SurfaceMidi.read(4, now, 7) == [0xB0u8, 7, 2].to_vec()
+        assert SurfaceMidi.send(4, now, [0x90u8, 1, 1]) && !SurfaceMidi.send(4, now + 1, [0x90u8, 1, 1]) && !SurfaceMidi.send(0, now, [0x90u8, 1, 1])
+        assert MidiSim.sent() == [(2u32, [0x90u8, 1, 1].to_vec())].to_vec()
+        MidiSim.jam(true)
+        assert !SurfaceMidi.send(4, now, [0x90u8, 1, 1])
+        SurfaceMidi.close()
+        assert !MidiSim.is_open() && MidiSim.links().is_empty() && SurfaceMidi.connection(4).is_none()
+    } }
+}
+
+test "surface midi: a device that was replugged or overran its queue starts over" {
+    provide { MidiSystem.Sim, std.sys.Clock.Test } { provide { SurfaceMidi.Live } {
+        MidiSim.plug(mt_desk())
+        assert SurfaceMidi.open([(0, "Desk")])
+        let .Some(first) = SurfaceMidi.connection(0) else { assert false; return }
+        // Out and in again between two scans: the same endpoints, a new generation.
+        MidiSim.play(1, [0xE1u8, 0, 1])
+        MidiSim.changed(77)
+        assert SurfaceMidi.connection(0) == .Some(first)
+        MidiSim.changed(91)
+        assert SurfaceMidi.connection(0).is_none() && SurfaceMidi.read(0, first, 256).is_empty() && !SurfaceMidi.send(0, first, [0x90u8, 1, 1])
+        mt_wait()
+        let .Some(second) = SurfaceMidi.connection(0) else { assert false; return }
+        assert second > first
+        // What was still on its way from before is dropped.
+        MidiSim.late(midi_tag(0, first), [0xE1u8, 0, 9])
+        assert SurfaceMidi.connection(0) == .Some(second) && SurfaceMidi.read(0, second, 256).is_empty()
+        // Gone, then back.
+        MidiSim.plug([])
+        mt_wait()
+        assert SurfaceMidi.connection(0).is_none() && MidiSim.links().is_empty()
+        MidiSim.plug(mt_desk())
+        mt_wait()
+        let .Some(third) = SurfaceMidi.connection(0) else { assert false; return }
+        assert third > second
+        // More than the system's queue holds.
+        for _ in 0..1_100 { MidiSim.play(1, [0xE1u8, 0, 5]) }
+        assert SurfaceMidi.connection(0).is_none()
+        for _ in 0..5 { let _ = SurfaceMidi.connection(0) }
+        mt_wait()
+        let .Some(fourth) = SurfaceMidi.connection(0) else { assert false; return }
+        assert fourth > third && SurfaceMidi.read(0, fourth, 256).is_empty()
+        // More than waits for one device, though the system dropped nothing.
+        for _ in 0..8 {
+            for _ in 0..200 { MidiSim.play(1, [0xE1u8, 0, 5]) }
+            let _ = SurfaceMidi.connection(0)
+        }
+        assert MidiSystem.lost() == 76 && SurfaceMidi.connection(0).is_none()
+    } }
+}

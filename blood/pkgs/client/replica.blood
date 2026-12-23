@@ -278,7 +278,8 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
         }
-        .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } | .MicAutomixChanged { history, .. } => {
+        .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } | .MicAutomixChanged { history, .. }
+        | .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } => {
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
         }
@@ -598,6 +599,7 @@ priv fn is_projection(kind: str) -> bool {
     match kind {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
         | "shortcut_changed" | "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed"
+        | "plugin_desk_changed" | "animation_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"

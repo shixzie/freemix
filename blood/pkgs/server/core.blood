@@ -36,6 +36,8 @@ pub struct ServerCore {
     pub recent_closes: Vec<CloseEvent>,
     pub last_server_identity: Option<freemix.protocol.ServerIdentity>,
     pub last_current_revision: u64,
+    /// Sessions that reached the talkback host and were not yet taken off it.
+    pub talk_sessions: Vec<u64> = [],
 }
 
 pub fn ServerCore.new(config: ServerConfig) -> ServerCore fails { ConfigError } {
@@ -273,6 +275,8 @@ pub fn admit_session(
         outbound: OutboundQueue.new(),
         command_limiter: limiter,
         picture_limiter: ratelimit.Limiter.new(RateLimit.new(12, 2).to_limiter_config()),
+        // 20 ms blocks, and what a client may have in flight after a pause.
+        talk_limiter: ratelimit.Limiter.new(RateLimit.new(60, 24).to_limiter_config()),
     }
     core.sessions.push(session)
     core.metrics.sessions_admitted_total = core.metrics.sessions_admitted_total.saturating_add(1)

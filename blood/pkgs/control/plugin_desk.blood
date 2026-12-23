@@ -1,0 +1,207 @@
+namespace freemix.control
+
+// Audio plugin chains between the wire and the engine (AU-006). Everything
+// here is pure: it plans, checks and describes, and touches no process.
+
+/// Every edit is audio work. `ControlAudio` covers it.
+pub fn plugin_desk_action(command: freemix.protocol.PluginDeskCommand) -> freemix.auth.Action { .AudioMixer }
+
+/// Audio, Operator and Admin, and never from a browser.
+pub fn plugin_desk_allowed(caller: freemix.ingress.CallerContext) -> bool { !caller.web && caller.role.allows_audio() }
+
+/// Changes with any setting, state included. Only those who may read the
+/// chains get it: the durable event leaves it out.
+pub fn plugin_desk_fingerprint(chain: freemix.model.PluginChain) -> u32 {
+    (std.hash.xxh64(std.bytes.of_str(std.json.encode(chain)), 0) & 0xffff_ffff).to_u32()
+}
+
+priv fn plugin_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+/// The slot a client means, with its chain, if both are still as it read them.
+priv fn plugin_slot_at(show: freemix.engine.ShowState, wire: freemix.protocol.WireInputId, generation: u64, fingerprint: u32, slot: u32)
+    -> Result<freemix.model.PluginSlot, ControlRefusal> {
+    let input = wire_input(wire)?
+    let .Some(index) = show.input_index(input) else {
+        return .Err(plugin_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
+    }
+    if show.inputs[index].generation != generation {
+        return .Err(plugin_refusal(.Conflict, "generation", "input_changed", "the input was replaced or reopened; read its plugins again"))
+    }
+    let chain = freemix.engine.saved_plugin_chain(show.inputs[index])
+    if plugin_desk_fingerprint(chain) != fingerprint {
+        return .Err(plugin_refusal(.Conflict, "fingerprint", "plugins_changed", "the input's plugins were changed; read them again"))
+    }
+    if slot.to_u64() >= chain.slots.len() {
+        return .Err(plugin_refusal(.NotFound, "slot", "unknown_plugin_slot", "the chain has no such slot"))
+    }
+    .Ok(chain.slots[slot.to_u64()].clone())
+}
+
+priv fn plugin_forbidden() -> ControlRefusal {
+    plugin_refusal(.PermissionDenied, "caller", "plugins_forbidden", "audio plugins need the audio permission and a native client")
+}
+
+/// The engine's edit for a command. `show` must be the state it is applied to.
+/// Padlocks and whether the values fit are the engine's to refuse.
+pub fn plugin_desk_plan(command: freemix.protocol.PluginDeskCommand, show: freemix.engine.ShowState,
+    caller: freemix.ingress.CallerContext) -> Result<freemix.engine.PluginChainEdit, ControlRefusal> {
+    if !plugin_desk_allowed(caller) { return .Err(plugin_forbidden()) }
+    if (try command.validate()) is .Err(why) {
+        let field = match why { .InvalidField { field, .. } | .FieldValueTooLong { field, .. } => field.clone(), _ => "plugins" }
+        return .Err(ControlRefusal.invalid(field, "invalid_plugin_command", "the plugin command has an invalid ${field}"))
+    }
+    let slot = plugin_slot_at(show, command.input, command.generation, command.fingerprint, command.slot)?
+    let change: freemix.engine.PluginChainChange = match command.operation {
+        .Bypass { bypassed } => .Bypass { bypassed },
+        .SetParameter { name, value_bits } => {
+            // In place, so the others keep the order they were saved in.
+            let parameters = slot.parameters.clone()
+            let found = false
+            for p in mut parameters {
+                if p.name == name {
+                    p.bits = value_bits
+                    found = true
+                }
+            }
+            if !found { parameters.push(freemix.model.PluginParam { name: name.clone(), bits: value_bits }) }
+            .Parameters { parameters }
+        },
+        .ClearParameter { name } => .Parameters { parameters: slot.parameters.filter { p => p.name != name } },
+        .SetState { state } => .State { state_code: state.code.clone() },
+        .Move { to } => .Move { to: to.to_u64() },
+    }
+    .Ok(freemix.engine.PluginChainEdit {
+        input: freemix.types.InputId { value: command.input.value }, generation: command.generation, plugin: slot.plugin.clone(), change,
+    })
+}
+
+/// For the durable event, from the engine event's input.
+pub fn plugin_desk_change(input: freemix.types.InputId) -> freemix.protocol.PluginDeskChange {
+    freemix.protocol.PluginDeskChange { input: snapshot_wire_input(input) }
+}
+
+/// The journal's audit record. No value and no state: the project delta
+/// beside it is what recovery reads.
+pub fn plugin_desk_audit(command: freemix.protocol.PluginDeskCommand) -> str {
+    "{\"operation\":\"${command.token()}\",\"input\":${command.input.value},\"slot\":${command.slot}}"
+}
+
+// -------------------------------- restart --------------------------------
+
+/// One slot, proven current. It names no program: the host has its own.
+@derive(Eq, Show)
+pub struct PluginRestartTarget {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    pub plugin: str
+}
+
+pub fn plugin_restart_target(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    request: freemix.protocol.PluginRestartRequest) -> Result<PluginRestartTarget, ControlRefusal> {
+    if caller.web || !(caller.role is .Operator | .Admin) {
+        return .Err(plugin_refusal(.PermissionDenied, "caller", "plugins_forbidden", "only a native operator can restart a plugin"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("plugins", "invalid_plugin_restart", "the plugin restart is invalid"))
+    }
+    let slot = plugin_slot_at(show, request.input, request.generation, request.fingerprint, request.slot)?
+    .Ok(PluginRestartTarget {
+        input: freemix.types.InputId { value: request.input.value }, generation: request.generation, plugin: slot.plugin.clone(),
+    })
+}
+
+// ------------------------------- readback -------------------------------
+
+/// What the host says about one slot that it runs.
+@derive(Eq, Show)
+pub struct PluginDeskSample {
+    pub input: freemix.types.InputId
+    pub generation: u64
+    pub plugin: str
+    pub live: freemix.protocol.PluginDeskLive
+}
+
+/// A saved id can be a file path. Such a slot goes by its place instead.
+priv fn plugin_label(id: str, at: u64) -> str {
+    let place = "Plugin ${at + 1}"
+    if id.contains("/") || id.contains("\\") { return place }
+    title_label(id, place)
+}
+
+priv fn plugin_chain_row(row: freemix.engine.ShowInput, chain: freemix.model.PluginChain, samples: [PluginDeskSample])
+    -> freemix.protocol.PluginDeskChain {
+    let slots: Vec<freemix.protocol.PluginDeskSlot> = []
+    for i in 0..chain.slots.len() {
+        let slot = chain.slots[i]
+        let live: Option<freemix.protocol.PluginDeskLive> = .None
+        for s in samples {
+            if s.input == row.id && s.generation == row.generation && s.plugin == slot.plugin { live = .Some(s.live.clone()) }
+        }
+        slots.push(freemix.protocol.PluginDeskSlot {
+            label: plugin_label(slot.plugin, i), bypassed: slot.bypassed, parameters: slot.parameters.len().to_u32(),
+            has_state: !slot.state_code.is_empty(), live,
+        })
+    }
+    freemix.protocol.PluginDeskChain {
+        input: snapshot_wire_input(row.id), name: title_label(row.name, "Input ${row.id.value}"), generation: row.generation,
+        fingerprint: plugin_desk_fingerprint(chain), slots: move slots,
+    }
+}
+
+priv fn plugin_chain_page(show: freemix.engine.ShowState, offset: u32, samples: [PluginDeskSample]) -> freemix.protocol.PluginDeskReply {
+    let chains: Vec<freemix.protocol.PluginDeskChain> = []
+    let total: u32 = 0
+    // Room for the reply's own fields beside its rows.
+    let bytes: u64 = 256
+    let full = false
+    for row in show.inputs {
+        let chain = freemix.engine.saved_plugin_chain(row)
+        if chain.slots.is_empty() { continue }
+        total += 1
+        if total <= offset || full { continue }
+        let next = plugin_chain_row(row, chain, samples)
+        bytes += std.json.encode(next).len() + 1
+        if bytes > freemix.protocol.MAX_PLUGIN_DESK_PAGE_BYTES { full = true } else { chains.push(move next) }
+    }
+    .Chains { offset: std.num.min<u32>(offset, total), total, chains: move chains }
+}
+
+priv fn plugin_parameter_page(show: freemix.engine.ShowState, input: freemix.protocol.WireInputId, slot: u32)
+    -> Option<freemix.protocol.PluginDeskReply> {
+    let index = show.input_index(freemix.types.InputId { value: input.value })?
+    let row = show.inputs[index]
+    let chain = freemix.engine.saved_plugin_chain(row)
+    if slot.to_u64() >= chain.slots.len() { return .None }
+    .Some(.Parameters {
+        input, slot, generation: row.generation, fingerprint: plugin_desk_fingerprint(chain),
+        parameters: chain.slots[slot.to_u64()].parameters.map { p =>
+            freemix.protocol.PluginDeskParameter { name: p.name.clone(), value_bits: p.bits }
+        },
+    })
+}
+
+/// Answers a read, or `None` for a caller without access and for an unknown
+/// slot. `show` and `revision` must be of one authority state.
+pub fn plugin_desk_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest, samples: [PluginDeskSample])
+    -> Option<freemix.protocol.PluginDeskMessage> {
+    if !plugin_desk_allowed(caller) || (try request.validate()).is_err() { return .None }
+    let reply: freemix.protocol.PluginDeskReply = match request.query {
+        .Chains { offset } => plugin_chain_page(show, offset, samples),
+        .Parameters { input, slot } => plugin_parameter_page(show, input, slot)?,
+    }
+    let message = freemix.protocol.PluginDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try message.validate()).is_err() { return .None }
+    .Some(move message)
+}
+
+/// `plugin_desk_reply` while holding the authority lock.
+pub fn editor_plugins(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest,
+    samples: [PluginDeskSample]) -> Option<freemix.protocol.PluginDeskMessage> {
+    plugin_desk_reply(freemix.engine.authority_show_view(core.engine), core.server, core.revision(), caller, request, samples)
+}

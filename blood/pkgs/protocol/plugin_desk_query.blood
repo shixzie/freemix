@@ -1,0 +1,132 @@
+namespace freemix.protocol
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PluginDeskQuery {
+    /// Inputs that have a chain, in input order from `offset` on.
+    Chains { offset: u32 }
+    /// All saved parameters of one slot.
+    Parameters { input: WireInputId, slot: u32 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskRequest {
+    pub request_id: str
+    pub query: PluginDeskQuery
+}
+
+pub fn PluginDeskRequest.validate(req: PluginDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query is .Parameters { input, slot } {
+        if input.value == 0 { fail bad_plugin_desk("input") }
+        check_plugin_slot(slot)?
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PluginDeskPhase {
+    /// Runs inside the server.
+    BuiltIn
+    /// Nobody approved a program for it on this computer. Its place is skipped.
+    NotGranted
+    Starting
+    Running
+    Restarting
+    /// Crashed too often. It waits for a restart by an operator.
+    Quarantined
+    /// Not started again, except by an operator.
+    Refused
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskLive {
+    pub phase: PluginDeskPhase
+    /// A fixed word of the server, never the plugin's own text.
+    @std.Json(omit_empty: true) pub fault: Option<str> = Option.None
+    /// It plays with earlier settings, because it refused the saved ones.
+    pub edit_refused: bool = false
+    pub latency_frames: u64 = 0
+    pub starts: u64 = 0
+    pub dropped_blocks: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskSlot {
+    /// For people. It is no key: use the slot's place.
+    pub label: str
+    pub bypassed: bool
+    pub parameters: u32
+    /// It has saved state, which is never sent.
+    pub has_state: bool
+    /// `None` when the server does not run this input's chain by itself.
+    @std.Json(omit_empty: true) pub live: Option<PluginDeskLive> = Option.None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskChain {
+    pub input: WireInputId
+    pub name: str
+    pub generation: u64
+    pub fingerprint: u32
+    pub slots: Vec<PluginDeskSlot>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskParameter {
+    pub name: str
+    pub value_bits: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PluginDeskReply {
+    Chains { offset: u32, total: u32, chains: Vec<PluginDeskChain> }
+    Parameters { input: WireInputId, slot: u32, generation: u64, fingerprint: u32, parameters: Vec<PluginDeskParameter> }
+}
+
+/// Pages belong together only when their `revision` is the same.
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: PluginDeskReply
+}
+
+priv fn check_plugin_chain_row(chain: PluginDeskChain) fails { WireError } {
+    if chain.input.value == 0 { fail bad_plugin_desk("input") }
+    if !valid_label(chain.name, MAX_TITLE_LABEL_BYTES) { fail bad_plugin_desk("name") }
+    if chain.slots.is_empty() || chain.slots.len() > MAX_PLUGIN_DESK_SLOTS { fail bad_plugin_desk("slots") }
+    for slot in chain.slots {
+        if !valid_label(slot.label, MAX_TITLE_LABEL_BYTES) { fail bad_plugin_desk("label") }
+        if slot.parameters.to_u64() > MAX_PLUGIN_DESK_PARAMETERS { fail bad_plugin_desk("parameters") }
+        if slot.live is .Some(live) && live.fault is .Some(word) {
+            if word.is_empty() || word.len() > 32 { fail bad_plugin_desk("fault") }
+            for i in 0..word.len() {
+                let b = word.byte(i)
+                if !(b >= 'a' && b <= 'z') && b != '_' { fail bad_plugin_desk("fault") }
+            }
+        }
+    }
+}
+
+pub fn PluginDeskMessage.validate(msg: PluginDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Chains { offset, total, chains } => {
+            check_mixer_page("chains", offset, total, chains.len(), MAX_MIXER_STRIPS)?
+            for i in 0..chains.len() {
+                check_plugin_chain_row(chains[i])?
+                for j in 0..i { if chains[j].input == chains[i].input { fail bad_plugin_desk("chains") } }
+            }
+        },
+        .Parameters { input, slot, parameters, .. } => {
+            if input.value == 0 { fail bad_plugin_desk("input") }
+            check_plugin_slot(slot)?
+            if parameters.len() > MAX_PLUGIN_DESK_PARAMETERS { fail bad_plugin_desk("parameters") }
+            for p in parameters { check_plugin_parameter(p.name)? }
+        },
+    }
+    let bytes = std.json.encode(msg.reply).len()
+    if bytes > MAX_PLUGIN_DESK_PAGE_BYTES {
+        fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_PLUGIN_DESK_PAGE_BYTES }
+    }
+}

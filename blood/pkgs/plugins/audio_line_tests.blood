@@ -1,0 +1,105 @@
+namespace freemix.plugins
+
+priv fn line_block(frames: u64, value: f32) -> Vec<f32> { Vec.filled(frames * 2, value) }
+
+/// Feeds 1.0 and lands -1.0 for the ticks `ready` accepts.
+priv fn line_run(ticks: u64, latency: u64, ready: (u64) -> bool) -> Vec<f32> {
+    let line = PluginLine.new(2, latency, true)
+    let out: Vec<f32> = []
+    for t in 0..ticks {
+        let at = line.head()
+        line.push(line_block(800, 1.0).view_of())
+        if ready(t) { line.land(at, line_block(800, -1.0).view_of(), 1024.0) }
+        for v in line.pull(800) { out.push(v) }
+    }
+    out
+}
+
+test "plugin live: a line keeps its delay and fades around every missing block" {
+    let latency: u64 = 1040
+    let out = line_run(12, latency) { t => t < 4 || t > 5 }
+    assert out.len() == 12 * 1600
+    let wet: u64 = 0
+    for f in 0..out.len() / 2 {
+        let v = out[2 * f]
+        assert v == out[2 * f + 1]
+        if f < latency { assert v == 0.0 || (v < 0.0 && v >= -1.0); continue }
+        // Blocks 4 and 5 were lost: their moments are exactly the dry sound.
+        let source = f - latency
+        if source >= 3200 && source < 4800 { assert v == 1.0 }
+        if source > 0 { assert std.f32.abs(v - out[2 * f - 2]) <= 0.0085 }
+        if v == -1.0 { wet += 1 }
+    }
+    assert wet > 4000
+}
+
+test "plugin live: a line without results is a pure delay in any channel layout" {
+    let line = PluginLine.new(6, 500, false)
+    let next: f32 = 1.0
+    let expected: f32 = 1.0
+    for _ in 0..30 {
+        let block: Vec<f32> = []
+        for _ in 0..6006u64 { block.push(next); next += 1.0 }
+        line.push(block.view_of())
+        for v in line.pull(1001) {
+            if expected == 1.0 && v == 0.0 { continue }
+            assert v == expected
+            expected += 1.0
+        }
+    }
+    assert next - expected == 3000.0
+}
+
+test "plugin live: results that are late, distrusted or too loud are contained" {
+    let line = PluginLine.new(1, 240, true)
+    line.push(Vec.filled(800, 0.5f32).view_of())
+    let first = line.head() - 800
+    let _ = line.pull(800)
+    line.land(first, line_block(800, 0.9).view_of(), 1.0)
+    assert line.late() == 560
+    line.distrust(line.head() + 1)
+    let at = line.head()
+    line.push(Vec.filled(800, 0.5f32).view_of())
+    line.land(at, line_block(800, 50.0).view_of(), 1.0)
+    let out = line.pull(800)
+    // The fade needs a run of results, so nothing passes before the distrusted frame.
+    for v in out { assert v >= 0.5 && v <= 1.0 }
+    assert out[240] == 0.5 && out[799] == 1.0
+}
+
+test "plugin live: setup and blocks round trip and refuse damaged bytes" {
+    let setup = AudioPluginSetup {
+        plugin: "vendor.comp", state_version: 3, state: [1u8, 2, 255], latency_limit: 64,
+        parameters: [freemix.plugin_api.PluginParameter { name: "ratio", bits: std.f32.to_bits(2.5) }],
+    }
+    let wire = encode_audio_setup(setup)
+    assert decode_host_request(wire) == HostRequest.AudioSetup { setup: setup.clone() }
+    for cut in 0..wire.len() {
+        let part = wire.view_of()[0..cut].to_vec()
+        assert !(decode_host_request(part) is .AudioSetup { .. })
+    }
+    wire.push(0)
+    assert decode_host_request(wire) is .Malformed { .. }
+    let block = encode_audio_block([0.25f32, -0.5])
+    assert decode_host_request(block) is .AudioBlock { samples_bits } && samples_bits.len() == 2
+    assert decode_host_request(block.view_of()[0..5].to_vec()) is .Malformed { .. }
+    assert parse_audio_latency(audio_latency_text(480)) == .Some(480u32)
+    for bad in ["", "latency ", "latency -1", "latency 60001", "480"] { assert parse_audio_latency(bad).is_none() }
+}
+
+test "plugin live: crashes back off, then quarantine until released" {
+    let gate = CrashGate.new(SupervisorPolicy.default_policy())?
+    assert gate.may_start(0)
+    gate.crash(1_000)
+    assert !gate.may_start(1_099) && gate.may_start(1_100)
+    gate.crash(1_100)
+    assert !gate.may_start(1_299) && gate.may_start(1_300)
+    // The first two have left the window by now.
+    gate.crash(70_000)
+    assert !gate.is_quarantined() && gate.recent() == 1
+    gate.crash(70_100)
+    gate.crash(70_300)
+    assert gate.is_quarantined() && !gate.may_start(999_999)
+    gate.release()
+    assert gate.may_start(70_300)
+}

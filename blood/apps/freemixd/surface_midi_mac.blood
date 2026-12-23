@@ -1,0 +1,274 @@
+namespace freemixd_main
+
+// CoreMIDI in pure Blood. The package manifest must list the symbols below.
+//
+// CoreMIDI calls `midi_receive` on a thread of its own. That thread has no
+// Blood runtime, so the callback allocates nothing and takes no lock. It
+// writes 16-byte records to a non-blocking pipe, which is the bounded queue
+// between the two threads, and counts what did not fit.
+
+/// Shareable: CoreMIDI, the pipe and the atomic counter may be used from any
+/// thread. `midi_run_loop` serves the thread that calls it.
+@target(os: "macos")
+pub shareable extern service CoreMidiSys {
+    priv fn midi_client(name: u64, notify: std.ffi.CFn<fn(std.ffi.MutPtr<u32>, std.ffi.MutPtr<u64>) -> ()>, context: std.ffi.MutPtr<u64>, @ptr mut out: [u32]) -> i32 = "MIDIClientCreate";
+    priv fn midi_client_end(client: u32) -> i32 = "MIDIClientDispose";
+    priv fn midi_input(client: u32, name: u64, receive: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.MutPtr<u64>, u64) -> ()>, context: std.ffi.MutPtr<u64>, @ptr mut out: [u32]) -> i32 = "MIDIInputPortCreate";
+    priv fn midi_output(client: u32, name: u64, @ptr mut out: [u32]) -> i32 = "MIDIOutputPortCreate";
+    priv fn midi_connect(port: u32, source: u32, tag: u64) -> i32 = "MIDIPortConnectSource";
+    priv fn midi_disconnect(port: u32, source: u32) -> i32 = "MIDIPortDisconnectSource";
+    priv fn midi_sources() -> u64 = "MIDIGetNumberOfSources";
+    priv fn midi_source(index: u64) -> u32 = "MIDIGetSource";
+    priv fn midi_destinations() -> u64 = "MIDIGetNumberOfDestinations";
+    priv fn midi_destination(index: u64) -> u32 = "MIDIGetDestination";
+    priv fn midi_entity(endpoint: u32, @ptr mut out: [u32]) -> i32 = "MIDIEndpointGetEntity";
+    priv fn midi_device(entity: u32, @ptr mut out: [u32]) -> i32 = "MIDIEntityGetDevice";
+    priv fn midi_text(object: u32, key: u64, @ptr mut out: [u64]) -> i32 = "MIDIObjectGetStringProperty";
+    priv fn midi_number(object: u32, key: u64, @ptr mut out: [i32]) -> i32 = "MIDIObjectGetIntegerProperty";
+    priv fn midi_send(port: u32, destination: u32, @ptr list: [u32]) -> i32 = "MIDISend";
+    priv fn midi_run_loop(mode: u64, seconds: f64, one: u8) -> i32 = "CFRunLoopRunInMode";
+    priv fn midi_string(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    priv fn midi_string_text(s: u64, @ptr mut out: [u8], capacity: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    priv fn midi_string_end(s: u64) = "CFRelease";
+    priv fn midi_pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    priv fn midi_memory(count: u64, size: u64) -> std.ffi.MutPtr<u64> = "calloc";
+    /// Adds with a full barrier and returns the new value.
+    priv fn midi_count(amount: i64, at: std.ffi.MutPtr<u64>) -> i64 = "OSAtomicAdd64Barrier";
+    @c_symbol("freemix_midi_receive")
+    priv fn midi_receive_fn() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.MutPtr<u64>, u64) -> ()>;
+    @c_symbol("freemix_midi_notify")
+    priv fn midi_notify_fn() -> std.ffi.CFn<fn(std.ffi.MutPtr<u32>, std.ffi.MutPtr<u64>) -> ()>;
+}
+
+priv const MIDI_UTF8: u32 = 0x0800_0100
+/// The shared word: the pipe's write end in the low 20 bits, above them the
+/// count of lost events. It is only ever read and changed atomically.
+priv const MIDI_QUEUE_END: i64 = 0xF_FFFF
+priv const MIDI_QUEUE_LOST: i64 = 0x10_0000
+/// Packets looked at in one delivery.
+priv const MIDI_MAX_PACKETS: u32 = 1_024
+
+/// The shared word and the pipe live as long as the process, so a late
+/// callback is harmless.
+@overflow(wrap)
+priv fn midi_put(queue: std.ffi.MutPtr<u64>, record: [u8; 16]) needs { std.os.Libc, CoreMidiSys } {
+    let fd = (CoreMidiSys.midi_count(0, queue) & MIDI_QUEUE_END).to_i32()
+    // Sixteen bytes are far below PIPE_BUF: all of them are written, or none.
+    let written = try { std.os.Libc.write(fd, record)? } catch { std.os.Errno { .. } => 0i64 }
+    if written != 16 { let _ = CoreMidiSys.midi_count(MIDI_QUEUE_LOST, queue) }
+}
+
+/// `MIDIReadProc`. The list is a packet count, then packets of 8 bytes of
+/// time, a 16-bit length and the data, each starting at a multiple of four.
+@target(os: "macos")
+@c_fn("freemix_midi_receive")
+@overflow(wrap)
+pub fn midi_receive(list: std.ffi.MutPtr<u8>, queue: std.ffi.MutPtr<u64>, tag: u64) {
+    if list.is_null() || queue.is_null() { return }
+    provide { std.Unsafe, std.os.Libc, CoreMidiSys } {
+        let packets: u32 = 0
+        for i in 0..4 { packets |= list.read_at(i).to_u32() << (i * 8).to_u32() }
+        if packets > MIDI_MAX_PACKETS {
+            let _ = CoreMidiSys.midi_count(MIDI_QUEUE_LOST, queue)
+            packets = MIDI_MAX_PACKETS
+        }
+        let at: u64 = 4
+        let copy: [u8; 256] = [0u8; 256]
+        for _ in 0..packets {
+            let size = list.read_at(at + 8).to_u64() | (list.read_at(at + 9).to_u64() << 8)
+            if size > 0 {
+                let status = list.read_at(at + 10)
+                // Only system exclusive data may be this long, and nothing reads it.
+                let exclusive = status < 0x80 || status == 0xF0
+                if size > 256 && !exclusive { let _ = CoreMidiSys.midi_count(MIDI_QUEUE_LOST, queue) }
+                if size <= 256 && !exclusive {
+                    for i in 0..size { copy[i] = list.read_at(at + 10 + i) }
+                    let packet = copy[0..size]
+                    let next: u64 = 0
+                    while midi_next(packet, next) is .Some((start, count)) {
+                        midi_put(queue, midi_short_record(packet, start, count, tag))
+                        next = start + count
+                    }
+                }
+            }
+            at = (at + 10 + size + 3) & 0xFFFF_FFFF_FFFF_FFFC
+        }
+    }
+}
+
+/// `MIDINotifyProc`, called only inside `midi_run_loop`. Added and removed
+/// objects are the third field after the header, a changed one is the first.
+@target(os: "macos")
+@c_fn("freemix_midi_notify")
+@overflow(wrap)
+pub fn midi_notify(message: std.ffi.MutPtr<u32>, queue: std.ffi.MutPtr<u64>) {
+    if message.is_null() || queue.is_null() { return }
+    provide { std.Unsafe, std.os.Libc, CoreMidiSys } {
+        let kind = message.read_at(0)
+        let size = message.read_at(1)
+        let object: u32 = 0
+        if (kind == 2 || kind == 3) && size >= 24 { object = message.read_at(4) }
+        if kind == 4 && size >= 16 { object = message.read_at(2) }
+        if object != 0 { midi_put(queue, midi_record(MIDI_KIND_CHANGED, 0, [0u8; 3], object.to_u64())) }
+    }
+}
+
+priv struct CoreMidiState {
+    client: u32 = 0
+    input: u32 = 0
+    output: u32 = 0
+    /// Kept when closed and used again, because a late callback may still write.
+    reader: i32 = -1
+    queue: std.ffi.MutPtr<u64>
+    lost_before: i64 = 0
+    /// CoreFoundation strings, made once.
+    name_key: u64 = 0
+    offline_key: u64 = 0
+    mode: u64 = 0
+}
+
+/// Non-blocking, so that a full queue never holds CoreMIDI's thread, and
+/// closed in every program the daemon starts.
+priv fn midi_quiet(fd: i32) -> bool needs { std.os.Libc } {
+    try {
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn midi_queue(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSys } {
+    if !s.queue.is_null() { return true }
+    let ends: [i32; 2] = [-1i32, -1]
+    if CoreMidiSys.midi_pipe(mut ends) != 0 { return false }
+    let good = midi_quiet(ends[0]) && midi_quiet(ends[1]) && ends[1].to_i64() <= MIDI_QUEUE_END
+    let queue: std.ffi.MutPtr<u64> = if good { CoreMidiSys.midi_memory(1, 8) } else { std.ffi.MutPtr.null() }
+    if queue.is_null() {
+        std.os.close_quiet(std.os.from_raw(ends[0]))
+        std.os.close_quiet(std.os.from_raw(ends[1]))
+        return false
+    }
+    // The memory starts as zero.
+    let _ = CoreMidiSys.midi_count(ends[1].to_i64(), queue)
+    s.reader = ends[0]
+    s.queue = queue
+    true
+}
+
+priv fn midi_open(mut s: CoreMidiState) -> bool needs { std.os.Libc, CoreMidiSys } {
+    if s.client != 0 { return false }
+    // The texts of kMIDIPropertyDisplayName, kMIDIPropertyOffline and
+    // kCFRunLoopDefaultMode. Keys are compared by text.
+    if s.name_key == 0 { s.name_key = CoreMidiSys.midi_string(0, c"displayName", MIDI_UTF8) }
+    if s.offline_key == 0 { s.offline_key = CoreMidiSys.midi_string(0, c"offline", MIDI_UTF8) }
+    if s.mode == 0 { s.mode = CoreMidiSys.midi_string(0, c"kCFRunLoopDefaultMode", MIDI_UTF8) }
+    if s.name_key == 0 || s.offline_key == 0 || s.mode == 0 || !midi_queue(mut s) { return false }
+    let queue = s.queue
+    // What an earlier opening left behind is not part of this one.
+    while !midi_drain(s.reader).is_empty() { () }
+    s.lost_before = CoreMidiSys.midi_count(0, queue) / MIDI_QUEUE_LOST
+    let name = CoreMidiSys.midi_string(0, c"FreeMix control surface", MIDI_UTF8)
+    if name == 0 { return false }
+    defer CoreMidiSys.midi_string_end(name)
+    let out: [u32; 1] = [0u32; 1]
+    if CoreMidiSys.midi_client(name, CoreMidiSys.midi_notify_fn(), queue, mut out) != 0 { return false }
+    s.client = out[0]
+    let good = CoreMidiSys.midi_input(s.client, name, CoreMidiSys.midi_receive_fn(), queue, mut out) == 0
+    if good {
+        s.input = out[0]
+        good = CoreMidiSys.midi_output(s.client, name, mut out) == 0
+        if good { s.output = out[0] }
+    }
+    if !good { midi_shut(mut s) }
+    good
+}
+
+/// Ends both ports and every connection with the client.
+priv fn midi_shut(mut s: CoreMidiState) needs { CoreMidiSys } {
+    if s.client != 0 { let _ = CoreMidiSys.midi_client_end(s.client) }
+    s.client = 0
+    s.input = 0
+    s.output = 0
+}
+
+priv fn midi_drain(reader: i32) -> Vec<MidiEvent> needs { std.os.Libc } {
+    let bytes: [u8; 4096] = [0u8; 4096]
+    let count = try { std.os.Libc.read(reader, mut bytes)? } catch { std.os.Errno { .. } => 0i64 }
+    let out: Vec<MidiEvent> = []
+    let at: u64 = 0
+    while count > 0 && at + MIDI_RECORD_BYTES <= count.to_u64() {
+        if midi_event(bytes[at..at + MIDI_RECORD_BYTES]) is .Some(event) { out.push(event) }
+        at += MIDI_RECORD_BYTES
+    }
+    out
+}
+
+/// `None` when the endpoint is unplugged, or has no name that can be read.
+priv fn midi_endpoint(s: CoreMidiState, id: u32, input: bool) -> Option<MidiEndpoint> needs { CoreMidiSys } {
+    if id == 0 { return .None }
+    let offline: [i32; 1] = [0i32; 1]
+    if CoreMidiSys.midi_number(id, s.offline_key, mut offline) == 0 && offline[0] != 0 { return .None }
+    let text: [u64; 1] = [0u64; 1]
+    if CoreMidiSys.midi_text(id, s.name_key, mut text) != 0 || text[0] == 0 { return .None }
+    defer CoreMidiSys.midi_string_end(text[0])
+    let bytes: [u8; 512] = [0u8; 512]
+    if CoreMidiSys.midi_string_text(text[0], mut bytes, 512, MIDI_UTF8) == 0 { return .None }
+    let size: u64 = 0
+    while size < 512 && bytes[size] != 0 { size += 1 }
+    let owners: Vec<u32> = []
+    let owner: [u32; 1] = [0u32; 1]
+    // A virtual endpoint has no entity.
+    if CoreMidiSys.midi_entity(id, mut owner) == 0 && owner[0] != 0 {
+        let entity = owner[0]
+        owners.push(entity)
+        if CoreMidiSys.midi_device(entity, mut owner) == 0 && owner[0] != 0 { owners.push(owner[0]) }
+    }
+    .Some(MidiEndpoint { id, name: std.text.from_utf8_lossy(bytes[0..size]), input, owners })
+}
+
+/// Open and pump it on one thread, the first in the process to use CoreMIDI:
+/// the system reports plugging only to that thread's run loop.
+pub layer MidiSystem.CoreMidi: MidiSystem needs { CoreMidiSys, std.os.Libc } {
+    let state: std.sync.Mutex<CoreMidiState> = std.sync.Mutex.new(CoreMidiState { queue: std.ffi.MutPtr.null() })
+    fn open() -> bool {
+        // Nothing else here calls the system before this has succeeded.
+        if !(std.os.target() is .MacOs) { return false }
+        state.with { mut s => midi_open(mut s) }
+    }
+    fn pump() {
+        // No time to wait: only what is already there is delivered.
+        let mode = state.with { s => if s.client == 0 { 0u64 } else { s.mode } }
+        if mode != 0 { let _ = CoreMidiSys.midi_run_loop(mode, 0.0, 0) }
+    }
+    fn endpoints() -> Vec<MidiEndpoint> {
+        state.with { s =>
+            let out: Vec<MidiEndpoint> = []
+            if s.client == 0 { return out }
+            for i in 0..std.num.min(CoreMidiSys.midi_sources(), MIDI_MAX_ENDPOINTS / 2) {
+                if midi_endpoint(s, CoreMidiSys.midi_source(i), true) is .Some(found) { out.push(found) }
+            }
+            for i in 0..std.num.min(CoreMidiSys.midi_destinations(), MIDI_MAX_ENDPOINTS / 2) {
+                if midi_endpoint(s, CoreMidiSys.midi_destination(i), false) is .Some(found) { out.push(found) }
+            }
+            out
+        }
+    }
+    fn connect(source: u32, tag: u64) -> bool {
+        state.with { s => s.client != 0 && CoreMidiSys.midi_connect(s.input, source, tag) == 0 }
+    }
+    fn disconnect(source: u32) {
+        state.with { s => if s.client != 0 { let _ = CoreMidiSys.midi_disconnect(s.input, source) } }
+    }
+    fn take() -> Vec<MidiEvent> { state.with { s => if s.client == 0 { [] } else { midi_drain(s.reader) } } }
+    fn lost() -> u64 {
+        state.with { s =>
+            if s.queue.is_null() { return 0 }
+            (CoreMidiSys.midi_count(0, s.queue) / MIDI_QUEUE_LOST - s.lost_before).to_u64()
+        }
+    }
+    fn send(destination: u32, bytes: [u8]) -> bool {
+        let .Some(list) = midi_packet_list(bytes) else { return false }
+        state.with { s => s.client != 0 && CoreMidiSys.midi_send(s.output, destination, list) == 0 }
+    }
+    fn close() { state.with { mut s => midi_shut(mut s) } }
+}

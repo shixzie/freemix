@@ -1,0 +1,526 @@
+namespace freemix.live_audio
+
+// Return audio (RC-002) and talkback (AU-008). A line is what one person
+// away from the desk hears: a guest, a camera operator, or the producer
+// listening to guests. It carries a chosen bus without that person's own
+// voice, and any talkers routed to it.
+//
+//   buses of the last tick --> bed, gain, mute, dim --+
+//   talkers' own blocks ---------------- talk gain ---+--> this line only
+//
+// Mix-minus is automatic and the same one outputs have: the listener's voice
+// gets its own mix group, with its own processors, feeds and nested mixes. It
+// is never subtracted afterwards, which a compressor would make inexact.
+//
+// Talkers are no inputs of the show. They are added after the tick has
+// finished, to a line's private block, while the mixer is only borrowed for
+// reading. So they cannot reach Program, a bus, an output, a recording or
+// another line. The groups are extra copies; group 0 never changes.
+
+pub const MAX_RETURN_LINES: u64 = 12
+/// Talkers one line can hear at once.
+pub const MAX_LINE_TALKERS: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum ReturnSource {
+    /// Talkers only.
+    Silent
+    /// Program before Fade to Black.
+    Master
+    /// What the first listener hears, cues included, before that listener's
+    /// own level, dim and mute. Without a listener, Master and desk solos.
+    Headphones
+    /// Aux bus 1–7.
+    Aux { bus: u64 }
+    /// What this output carries, with its own gain and fade.
+    Output { output: freemix.types.OutputId }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReturnPlan {
+    /// The listener. A talker with the same key is that person, and is never
+    /// sent back to them.
+    pub key: u64
+    /// The connection. A new one starts from silence.
+    pub epoch: u64 = 0
+    /// The strip that carries the listener's own voice, if any does. Its
+    /// source is left out, with all aliases of it.
+    pub voice: Option<freemix.types.InputId> = .None
+    pub source: ReturnSource = .Master
+    /// For the source: -96 dB, which is silence, to +12 dB.
+    pub gain_millidb: i64 = 0
+    /// Mutes the source. Talkers are still heard.
+    pub muted: bool = false
+    pub talk_gain_millidb: i64 = 0
+    /// Lower the source by 20 dB while somebody talks.
+    pub dim: bool = true
+}
+
+pub fn ReturnPlan.validate(p: ReturnPlan) -> bool {
+    if p.key == 0 || p.gain_millidb < freemix.audio.MIN_GAIN_MILLIDB || p.gain_millidb > freemix.audio.MAX_GAIN_MILLIDB ||
+        p.talk_gain_millidb < freemix.audio.MIN_GAIN_MILLIDB || p.talk_gain_millidb > freemix.audio.MAX_GAIN_MILLIDB { return false }
+    if p.source is .Aux { bus } { return bus >= 1 && bus <= freemix.audio.AUX_BUS_COUNT }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct TalkRoute {
+    pub talker: u64
+    pub line: u64
+}
+
+/// One talker's mono samples for one tick, exactly next_frames() of them.
+pub struct TalkBlock {
+    pub key: u64
+    pub samples: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReturnFault {
+    /// The chosen source is not in the show. No other replaces it.
+    Missing
+    /// The chosen output already leaves out somebody else, and one mix can
+    /// leave out one source only.
+    Excluded
+    /// No room for another mix-minus group.
+    Capacity
+}
+
+@derive(Copy, Show)
+pub struct ReturnReport {
+    pub key: u64
+    pub epoch: u64
+    /// Why the source is silent. Talkers are not affected.
+    pub fault: Option<ReturnFault>
+    pub talking: bool
+    pub dimmed: bool
+    pub peaks: StereoPeaks
+}
+
+@derive(Copy, Eq)
+priv struct ReturnFeed {
+    phones: bool
+    source: HeadphoneSource
+}
+
+@derive(Copy)
+priv struct TalkTap {
+    talker: u64
+    /// Linear gain the last block ended on.
+    level: f32
+}
+
+priv struct ReturnLine {
+    plan: ReturnPlan
+    routes: Vec<u64> = []
+    taps: Vec<TalkTap> = []
+    /// The source being heard. A new choice waits until this one faded out.
+    feed: Option<ReturnFeed> = .None
+    bed: Ramp = NOTHING
+    /// The headphone source's share; zero while a cue is on.
+    base: Ramp = Ramp {}
+    level: freemix.audio.GainSmoother
+    /// Private PFL and AFL listeners, only for the Headphones source.
+    cues: Vec<Headphones> = []
+    lent: u64 = 0
+    minus: Option<Exclusion> = .None
+    destination: u64 = 0
+    samples: Vec<f32>
+    length: u64 = 0
+    fault: Option<ReturnFault> = .None
+    talking: bool = false
+}
+
+/// The owner keeps this across mixer rebuilds, like `Headphones`.
+pub struct Returns {
+    lines: Vec<ReturnLine> = []
+}
+
+pub fn Returns.new() -> Returns { Returns {} }
+
+priv fn make_return(plan: ReturnPlan) -> ReturnLine fails { RenderError } {
+    let level = try {
+        freemix.audio.GainSmoother.new(freemix.audio.gain_smoother_default_config(), freemix.audio.MIN_GAIN_MILLIDB)?
+    } catch { _ => fail RenderError.Dsp }
+    // The bed fades in by itself.
+    if !plan.muted { level.jump_to(plan.gain_millidb) }
+    ReturnLine { plan, level: move level, samples: zeros(2 * MAX_FRAMES) }
+}
+
+/// Replace every line and route. A line that is not named ends here, with
+/// all sound it held. One whose connection or voice changed starts again.
+/// A refused plan changes nothing; call `clear` if it was meant to revoke.
+pub fn Returns.set(mut r: Returns, plans: [ReturnPlan], routes: [TalkRoute]) fails { RenderError } {
+    if plans.len() > MAX_RETURN_LINES || routes.len() > MAX_RETURN_LINES * MAX_LINE_TALKERS { fail RenderError.Capacity }
+    for i in 0..plans.len() {
+        if !plans[i].validate() { fail RenderError.Controls }
+        for j in 0..i { if plans[j].key == plans[i].key { fail RenderError.Controls } }
+        let talkers = 0u64
+        for route in routes { if route.line == plans[i].key { talkers += 1 } }
+        if talkers > MAX_LINE_TALKERS { fail RenderError.Capacity }
+    }
+    for route in routes {
+        if route.talker == 0 || route.talker == route.line || !(plans.any { p => p.key == route.line }) { fail RenderError.Routing }
+    }
+    let fresh: Vec<ReturnLine> = []
+    for plan in plans {
+        let kept = r.lines.any { l => l.plan.key == plan.key && l.plan.epoch == plan.epoch && l.plan.voice == plan.voice }
+        if !kept { fresh.push(make_return(plan)?) }
+    }
+    r.lines.retain { l => plans.any { p => p.key == l.plan.key && p.epoch == l.plan.epoch && p.voice == l.plan.voice } }
+    while fresh.try_remove(0) is .Some(line) { r.lines.push(move line) }
+    for line in mut r.lines {
+        for plan in plans { if plan.key == line.plan.key { line.plan = plan } }
+        line.routes.clear()
+        for route in routes {
+            if route.line == line.plan.key && !line.routes.contains(route.talker) { line.routes.push(route.talker) }
+        }
+    }
+}
+
+/// End every line now.
+pub fn Returns.clear(mut r: Returns) { r.lines.clear() }
+
+/// Interleaved stereo at 48 kHz, as long as the mixer's last block. None
+/// after a tick that failed and for any connection but the present one.
+pub fn Returns.block(r: Returns, key: u64, epoch: u64) -> Option<[f32]> {
+    for i in 0..r.lines.len() {
+        if r.lines[i].plan.key != key || r.lines[i].plan.epoch != epoch || r.lines[i].length == 0 { continue }
+        return .Some(r.lines[i].samples[0..r.lines[i].length])
+    }
+    .None
+}
+
+pub fn Returns.report(r: Returns, key: u64) -> Option<ReturnReport> {
+    for line in r.lines {
+        if line.plan.key != key { continue }
+        return .Some(ReturnReport {
+            key, epoch: line.plan.epoch, fault: line.fault, talking: line.talking, dimmed: line.talking && line.plan.dim,
+            peaks: stereo_peaks(line.samples[0..line.length]),
+        })
+    }
+    .None
+}
+
+// ---- Before the tick -----------------------------------------------------
+
+/// Group 0 and those of the project's own mix-minus outputs come first.
+priv fn project_groups(a: LiveAudio) -> u64 {
+    let seen: Vec<Exclusion> = []
+    for row in a.layout.minus {
+        let x = exclusion(a.channels, row.input)
+        if !seen.contains(x) { seen.push(x) }
+    }
+    seen.len() + 1
+}
+
+/// Feed strip histories one group needs; `MAX_BUS_VOICES` bounds the sum.
+priv fn group_voices(a: LiveAudio, show: freemix.engine.ShowState, x: Exclusion) -> u64 {
+    let count = 0u64
+    for ch in a.channels {
+        if strip_feed(show, ch.source).is_some() && !excludes(.Some(x), ch.heard, ch.patch.reads) { count += 1 }
+    }
+    count
+}
+
+priv fn group_of(a: LiveAudio, minus: Option<Exclusion>) -> Option<u64> {
+    for g in 0..a.mixes.len() { if a.mixes[g].minus == minus { return .Some(g) } }
+    .None
+}
+
+/// Give the mixer exactly these groups after the project's. A group that
+/// stays keeps its filters and its share of every history.
+priv fn set_return_groups(mut a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState, base: u64,
+    needed: [Exclusion]) fails { RenderError } {
+    let old: Vec<Mix> = []
+    while a.mixes.try_remove(base) is .Some(mix) { old.push(move mix) }
+    for x in needed {
+        let at = 0u64
+        while at < old.len() && old[at].minus != .Some(x) { at += 1 }
+        if old.try_remove(at) is .Some(mix) { a.mixes.push(move mix) }
+        else { a.mixes.push(make_mix(p, a.block.len(), .Some(x))?) }
+    }
+    let buses = make_bus_audio(p, show, a.channels, a.mixes, a.block.len())?
+    carry_bus_audio(mut buses, a.channels, a.buses, a.channels)
+    a.buses = move buses
+}
+
+/// What destination `i` leaves out.
+priv fn destination_minus(a: LiveAudio, i: u64) -> Option<Exclusion> {
+    if a.destinations[i].lane is .Some(lane) { a.lanes[lane].minus } else { a.mixes[a.destinations[i].mix].minus }
+}
+
+/// Copies of outputs without one more source, after the project's own. They
+/// keep the output's ID and so its fade; `output()` finds the original first.
+priv fn set_return_outputs(mut a: LiveAudio, show: freemix.engine.ShowState, base: u64, wanted: [(u64, Exclusion)]) {
+    let n = a.block.len()
+    a.destinations.truncate(base)
+    let lanes = 0u64
+    for d in a.destinations { if d.lane.is_some() { lanes += 1 } }
+    a.lanes.truncate(lanes)
+    for (at, x) in wanted {
+        let id = a.destinations[at].id
+        let excluded = a.destinations[at].excluded
+        if a.destinations[at].lane is .Some(from) {
+            let lane = make_lane(a.lanes[from].feed, .Some(x), n)
+            lane.skip_fade = a.lanes[from].skip_fade
+            a.destinations.push(Destination { id, bus: 0, mix: 0, lane: .Some(a.lanes.len()), excluded, faded: [] })
+            a.lanes.push(move lane)
+        } else {
+            let bus = a.destinations[at].bus
+            let node = a.destinations[at].project_bus
+            a.destinations.push(Destination {
+                id, bus, mix: group_of(a, .Some(x)) ?? 0, project_bus: node, lane: .None, excluded,
+                faded: if !excluded || node.is_some() { zeros(n) } else { [] },
+            })
+        }
+    }
+    a.output_lanes = a.lanes.len()
+    sync_lanes(mut a.lanes, a.output_lanes, show, a.mixes, n)
+}
+
+priv fn chosen_feed(source: ReturnSource, phones: HeadphoneControls) -> Option<ReturnFeed> {
+    match source {
+        .Silent => .None
+        .Master => .Some(ReturnFeed { phones: false, source: .Master })
+        .Headphones => .Some(ReturnFeed { phones: true, source: phones.source })
+        .Aux { bus } => .Some(ReturnFeed { phones: false, source: .Aux { bus } })
+        .Output { output } => .Some(ReturnFeed { phones: false, source: .Output { output } })
+    }
+}
+
+/// A listener that hears its cues only: there is no output 0.
+priv fn cue_listener() -> Headphones fails { RenderError } {
+    let h = Headphones.new(HeadphoneControls { source: .Output { output: freemix.types.OutputId { value: 0 } }, follow_solo: false })?
+    h.level.jump_to(0)
+    move h
+}
+
+/// Repeat the first listener's cues without the line's own voice. A cue of
+/// that voice still replaces the source, so the line is silent then. So is a
+/// cued Program or Preview feed, whose cue has no mix-minus.
+priv fn follow_cues(mut line: ReturnLine, a: LiveAudio, show: freemix.engine.ShowState, phones: [Headphones]) fails { RenderError } {
+    if line.cues.is_empty() {
+        line.cues.push(cue_listener()?)
+        line.cues.push(cue_listener()?)
+    }
+    for h in mut line.cues { h.clear_cues() }
+    let controls = if phones.is_empty() { HeadphoneControls {} } else { phones[0].controls }
+    let any = false
+    for k in 0..a.channels.len() {
+        let take = HeadphoneCue { input: a.channels[k].id, generation: a.channels[k].generation }
+        let own = false
+        if !phones.is_empty() && !show.inputs[k].lifecycle.closed {
+            for i in 0..64 { if phones[0].cues[i] == .Some(take) { own = true } }
+        }
+        let shared = sounding(show, k) && controls.follow_solo && !(a.solo is .InPlace) &&
+            (show.inputs[k].strip.soloed || a.channels[k].group_solo)
+        if !own && !shared { continue }
+        any = true
+        if line.minus.is_some() && (excludes(line.minus, a.channels[k].heard, a.channels[k].patch.reads) ||
+            strip_feed(show, a.channels[k].source).is_some()) { continue }
+        let after = if own { controls.tap is .Afl } else { a.solo is .Afl }
+        let ear: u64 = if after { 1 } else { 0 }
+        line.cues[ear].cues[k] = .Some(take)
+    }
+    line.base = Ramp { from: line.base.to, to: if any { 0.0 } else { 1.0 } }
+}
+
+/// Fit the mixer to the lines. Allocates only when a line's voice or source
+/// changed, or the mixer was rebuilt. A line that cannot be served is silent;
+/// nothing here fails the tick.
+priv fn prepare_returns(mut a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState, phones: [Headphones],
+    mut r: Returns) {
+    let controls = if phones.is_empty() { HeadphoneControls {} } else { phones[0].controls }
+    let base = project_groups(a)
+    let voices = 0u64
+    for g in 1..base { if a.mixes[g].minus is .Some(x) { voices += group_voices(a, show, x) } }
+    let needed: Vec<Exclusion> = []
+    for line in mut r.lines {
+        line.fault = .None
+        let want = chosen_feed(line.plan.source, controls)
+        let from = line.bed.to
+        if from == 0.0 { line.feed = want }
+        line.bed = Ramp { from, to: if want.is_some() && line.feed == want { 1.0 } else { 0.0 } }
+        line.minus = .None
+        if line.plan.voice is .Some(id) && (a.channels.any { ch => ch.id == id }) { line.minus = .Some(exclusion(a.channels, id)) }
+        let .Some(x) = line.minus else { continue }
+        if line.feed.is_none() || needed.contains(x) { continue }
+        if group_of(a, .Some(x)) is .Some(g) && g < base { continue }
+        voices += group_voices(a, show, x)
+        if voices > MAX_BUS_VOICES {
+            voices -= group_voices(a, show, x)
+            line.fault = .Some(.Capacity)
+        } else { needed.push(x) }
+    }
+    let same = a.mixes.len() == base + needed.len()
+    if same { for i in 0..needed.len() { if a.mixes[base + i].minus != .Some(needed[i]) { same = false } } }
+    if !same && (try set_return_groups(mut a, p, show, base, needed)).is_err() {
+        a.mixes.truncate(base)
+        for line in mut r.lines { if line.minus.is_some() && group_of(a, line.minus).is_none() { line.fault = .Some(.Capacity) } }
+    }
+
+    let outputs = a.layout.outputs.len()
+    let wanted: Vec<(u64, Exclusion)> = []
+    for line in mut r.lines {
+        if line.fault.is_some() { continue }
+        let .Some(feed) = line.feed else { continue }
+        let .Output { output } = feed.source else { continue }
+        let at = 0u64
+        while at < outputs && a.destinations[at].id != output { at += 1 }
+        if at == outputs {
+            line.fault = .Some(.Missing)
+            continue
+        }
+        line.destination = at
+        let carried = destination_minus(a, at)
+        if line.minus is .Some(x) && carried != line.minus {
+            if carried.is_some() {
+                line.fault = .Some(.Excluded)
+                continue
+            }
+            let i = 0u64
+            while i < wanted.len() && !(wanted[i].0 == at && wanted[i].1 == x) { i += 1 }
+            if i == wanted.len() { wanted.push((at, x)) }
+            line.destination = outputs + i
+        }
+    }
+    // Rebuilding or rerouting the project's outputs drops the copies.
+    let fits = same && a.destinations.len() == outputs + wanted.len()
+    if fits {
+        for i in 0..wanted.len() {
+            let (at, x) = wanted[i]
+            if a.destinations[outputs + i].id != a.destinations[at].id || destination_minus(a, outputs + i) != .Some(x) { fits = false }
+        }
+    }
+    if !fits { set_return_outputs(mut a, show, outputs, wanted) }
+
+    for line in mut r.lines {
+        if line.feed is .Some(feed) && feed.phones {
+            if (try follow_cues(mut line, a, show, phones)).is_err() { line.fault = .Some(.Capacity) }
+        } else {
+            line.cues.clear()
+            line.base = Ramp {}
+        }
+        // Fades in once the fault is gone.
+        if line.fault.is_some() { line.bed = NOTHING }
+    }
+}
+
+// ---- After the tick ------------------------------------------------------
+
+priv fn both_ramps(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from * by.from, to: r.to * by.to } }
+
+/// Add the source to a line. False when the show does not have it.
+priv fn add_bed(mut line: ReturnLine, a: LiveAudio, feed: ReturnFeed, group: u64) -> bool {
+    let n = a.length
+    let gain = both_ramps(line.bed, line.base)
+    match feed.source {
+        .Master => accumulate_ramp(a.mixes[group].samples[0..n], gain, mut line.samples[0..n])
+        .Program | .Mix { number: 1 } => accumulate_ramp(a.mixes[group].samples[0..n], both_ramps(gain, a.fade), mut line.samples[0..n])
+        .Aux { bus } => accumulate_ramp(a.mixes[group].samples[bus * n..(bus + 1) * n], gain, mut line.samples[0..n])
+        .Output { .. } => {
+            let i = line.destination
+            if a.destinations[i].lane is .Some(lane) {
+                accumulate_ramp(a.lanes[lane].samples[0..n], gain, mut line.samples[0..n])
+            } else if a.destinations[i].using_fade {
+                accumulate_ramp(a.destinations[i].faded[0..n], gain, mut line.samples[0..n])
+            } else {
+                let start = a.destinations[i].bus * n
+                accumulate_ramp(a.mixes[a.destinations[i].mix].samples[start..start + n], gain, mut line.samples[0..n])
+            }
+        }
+        .Mix { number } => {
+            for i in a.output_lanes..a.lanes.len() {
+                if a.lanes[i].feed != .Mix(number) || a.lanes[i].minus != line.minus { continue }
+                accumulate_ramp(a.lanes[i].samples[0..n], gain, mut line.samples[0..n])
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// Mono to both sides. The last frame lands exactly on the end gain.
+@budget(max_heap_allocs: 0)
+priv fn add_talk(src: [f32], gain: Ramp, mut dst: [f32]) {
+    let frames = src.len()
+    for f in 0..frames {
+        if !std.f32.is_finite(src[f]) { continue }
+        let g = if f + 1 == frames { gain.to } else { gain.from + (gain.to - gain.from) * (f + 1).to_f32() / frames.to_f32() }
+        dst[2*f] += src[f] * g
+        dst[2*f+1] += src[f] * g
+    }
+}
+
+priv fn talk_block(talk: [TalkBlock], key: u64, frames: u64) -> Option<u64> {
+    for i in 0..talk.len() { if talk[i].key == key && talk[i].samples.len() == frames { return .Some(i) } }
+    .None
+}
+
+priv fn finish_return(mut line: ReturnLine, a: LiveAudio, talk: [TalkBlock]) fails { RenderError } {
+    let n = a.length
+    if n > line.samples.len() { fail RenderError.Capacity }
+    for i in 0..n { line.samples[i] = 0.0 }
+    if line.feed is .Some(feed) && line.fault.is_none() {
+        // Without its group the line must not fall back to the full mix.
+        let heard = if group_of(a, line.minus) is .Some(g) { add_bed(mut line, a, feed, g) } else { false }
+        if !heard {
+            line.fault = .Some(.Missing)
+            line.bed = NOTHING
+        }
+        for h in line.cues { if h.block().len() == n { accumulate_ramp(h.block(), line.bed, mut line.samples[0..n]) } }
+    }
+    line.talking = line.routes.any { key => talk_block(talk, key, n / 2).is_some() }
+    let dim = if line.talking && line.plan.dim { freemix.audio.MONITOR_DIM_MILLIDB } else { 0 }
+    let _ = line.level.set_target(if line.plan.muted { freemix.audio.MIN_GAIN_MILLIDB } else { line.plan.gain_millidb + dim })
+    try { line.level.apply_stereo(mut line.samples[0..n])? } catch { _ => fail RenderError.Dsp }
+
+    for key in line.routes { if !(line.taps.any { t => t.talker == key }) { line.taps.push(TalkTap { talker: key, level: 0.0 }) } }
+    let open = linear(line.plan.talk_gain_millidb)
+    for i in 0..line.taps.len() {
+        let tap = line.taps[i]
+        let to = if line.routes.contains(tap.talker) { open } else { 0.0f32 }
+        if talk_block(talk, tap.talker, n / 2) is .Some(at) {
+            add_talk(talk[at].samples, Ramp { from: tap.level, to }, mut line.samples[0..n])
+            line.taps[i].level = to
+        } else { line.taps[i].level = 0.0 }
+    }
+    let routes = line.routes.clone()
+    line.taps.retain { t => t.level != 0.0 || routes.contains(t.talker) }
+    guard_ears(mut line.samples[0..n])
+    line.length = n
+}
+
+/// `render_with_headphones`, and one block for each line. `p` is the project
+/// the mixer was reconciled with. Talkers and lines change no sample of any
+/// bus, output, monitor or listener. Read `Returns.block` after each call. A
+/// line's trouble is its own silence. After `Topology`, rebuild the mixer and
+/// call again with the same talk.
+pub fn LiveAudio.render_with_returns(mut a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState,
+    sources: [SourceBlock], tracks: [StingerSound], mut phones: Vec<Headphones>, mut r: Returns, talk: [TalkBlock])
+    -> RenderReport fails { RenderError } {
+    for line in mut r.lines { line.length = 0 }
+    if !a.matches_inputs(show) {
+        for h in mut phones { drop_headphones(mut h) }
+        fail RenderError.Topology
+    }
+    prepare_returns(mut a, p, show, phones, mut r)
+    // Cue listeners sit behind the caller's own for one tick.
+    let own = phones.len()
+    for line in mut r.lines {
+        line.lent = 0
+        while line.cues.try_remove(0) is .Some(h) {
+            phones.push(move h)
+            line.lent += 1
+        }
+    }
+    let result = try render_sources(mut a, show, sources, tracks, true, mut phones)
+    for line in mut r.lines {
+        for _ in 0..line.lent { if phones.try_remove(own) is .Some(h) { line.cues.push(move h) } }
+    }
+    let report = result?
+    for line in mut r.lines { if (try finish_return(mut line, a, talk)).is_err() { line.length = 0 } }
+    report
+}

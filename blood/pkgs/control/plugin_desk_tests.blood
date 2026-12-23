@@ -1,0 +1,146 @@
+namespace freemix.control
+
+priv fn plugd_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let chain = freemix.model.PluginChain { slots: [
+        freemix.model.PluginSlot { plugin: "vendor.comp", state_code: "c2VjcmV0", parameters: [
+            freemix.model.PluginParam { name: "z", bits: 1 }, freemix.model.PluginParam { name: "b", bits: 2 },
+        ] },
+        freemix.model.PluginSlot { plugin: "/Users/me/private.vst3", bypassed: true },
+    ] }
+    show.inputs[1].saved_strip = .Some(freemix.model.InputAudioStrip { input: show.inputs[1].id, plugins: chain })
+    show.inputs[1].locked = false
+    show
+}
+
+priv fn plugd_caller(role: freemix.protocol.Role, web: bool = false) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 7, session_id: 9, role, web }
+}
+
+priv fn plugd_command(show: freemix.engine.ShowState, slot: u32, operation: freemix.protocol.PluginDeskOperation)
+    -> freemix.protocol.PluginDeskCommand {
+    freemix.protocol.PluginDeskCommand {
+        input: snapshot_wire_input(show.inputs[1].id), generation: show.inputs[1].generation,
+        fingerprint: plugin_desk_fingerprint(freemix.engine.saved_plugin_chain(show.inputs[1])), slot, operation: operation.clone(),
+    }
+}
+
+priv fn plugd_issue(show: freemix.engine.ShowState, command: freemix.protocol.PluginDeskCommand, caller: freemix.ingress.CallerContext) -> str {
+    match plugin_desk_plan(command, show, caller) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn plugd_read(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, query: freemix.protocol.PluginDeskQuery,
+    samples: [PluginDeskSample]) -> Option<freemix.protocol.PluginDeskMessage> {
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    plugin_desk_reply(show, server, 5, caller, freemix.protocol.PluginDeskRequest { request_id: "q1", query }, samples)
+}
+
+test "plugin desk: wire limits are the model's" {
+    let slots: Vec<freemix.model.PluginSlot> = []
+    for i in 0..freemix.protocol.MAX_PLUGIN_DESK_SLOTS { slots.push(freemix.model.PluginSlot { plugin: "p${i}" }) }
+    for i in 0..freemix.protocol.MAX_PLUGIN_DESK_PARAMETERS {
+        slots[0].parameters.push(freemix.model.PluginParam { name: "${i}", bits: 0 })
+    }
+    slots[1].parameters.push(freemix.model.PluginParam { name: "n".repeat(freemix.protocol.MAX_PLUGIN_DESK_NAME_BYTES), bits: 0 })
+    let chain = freemix.model.PluginChain { slots }
+    assert (try chain.validate()).is_ok()
+    let wide = chain.clone()
+    wide.slots.push(freemix.model.PluginSlot { plugin: "more" })
+    assert (try wide.validate()).is_err()
+    let many = chain.clone()
+    many.slots[0].parameters.push(freemix.model.PluginParam { name: "more", bits: 0 })
+    assert (try many.validate()).is_err()
+    chain.slots[1].parameters[0].name.push("n")
+    assert (try chain.validate()).is_err()
+}
+
+test "plugin desk: commands become edits of the slot that was read" {
+    let show = plugd_show()
+    let audio = plugd_caller(.Audio)
+    let set = plugd_command(show, 0, .SetParameter { name: "z", value_bits: 7 })
+    let .Ok(edit) = plugin_desk_plan(set, show, audio) else { assert false; return }
+    assert edit.plugin == "vendor.comp" && edit.generation == show.inputs[1].generation && edit.input == show.inputs[1].id
+    let .Parameters { parameters } = edit.change else { assert false; return }
+    assert parameters.len() == 2 && parameters[0].name == "z" && parameters[0].bits == 7 && parameters[1].name == "b"
+    let clear = plugin_desk_plan(plugd_command(show, 0, .ClearParameter { name: "z" }), show, audio)
+    assert clear is .Ok(e) && e.change is .Parameters { parameters: left } && left.len() == 1
+    let more = plugin_desk_plan(plugd_command(show, 1, .SetParameter { name: "new", value_bits: 0 }), show, audio)
+    assert more is .Ok(e) && e.plugin == "/Users/me/private.vst3" && e.change is .Parameters { parameters: one } && one.len() == 1
+    assert freemix.engine.apply_plugin_chain(mut show, edit) is .Ok(changed) && changed
+    assert plugd_issue(show, set, audio) == "plugins_changed"
+    let state = plugd_command(show, 0, .SetState { state: freemix.protocol.PluginStateCode { code: "cHJpdmF0ZQ" } })
+    assert plugd_issue(show, state, audio) == ""
+    assert plugin_desk_audit(state) == "{\"operation\":\"plugin_set_state\",\"input\":${show.inputs[1].id.value},\"slot\":0}"
+}
+
+test "plugin desk: only native audio roles edit, and only operators restart" {
+    let show = plugd_show()
+    let cmd = plugd_command(show, 0, .Bypass { bypassed: true })
+    let restart = freemix.protocol.PluginRestartRequest {
+        request_id: "r1", input: cmd.input, generation: cmd.generation, fingerprint: cmd.fingerprint, slot: 0,
+    }
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Audio, .Operator, .Admin]
+    for role in roles {
+        let audio = role.allows_audio()
+        assert (plugd_issue(show, cmd, plugd_caller(role)) == "") == audio
+        assert plugd_read(show, plugd_caller(role), .Chains { offset: 0 }, []).is_some() == audio
+        assert plugd_issue(show, cmd, plugd_caller(role, true)) == "plugins_forbidden"
+        assert plugd_read(show, plugd_caller(role, true), .Chains { offset: 0 }, []).is_none()
+        assert plugin_restart_target(show, plugd_caller(role), restart).is_ok() == (role is .Operator | .Admin)
+        assert plugin_restart_target(show, plugd_caller(role, true), restart).is_err()
+    }
+    let operator = plugd_caller(.Operator)
+    cmd.generation += 1
+    restart.generation += 1
+    assert plugd_issue(show, cmd, operator) == "input_changed"
+    assert plugin_restart_target(show, operator, restart) is .Err(why) && why.issue == "input_changed"
+    assert plugd_issue(show, plugd_command(show, 2, .Bypass { bypassed: true }), operator) == "unknown_plugin_slot"
+}
+
+test "plugin desk: answers hold no state and no path, and status only of this row" {
+    let show = plugd_show()
+    let row = show.inputs[1].clone()
+    let live = freemix.protocol.PluginDeskLive { phase: .Running, starts: 2 }
+    let samples = [
+        PluginDeskSample { input: row.id, generation: row.generation, plugin: "vendor.comp", live: live.clone() },
+        PluginDeskSample { input: row.id, generation: row.generation + 1, plugin: "/Users/me/private.vst3", live },
+    ].to_vec()
+    let audio = plugd_caller(.Audio)
+    let .Some(page) = plugd_read(show, audio, .Chains { offset: 0 }, samples.view_of()) else { assert false; return }
+    let text = std.json.encode(page)
+    assert !text.contains("c2VjcmV0") && !text.contains("Users") && page.revision == 5
+    let .Chains { total, chains, .. } = page.reply else { assert false; return }
+    assert total == 1 && chains.len() == 1 && chains[0].slots.len() == 2 && chains[0].slots[0].has_state
+    assert chains[0].slots[0].label == "vendor.comp" && chains[0].slots[1].label == "Plugin 2"
+    assert chains[0].slots[0].live is .Some(l) && l.starts == 2 && chains[0].slots[1].live.is_none()
+    assert plugd_read(show, audio, .Chains { offset: 9 }, []) is .Some(end) && end.reply is .Chains { chains: none, .. } && none.is_empty()
+    let query: freemix.protocol.PluginDeskQuery = .Parameters { input: snapshot_wire_input(row.id), slot: 0 }
+    assert plugd_read(show, audio, query, []) is .Some(one) && one.reply is .Parameters { parameters, fingerprint, .. } &&
+        parameters.len() == 2 && fingerprint == chains[0].fingerprint
+    assert plugd_read(show, audio, .Parameters { input: snapshot_wire_input(row.id), slot: 2 }, []).is_none()
+}
+
+test "plugin desk: a full show is read in pages without a gap" {
+    let show = plugd_show()
+    let chain = freemix.model.PluginChain {}
+    let quotes = "\"".repeat(100)
+    for i in 0..8 { chain.slots.push(freemix.model.PluginSlot { plugin: "${i}${quotes}" }) }
+    let base = show.inputs[1].clone()
+    show.inputs = []
+    for id in 1..=60 {
+        let row = base.clone()
+        row.id = freemix.types.InputId { value: id }
+        row.saved_strip = .Some(freemix.model.InputAudioStrip { input: row.id, plugins: chain.clone() })
+        show.inputs.push(row)
+    }
+    let seen: u32 = 0
+    let pages: u64 = 0
+    while seen < 60 {
+        let .Some(page) = plugd_read(show, plugd_caller(.Admin), .Chains { offset: seen }, []) else { assert false; return }
+        let .Chains { total, chains, .. } = page.reply else { assert false; return }
+        assert total == 60 && !chains.is_empty() && chains[0].input.value == seen.to_u64() + 1
+        seen += chains.len().to_u32()
+        pages += 1
+    }
+    assert seen == 60 && pages > 1
+}

@@ -133,6 +133,10 @@ fn authorize_submit(
     caller: freemix.ingress.CallerContext,
     payload: freemix.protocol.CommandPayload,
 ) -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    // This gate is shared with receipt lookups. A reconnect with reduced
+    // privileges cannot use a known key to read a private desk's answer.
+    if payload is .Animation { .. } { animation_access(caller)? }
+    if payload is .Plugins { .. } && !plugin_desk_allowed(caller) { return .Err(plugin_forbidden()) }
     authorize_action(caller, payload_required_action(payload))
 }
 
@@ -397,12 +401,7 @@ pub fn control_submit_at(
     // Live transport starts on the next picture, so even a one-frame entry
     // is visible. The daemon clock submits its boundaries during that tick.
     let frame = if cmd.payload is .Playlist { .. } { core.now_frame.saturating_add(1) } else { core.now_frame }
-    let plan = match command_payload_to_engine_plan(
-        cmd.payload.clone(),
-        core.show(),
-        frame,
-        caller.web,
-    ) {
+    let plan = match peer_plan(core, caller, cmd, frame) {
         .Ok(value) => value
         .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
     }
@@ -419,6 +418,31 @@ pub fn control_submit_at(
         core.script_grants.capture(freemix.engine.authority_show_view(core.engine), caller.web)
     }
     move answer
+}
+
+/// Desk edits name a whole version of the document. Resolve them against
+/// the same show to which the authority will apply their single undo step.
+priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage, frame: u64) -> Result<ControlCommandPlan, ControlRefusal> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    match cmd.payload {
+        .Animation { change } => {
+            let command: freemix.engine.EngineCommand = match animation_plan(show, caller, core.revision(), cmd.expected_revision, change)? {
+                .Scene { scene } => .SetSceneAnimation { scene: scene.id, animation: scene.animation.clone() },
+                .Title { input, animation } => .SetTitleAnimation { input, animation: .Some(move animation) },
+            }
+            .Ok(ControlCommandPlan { commands: [move command] })
+        },
+        .Plugins { operation } => {
+            if cmd.expected_revision != .Some(core.revision()) {
+                return .Err(plugin_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+                    "the show changed; read the plugin chain again"))
+            }
+            let edit = plugin_desk_plan(operation, show, caller)?
+            .Ok(ControlCommandPlan { commands: [.SetInputPlugins { edit: move edit }] })
+        },
+        _ => command_payload_to_engine_plan(cmd.payload, show, frame, caller.web),
+    }
 }
 
 // Internal frame actions have no wire representation. They pass through the
@@ -535,6 +559,9 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                     "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
                                 .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
                                 .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
+                                .Peer(.Plugins { operation }) => plugin_desk_audit(operation),
+                                .Peer(.Animation { change }) =>
+                                    "{\"operation\":\"animation_edit\",\"owner\":${std.json.encode(change.owner)}}",
                                 .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
                                 .Peer(.ScriptRecovery { operation }) =>
                                     "{\"operation\":\"${operation.token()}\",\"script\":${operation.script()}}",

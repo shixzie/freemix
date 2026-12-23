@@ -1,0 +1,54 @@
+namespace freemix.protocol
+
+priv fn pw_command(operation: PluginDeskOperation) -> PluginDeskCommand {
+    PluginDeskCommand { input: WireInputId { value: 3 }, generation: 2, fingerprint: 9, slot: 1, operation: operation.clone() }
+}
+
+test "plugin desk: commands round trip, keep every bit and never show state" {
+    let operations: Vec<PluginDeskOperation> = [
+        .Bypass { bypassed: true }, .SetParameter { name: "gain", value_bits: 0x3dcc_cccd }, .ClearParameter { name: "gain" },
+        .SetState { state: PluginStateCode { code: "c2VjcmV0" } }, .Move { to: 7 },
+    ]
+    for operation in operations {
+        let cmd = pw_command(operation)
+        cmd.validate()?
+        assert std.json.decode<PluginDeskCommand>(std.json.encode(cmd))? == cmd
+        assert !"${cmd}".contains("c2VjcmV0")
+    }
+}
+
+test "plugin desk: commands and requests outside the limits are refused" {
+    let bad: Vec<PluginDeskOperation> = [
+        .SetParameter { name: " ", value_bits: 0 }, .SetParameter { name: "a", value_bits: 0x7fc0_0000 },
+        .SetParameter { name: "a", value_bits: 0xff80_0000 }, .ClearParameter { name: "x".repeat(65) }, .Move { to: 8 },
+        .SetState { state: PluginStateCode { code: "A".repeat(MAX_PLUGIN_DESK_STATE_BYTES + 1) } },
+    ]
+    for operation in bad { assert (try pw_command(operation).validate()).is_err() }
+    let cmd = pw_command(.Bypass { bypassed: true })
+    cmd.slot = 8
+    assert (try cmd.validate()).is_err()
+    cmd.slot = 0
+    cmd.input = WireInputId { value: 0 }
+    assert (try cmd.validate()).is_err()
+    let restart = PluginRestartRequest { request_id: "r1", input: WireInputId { value: 3 }, generation: 2, fingerprint: 9, slot: 0 }
+    assert (try restart.validate()).is_ok()
+    restart.request_id = ""
+    assert (try restart.validate()).is_err()
+    assert (try PluginDeskRequest { request_id: "q", query: .Parameters { input: WireInputId { value: 0 }, slot: 0 } }.validate()).is_err()
+}
+
+test "plugin desk: answers refuse text that could come from a plugin" {
+    let slot = PluginDeskSlot { label: "Comp", bypassed: false, parameters: 1, has_state: true, live: .Some(PluginDeskLive { phase: .Running, fault: .Some("exited") }) }
+    let chain = PluginDeskChain { input: WireInputId { value: 3 }, name: "Mic", generation: 1, fingerprint: 5, slots: [slot] }
+    let msg = PluginDeskMessage {
+        request_id: "q", server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, revision: 4,
+        reply: .Chains { offset: 0, total: 1, chains: [chain.clone()] },
+    }
+    msg.validate()?
+    assert std.json.decode<PluginDeskMessage>(std.json.encode(msg))? == msg
+    chain.slots[0].live = .Some(PluginDeskLive { phase: .Refused, fault: .Some("/Users/me/key") })
+    msg.reply = .Chains { offset: 0, total: 1, chains: [chain.clone()] }
+    assert (try msg.validate()).is_err()
+    msg.reply = .Chains { offset: 0, total: 1, chains: [] }
+    assert (try msg.validate()).is_err()
+}

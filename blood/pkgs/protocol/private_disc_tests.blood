@@ -1,0 +1,44 @@
+namespace freemix.protocol
+
+priv fn wire_disc(input: u64, operation: str) -> CommandMessage {
+    CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION, id: "d1", idempotency_key: "d1", expected_revision: .None, deadline_ms: .None,
+        payload: .Disc { input: WireInputId { value: input }, operation: operation.clone() },
+    }
+}
+
+test "disc wire: a disc command has one flat tag and exact fields" {
+    let payload = CommandPayload.Disc { input: id2(), operation: "title:2:5" }
+    let raw = "{\"Disc\":{\"input\":2,\"operation\":\"title:2:5\"}}"
+    assert std.json.encode(payload) == raw && std.json.decode<CommandPayload>(raw)? == payload && payload.token() == "disc"
+    for bad in ["{\"Disc\":{\"input\":2}}", "{\"Disc\":{\"operation\":\"play\"}}", "{\"Disc\":{}}", "{\"Disc\":\"play\"}",
+        "{\"Disc\":{\"input\":2,\"operation\":7}}", "{\"disc\":{\"input\":2,\"operation\":\"play\"}}",
+        "{\"Disc\":{\"input\":2,\"operation\":\"play\"},\"Cut\":{}}"] {
+        assert (try std.json.decode<CommandPayload>(bad)).is_err()
+    }
+    let line = encode_client_line(ClientMessage.Command(wire_disc(2, "menu:root")))?
+    assert decode_client_line(line)? == ClientMessage.Command(wire_disc(2, "menu:root"))
+    // A second spelling is refused at the wire, before anyone sees the command.
+    assert (try decode_client_line(line.replace("menu:root", "menu:Root"))).is_err()
+}
+
+test "disc wire: every operation has one spelling and exact limits" {
+    for good in ["play", "pause", "stop", "next", "previous", "resume", "up", "press", "skip-still",
+        "menu:title", "menu:root", "menu:subtitles", "menu:audio", "menu:angle", "menu:chapters",
+        "move:up", "move:down", "move:left", "move:right", "title:1", "title:99", "title:1:2", "title:99:999",
+        "chapter:1", "chapter:999", "button:1", "button:36", "point:0:0", "point:719:575",
+        "audio:1", "audio:8", "audio:off", "subtitles:1", "subtitles:32", "subtitles:off"] {
+        assert valid_disc_operation(good)
+        wire_disc(2, good).validate()?
+    }
+    for bad in ["", " ", "Play", "play ", " play", "play:", ":play", "play\n", "eject", "menu", "menu:", "menu:Root", "menu:first",
+        "move:off", "title", "title:", "title:0", "title:100", "title:01", "title:+1", "title:-1", "title: 1", "title:1 ", "title:0x1",
+        "title:1:", "title:1:0", "title:1:1", "title:1:02", "title:1:1000", "title:1:2:3", "chapter:0", "chapter:1000", "chapter:05",
+        "chapter:1:2", "chapter:off", "button:0", "button:37", "button:off", "point:1", "point:720:0", "point:0:576", "point:00:0",
+        "point:1:2:3", "audio:0", "audio:9", "audio:OFF", "audio:off:1", "subtitles:0", "subtitles:33", "subtitles:01",
+        "chapter:18446744073709551617", "title:1:2                                "] {
+        assert !valid_disc_operation(bad)
+        assert (try wire_disc(2, bad).validate()).is_err()
+    }
+    assert (try wire_disc(0, "play").validate()).is_err()
+}

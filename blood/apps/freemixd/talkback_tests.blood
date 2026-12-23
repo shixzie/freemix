@@ -1,0 +1,156 @@
+namespace freemixd_main
+
+// The real lobby, mixer and queues with constant sound. No device, socket,
+// process or file.
+
+priv const TB_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+
+priv struct TalkRig {
+    t: Talkback
+    mixer: freemix.live_audio.LiveAudio
+    show: freemix.engine.ShowState
+    project: freemix.model.Project
+    phones: Vec<freemix.live_audio.Headphones> = []
+}
+
+priv fn tb_rig() -> TalkRig fails { MediaError, freemix.live_audio.RenderError } {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FrameRate { num: 50, den: 1 }
+    let project = freemix.model.Project {}
+    // Output 1 of the desk has another ID in the project.
+    project.outputs.push(freemix.model.Output { id: freemix.types.OutputId { value: 70 } })
+    project.logical_outputs.push(freemix.model.LogicalOutputConfig {
+        slot: freemix.model.LogicalOutputSlot(1), output: freemix.types.OutputId { value: 70 }, source: .Program, audio: .Master,
+    })
+    TalkRig { t: new_talkback(show.frame_rate)?, mixer: freemix.live_audio.LiveAudio.new(project, show)?, show, project }
+}
+
+priv fn tb_tick(mut rig: TalkRig) needs { freemix.guest.GuestLobby } fails { freemix.live_audio.RenderError } {
+    let voices = begin_talkback(mut rig.t, rig.project, rig.show.frame_rate, rig.mixer.next_frames())
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    add_guest_voices(rig.mixer, mut blocks, move voices)
+    let result = try render_talkback(mut rig.mixer, rig.project, rig.show, blocks, [], mut rig.phones, mut rig.t)
+    finish_talkback(mut rig.t)
+    let _ = result?
+    rig.show.current_frame += 1
+}
+
+priv fn tb_join(lobby: u64, name: str) -> (freemix.guest.GuestId, str) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let invite = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Link", .None, 60_000, false)?
+    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, name, TB_KEY)?
+    let link = freemix.guest.GuestLobby.connect(seat.token)?
+    freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .Some(40.0) } },
+        audio_on: true, video_on: false,
+    })?
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Admit { guest: seat.guest, allows: freemix.guest.LobbyAllows { audio: true } })?
+    (seat.guest, seat.token.clone())
+}
+
+priv fn tb_open(mut rig: TalkRig, token: str) -> u64 needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let link = freemix.guest.GuestLobby.connect(token)?
+    let ticket = freemix.guest.GuestLobby.ticket(link)?
+    open_talk_path(mut rig.t, ticket.token)?.generation
+}
+
+/// The last sample of the newest packet; -1 without one.
+priv fn tb_last(mut rig: TalkRig, guest: u64, generation: u64) -> f32 {
+    let v = -1.0f32
+    while take_guest_return(mut rig.t, guest, generation) is .Some(packet) { v = packet.samples[packet.samples.len() - 1] }
+    v
+}
+
+priv fn tb_monitor(mut rig: TalkRig, session: u64) -> f32 {
+    let v = -1.0f32
+    while take_talk_monitor(mut rig.t, session) is .Some(packet) { v = packet.samples[packet.samples.len() - 1] }
+    v
+}
+
+priv fn tb_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001 }
+
+priv fn tb_on_air(rig: TalkRig) -> f32 { rig.mixer.program()[rig.mixer.program().len() - 1] }
+
+test "talkback live: two guests hear each other, one hears the producer, and a reconnect starts clean" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } {
+        let grants = freemix.guest.lobby_operator_grants()
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_token) = tb_join(lobby, "Ana")?
+        let (bo, bo_token) = tb_join(lobby, "Bo")?
+        let a = tb_open(mut rig, ana_token)?
+        let b = tb_open(mut rig, bo_token)?
+        for (guest, value) in [(ana, 1u64), (bo, 2u64)] {
+            let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest, input: .Some(rig.show.inputs[value - 1].id) })?
+            let _ = run_talkback(mut rig.t, 9, .Operator, .Levels { guest, levels: freemix.guest.GuestReturnLevels { dim: false } })?
+        }
+        // Ana hears output 1, Bo Master. Only Ana gets the producer's voice.
+        freemix.guest.GuestLobby.run(grants, lobby, .Return { guest: ana, video: .None, audio: .Output { output: freemix.guest.ReturnOutput { number: 1 } } })?
+        freemix.guest.GuestLobby.run(grants, lobby, .Talkback { guest: ana, state: .On })?
+        assert (try claim_talk(mut rig.t, 9, .Viewer)) is .Err(.Domain(.PermissionDenied { .. }))
+        claim_talk(mut rig.t, 9, .Operator)?
+        assert (try claim_talk(mut rig.t, 10, .Admin)) is .Err(.Full) && !push_talk(mut rig.t, 10, [1.0f32; 8])
+        assert (try run_talkback(mut rig.t, 10, .Admin, .Listen { to: .Guest(ana), on: true })) is .Err(.NotAllowed)
+        for _ in 0..12 {
+            assert push_guest_voice(mut rig.t, ana.value, a, Vec.filled(960, 0.5f32))
+            assert push_guest_voice(mut rig.t, bo.value, b, Vec.filled(960, 0.25f32))
+            assert push_talk(mut rig.t, 9, Vec.filled(960, 0.125f32))
+            tb_tick(mut rig)?
+        }
+        assert tb_near(tb_on_air(rig), 0.75)
+        assert tb_near(tb_last(mut rig, ana.value, a), 0.375) && tb_near(tb_last(mut rig, bo.value, b), 0.5)
+        assert tb_near(tb_monitor(mut rig, 9), 0.0) && tb_monitor(mut rig, 10) == -1.0
+        let people = freemix.guest.GuestLobby.desk(grants, 0)?.people.clone()
+        let status = talkback_status(rig.t, people)
+        assert status.len() == 2 && status[0].talking && !status[1].talking && status[0].fault.is_none()
+        assert status[0].echo == "healthy" && status[0].delay == "healthy" && status[0].input == .Some(rig.show.inputs[0].id.value)
+        assert talkback_status(rig.t, []).is_empty()
+
+        // The producer listens to Bo alone; the air does not change.
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Listen { to: .Guest(bo), on: true })?
+        for _ in 0..3 {
+            let _ = push_guest_voice(mut rig.t, ana.value, a, Vec.filled(960, 0.5f32))
+            let _ = push_guest_voice(mut rig.t, bo.value, b, Vec.filled(960, 0.25f32))
+            tb_tick(mut rig)?
+        }
+        assert tb_near(tb_monitor(mut rig, 9), 0.25) && tb_near(tb_on_air(rig), 0.75)
+
+        // Ana connects again. The old path is dead at once, in both directions.
+        let next = tb_open(mut rig, ana_token)?
+        assert next > a && !push_guest_voice(mut rig.t, ana.value, a, Vec.filled(960, 1.0f32))
+        assert take_guest_return(mut rig.t, ana.value, a).is_none() && take_guest_return(mut rig.t, ana.value, next).is_none()
+        for _ in 0..12 {
+            let _ = push_guest_voice(mut rig.t, ana.value, next, Vec.filled(960, 0.5f32))
+            let _ = push_guest_voice(mut rig.t, bo.value, b, Vec.filled(960, 0.25f32))
+            tb_tick(mut rig)?
+        }
+        assert tb_near(tb_last(mut rig, ana.value, next), 0.25) && tb_near(tb_on_air(rig), 0.75)
+
+        release_talk(mut rig.t, 9)
+        freemix.guest.GuestLobby.run(grants, lobby, .Remove { guest: ana })?
+        tb_tick(mut rig)?
+        assert tb_near(tb_on_air(rig), 0.25) && take_guest_return(mut rig.t, ana.value, next).is_none()
+        assert !push_guest_voice(mut rig.t, ana.value, next, Vec.filled(960, 0.5f32)) && rig.t.paths.len() == 1
+        close_talkback(mut rig.t)
+        tb_tick(mut rig)?
+        assert rig.t.paths.is_empty() && tb_on_air(rig) == 0.0
+    } }
+}
+
+test "talkback live: a slow transport drops the oldest sound, and another provider keeps its input" {
+    let q = TalkOut {}
+    for i in 0..12 { push_talk_out(mut q, Vec.filled(1920, i.to_f32())) }
+    assert q.samples.len() == TALK_QUEUE * 2 && q.dropped == 1920
+    let .Some(packet) = take_talk_out(mut q) else { assert false; return }
+    assert packet.first_frame == 1920 && packet.samples.len() == 1920 && packet.samples[0] == 2.0
+    let rig = tb_rig()?
+    let input = rig.show.inputs[0].id
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    blocks.push(freemix.live_audio.SourceBlock { input, samples: Vec.filled(1920, 0.5f32) })
+    let voices: Vec<freemix.live_audio.SourceBlock> = []
+    voices.push(freemix.live_audio.SourceBlock { input, samples: Vec.filled(960, 0.25f32), channels: 1, layout: .Some(.Mono) })
+    voices.push(freemix.live_audio.SourceBlock { input: freemix.types.InputId { value: 999 }, samples: Vec.filled(960, 0.25f32), channels: 1 })
+    add_guest_voices(rig.mixer, mut blocks, move voices)
+    assert blocks.len() == 1 && blocks[0].channels == 2
+}

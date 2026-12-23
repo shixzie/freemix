@@ -48,13 +48,17 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, DataFeeds, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
+        TitlePreviewQueue, DataFeeds, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
+
+    fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView {
+        state.with { core => surface_view(core, media, targets) }
+    }
 
     fn handshake(
         caller: freemix.ingress.CallerContext,
@@ -116,6 +120,48 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             let sample = media.with { live => current_mic_status(live, show) }
             freemix.control.editor_mic(core, caller, show.mic_automix, request, sample)
         }
+    }
+
+    fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage> {
+        media.with { live => GuestStudio.lobby(live, caller, request) }
+    }
+
+    fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> {
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            media.with { mut live => GuestStudio.talk(mut live, show, caller, core.server, request, now_ms) }
+        }
+    }
+
+    fn talkback_disconnect(session_id: u64) {
+        media.with { mut live => GuestStudio.leave(mut live, session_id) }
+    }
+
+    fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
+        -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            let show = freemix.engine.authority_show_view(core.engine)
+            match freemix.control.animation_query_reply(show, caller, core.server, core.revision(), request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
+    fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
+        -> Option<freemix.protocol.PluginDeskMessage> {
+        if !freemix.control.plugin_desk_allowed(caller) { return .None }
+        state.with { core =>
+            let samples = media.with { live => plugin_desk_samples(live.plugins) }
+            freemix.control.editor_plugins(core, caller, request, samples.view_of())
+        }
+    }
+
+    fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        state.with { core => .Some(restart_processor_show(media, core, caller, request)) }
     }
 
     fn ptz_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, now_ms: u64)

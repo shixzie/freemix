@@ -1,0 +1,278 @@
+namespace freemixd_main
+
+// The real lobby, mixer, queues and permission check. No device, socket,
+// process or file. `tb_*` comes from `talkback_tests`.
+
+priv struct DeskRig {
+    rig: TalkRig
+    d: TalkDesk
+    now: u64 = 1_000
+    serial: u64 = 0
+}
+
+priv fn td_caller(session: u64, role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: session, session_id: session, role }
+}
+
+priv fn td_rig() -> DeskRig fails { MediaError, freemix.live_audio.RenderError, freemix.daemon_arguments.ArgError } {
+    let rig = tb_rig()?
+    let roster = talk_roster(rig.show)
+    // The first two inputs may carry guests, the third may not.
+    let d = new_talk_desk(7, 3, [roster[0].input.value, roster[1].input.value], roster)?
+    DeskRig { rig: move rig, d: move d }
+}
+
+priv fn td_ask_as(mut r: DeskRig, caller: freemix.ingress.CallerContext, action: freemix.protocol.TalkbackAction)
+    -> freemix.protocol.TalkbackAnswer needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.WireError } {
+    r.serial += 1
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 3, log_id: "l" }
+    let message = talk_desk_request(mut r.d, mut r.rig.t, caller, server,
+        freemix.protocol.TalkbackRequest { request_id: "r${r.serial}", action: action.clone() }, r.now)
+    message.validate()?
+    assert message.request_id == "r${r.serial}" && message.server == server
+    message.answer.clone()
+}
+
+priv fn td_ask(mut r: DeskRig, session: u64, action: freemix.protocol.TalkbackAction) -> freemix.protocol.TalkbackAnswer
+    needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.WireError } {
+    td_ask_as(mut r, td_caller(session, .Operator), action)?
+}
+
+priv fn td_tick(mut r: DeskRig) needs { freemix.guest.GuestLobby } fails { freemix.live_audio.RenderError } {
+    let roster = talk_roster(r.rig.show)
+    talk_desk_tick(mut r.d, mut r.rig.t, roster, 3, r.now)
+    tb_tick(mut r.rig)?
+    r.now += 20
+}
+
+priv fn td_claim(mut r: DeskRig, session: u64) -> freemix.protocol.TalkLease
+    needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.WireError } {
+    let .Status(status) = td_ask(mut r, session, .Claim { run: 7 })? else { assert false; return freemix.protocol.TalkLease { run: 0, epoch: 0 } }
+    assert status.held && status.lease.is_some() && status.expires_in_ms == TALK_LEASE_MS
+    status.lease ?? freemix.protocol.TalkLease { run: 0, epoch: 0 }
+}
+
+priv fn td_send(mut r: DeskRig, session: u64, lease: freemix.protocol.TalkLease, first_frame: u64, value: f32) -> freemix.protocol.TalkbackAnswer
+    needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.WireError } {
+    let sound = freemix.protocol.TalkSound { first_frame, pcm: freemix.protocol.TalkPcm.from_samples(Vec.filled(960, value)) }
+    let key = r.d.key
+    td_ask(mut r, session, .Exchange { lease, key, sound })?
+}
+
+priv fn td_say(mut r: DeskRig, session: u64, lease: freemix.protocol.TalkLease, first_frame: u64, value: f32) -> freemix.protocol.TalkSoundReply
+    needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.WireError, freemix.protocol.TalkFault } {
+    match td_send(mut r, session, lease, first_frame, value)? {
+        .Sound(reply) => reply.clone(),
+        .Refused(why) => fail why,
+        .Status(_) => fail freemix.protocol.TalkFault.Invalid,
+    }
+}
+
+priv fn td_guest(guest: freemix.guest.GuestId, slot: u8, generation: u64) -> freemix.protocol.TalkGuest {
+    freemix.protocol.TalkGuest { slot, guest: guest.value, generation }
+}
+
+test "talkback desk: only one native operator talks, and only for as long as they ask" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+            assert td_ask_as(mut r, td_caller(9, role), .Status)? == .Refused(.Forbidden)
+            assert td_ask_as(mut r, td_caller(9, role), .Claim { run: 7 })? == .Refused(.Forbidden)
+        }
+        let web = td_caller(9, .Admin)
+        web.web = true
+        assert td_ask_as(mut r, web, .Claim { run: 7 })? == .Refused(.NativeOnly)
+        assert td_ask(mut r, 9, .Claim { run: 8 })? == .Refused(.Stale)
+
+        let lease = td_claim(mut r, 9)?
+        assert td_claim(mut r, 9)? == lease
+        assert td_ask_as(mut r, td_caller(10, .Admin), .Claim { run: 7 })? == .Refused(.Busy)
+        assert td_ask(mut r, 10, .Release { lease })? == .Refused(.Lapsed)
+        assert td_send(mut r, 10, lease, 0, 0.5)? == .Refused(.Lapsed)
+        let .Status(seen) = td_ask(mut r, 10, .Status)? else { assert false; return }
+        assert seen.held && seen.lease.is_none() && seen.inputs.len() == 2 && seen.inputs[0].generation.is_some()
+
+        // An exchange keeps the lease; silence ends it to the millisecond.
+        r.now += TALK_LEASE_MS - 1
+        assert td_say(mut r, 9, lease, 0, 0.5)?.dropped == .Some(.Off)
+        r.now += TALK_LEASE_MS - 1
+        assert td_ask(mut r, 10, .Claim { run: 7 })? == .Refused(.Busy)
+        r.now += 1
+        let next = td_claim(mut r, 10)?
+        assert next.epoch > lease.epoch && td_send(mut r, 9, lease, 960, 0.5)? == .Refused(.Lapsed)
+
+        // The session that ends frees it, another one does not.
+        talk_desk_disconnect(mut r.d, mut r.rig.t, 9)
+        assert r.d.hold.held
+        talk_desk_disconnect(mut r.d, mut r.rig.t, 10)
+        assert !r.d.hold.held && r.rig.t.seat.is_none()
+        // So does the loss of its role.
+        let _ = td_claim(mut r, 9)?
+        assert td_ask_as(mut r, td_caller(9, .Viewer), .Status)? == .Refused(.Forbidden) && r.rig.t.seat.is_none()
+        // The tick alone ends one that is not heard of again.
+        let _ = td_claim(mut r, 9)?
+        r.now += TALK_LEASE_MS
+        td_tick(mut r)?
+        assert !r.d.hold.held && r.rig.t.seat.is_none()
+        close_talk_desk(mut r.d, mut r.rig.t)
+        assert td_ask(mut r, 9, .Status)? == .Refused(.Closing)
+    } }
+}
+
+test "talkback desk: a producer talks to one guest and hears another, off air, until a reconnect" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_token) = tb_join(lobby, "Ana")?
+        let (bo, bo_token) = tb_join(lobby, "Bo")?
+        let ana_line = td_guest(ana, 1, tb_open(mut r.rig, ana_token)?)
+        let bo_line = td_guest(bo, 2, tb_open(mut r.rig, bo_token)?)
+        let lease = td_claim(mut r, 9)?
+        assert td_ask(mut r, 9, .Talk { lease, guest: td_guest(ana, 2, ana_line.generation), on: true })? == .Refused(.Stale)
+        assert td_ask(mut r, 9, .Talk { lease, guest: td_guest(ana, 1, ana_line.generation + 1), on: true })? == .Refused(.Stale)
+        let .Status(on) = td_ask(mut r, 9, .Talk { lease, guest: ana_line, on: true })? else { assert false; return }
+        assert on.lines.len() == 2 && on.lines[0].talking && on.lines[0].name == "Ana" && !on.lines[1].talking
+        assert td_ask(mut r, 9, .Listen { lease, guest: bo_line, on: true })? is .Status(_)
+
+        let heard: f32 = 0.0
+        let position = 0u64
+        for _ in 0..15 {
+            let _ = push_guest_voice(mut r.rig.t, bo.value, bo_line.generation, Vec.filled(960, 0.25f32))
+            let reply = td_say(mut r, 9, lease, position, 0.5)?
+            assert reply.dropped.is_none() && reply.talking
+            let ear = reply.sound.pcm.samples()
+            if !ear.is_empty() { heard = ear[ear.len() - 1] }
+            position += 960
+            td_tick(mut r)?
+        }
+        assert std.f32.abs(heard - 0.25) < 0.001
+        assert std.f32.abs(tb_last(mut r.rig, ana.value, ana_line.generation) - 0.5) < 0.001
+        assert tb_near(tb_last(mut r.rig, bo.value, bo_line.generation), 0.0) && tb_on_air(r.rig) == 0.0
+
+        // Another operator presses Bo's key in the lobby. The microphone is
+        // not theirs to open.
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Talkback { guest: bo, state: .On })?
+        for _ in 0..3 {
+            let _ = td_say(mut r, 9, lease, position, 0.5)?
+            position += 960
+            td_tick(mut r)?
+        }
+        assert tb_near(tb_last(mut r.rig, bo.value, bo_line.generation), 0.0)
+
+        // Ana connects again: the key is up, and sound is no longer taken.
+        let back = td_guest(ana, 1, tb_open(mut r.rig, ana_token)?)
+        td_tick(mut r)?
+        let after = td_say(mut r, 9, lease, position, 0.5)?
+        assert after.dropped == .Some(.Off) && !after.talking
+        for _ in 0..3 { td_tick(mut r)? }
+        assert tb_near(tb_last(mut r.rig, ana.value, back.generation), 0.0)
+        assert td_ask(mut r, 9, .Talk { lease, guest: ana_line, on: true })? == .Refused(.Stale)
+        assert td_ask(mut r, 9, .Talk { lease, guest: back, on: true })? is .Status(_)
+        // The producer's session ends with the key down.
+        talk_desk_disconnect(mut r.d, mut r.rig.t, 9)
+        let desk = freemix.guest.GuestLobby.desk(freemix.guest.lobby_operator_grants(), 0)?
+        for person in desk.people { assert person.talkback == .Off }
+        assert tb_on_air(r.rig) == 0.0
+    } }
+}
+
+test "talkback desk: late, repeated, excess and wrongly addressed sound is dropped" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_token) = tb_join(lobby, "Ana")?
+        let line = td_guest(ana, 1, tb_open(mut r.rig, ana_token)?)
+        let lease = td_claim(mut r, 9)?
+        let old = r.d.key
+        assert td_ask(mut r, 9, .Talk { lease, guest: line, on: true })? is .Status(_) && r.d.key == old + 1
+        assert td_say(mut r, 9, lease, 0, 0.5)?.dropped.is_none() && td_say(mut r, 9, lease, 0, 0.5)?.dropped == .Some(.Repeated)
+        let sound = freemix.protocol.TalkSound { first_frame: 960, pcm: freemix.protocol.TalkPcm.from_samples(Vec.filled(960, 0.5f32)) }
+        let .Sound(wrong) = td_ask(mut r, 9, .Exchange { lease, key: old, sound })? else { assert false; return }
+        assert wrong.dropped == .Some(.Key) && wrong.key == r.d.key && r.d.hold.waiting.len() == 960
+
+        // The network stops for 600 ms and then brings everything at once:
+        // only what is less than 150 ms old is used.
+        r.now += 620
+        let late = 0u64
+        let used = 0u64
+        for i in 2..32 {
+            match td_say(mut r, 9, lease, i * 960, 0.5)?.dropped {
+                .Some(.Late) | .Some(.TooMuch) => late += 1,
+                .None => used += 1,
+                _ => assert false,
+            }
+        }
+        assert late + used == 30 && used <= 10 && r.d.hold.waiting.len() <= TALK_WAIT_FRAMES
+
+        // The key goes up and down again: nothing said before is left.
+        assert td_ask(mut r, 9, .Talk { lease, guest: line, on: false })? is .Status(_)
+        assert r.d.hold.waiting.is_empty()
+        assert td_ask(mut r, 9, .Talk { lease, guest: line, on: true })? is .Status(_)
+        for _ in 0..5 { td_tick(mut r)? }
+        assert tb_near(tb_last(mut r.rig, ana.value, line.generation), 0.0)
+
+        // Twice as much sound as time.
+        let excess = 0u64
+        for i in 0..60 {
+            if td_say(mut r, 9, lease, 100_000 + i * 960, 0.5)?.dropped == .Some(.TooMuch) { excess += 1 }
+            r.now += 10
+        }
+        assert excess >= 15
+    } }
+}
+
+test "talkback desk: a voice goes only to a granted input of this project and generation" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        assert parse_talk_grants("4,8")? == [4u64, 8] && (try parse_talk_grants("4,4")).is_err() && (try parse_talk_grants("")).is_err()
+        assert (try parse_talk_grants("1,2,3,4,5,6,7,8,9")).is_err() && (try new_talk_desk(7, 3, [999u64], [])).is_err()
+        let r = td_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_token) = tb_join(lobby, "Ana")?
+        let (bo, bo_token) = tb_join(lobby, "Bo")?
+        let ana_line = td_guest(ana, 1, tb_open(mut r.rig, ana_token)?)
+        let bo_line = td_guest(bo, 2, tb_open(mut r.rig, bo_token)?)
+        let roster = talk_roster(r.rig.show)
+        let old = roster[0]
+        old.generation += 1
+        let rows: Vec<(freemix.protocol.TalkInput, u64, freemix.protocol.TalkFault)> = [(roster[2], 3, .NotGranted), (old, 3, .Stale), (roster[0], 4, .Stale)]
+        for row in rows {
+            assert td_ask(mut r, 9, .Bind { run: 7, authority: row.1, guest: ana_line, input: .Some(row.0) })? == .Refused(row.2)
+        }
+        assert td_ask(mut r, 9, .Bind { run: 8, authority: 3, guest: ana_line, input: .None })? == .Refused(.Stale)
+        let .Status(bound) = td_ask(mut r, 9, .Bind { run: 7, authority: 3, guest: ana_line, input: .Some(roster[0]) })? else { assert false; return }
+        assert bound.lines[0].input == .Some(roster[0]) && bound.inputs[0].slot == .Some(1) && !bound.held
+        assert td_ask(mut r, 9, .Bind { run: 7, authority: 3, guest: bo_line, input: .Some(roster[0]) })? == .Refused(.InputBusy)
+
+        let ana_now = ana_line.generation
+        for _ in 0..12 {
+            let _ = push_guest_voice(mut r.rig.t, ana.value, ana_now, Vec.filled(960, 0.5f32))
+            td_tick(mut r)?
+        }
+        assert tb_near(tb_on_air(r.rig), 0.5) && tb_near(tb_last(mut r.rig, ana.value, ana_now), 0.0)
+        // The same guest on a new connection keeps the input.
+        ana_now = tb_open(mut r.rig, ana_token)?
+        for _ in 0..12 {
+            let _ = push_guest_voice(mut r.rig.t, ana.value, ana_now, Vec.filled(960, 0.5f32))
+            td_tick(mut r)?
+        }
+        assert tb_near(tb_on_air(r.rig), 0.5)
+
+        // Something else took the input's place: off air in that very tick.
+        r.rig.show.inputs[0].generation += 1
+        let _ = push_guest_voice(mut r.rig.t, ana.value, ana_now, Vec.filled(960, 0.5f32))
+        let blocks_before = r.d.bindings.len()
+        let next = talk_roster(r.rig.show)
+        talk_desk_tick(mut r.d, mut r.rig.t, next, 3, r.now)
+        assert blocks_before == 1 && r.d.bindings.is_empty()
+        assert begin_talkback(mut r.rig.t, r.rig.project, r.rig.show.frame_rate, r.rig.mixer.next_frames()).is_empty()
+
+        // Another project ends bindings and lease alike.
+        let _ = td_claim(mut r, 9)?
+        assert td_ask(mut r, 9, .Bind { run: 7, authority: 3, guest: bo_line, input: .Some(next[0]) })? is .Status(_)
+        talk_desk_tick(mut r.d, mut r.rig.t, next, 4, r.now)
+        assert r.d.bindings.is_empty() && !r.d.hold.held
+        let levels = freemix.protocol.TalkLevels { gain_millidb: -6000, muted: true, talk_gain_millidb: 0, dim: false }
+        let .Status(set) = td_ask(mut r, 9, .Levels { run: 7, guest: bo_line, levels })? else { assert false; return }
+        assert set.lines[1].levels == levels
+    } }
+}

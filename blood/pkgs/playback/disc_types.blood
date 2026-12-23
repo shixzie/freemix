@@ -1,0 +1,231 @@
+namespace freemix.playback
+
+// DVD-Video from a folder the operator authored or may freely play. These files hold the pure
+// part: tables, navigation, demultiplexing and subpictures. Nothing here opens a file.
+//
+// There is no decryption of any kind. A scrambled packet, a region mask or an analog
+// protection trigger ends playback with `Protected`, and no key is ever looked for.
+//
+// Also not here, and answered with `Unavailable`: the general registers, compare and
+// arithmetic instructions, countdowns, parental levels, angles other than the first and
+// interleaved cells.
+
+pub const DISC_SECTOR: u64 = 2048
+/// The largest table file read whole.
+pub const MAX_DISC_TABLE_BYTES: u64 = 8_388_608
+pub const MAX_DISC_SETS: u64 = 99
+pub const MAX_DISC_CHAINS: u64 = 2048
+/// Cells of one table file.
+pub const MAX_DISC_CELLS: u64 = 65_536
+pub const MAX_DISC_BUTTONS: u64 = 36
+/// Chains and links followed by one request before something must play.
+pub const MAX_DISC_HOPS: u64 = 128
+pub const DISC_CLOCK: u64 = 90_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscGuard { Scrambled, Region, Analog }
+
+/// What a real player's virtual machine has and this one does not.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscFeature { Registers, Compare, Timer, Parental, Angle, Interleaved, Instruction }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscFault {
+    /// A table is cut short, points outside itself or contradicts another.
+    Table
+    /// A cell lies outside the video files.
+    Extent
+    /// A pack is malformed or is not the one its address names.
+    Pack
+    Protected(DiscGuard)
+    Unavailable(DiscFeature)
+    /// No such title, chapter, menu, stream or button.
+    Missing
+    /// The disc forbids this action here.
+    Prohibited
+    /// Links that never reach anything to play.
+    Endless
+    /// More subtitles or buttons ahead of the picture than may be held.
+    Backlog
+}
+
+pub fn DiscFault.token(f: DiscFault) -> str {
+    match f {
+        .Table => "bad_table", .Extent => "bad_extent", .Pack => "bad_pack",
+        .Protected(_) => "protected", .Unavailable(_) => "unavailable_feature", .Missing => "missing",
+        .Prohibited => "prohibited", .Endless => "endless_links", .Backlog => "backlog",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscSound { Ac3, Mpeg, Lpcm, Dts }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiscVideo {
+    pub wide: bool = false
+    pub pal: bool = false
+}
+
+/// Subpicture coordinates always span 720 columns and this many lines.
+pub fn DiscVideo.lines(v: DiscVideo) -> u64 { if v.pal { 576 } else { 480 } }
+
+@derive(Eq, Show, std.Json)
+pub struct DiscAudio {
+    pub sound: DiscSound
+    pub channels: u64
+    /// Two lowercase letters, or empty.
+    pub language: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiscSubtitles { pub language: str = "" }
+
+/// The streams of one video file group.
+@derive(Eq, Show, std.Json)
+pub struct DiscStreams {
+    pub video: DiscVideo = DiscVideo {}
+    pub audio: Vec<DiscAudio> = []
+    pub subtitles: Vec<DiscSubtitles> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscCell {
+    pub first: u64
+    /// Inclusive.
+    pub last: u64
+    /// Seconds; 255 waits for the operator.
+    pub still: u64 = 0
+    /// One-based cell command, or 0.
+    pub command: u64 = 0
+    pub ms: u64 = 0
+    pub interleaved: bool = false
+    /// Part of an angle block, and not its first cell.
+    pub other_angle: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscCode { pub word: u64 }
+
+/// One program chain.
+@derive(Eq, Show)
+pub struct DiscChain {
+    /// The first cell of each program, one-based.
+    pub programs: Vec<u64> = []
+    pub cells: Vec<DiscCell> = []
+    pub prohibited: u64 = 0
+    /// Physical stream per logical one; None where the chain lacks it.
+    pub audio: Vec<Option<u64>> = []
+    /// The physical stream for 4:3 and for wide pictures.
+    pub subtitles: Vec<Option<(u64, u64)>> = []
+    pub next: u64 = 0
+    pub previous: u64 = 0
+    pub up: u64 = 0
+    /// After the last cell. Seconds; 255 waits.
+    pub still: u64 = 0
+    /// 0, Y, Cr, Cb from the high byte down.
+    pub palette: Vec<u32> = []
+    pub before: Vec<DiscCode> = []
+    pub after: Vec<DiscCode> = []
+    pub cell_codes: Vec<DiscCode> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscMenu { Title, Root, Subtitles, Audio, Angle, Chapters }
+
+@derive(Copy, Eq, Show)
+pub struct DiscMenuEntry { pub menu: DiscMenu, pub chain: u64 }
+
+@derive(Eq, Show)
+pub struct DiscMenus {
+    pub streams: DiscStreams = DiscStreams {}
+    /// The first language unit, which is all that is read.
+    pub chains: Vec<DiscChain> = []
+    pub entries: Vec<DiscMenuEntry> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscChapter { pub chain: u64, pub program: u64 }
+
+@derive(Eq, Show)
+pub struct DiscSet {
+    pub streams: DiscStreams = DiscStreams {}
+    pub chains: Vec<DiscChain> = []
+    /// Chapters of each title in the set.
+    pub titles: Vec<Vec<DiscChapter>> = []
+    pub menus: DiscMenus = DiscMenus {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscTitle { pub set: u64, pub number: u64, pub chapters: u64 }
+
+/// VIDEO_TS.IFO.
+@derive(Eq, Show)
+pub struct DiscIndex {
+    pub sets: u64
+    pub titles: Vec<DiscTitle> = []
+    pub first: Option<DiscChain> = .None
+    pub menus: DiscMenus = DiscMenus {}
+}
+
+/// The whole disc. `sets[n - 1]` is title set `n`.
+@derive(Eq, Show)
+pub struct DiscBook {
+    pub index: DiscIndex
+    pub sets: Vec<DiscSet> = []
+}
+
+/// Which video files a cell's sectors count from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscDomain {
+    /// VIDEO_TS.VOB
+    DiscMenu
+    /// VTS_nn_0.VOB
+    SetMenu
+    /// VTS_nn_1.VOB and on, joined
+    Titles
+}
+
+/// `chain` and `cell` count from one. `set` is 0 in the disc's own menus.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiscPlace { pub domain: DiscDomain, pub set: u64, pub chain: u64, pub cell: u64 = 1 }
+
+pub fn DiscBook.menus(b: DiscBook, set: u64) -> view DiscMenus from { b } fails { DiscFault } {
+    if set == 0 { return b.index.menus }
+    if set > b.sets.len() { fail DiscFault.Missing }
+    b.sets[set - 1].menus
+}
+
+pub fn DiscBook.streams(b: DiscBook, place: DiscPlace) -> DiscStreams fails { DiscFault } {
+    if place.domain != .Titles { return b.menus(place.set)?.streams.clone() }
+    if place.set == 0 || place.set > b.sets.len() { fail DiscFault.Missing }
+    b.sets[place.set - 1].streams.clone()
+}
+
+pub fn DiscBook.chain(b: DiscBook, place: DiscPlace) -> DiscChain fails { DiscFault } {
+    if place.chain == 0 { fail DiscFault.Missing }
+    if place.domain != .Titles {
+        let menus = b.menus(place.set)?
+        if place.chain > menus.chains.len() { fail DiscFault.Missing }
+        return menus.chains[place.chain - 1].clone()
+    }
+    if place.set == 0 || place.set > b.sets.len() || place.chain > b.sets[place.set - 1].chains.len() { fail DiscFault.Missing }
+    b.sets[place.set - 1].chains[place.chain - 1].clone()
+}
+
+/// The picture's place on the canvas. The disc's own ratio decides, not the coded size.
+@derive(Copy, Eq, Show)
+pub struct DiscFit { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+/// The largest 4:3 or 16:9 rectangle, centred, with even edges.
+pub fn disc_fit(width: u64, height: u64, wide: bool) -> DiscFit requires width >= 32 && height >= 32 && width <= 8192 && height <= 8192 {
+    let (a, b) = if wide { (16u64, 9u64) } else { (4u64, 3u64) }
+    let w = width
+    let h = (width * b + a / 2) / a
+    if h > height {
+        h = height
+        w = (height * a + b / 2) / b
+    }
+    w = w / 2 * 2
+    h = h / 2 * 2
+    DiscFit { x: (width - w) / 4 * 2, y: (height - h) / 4 * 2, width: w, height: h }
+}

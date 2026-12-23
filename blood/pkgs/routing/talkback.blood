@@ -1,0 +1,152 @@
+namespace freemix.routing
+
+// Producer talkback for the Studio console and its Guests page: the grammar,
+// the binding of a command to the status the operator saw, and the text.
+// Slots are the public guest slots 1 to 8.
+
+pub const TALK_BOARD_USAGE: str = "talk [status] | talk claim|release | talk to|hear SLOT on|off | talk bind SLOT INPUT|none | talk gain SLOT DB | talk mute|dim SLOT on|off"
+
+@derive(Copy, Eq, Show)
+pub enum TalkBoardAction {
+    Help
+    Status
+    Claim
+    Release
+    To { slot: u8, on: bool }
+    Hear { slot: u8, on: bool }
+    Bind { slot: u8, input: Option<u64> }
+    Gain { slot: u8, db: i64 }
+    Mute { slot: u8, on: bool }
+    Dim { slot: u8, on: bool }
+}
+
+/// The least role. The daemon checks it, and the session, itself.
+pub fn TalkBoardAction.role(action: TalkBoardAction) -> freemix.protocol.Role {
+    match action { .Help => .Viewer, _ => .Operator }
+}
+
+pub fn talk_board_help() -> str {
+    "  ${TALK_BOARD_USAGE}\n    Talks privately to guests. INPUT must be granted at launch and may be on air. The claim ends with this session\n"
+}
+
+/// Whether `parse_talk_board` takes this line.
+pub fn is_talk_board(words: [str]) -> bool { !words.is_empty() && words[0] == "talk" }
+
+priv fn talk_slot(text: str) -> u8 fails { Usage } {
+    let n = positive(text, "slot")?
+    if n > freemix.protocol.MAX_GUEST_SLOTS.to_u64() { fail problem("slot must be 1-8") }
+    n.to_u8()
+}
+
+priv fn talk_switch(text: str) -> bool fails { Usage } {
+    match text { "on" => true, "off" => false, _ => fail problem(TALK_BOARD_USAGE) }
+}
+
+/// Errors repeat no argument.
+pub fn parse_talk_board(words: [str]) -> TalkBoardAction fails { Usage } {
+    let count = words.len()
+    if !is_talk_board(words) { fail problem(TALK_BOARD_USAGE) }
+    if count == 1 { return .Status }
+    match words[1] {
+        "status" if count == 2 => .Status,
+        "help" if count == 2 => .Help,
+        "claim" if count == 2 => .Claim,
+        "release" if count == 2 => .Release,
+        "to" if count == 4 => .To { slot: talk_slot(words[2])?, on: talk_switch(words[3])? },
+        "hear" if count == 4 => .Hear { slot: talk_slot(words[2])?, on: talk_switch(words[3])? },
+        "mute" if count == 4 => .Mute { slot: talk_slot(words[2])?, on: talk_switch(words[3])? },
+        "dim" if count == 4 => .Dim { slot: talk_slot(words[2])?, on: talk_switch(words[3])? },
+        "bind" if count == 4 => {
+            let slot = talk_slot(words[2])?
+            if words[3] == "none" { return .Bind { slot, input: .None } }
+            .Bind { slot, input: .Some(positive(words[3], "input")?) }
+        },
+        "gain" if count == 4 => {
+            let .Some(db) = freemix.protocol.parse_canonical_i64(words[3]) else { fail problem("gain must be -96 to 12 dB") }
+            if db < -96 || db > 12 { fail problem("gain must be -96 to 12 dB") }
+            .Gain { slot: talk_slot(words[2])?, db }
+        },
+        _ => fail problem(TALK_BOARD_USAGE),
+    }
+}
+
+/// Binds a command to the status just read. `authority` is the state epoch of
+/// the server that sent it.
+pub fn bind_talk_board(status: freemix.protocol.TalkDeskStatus, authority: u64, action: TalkBoardAction)
+    -> Result<freemix.protocol.TalkbackAction, freemix.protocol.TalkFault> {
+    let slot: u8 = match action {
+        .Status => return .Ok(.Status),
+        .Claim => return if status.held && status.lease.is_none() { .Err(.Busy) } else { .Ok(.Claim { run: status.run }) },
+        .Release => return match status.lease { .Some(lease) => .Ok(.Release { lease }), .None => .Err(.Lapsed) },
+        .Help => return .Err(.Invalid),
+        .To { slot, .. } => slot,
+        .Hear { slot, .. } => slot,
+        .Bind { slot, .. } => slot,
+        .Gain { slot, .. } => slot,
+        .Mute { slot, .. } => slot,
+        .Dim { slot, .. } => slot,
+    }
+    let found: Option<u64> = .None
+    for i in 0..status.lines.len() { if status.lines[i].guest.slot == slot { found = .Some(i) } }
+    let .Some(at) = found else { return .Err(.Stale) }
+    let guest = status.lines[at].guest
+    let levels = status.lines[at].levels
+    match action {
+        .To { on, .. } => match status.lease { .Some(lease) => .Ok(.Talk { lease, guest, on }), .None => .Err(.Lapsed) },
+        .Hear { on, .. } => match status.lease { .Some(lease) => .Ok(.Listen { lease, guest, on }), .None => .Err(.Lapsed) },
+        .Bind { input: .None, .. } => .Ok(.Bind { run: status.run, authority, guest, input: .None }),
+        .Bind { input: .Some(id), .. } => {
+            for row in status.inputs {
+                if row.input.value != id { continue }
+                let .Some(generation) = row.generation else { return .Err(.Stale) }
+                if row.slot is .Some(other) && other != slot { return .Err(.InputBusy) }
+                return .Ok(.Bind { run: status.run, authority, guest,
+                    input: .Some(freemix.protocol.TalkInput { input: row.input, generation }) })
+            }
+            .Err(.NotGranted)
+        },
+        .Gain { db, .. } => {
+            levels.gain_millidb = db * 1000
+            .Ok(.Levels { run: status.run, guest, levels })
+        },
+        .Mute { on, .. } => {
+            levels.muted = on
+            .Ok(.Levels { run: status.run, guest, levels })
+        },
+        .Dim { on, .. } => {
+            levels.dim = on
+            .Ok(.Levels { run: status.run, guest, levels })
+        },
+        _ => .Err(.Invalid),
+    }
+}
+
+priv fn talk_health(h: freemix.protocol.TalkHealth) -> str {
+    match h { .Unknown => "unknown", .Healthy => "healthy", .Degraded => "degraded", .Unhealthy => "unhealthy" }
+}
+
+/// The whole answer to `talk status`. It leaves out the guests' names, which
+/// they chose themselves.
+pub fn talk_board_text(status: freemix.protocol.TalkDeskStatus) -> str {
+    let out = if status.lease.is_some() { "talkback yours\n" } else if status.held { "talkback held by another producer\n" } else { "talkback free\n" }
+    for line in status.lines {
+        out.push("talk slot ${line.guest.slot} guest=${line.guest.guest}")
+        if line.input is .Some(row) { out.push(" input=${row.input.value}") } else { out.push(" input=none") }
+        if !line.microphone { out.push(" mic=off") }
+        if line.talking { out.push(" talking") }
+        if line.listening { out.push(" listening") }
+        out.push(" gain=${line.levels.gain_millidb}mdB")
+        if line.levels.muted { out.push(" muted") }
+        if line.fault is .Some(why) {
+            out.push(match why { .Missing => " return=missing", .Excluded => " return=excluded", .Capacity => " return=capacity" })
+        }
+        if line.delay_ms is .Some(ms) { out.push(" delay=${ms}ms") }
+        out.push(" echo=${talk_health(line.echo)}\n")
+    }
+    for row in status.inputs {
+        out.push("voice input ${row.input.value}")
+        if row.slot is .Some(slot) { out.push(" slot=${slot}") } else if row.generation.is_none() { out.push(" closed") } else { out.push(" unused") }
+        out.push("\n")
+    }
+    out
+}

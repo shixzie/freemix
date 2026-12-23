@@ -8,6 +8,8 @@ namespace freemix.live_source
 priv const KIT_CHECK_NS: u64 = 500 * NS_PER_MS
 priv const KIT_CHECK_LIMIT_NS: u64 = 3000 * NS_PER_MS
 priv const KIT_FIRST_NS: u64 = 10_000 * NS_PER_MS
+/// Passes of 10 ms that `list` waits at most.
+priv const KIT_LIST_PASSES: u64 = 300
 
 pub struct KitSpec {
     /// From the inventory the operator chose from.
@@ -26,6 +28,11 @@ pub struct KitSpec {
 
 /// The same calls and answers as `ScreenFeeds`. In a status, sizes are points.
 pub service KitFeeds {
+    /// False for `Off`: screens are captured some other way, or not at all.
+    fn available() -> bool
+    /// A fresh list of targets. Waits up to three seconds, so call it only
+    /// before the reactor starts. Afterwards use `survey` and `targets`.
+    fn list() -> freemix.devices.KitInventory fails { SourceError }
     /// Fails `Denied` without Screen Recording permission and `Unsupported`
     /// where the target or its sound cannot be captured.
     fn open(spec: KitSpec) -> u64 fails { SourceError }
@@ -81,6 +88,8 @@ priv struct KitTable {
     /// The newest inventory somebody waits for, and the last one asked for.
     survey: u64 = 0
     list: Option<freemix.devices.KitInventory> = .None
+    /// Why the survey got no answer.
+    refused: Option<freemix.devices.DeviceError> = .None
 }
 
 priv fn kit_sound_start(spec: KitSpec) -> ScreenSoundState { if spec.sound == .Off { .Off } else { .Opening } }
@@ -195,6 +204,7 @@ priv fn pump_kits(mut t: KitTable, now: u64) needs { freemix.devices.ScreenKit }
             }
             .Err(error) => {
                 t.ask = .None
+                if t.survey != 0 { t.refused = .Some(error) }
                 fault_kits(mut t, error, now)
             }
         }
@@ -209,8 +219,46 @@ priv fn pump_kits(mut t: KitTable, now: u64) needs { freemix.devices.ScreenKit }
             t.last_serial = serial
             t.ask = .Some(KitAsk { serial, began: now })
         }
-        .Err(error) => fault_kits(mut t, error, now),
+        .Err(error) => {
+            if t.survey != 0 { t.refused = .Some(error) }
+            fault_kits(mut t, error, now)
+        }
     }
+}
+
+priv fn survey_kits(mut t: KitTable) -> u64 needs { freemix.devices.ScreenKit } fails { SourceError } {
+    let _ = freemix.devices.ScreenKit.ready() catch { e => fail SourceError.Device(e) }
+    t.refused = .None
+    t.survey = t.last_serial + 1
+    t.next_ask = 0
+    t.survey
+}
+
+priv fn surveyed_kits(t: KitTable, survey: u64) -> Option<freemix.devices.KitInventory> {
+    let .Some(list) = t.list else { return .None }
+    if list.serial >= survey { .Some(list.clone()) } else { .None }
+}
+
+/// The table is free between two passes. A list that never comes is not
+/// asked for again.
+priv fn list_kits(state: std.sync.Mutex<KitTable>) -> freemix.devices.KitInventory
+    needs { freemix.devices.ScreenKit, std.sys.Clock } fails { SourceError } {
+    let survey = state.with_try { mut t => survey_kits(mut t)? }
+    for _ in 0..KIT_LIST_PASSES {
+        let now = std.sys.Clock.now()
+        let found = state.with_try { mut t =>
+            pump_kits(mut t, now)
+            if t.refused.take() is .Some(error) {
+                t.survey = 0
+                fail SourceError.Device(error)
+            }
+            surveyed_kits(t, survey)
+        }
+        if found is .Some(list) { return list.clone() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    state.with { mut t => t.survey = 0 }
+    fail SourceError.Device(.TimedOut)
 }
 
 /// Collects what one capture delivered since the last pass.
@@ -332,27 +380,34 @@ priv fn close_kits(state: std.sync.Mutex<KitTable>) needs { freemix.devices.Scre
     }
 }
 
+/// For systems without ScreenCaptureKit, and for tests that capture nothing.
+pub layer KitFeeds.Off: KitFeeds {
+    fn available() -> bool { false }
+    fn list() -> freemix.devices.KitInventory fails { SourceError } { fail SourceError.Device(.Unsupported) }
+    fn open(spec: KitSpec) -> u64 fails { SourceError } { fail SourceError.Device(.Unsupported) }
+    fn survey() -> u64 fails { SourceError } { fail SourceError.Device(.Unsupported) }
+    fn targets(survey: u64) -> Option<freemix.devices.KitInventory> { .None }
+    fn poll() {}
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn pause(id: u64, paused: bool) fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn grant(id: u64, target: freemix.devices.KitTarget) fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn status(id: u64) -> ScreenStatus fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn close(id: u64) fails { SourceError } { fail SourceError.UnknownSource { id } }
+}
+
 pub layer KitFeeds.Live: KitFeeds needs { freemix.devices.ScreenKit, std.sys.Clock } {
     let state: std.sync.Mutex<KitTable> = std.sync.Mutex.new(KitTable {})
     defer close_kits(state)
 
     fn open(spec: KitSpec) -> u64 fails { SourceError } { state.with_try { mut t => open_kit(mut t, spec)? } }
 
-    fn survey() -> u64 fails { SourceError } {
-        state.with_try { mut t =>
-            let _ = freemix.devices.ScreenKit.ready() catch { e => fail SourceError.Device(e) }
-            t.survey = t.last_serial + 1
-            t.next_ask = 0
-            t.survey
-        }
-    }
+    fn available() -> bool { true }
 
-    fn targets(survey: u64) -> Option<freemix.devices.KitInventory> {
-        state.with { mut t =>
-            let .Some(list) = t.list else { return .None }
-            if list.serial >= survey { .Some(list.clone()) } else { .None }
-        }
-    }
+    fn list() -> freemix.devices.KitInventory fails { SourceError } { list_kits(state)? }
+
+    fn survey() -> u64 fails { SourceError } { state.with_try { mut t => survey_kits(mut t)? } }
+
+    fn targets(survey: u64) -> Option<freemix.devices.KitInventory> { state.with { mut t => surveyed_kits(t, survey) } }
 
     fn poll() {
         let now = std.sys.Clock.now()

@@ -1,0 +1,585 @@
+namespace freemix.automation
+
+// A control surface between raw MIDI bytes and the show. It holds no
+// authority: input becomes orders that the host submits like any other
+// command, and motors and lamps follow only the show the host reads back.
+//
+// In each show frame the host calls `orders`, submits them, answers each with
+// `answered`, reads the show again and sends what `feedback` returns.
+
+/// Bytes the host should read from one device in one turn.
+pub const SURFACE_READ_BYTES: u64 = 256
+pub const SURFACE_GAINS_PER_FRAME: u64 = 32
+pub const SURFACE_PRESSES_PER_SECOND: u64 = 20
+priv const SURFACE_QUEUE: u64 = 1_024
+/// A fader counts as in use this long after it last moved.
+priv const SURFACE_RIDE_MS: u64 = 250
+/// How long a motor may report its own travel.
+priv const SURFACE_TRAVEL_MS: u64 = 400
+priv const SURFACE_ECHO_MS: u64 = 100
+/// OSC datagrams can get lost, so the state is repeated.
+priv const SURFACE_REFRESH_MS: u64 = 5_000
+/// Below the 3125 bytes per second of a MIDI cable.
+priv const SURFACE_BYTES_PER_SECOND: u64 = 3_000
+/// The audio lamp goes on at the first level, and off below the second.
+priv const SURFACE_AUDIO_ON_DBFS: f64 = -50.0
+priv const SURFACE_AUDIO_OFF_DBFS: f64 = -56.0
+priv const SURFACE_AUDIO_HOLD_MS: u64 = 300
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceLevel { pub target: SurfaceFader, pub gain_millidb: i32, pub muted: bool }
+
+@derive(Copy, Show)
+pub struct SurfacePeak { pub input: freemix.types.InputId, pub peak_dbfs: f64 }
+
+/// The realized show at one revision. A target that the show does not have is
+/// missing from `levels`.
+pub struct SurfaceView {
+    /// Changes when another project or authority takes over.
+    pub show: str
+    pub revision: u64
+    pub frame: u64
+    pub program: Option<freemix.types.InputId> = .None
+    pub preview: Option<freemix.types.InputId> = .None
+    pub on_air: Vec<freemix.types.InputId> = []
+    pub overlays: Vec<freemix.types.InputId> = []
+    pub recording: bool = false
+    pub streaming: bool = false
+    /// Inputs that can be heard.
+    pub peaks: Vec<SurfacePeak> = []
+    pub levels: Vec<SurfaceLevel> = []
+}
+
+pub fn SurfaceView.level(view: SurfaceView, target: SurfaceFader) -> Option<SurfaceLevel> {
+    for row in view.levels { if row.target == target { return .Some(row) } }
+    .None
+}
+
+/// Absolute values only, so repeating one is harmless. The exception is a
+/// shortcut, which the host must bind to the revision it was pressed at.
+@derive(Copy, Eq, Show)
+pub enum SurfaceCommand {
+    Gain { target: SurfaceFader, gain_millidb: i32 }
+    Mute { target: SurfaceFader, muted: bool }
+    Shortcut { shortcut: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceOrder {
+    pub device: u64
+    pub operator: bool
+    pub command: SurfaceCommand
+}
+
+/// For one connection of one device; the host must not send it to a later one.
+@derive(Eq, Show)
+pub struct SurfaceMessage { pub device: u64, pub generation: u64, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceStats {
+    pub events: u64 = 0
+    /// Bytes from a connection that has ended.
+    pub stale: u64 = 0
+    /// Echoes, motor travel, and moves of a fader that nobody touched.
+    pub suppressed: u64 = 0
+    /// Presses over the limit or too old, and events that found no room.
+    pub dropped: u64 = 0
+    /// The show has no such strip or bus.
+    pub unknown: u64 = 0
+    pub refused: u64 = 0
+}
+
+// ---------------------------------------------------------------- positions
+
+/// The level at a fader position. The bottom is silence.
+pub fn surface_gain(raw: u16, top: u16, low: i32, high: i32) -> i32 {
+    if raw == 0 { return SURFACE_OFF_MILLIDB }
+    let part = std.num.min(raw, top).to_f64() / top.to_f64()
+    std.f64.round(low.to_f64() + part * (high - low).to_f64()).to_i32()
+}
+
+/// The position that shows a level, exactly as the router encodes it.
+pub fn surface_position(gain: i32, top: u16, low: i32, high: i32) -> u16 {
+    feedback_interpolate((gain.to_f64() - low.to_f64()) / (high.to_f64() - low.to_f64()), 0, top)
+}
+
+priv fn surface_top(control: ControlId) -> u16 {
+    if control is .MidiCc14 { .. } | .MidiPitchBend { .. } { MIDI_14BIT_MAX } else { 127 }
+}
+
+/// One step of a 7-bit fader, which also covers a sensor's jitter.
+priv fn surface_near(a: u16, b: u16, top: u16) -> bool {
+    let gap = if a > b { a - b } else { b - a }
+    gap <= top / 127
+}
+
+// ----------------------------------------------------------------- bindings
+
+priv fn surface_fader_key(target: SurfaceFader) -> str {
+    match target {
+        .Strip(input) => "strip.${input.value}"
+        .Bus(bus) => "bus.${bus.value}"
+        .Master => "master"
+        .Aux(aux) => "aux.${aux}"
+    }
+}
+
+priv fn surface_motor_binding(row: SurfaceFaderRow, index: u64) -> Option<FeedbackBinding> {
+    if !row.motor { return .None }
+    let .Some(target) = surface_output(row.control, 127, 0) else { return .None }
+    .Some(FeedbackBinding {
+        id: "f${index}", device: "${row.device}", target,
+        source: .Level { key: "gain.${surface_fader_key(row.target)}", minimum: row.low_millidb.to_f64(), maximum: row.high_millidb.to_f64() },
+    })
+}
+
+priv fn surface_lamp_binding(row: SurfaceLampRow, index: u64) -> FeedbackBinding {
+    let source: FeedbackSource = match row.sign {
+        .Tally(rule) => .Activator(rule)
+        .OnAir(input) => .Level { key: "air.${input.value}", minimum: 0.0, maximum: 1.0 }
+        .Mute(target) => .Level { key: "mute.${surface_fader_key(target)}", minimum: 0.0, maximum: 1.0 }
+        .Level(target) => .Level { key: "gain.${surface_fader_key(target)}", minimum: row.low_millidb.to_f64(), maximum: row.high_millidb.to_f64() }
+    }
+    FeedbackBinding { id: "l${index}", device: "${row.device}", source, target: row.output.clone() }
+}
+
+// -------------------------------------------------------------------- state
+
+@derive(Copy)
+priv struct SurfaceTravel { from: u16, to: u16, until_ms: u64 }
+
+@derive(Copy)
+priv struct SurfaceFaderState {
+    /// Where the fader is, as far as known.
+    raw: Option<u16> = .None
+    /// The touch sensor reports a hand.
+    held: bool = false
+    /// Someone is moving it; its motor rests.
+    riding: bool = false
+    ride_until_ms: u64 = 0
+    /// Without a motor, a fader takes over only once it has met the level.
+    latched: bool = false
+    /// The motor has been told the show's level on this connection.
+    primed: bool = false
+    pending: Option<i32> = .None
+    travel: Option<SurfaceTravel> = .None
+}
+
+@derive(Copy)
+priv struct SurfaceButtonState {
+    down: bool = false
+    /// The message its lamp was sent, which some devices repeat back.
+    echo: Option<(bool, u64)> = .None
+}
+
+priv struct SurfaceDeviceState {
+    generation: Option<u64> = .None
+    parser: MidiParser
+    decoder: MidiControlDecoder
+    refresh_ms: u64 = 0
+}
+
+@derive(Copy)
+priv struct SurfaceAudio { input: freemix.types.InputId, until_ms: u64 }
+
+pub struct SurfaceDesk {
+    pub layout: SurfaceLayout
+    priv devices: Vec<SurfaceDeviceState>
+    priv faders: Vec<SurfaceFaderState>
+    priv buttons: Vec<SurfaceButtonState>
+    priv queue: ControlCoalescer
+    priv router: FeedbackRouter
+    priv targets: Vec<SurfaceFader>
+    priv shown: Vec<Option<SurfaceLevel>>
+    priv air: Vec<(freemix.types.InputId, Option<bool>)>
+    priv audio: Vec<SurfaceAudio> = []
+    priv tally: Option<TallySnapshot> = .None
+    priv show: Option<str> = .None
+    priv presses: Vec<u64> = []
+    /// The fader whose turn is first, so that a full frame starves nobody.
+    priv next: u64 = 0
+    priv stats: SurfaceStats = SurfaceStats {}
+}
+
+priv fn surface_reader(layout: SurfaceLayout, device: u64) -> SurfaceDeviceState {
+    let decoder = MidiControlDecoder.new()
+    for row in layout.faders {
+        if row.device == device && row.control is .MidiCc14 { channel, controller } { let _ = try decoder.enable_14bit(channel, controller) }
+    }
+    SurfaceDeviceState { parser: MidiParser.default_parser(), decoder }
+}
+
+/// `layout` must come from `parse_surface`.
+pub fn SurfaceDesk.new(layout: SurfaceLayout) -> SurfaceDesk fails { CoalesceError, FeedbackError } {
+    let router = FeedbackRouter.new()
+    let queue = ControlCoalescer.new(SURFACE_QUEUE)?
+    let targets: Vec<SurfaceFader> = []
+    let air: Vec<(freemix.types.InputId, Option<bool>)> = []
+    for i in 0..layout.faders.len() {
+        let row = layout.faders[i]
+        if surface_motor_binding(row, i) is .Some(binding) { router.add(binding)? }
+        if !targets.contains(row.target) { targets.push(row.target) }
+    }
+    for row in layout.buttons {
+        // Both edges of a quick press must survive the frame.
+        queue.set_policy("${row.device}", row.control, .Ordered)?
+        if row.action is .Mute(target) && !targets.contains(target) { targets.push(target) }
+    }
+    for i in 0..layout.lamps.len() {
+        router.add(surface_lamp_binding(layout.lamps[i], i))?
+        match layout.lamps[i].sign {
+            .Mute(target) | .Level(target) => if !targets.contains(target) { targets.push(target) }
+            .OnAir(input) => if !air.any({ row => row.0 == input }) { air.push((input, .None)) }
+            .Tally(_) => {}
+        }
+    }
+    let devices: Vec<SurfaceDeviceState> = []
+    for i in 0..layout.devices.len() { devices.push(surface_reader(layout, i)) }
+    SurfaceDesk {
+        layout: layout.clone(), devices, queue, router, air,
+        faders: Vec.filled(layout.faders.len(), SurfaceFaderState {}), buttons: Vec.filled(layout.buttons.len(), SurfaceButtonState {}),
+        shown: targets.map { _ => .None }, targets,
+    }
+}
+
+/// The mixer controls the host must put into every view.
+pub fn SurfaceDesk.targets(d: SurfaceDesk) -> Vec<SurfaceFader> { d.targets.clone() }
+
+pub fn SurfaceDesk.stats(d: SurfaceDesk) -> SurfaceStats { d.stats }
+
+priv fn surface_forget(mut d: SurfaceDesk, device: u64) {
+    d.queue.discard_port("${device}")
+    for i in 0..d.layout.faders.len() { if d.layout.faders[i].device == device { d.faders[i] = SurfaceFaderState {} } }
+    for i in 0..d.layout.buttons.len() { if d.layout.buttons[i].device == device { d.buttons[i] = SurfaceButtonState {} } }
+}
+
+/// Call before every read. A new generation starts the device over: nothing
+/// waits from before, and every motor and lamp is sent again.
+pub fn SurfaceDesk.connection(mut d: SurfaceDesk, device: u64, generation: Option<u64>, now_ms: u64) {
+    if device >= d.devices.len() || d.devices[device].generation == generation { return }
+    surface_forget(mut d, device)
+    d.devices[device] = surface_reader(d.layout, device)
+    d.devices[device].generation = generation
+    d.devices[device].refresh_ms = now_ms.saturating_add(SURFACE_REFRESH_MS)
+    let name = "${device}"
+    d.router.detach(name)
+    if generation.is_some() { d.router.attach(name) }
+}
+
+// -------------------------------------------------------------------- input
+
+priv fn surface_grab(mut d: SurfaceDesk, i: u64, on: bool) {
+    if d.faders[i].riding == on { return }
+    d.faders[i].riding = on
+    if d.layout.faders[i].motor { let _ = try d.router.set_touched("f${i}", on) }
+}
+
+/// Whether a position is the operator's. A device may report the travel of
+/// its own motor, and that must never become a command.
+priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, raw: u16, now_ms: u64) -> bool {
+    if row.touch.is_some() && !state.held { return false }
+    if !row.motor || state.held { return true }
+    if !state.primed { return false }
+    let .Some(travel) = state.travel else { return true }
+    if now_ms >= travel.until_ms { return true }
+    let top = surface_top(row.control)
+    let low = std.num.min(travel.from, travel.to)
+    let high = std.num.max(travel.from, travel.to)
+    !((raw >= low && raw <= high) || surface_near(raw, low, top) || surface_near(raw, high, top))
+}
+
+/// Queues the event if it is an operator's. Decided for each event, because
+/// merging a motor's report into an operator's move would hide the difference.
+priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) {
+    let wanted = false
+    for i in 0..d.layout.faders.len() {
+        let row = d.layout.faders[i]
+        if row.device != device { continue }
+        if row.touch == .Some(event.control.clone()) {
+            d.stats.events += 1
+            let held = event.value is .Button { pressed: true, .. }
+            d.faders[i].held = held
+            if held { surface_grab(mut d, i, true) }
+            d.faders[i].ride_until_ms = if held { now_ms } else { now_ms.saturating_add(SURFACE_RIDE_MS) }
+            return
+        }
+        if row.control != event.control { continue }
+        let .Absolute { raw, .. } = event.value else { return }
+        d.stats.events += 1
+        if !surface_moved_by_hand(d.faders[i], row, raw, now_ms) {
+            d.stats.suppressed += 1
+            return
+        }
+        d.faders[i].ride_until_ms = now_ms.saturating_add(SURFACE_RIDE_MS)
+        surface_grab(mut d, i, true)
+        wanted = true
+        break
+    }
+    if !wanted {
+        for i in 0..d.layout.buttons.len() {
+            if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control { continue }
+            d.stats.events += 1
+            if d.buttons[i].echo is .Some((on, until_ms)) {
+                if now_ms >= until_ms { d.buttons[i].echo = .None }
+                else if on == surface_pressed(event.value) {
+                    d.buttons[i].echo = .None
+                    d.stats.suppressed += 1
+                    return
+                }
+            }
+            wanted = true
+            break
+        }
+    }
+    if !wanted { return }
+    if (try d.queue.offer("${device}", event, now_ms)).is_err() { d.stats.dropped += 1 }
+}
+
+priv fn surface_pressed(value: ControlValue) -> bool {
+    match value {
+        .Button { pressed, .. } => pressed
+        .Absolute { raw, .. } => raw >= 64
+        _ => false
+    }
+}
+
+/// Takes bytes read from one connection. False when that connection has ended.
+pub fn SurfaceDesk.receive(mut d: SurfaceDesk, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> bool {
+    if device >= d.devices.len() || d.devices[device].generation != .Some(generation) {
+        d.stats.stale = d.stats.stale.saturating_add(bytes.len())
+        return false
+    }
+    for item in d.devices[device].parser.feed(bytes) {
+        let .Ok(message) = item else { continue }
+        if d.devices[device].decoder.decode(message) is .Some(event) { surface_event(mut d, device, event, now_ms) }
+    }
+    true
+}
+
+priv fn surface_move(mut d: SurfaceDesk, i: u64, raw: u16, view: SurfaceView) {
+    let row = d.layout.faders[i]
+    let before = d.faders[i].raw
+    d.faders[i].raw = .Some(raw)
+    let .Some(level) = view.level(row.target) else {
+        d.stats.unknown += 1
+        return
+    }
+    let top = surface_top(row.control)
+    if !row.motor && !d.faders[i].latched {
+        let at = surface_position(level.gain_millidb, top, row.low_millidb, row.high_millidb)
+        let crossed = before is .Some(old) && ((old < at && raw > at) || (old > at && raw < at))
+        if !crossed && !surface_near(raw, at, top) { return }
+        d.faders[i].latched = true
+    }
+    d.faders[i].pending = .Some(surface_gain(raw, top, row.low_millidb, row.high_millidb))
+}
+
+/// What the operator did since the last frame: at most one level for each
+/// fader, and a limited number of levels and presses. A level that finds no
+/// place keeps its newest value for the next frame. With `late` set, presses
+/// are discarded because they waited too long.
+pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {
+    let out: Vec<SurfaceOrder> = []
+    if d.show != .Some(view.show.clone()) {
+        // What was moved for one show must not reach another.
+        if d.show.is_some() {
+            for i in 0..d.devices.len() { d.queue.discard_port("${i}") }
+            for i in 0..d.faders.len() {
+                d.faders[i].pending = .None
+                d.faders[i].latched = false
+            }
+        }
+        d.show = .Some(view.show.clone())
+    }
+    let presses: Vec<SurfaceOrder> = []
+    let mutes: Vec<(SurfaceFader, bool)> = []
+    d.presses.retain { at => now_ms.saturating_sub(at) < 1_000 }
+    for item in d.queue.drain() {
+        for i in 0..d.layout.faders.len() {
+            if item.port == "${d.layout.faders[i].device}" && d.layout.faders[i].control == item.event.control &&
+                item.event.value is .Absolute { raw, .. } { surface_move(mut d, i, raw, view) }
+        }
+        for i in 0..d.layout.buttons.len() {
+            let row = d.layout.buttons[i]
+            if item.port != "${row.device}" || row.control != item.event.control { continue }
+            let pressed = surface_pressed(item.event.value)
+            let edge = pressed && !d.buttons[i].down
+            d.buttons[i].down = pressed
+            if !edge { continue }
+            if late || d.presses.len() >= SURFACE_PRESSES_PER_SECOND {
+                d.stats.dropped += 1
+                continue
+            }
+            let operator = d.layout.devices[row.device].operator
+            let command: SurfaceCommand = match row.action {
+                .Shortcut(shortcut) => .Shortcut { shortcut }
+                .Mute(target) => {
+                    let .Some(level) = view.level(target) else {
+                        d.stats.unknown += 1
+                        continue
+                    }
+                    let muted = !level.muted
+                    // A second press in the same frame undoes the first.
+                    for old in mutes { if old.0 == target { muted = !old.1 } }
+                    mutes.push((target, muted))
+                    .Mute { target, muted }
+                }
+            }
+            d.presses.push(now_ms)
+            presses.push(SurfaceOrder { device: row.device, operator, command })
+        }
+    }
+    let count = d.faders.len()
+    let first = d.next
+    for step in 0..count {
+        let i = (first + step) % count
+        let .Some(gain_millidb) = d.faders[i].pending else { continue }
+        let target = d.layout.faders[i].target
+        let .Some(level) = view.level(target) else {
+            d.faders[i].pending = .None
+            continue
+        }
+        if level.gain_millidb == gain_millidb {
+            d.faders[i].pending = .None
+            continue
+        }
+        if out.len() >= SURFACE_GAINS_PER_FRAME { break }
+        d.faders[i].pending = .None
+        d.next = (i + 1) % count
+        let device = d.layout.faders[i].device
+        out.push(SurfaceOrder { device, operator: d.layout.devices[device].operator, command: .Gain { target, gain_millidb } })
+    }
+    for order in presses { out.push(order) }
+    out
+}
+
+/// Tell the desk what became of each order. After a refusal the motor goes
+/// back to the show's level, and a fader without one must meet it again.
+pub fn SurfaceDesk.answered(mut d: SurfaceDesk, order: SurfaceOrder, accepted: bool) {
+    if accepted { return }
+    d.stats.refused += 1
+    let .Gain { target, .. } = order.command else { return }
+    for i in 0..d.faders.len() {
+        if d.layout.faders[i].device != order.device || d.layout.faders[i].target != target { continue }
+        d.faders[i].latched = false
+        d.faders[i].ride_until_ms = 0
+    }
+}
+
+// ----------------------------------------------------------------- feedback
+
+priv fn surface_hear(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) -> Vec<freemix.types.InputId> {
+    for peak in view.peaks {
+        let at = d.audio.find_index({ row => row.input == peak.input })
+        let until_ms = now_ms.saturating_add(SURFACE_AUDIO_HOLD_MS)
+        match at {
+            .Some(i) => if peak.peak_dbfs >= SURFACE_AUDIO_OFF_DBFS { d.audio[i].until_ms = until_ms }
+            .None => if peak.peak_dbfs >= SURFACE_AUDIO_ON_DBFS { d.audio.push(SurfaceAudio { input: peak.input, until_ms }) }
+        }
+    }
+    d.audio.retain { row => row.until_ms > now_ms }
+    let out: Vec<freemix.types.InputId> = []
+    for row in d.audio { out.push(row.input) }
+    // One order for the same inputs, so the lamps are not encoded again.
+    out.sort_by_key { id => id.value }
+    out
+}
+
+priv fn surface_observe(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) {
+    let tally = TallySnapshot {
+        program: view.program, preview: view.preview, overlays: view.overlays.clone(), audio_active: surface_hear(mut d, view, now_ms),
+        recording: view.recording, streaming: view.streaming,
+    }
+    if d.tally != .Some(tally.clone()) {
+        let _ = try d.router.observe_tally(tally)
+        d.tally = .Some(tally)
+    }
+    for i in 0..d.air.len() {
+        let on = view.on_air.contains(d.air[i].0)
+        if d.air[i].1 == .Some(on) { continue }
+        let _ = try d.router.observe_level("air.${d.air[i].0.value}", if on { 1.0 } else { 0.0 })
+        d.air[i].1 = .Some(on)
+    }
+    for i in 0..d.targets.len() {
+        let target = d.targets[i]
+        let level = view.level(target) ?? SurfaceLevel { target, gain_millidb: SURFACE_OFF_MILLIDB, muted: false }
+        if d.shown[i] == .Some(level) { continue }
+        let key = surface_fader_key(target)
+        let _ = try d.router.observe_level("gain.${key}", level.gain_millidb.to_f64())
+        let _ = try d.router.observe_level("mute.${key}", if level.muted { 1.0 } else { 0.0 })
+        d.shown[i] = .Some(level)
+    }
+}
+
+priv fn surface_rest(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) {
+    for i in 0..d.faders.len() {
+        if d.faders[i].held || now_ms < d.faders[i].ride_until_ms { continue }
+        // The router now repeats the show's level, also if a command failed.
+        surface_grab(mut d, i, false)
+        let row = d.layout.faders[i]
+        if row.motor || !d.faders[i].latched || d.faders[i].pending.is_some() { continue }
+        let top = surface_top(row.control)
+        let there = view.level(row.target) is .Some(level) && d.faders[i].raw is .Some(raw) &&
+            surface_near(raw, surface_position(level.gain_millidb, top, row.low_millidb, row.high_millidb), top)
+        if !there { d.faders[i].latched = false }
+    }
+}
+
+/// Remembers what a device may repeat back after this message.
+priv fn surface_expect(mut d: SurfaceDesk, message: FeedbackMessage, view: SurfaceView, now_ms: u64) {
+    let index = surface_number(message.binding[1..].clone(), 0, SURFACE_MAX_LAMPS) ?? 0
+    if message.binding.starts_with("f") {
+        let row = d.layout.faders[index]
+        let gain = if view.level(row.target) is .Some(level) { level.gain_millidb } else { SURFACE_OFF_MILLIDB }
+        let to = surface_position(gain, surface_top(row.control), row.low_millidb, row.high_millidb)
+        // An unknown start could be anywhere below or above.
+        let from = d.faders[index].raw ?? if to > surface_top(row.control) / 2 { 0 } else { surface_top(row.control) }
+        d.faders[index].travel = .Some(SurfaceTravel { from, to, until_ms: now_ms.saturating_add(SURFACE_TRAVEL_MS) })
+        d.faders[index].raw = .Some(to)
+        d.faders[index].primed = true
+        return
+    }
+    let .Midi(bytes) = message.payload else { return }
+    if bytes.len() != 3 { return }
+    let row = d.layout.lamps[index]
+    for i in 0..d.layout.buttons.len() {
+        if d.layout.buttons[i].device != row.device { continue }
+        let same = match (row.output, d.layout.buttons[i].control) {
+            (.MidiNote { channel, note, .. }, .MidiNote { channel: other, note: number }) => channel == other && note == number
+            (.MidiCc { channel, controller, .. }, .MidiCc { channel: other, controller: number }) => channel == other && controller == number
+            _ => false
+        }
+        if !same { continue }
+        let on = if row.output is .MidiNote { .. } { bytes[2] > 0 } else { bytes[2] >= 64 }
+        d.buttons[i].echo = .Some((on, now_ms.saturating_add(SURFACE_ECHO_MS)))
+    }
+}
+
+/// Motor and lamp messages for the show as it is now. Only changes are sent,
+/// at most one for each output, and no motor moves under a hand.
+pub fn SurfaceDesk.feedback(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64) -> Vec<SurfaceMessage> {
+    surface_rest(mut d, view, now_ms)
+    surface_observe(mut d, view, now_ms)
+    if d.router.pending() == 0 {
+        for i in 0..d.devices.len() {
+            if !(d.layout.devices[i].link is .Osc { .. }) || now_ms < d.devices[i].refresh_ms { continue }
+            d.devices[i].refresh_ms = now_ms.saturating_add(SURFACE_REFRESH_MS)
+            d.router.resync_device("${i}")
+        }
+    }
+    let schedule = FeedbackSchedule {
+        per_device_budget: 32, min_interval_ms: 0, per_device_bytes_per_second: SURFACE_BYTES_PER_SECOND, settle_after_release_ms: 0,
+    }
+    let out: Vec<SurfaceMessage> = []
+    for message in d.router.drain_tick(now_ms, schedule).messages {
+        let device = surface_number(message.device, 0, SURFACE_MAX_DEVICES) ?? 0
+        let .Some(generation) = d.devices[device].generation else { continue }
+        surface_expect(mut d, message, view, now_ms)
+        let bytes = match message.payload { .Midi(raw) | .Osc(raw) => raw.clone() }
+        out.push(SurfaceMessage { device, generation, bytes })
+    }
+    out
+}
+
+/// A message could not be sent: the device gets its whole state again.
+pub fn SurfaceDesk.unsent(mut d: SurfaceDesk, device: u64) { d.router.resync_device("${device}") }

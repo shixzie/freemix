@@ -355,6 +355,9 @@ priv fn replay_history(mut show: ShowState, command: EngineCommand, mut events: 
             apply_title_animation(mut show, input, animation, true, mut events)?
         },
         .SetMicAutomix { config } => replay_microphones(mut show, config, mut events)?,
+        .SetInputPlugins { edit } => {
+            if replay_plugin_chain(mut show, edit)? { events.push(.InputPluginsChanged { input: edit.input }) }
+        },
         _ => { let _ = reduce_command(mut show, command, mut events, false)? },
     }
     .Ok(())

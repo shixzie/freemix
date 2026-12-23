@@ -1,0 +1,283 @@
+namespace freemix.guest
+
+// Who hears what on the way back to guests (RC-002, AU-008). The lobby says
+// who is connected, admitted and granted; this adds levels, talk groups and
+// private listening. It holds no sound and no secret.
+//
+// `refresh_guest_returns` asks the lobby again before every tick and keeps no
+// grant of its own, so a removed, lost or replaced connection has no line in
+// the next one. Levels and the bound input belong to the seat and come back
+// with the guest. Listening does not: it is asked for again.
+//
+// The producer talks to one guest with the lobby's `Talkback`, which the
+// guest sees, and to several with a talk group. A guest's own voice goes only
+// to their input and to a producer who listens, never to another guest: two
+// guests on Program already hear each other there.
+
+pub const MAX_TALK_GROUPS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct GuestReturnLevels {
+    /// For the chosen source: -96 dB, which is silence, to +12 dB.
+    pub gain_millidb: i64 = 0
+    /// Mutes the source, not the producer.
+    pub muted: bool = false
+    pub talk_gain_millidb: i64 = 0
+    /// Lower the source while the producer talks.
+    pub dim: bool = true
+}
+
+pub fn GuestReturnLevels.validate(l: GuestReturnLevels) -> bool {
+    l.gain_millidb >= -96_000 && l.gain_millidb <= 12_000 && l.talk_gain_millidb >= -96_000 && l.talk_gain_millidb <= 12_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuestTalkTarget {
+    Guest(GuestId)
+    Group(u64)
+}
+
+@derive(Eq, Show)
+pub enum GuestReturnCommand {
+    Levels { guest: GuestId, levels: GuestReturnLevels }
+    /// The input that carries this guest's voice. It is left out of their
+    /// return, whoever delivers its sound.
+    Voice { guest: GuestId, input: Option<freemix.types.InputId> }
+    MakeGroup { members: Vec<GuestId> }
+    DropGroup { group: u64 }
+    /// Talk to a whole group.
+    Talk { group: u64, on: bool }
+    /// Hear guests off the air, on the producer's own line.
+    Listen { to: GuestTalkTarget, on: bool }
+}
+
+priv struct GuestReturnRow {
+    media: LobbyMedia
+    /// The media path is up. Without one there is no line.
+    open: bool
+    levels: GuestReturnLevels = GuestReturnLevels {}
+    input: Option<freemix.types.InputId> = .None
+    listen: bool = false
+}
+
+@derive(Eq, Show)
+pub struct GuestTalkGroup {
+    pub id: u64
+    pub members: Vec<GuestId>
+    pub talk: bool = false
+    pub listen: bool = false
+}
+
+pub struct GuestReturns {
+    rows: Vec<GuestReturnRow> = []
+    groups: Vec<GuestTalkGroup> = []
+    /// Never reused, so a late command cannot hit a newer group.
+    next_group: u64 = 1
+}
+
+/// One guest's present line.
+@derive(Copy, Eq, Show)
+pub struct GuestReturnLine {
+    pub guest: GuestId
+    pub generation: u64
+    pub source: ReturnAudioSource
+    pub levels: GuestReturnLevels
+    pub input: Option<freemix.types.InputId>
+    /// The guest's voice may be used at all.
+    pub audio_in: bool
+    /// The producer's voice goes to this guest.
+    pub talk: bool
+    /// The producer listens to this guest.
+    pub listen: bool
+}
+
+pub fn GuestReturns.new() -> GuestReturns { GuestReturns {} }
+
+priv fn return_row(r: GuestReturns, guest: GuestId) -> Option<u64> {
+    for i in 0..r.rows.len() { if r.rows[i].media.guest == guest { return .Some(i) } }
+    .None
+}
+
+priv fn return_group(r: GuestReturns, id: u64) -> u64 fails { LobbyRefusal } {
+    for i in 0..r.groups.len() { if r.groups[i].id == id { return i } }
+    fail LobbyRefusal.Domain(.ChatGroupNotFound)
+}
+
+/// Forget a guest whose seat is over. A group nobody is left in ends too.
+priv fn forget_return(mut r: GuestReturns, i: u64) {
+    let .Some(row) = r.rows.try_remove(i) else { return }
+    let guest = row.media.guest
+    for k in 0..r.groups.len() {
+        let left = r.groups[k].members.clone()
+        left.retain { g => g != guest }
+        r.groups[k].members = move left
+    }
+    r.groups.retain { g => !g.members.is_empty() }
+}
+
+/// Take a guest's ticket and open their line. Only the transport that got the
+/// ticket may use the answer's generation. A path that was open ends.
+pub fn open_guest_return(mut r: GuestReturns, token: str) -> LobbyMedia needs { GuestLobby } fails { LobbyRefusal } {
+    let media = GuestLobby.redeem(token)?
+    refresh_guest_returns(mut r)
+    if return_row(r, media.guest) is .Some(i) {
+        r.rows[i].media = media
+        r.rows[i].open = true
+        r.rows[i].listen = false
+    } else {
+        if r.rows.len() >= MAX_GUEST_SESSIONS { fail LobbyRefusal.Full }
+        r.rows.push(GuestReturnRow { media, open: true })
+    }
+    media
+}
+
+/// The transport ended by itself. An older one cannot end a newer.
+pub fn close_guest_return(mut r: GuestReturns, guest: GuestId, generation: u64) {
+    if return_row(r, guest) is .Some(i) && r.rows[i].media.generation == generation { shut_return(mut r.rows[i]) }
+}
+
+priv fn shut_return(mut row: GuestReturnRow) {
+    row.open = false
+    row.listen = false
+}
+
+/// Ask the lobby about every guest. Call before each tick.
+pub fn refresh_guest_returns(mut r: GuestReturns) needs { GuestLobby } {
+    let i = 0u64
+    while i < r.rows.len() {
+        match (try GuestLobby.media(r.rows[i].media.guest, r.rows[i].media.generation)) {
+            .Ok(media) => r.rows[i].media = media,
+            // The seat remains, but its connection is lost or was replaced.
+            .Err(.StaleMedia) | .Err(.NotAdmitted) => shut_return(mut r.rows[i]),
+            .Err(_) => {
+                forget_return(mut r, i)
+                continue
+            },
+        }
+        i += 1
+    }
+}
+
+priv fn return_permit(grants: [GuestManagerPermission], need: GuestManagerPermission) fails { LobbyRefusal } {
+    lobby_granted(grants, need)?
+}
+
+/// Talking and listening take the talkback permission for every member.
+priv fn return_talk_permit(grants: [GuestManagerPermission], members: [GuestId]) fails { LobbyRefusal } {
+    for guest in members { return_permit(grants, .UseTalkback { scope: .Guest { guest_id: guest } })? }
+}
+
+/// Checks the caller's grants itself. Returns the group that was made.
+/// A refused command changes nothing.
+pub fn run_guest_return(mut r: GuestReturns, grants: [GuestManagerPermission], command: GuestReturnCommand)
+    -> Option<u64> fails { LobbyRefusal } {
+    match command {
+        .Levels { guest, levels } => {
+            return_permit(grants, .ManageSession { scope: .Guest { guest_id: guest } })?
+            if !levels.validate() { fail LobbyRefusal.Malformed }
+            let .Some(i) = return_row(r, guest) else { fail LobbyRefusal.Domain(.GuestNotFound) }
+            r.rows[i].levels = levels
+        }
+        .Voice { guest, input } => {
+            return_permit(grants, .ManageSession { scope: .Guest { guest_id: guest } })?
+            let .Some(i) = return_row(r, guest) else { fail LobbyRefusal.Domain(.GuestNotFound) }
+            if input is .Some(id) {
+                if id.value == 0 { fail LobbyRefusal.Malformed }
+                // Two voices in one input could not be told apart.
+                for k in 0..r.rows.len() { if k != i && r.rows[k].input == input { fail LobbyRefusal.NotAllowed } }
+            }
+            r.rows[i].input = input
+        }
+        .MakeGroup { members } => {
+            let unique: Vec<GuestId> = []
+            for guest in members { if !unique.contains(guest) { unique.push(guest) } }
+            return_talk_permit(grants, unique)?
+            if unique.is_empty() { fail LobbyRefusal.Domain(.ChatGroupEmpty) }
+            for guest in unique { if return_row(r, guest).is_none() { fail LobbyRefusal.Domain(.GuestNotFound) } }
+            if r.groups.len() >= MAX_TALK_GROUPS { fail LobbyRefusal.Full }
+            let id = r.next_group
+            r.next_group += 1
+            r.groups.push(GuestTalkGroup { id, members: move unique })
+            return .Some(id)
+        }
+        .DropGroup { group } => {
+            let i = return_group(r, group)?
+            return_talk_permit(grants, r.groups[i].members)?
+            let _ = r.groups.try_remove(i)
+        }
+        .Talk { group, on } => {
+            let i = return_group(r, group)?
+            return_talk_permit(grants, r.groups[i].members)?
+            r.groups[i].talk = on
+        }
+        .Listen { to: .Group(group), on } => {
+            let i = return_group(r, group)?
+            return_talk_permit(grants, r.groups[i].members)?
+            r.groups[i].listen = on
+        }
+        .Listen { to: .Guest(guest), on } => {
+            return_talk_permit(grants, [guest])?
+            let .Some(i) = return_row(r, guest) else { fail LobbyRefusal.Domain(.GuestNotFound) }
+            if on && !r.rows[i].open { fail LobbyRefusal.StaleMedia }
+            r.rows[i].listen = on
+        }
+    }
+    .None
+}
+
+/// The producer's talk seat ended. Every key they held goes up.
+pub fn release_guest_talk(mut r: GuestReturns) {
+    for row in mut r.rows { row.listen = false }
+    for group in mut r.groups {
+        group.talk = false
+        group.listen = false
+    }
+}
+
+pub fn GuestReturns.groups(r: GuestReturns) -> Vec<GuestTalkGroup> { r.groups.clone() }
+
+/// The open lines, by guest slot.
+pub fn GuestReturns.lines(r: GuestReturns) -> Vec<GuestReturnLine> {
+    let out: Vec<GuestReturnLine> = []
+    for number in 1..=MAX_GUEST_SESSIONS {
+        for row in r.rows {
+            if !row.open || row.media.slot.number.to_u64() != number { continue }
+            let guest = row.media.guest
+            out.push(GuestReturnLine {
+                guest, generation: row.media.generation, source: row.media.return_audio, levels: row.levels, input: row.input,
+                audio_in: row.media.audio_in,
+                talk: row.media.talkback == .On || (r.groups.any { g => g.talk && g.members.contains(guest) }),
+                listen: row.media.audio_in && (row.listen || (r.groups.any { g => g.listen && g.members.contains(guest) })),
+            })
+        }
+    }
+    out
+}
+
+/// Delay and echo of one guest's call, for display.
+@derive(Copy, Show)
+pub struct GuestReturnHealth {
+    /// The slower of the reported and the measured round trip, and what still
+    /// waits here to be sent. The guest's playout buffer is not known.
+    pub delay_ms: Option<u32>
+    pub delay: HealthSeverity
+    /// As reported by the guest's browser: how much quieter the return is in
+    /// their microphone.
+    pub echo_return_loss_db: Option<f32>
+    pub echo: HealthSeverity
+    /// The last report is too old to go by.
+    pub stale: bool
+}
+
+pub fn guest_return_health(person: LobbyPerson, queued_ms: u32) -> GuestReturnHealth {
+    let stale = !person.connected || person.report_age_ms is .None || (person.report_age_ms ?? 0) > LOBBY_SILENCE_MS
+    let trip = person.lag_ms
+    let echo: Option<f32> = .None
+    if !stale && person.report is .Some(report) {
+        echo = report.preflight.signal.echo_return_loss_db
+        if report.preflight.signal.round_trip_ms is .Some(ms) { trip = .Some(std.num.max<u32>(ms, trip ?? 0)) }
+    }
+    if trip is .Some(ms) { trip = .Some(ms.saturating_add(queued_ms)) }
+    let signal = LatencyEchoHealth { round_trip_ms: trip, echo_return_loss_db: echo }
+    GuestReturnHealth { delay_ms: trip, delay: signal.latency_severity(), echo_return_loss_db: echo, echo: signal.echo_severity(), stale }
+}

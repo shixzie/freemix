@@ -2,7 +2,18 @@ Package {
     name: "freemixd"
     src: "."
     entry: "freemixd_main.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "MIDIClientCreate", "MIDIClientDispose", "MIDIInputPortCreate", "MIDIOutputPortCreate",
+            "MIDIPortConnectSource", "MIDIPortDisconnectSource", "MIDIGetNumberOfSources", "MIDIGetSource",
+            "MIDIGetNumberOfDestinations", "MIDIGetDestination", "MIDIEndpointGetEntity", "MIDIEntityGetDevice",
+            "MIDIObjectGetStringProperty", "MIDIObjectGetIntegerProperty", "MIDISend",
+            "CFRunLoopRunInMode", "CFStringCreateWithCString", "CFStringGetCString", "CFRelease",
+            "pipe", "calloc", "OSAtomicAdd64Barrier",
+            "freemix_midi_receive", "freemix_midi_notify",
+        ]
+        macos: Link { frameworks: ["CoreMIDI", "CoreFoundation"] }
+    }
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.protocol" }
@@ -55,10 +66,10 @@ Package {
         Dep { name: "freemix.social", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.data", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "timeline", source: .Blood }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
-        Dep { name: "image", source: .Blood, allow_ffi: true }
         Dep { name: "verify", source: .Blood }
     ]
 }

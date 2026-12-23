@@ -1,0 +1,85 @@
+namespace freemix.routing
+
+priv fn gb_parse(line: str) -> Option<GuestBoardAction> {
+    match (try parse_guest_board(std.text.split_whitespace(line))) { .Ok(action) => .Some(action), .Err(_) => .None }
+}
+
+priv fn gb_status() -> freemix.protocol.GuestLobbyStatus {
+    freemix.protocol.GuestLobbyStatus {
+        lobby: .Some(77),
+        people: [freemix.protocol.GuestPerson {
+            guest: 3, name: "Ana \"A\"", slot: .None, connected: true, grant: freemix.protocol.GuestGrantSet { audio: true }, talkback: false,
+            video: .Program, audio: .Master, lag_ms: .Some(40), media: false, report_age_ms: .Some(5),
+            report: .Some(freemix.protocol.GuestDeviceReport { camera: .Disabled, microphone: .Ready, speaker: .Ready, audio_on: true, video_on: false }),
+        }],
+        invites: [freemix.protocol.GuestInviteRow { invite: 2, label: "Bo", slot: .Some(4), pin: true, locked: false, expires_in_ms: 125_000 }],
+        groups: [freemix.protocol.GuestGroupRow { group: 1, members: [1, 3] }],
+        chat: freemix.protocol.GuestChatPage { cursor: 9, more: false, gap: false, rows: [
+            freemix.protocol.GuestChatRow { id: 5, sender: 3, sender_name: "Ana", to: .Guest { guest: 1 }, sent_at_ms: 1, body: .Some("a\nb") },
+            freemix.protocol.GuestChatRow { id: 6, sender: 1, sender_name: "Producer", to: .Group { group: 1 }, sent_at_ms: 2, body: .None },
+        ] },
+    }
+}
+
+test "guest lobby: the console grammar covers every command with its role" {
+    let mic = freemix.protocol.GuestGrantSet { audio: true, video: false, chat: false }
+    let good: Vec<(str, GuestBoardAction, freemix.protocol.Role)> = [
+        ("guest help", .Help, .Viewer), ("guests", .Status, .Operator), ("guest open", .Open, .Admin), ("guest close", .Run(.Close), .Admin),
+        ("guest invite name:Ana  Paz", .Run(.Invite { label: "Ana Paz", slot: .None, lifetime_ms: 3_600_000, pin: false }), .Admin),
+        ("guest invite pin slot:3 for:24h name:Bo", .Run(.Invite { label: "Bo", slot: .Some(3), lifetime_ms: 86_400_000, pin: true }), .Admin),
+        ("guest revoke 2", .Run(.Revoke { invite: 2 }), .Admin),
+        ("guest admit 3 mic", .Run(.Admit { guest: 3, grant: mic }), .Operator),
+        ("guest allow 3 none", .Run(.Allow { guest: 3, grant: freemix.protocol.GuestGrantSet { chat: false } }), .Operator),
+        ("guest mic 3 off", .Switch { guest: 3, part: .Mic, on: false }, .Operator),
+        ("guest talk 3 on", .Run(.Talkback { guest: 3, on: true }), .Operator),
+        ("guest return 3 input:7 aux:c", .Run(.Return { guest: 3, video: .Input { input: freemix.protocol.WireInputId { value: 7 } }, audio: .Aux { number: 3 } }), .Operator),
+        ("guest return 3 none output:4", .Run(.Return { guest: 3, video: .None, audio: .Output { number: 4 } }), .Operator),
+        ("guest remove 3", .Run(.Remove { guest: 3 }), .Operator),
+        ("guest say all on air soon", .Run(.Say { to: .Group { group: 1 }, body: "on air soon" }), .Operator),
+        ("guest say group:9 hi", .Run(.Say { to: .Group { group: 9 }, body: "hi" }), .Operator),
+        ("guest say 3 hi", .Run(.Say { to: .Guest { guest: 3 }, body: "hi" }), .Operator),
+        ("guest group 3 4", .Run(.MakeGroup { members: [3, 4] }), .Operator),
+        ("guest ungroup 9", .Run(.DropGroup { group: 9 }), .Operator),
+        ("guest withdraw 5", .Run(.Withdraw { message: 5 }), .Operator),
+    ]
+    for row in good {
+        assert gb_parse(row.0) == .Some(row.1.clone())
+        assert row.1.role() == row.2
+    }
+}
+
+test "guest lobby: malformed console lines are refused without repeating them" {
+    for bad in ["guest", "guests SECRET", "guest SECRET", "guest invite", "guest invite SECRET name:a", "guest invite name:", "guest invite for:25h name:a",
+        "guest invite for:0m name:a", "guest invite slot:9 name:a", "guest invite pin pin name:a", "guest admit 3", "guest admit 3 SECRET", "guest admit 3 mic,mic",
+        "guest admit 1 mic", "guest admit 0 mic", "guest mic 3 SECRET", "guest mic 3", "guest return 3 program", "guest return 3 input:0 master",
+        "guest return 3 program output:5", "guest return 3 program aux:H", "guest say 3", "guest say 1 hi", "guest say SECRET hi", "guest group",
+        "guest group 3 3", "guest group 2 3 4 5 6 7 8 9 10", "guest ungroup 1", "guest withdraw 0", "cue go 1"] {
+        let .Err(e) = (try parse_guest_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+    assert is_guest_board(["guests"]) && !is_guest_board(["guesting"]) && !is_guest_board([])
+}
+
+test "guest lobby: requests carry the lobby on screen and a switch keeps the rest of the grant" {
+    let status = gb_status()
+    assert (try guest_board_request(.Status, .None)) == .Ok(.Status { after: 0 })
+    assert (try guest_board_request(.Run(.Remove { guest: 3 }), .None)) == .Err(.Closed)
+    assert guest_board_request(.Run(.Remove { guest: 3 }), .Some(status.clone()))? == .Run { lobby: 77, command: .Remove { guest: 3 } }
+    let camera = guest_board_request(.Switch { guest: 3, part: .Camera, on: true }, .Some(status.clone()))?
+    assert camera == .Run { lobby: 77, command: .Allow { guest: 3, grant: freemix.protocol.GuestGrantSet { audio: true, video: true, chat: true } } }
+    assert (try guest_board_request(.Switch { guest: 4, part: .Mic, on: true }, .Some(status.clone()))) == .Err(.Unknown)
+    status.lobby = .None
+    assert (try guest_board_request(.Run(.Close), .Some(status))) == .Err(.Closed)
+}
+
+test "guest lobby: text quotes what guests wrote and hides what was withdrawn" {
+    let text = guest_board_text(gb_status())
+    assert text.contains("guest 3 name=\"Ana \\\"A\\\"\" waiting ready connected grant=mic,chat lag_ms=40 mic=on camera=off")
+    assert text.contains("invite 2 name=\"Bo\" slot=4 pin minutes_left=2\n") && text.contains("group 1 1 3\n")
+    assert text.contains("message 5 from=\"Ana\" to=guest:1 \"a\\nb\"\n") && text.contains("to=group:1 withdrawn\n")
+    let person = gb_status().people[0].clone()
+    person.connected = false
+    assert !guest_board_ready(person)
+    let (en, es) = guest_board_words(.BadPin)
+    assert en != es && guest_board_help().contains("guest admit")
+}

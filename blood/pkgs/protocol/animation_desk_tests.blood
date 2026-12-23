@@ -1,0 +1,64 @@
+namespace freemix.protocol
+
+priv fn adt_track(property: str, keys: str) -> AnimationTrack { AnimationTrack { target: 3, property: property.clone(), keys: keys.clone() } }
+
+priv fn adt_change(owner: AnimationOwner, tracks: [AnimationTrack]) -> AnimationChange { AnimationChange { owner, tracks: tracks.to_vec() } }
+
+priv fn adt_message(reply: AnimationReply) -> AnimationMessage {
+    let server = ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" }
+    AnimationMessage { request_id: "r-1", server, owner: .Scene { scene: 7 }, revision: 5, reply: reply.clone() }
+}
+
+priv fn adt_tracks(offset: u32, total: u32, tracks: [AnimationTrack]) -> AnimationReply {
+    .Tracks { width: 1920, height: 1080, times: AnimationTimes { in_ms: 0, out_ms: 0, stagger_ms: 0 }, offset, total, tracks: tracks.to_vec() }
+}
+
+priv fn adt_target(id: u64, name: str) -> AnimationTarget {
+    AnimationTarget { id, name: name.clone(), x: -5, y: 0, width: 10, height: 10, rotation: 0, tilt: 0, opacity: 255, crop: .Some(AnimationCrop { x: 1, y: 2, width: 3, height: 4 }) }
+}
+
+test "keyframe editor: wire keys have one spelling and stay in order" {
+    let title = AnimationOwner.Title { input: 2 }
+    let keys = adt_track("Scale", "0,-2147483648,0;7,2147483647,19").points(title)?
+    assert keys.len() == 2 && keys[1].curve == 19 && pack_animation_keys(keys) == "0,-2147483648,0;7,2147483647,19"
+    for bad in ["0,0", "0,0,20", "-1,0,0", "00,0,0", "+1,0,0", "0,-0,0", "0, 0,0", "0,0,0;", ";", "5,0,0;5,1,0", "3600001,0,0", "0,2147483648,0"] {
+        assert (try adt_track("Scale", bad).points(title)).is_err()
+    }
+    // Scenes hold straight lines only.
+    assert (try adt_track("x", "0,0,1").points(.Scene { scene: 1 })).is_err()
+}
+
+test "keyframe editor: wire changes are bounded and name known properties" {
+    let scene = AnimationOwner.Scene { scene: 7 }
+    adt_change(scene, [adt_track("x", "0,0,0"), adt_track("crop_width", "")]).validate()?
+    let refused = [adt_change(scene, []), adt_change(scene, [adt_track("OffsetX", "0,0,0")]), adt_change(.Title { input: 1 }, [adt_track("x", "0,0,0")]),
+        adt_change(.Scene { scene: 0 }, [adt_track("x", "0,0,0")]), adt_change(scene, [adt_track("x", "0,0,0"), adt_track("x", "")])].to_vec()
+    for change in refused { assert (try change.validate()).is_err() }
+    let times = AnimationTimes { in_ms: 500, out_ms: 0, stagger_ms: 0 }
+    AnimationChange { owner: .Title { input: 1 }, times: .Some(times), tracks: [] }.validate()?
+    assert (try AnimationChange { owner: scene, times: .Some(times), tracks: [] }.validate()).is_err()
+    let keys: Vec<AnimationKey> = []
+    for i in 0..1_024u32 { keys.push(AnimationKey { time: i, value: 0, curve: 0 }) }
+    adt_change(scene, [adt_track("x", pack_animation_keys(keys))]).validate()?
+    keys.push(AnimationKey { time: 1_024, value: 0, curve: 0 })
+    assert (try adt_change(scene, [adt_track("x", pack_animation_keys(keys))]).validate()).is_err()
+    assert (try adt_change(scene, [adt_track("x", "9".repeat(41_000))]).validate()) is .Err(.FieldValueTooLong { .. })
+}
+
+test "keyframe editor: wire pages round trip and cannot stall a reader" {
+    let page = adt_message(adt_tracks(0, 1, [adt_track("x", "0,0,0")]))
+    page.validate()?
+    assert std.json.decode<AnimationMessage>(std.json.encode(page))? == page
+    let targets = adt_message(.Targets { offset: 0, total: 2, targets: [adt_target(1, "Camera"), adt_target(2, "Logo")].to_vec() })
+    targets.validate()?
+    assert std.json.decode<AnimationMessage>(std.json.encode(targets))? == targets
+    for reply in [adt_tracks(0, 1, []), adt_tracks(1, 1, [adt_track("x", "0,0,0")]), adt_tracks(0, 300, [adt_track("x", "0,0,0")]), adt_tracks(0, 1, [adt_track("x", "")])] {
+        assert (try adt_message(reply).validate()).is_err()
+    }
+    assert (try adt_message(.Targets { offset: 0, total: 2, targets: [adt_target(1, "A"), adt_target(1, "B")].to_vec() }).validate()).is_err()
+    let query = AnimationQuery { owner: .Scene { scene: 7 }, part: .Tracks, offset: 0, at: .Some(5) }
+    let request = AnimationRequest { request_id: "r-1", query }
+    request.validate()?
+    assert std.json.decode<AnimationRequest>(std.json.encode(request))? == request
+    assert (try AnimationRequest { request_id: "", query }.validate()).is_err()
+}

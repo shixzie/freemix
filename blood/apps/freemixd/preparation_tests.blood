@@ -2,7 +2,7 @@ namespace freemixd_main
 
 // Only memory-backed assets and inert descriptors. No polling, host
 // subprocess, live capture device, network, or storage service.
-priv bundle DetachedInputFeeds = { freemix.live_source.ScreenFeeds.Off }
+priv bundle DetachedInputFeeds = { freemix.live_source.ScreenFeeds.Off, freemix.live_source.KitFeeds.Off, DetachedGuestsAndDiscs }
 priv bundle FixtureInputs = {
     std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty,
     freemix.process.Processes.Unavailable, freemix.devices.Displays, InputQueue.Live, TimedImageQueue.Live,

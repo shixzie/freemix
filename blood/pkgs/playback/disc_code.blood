@@ -1,0 +1,168 @@
+namespace freemix.playback
+
+// The navigation instructions that need no registers: links, jumps, calls with resume, and
+// fixed stream or button choices. Everything else decodes to `Unavailable`.
+
+@derive(Copy, Eq, Show)
+pub enum DiscLink {
+    TopCell
+    NextCell
+    PreviousCell
+    TopProgram
+    NextProgram
+    PreviousProgram
+    TopChain
+    NextChain
+    PreviousChain
+    Up
+    Tail
+    Resume
+    Chain { number: u64 }
+    /// Chapter of the title being played.
+    Chapter { number: u64 }
+    Program { number: u64 }
+    Cell { number: u64 }
+    Stop
+    First
+    Title { number: u64 }
+    /// By its number inside the current set.
+    SetTitle { number: u64, chapter: u64 }
+    DiscMenu { menu: DiscMenu }
+    DiscChain { number: u64 }
+    /// `set` 0 is the current one.
+    SetMenu { set: u64, menu: DiscMenu }
+}
+
+/// A `Call` remembers where the title was. `cell` 0 means the current cell.
+@derive(Copy, Eq, Show)
+pub struct DiscCall { pub cell: u64 }
+
+/// What an instruction changes before it links. None leaves it as it is.
+@derive(Copy, Eq, Show)
+pub struct DiscChoice {
+    /// Logical audio stream; 15 is none.
+    pub audio: Option<u64> = .None
+    /// Bit 6 shows it; 62 and 63 are none.
+    pub subtitle: Option<u64> = .None
+    pub button: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiscStep {
+    Nothing
+    /// One-based line of the same list.
+    Goto { line: u64 }
+    Break
+    Act { choice: DiscChoice, link: Option<DiscLink>, call: Option<DiscCall> }
+    Unavailable(DiscFeature)
+}
+
+/// `count` bits whose highest is bit `high`.
+priv fn disc_bits(word: u64, high: u64, count: u64) -> u64 { (word >> (high + 1 - count)) & ((1u64 << count) - 1) }
+
+priv fn disc_menu(n: u64) -> Option<DiscMenu> {
+    match n {
+        2 => .Some(.Title), 3 => .Some(.Root), 4 => .Some(.Subtitles), 5 => .Some(.Audio), 6 => .Some(.Angle),
+        7 => .Some(.Chapters), _ => .None,
+    }
+}
+
+/// 0 leaves the button alone.
+priv fn disc_button(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+
+priv fn disc_link_step(word: u64, before: DiscChoice) -> DiscStep {
+    let choice = before
+    let button = disc_bits(word, 15, 6)
+    let link: DiscLink = match disc_bits(word, 51, 4) {
+        0 => return .Act { choice, link: .None, call: .None },
+        1 => match disc_bits(word, 4, 5) {
+            0 => {
+                choice.button = disc_button(button)
+                return .Act { choice, link: .None, call: .None }
+            }
+            1 => .TopCell, 2 => .NextCell, 3 => .PreviousCell, 5 => .TopProgram, 6 => .NextProgram, 7 => .PreviousProgram,
+            9 => .TopChain, 10 => .NextChain, 11 => .PreviousChain, 12 => .Up, 13 => .Tail, 16 => .Resume,
+            _ => return .Unavailable(.Instruction),
+        },
+        4 => { button = 0; .Chain { number: disc_bits(word, 14, 15) } },
+        5 => .Chapter { number: disc_bits(word, 9, 10) },
+        6 => .Program { number: disc_bits(word, 6, 7) },
+        7 => .Cell { number: disc_bits(word, 7, 8) },
+        _ => return .Unavailable(.Instruction),
+    }
+    if button != 0 { choice.button = .Some(button) }
+    .Act { choice, link: .Some(link), call: .None }
+}
+
+priv fn disc_jump(link: DiscLink) -> DiscStep { .Act { choice: DiscChoice {}, link: .Some(link), call: .None } }
+
+/// JumpSS and CallSS name their target alike, apart from the set.
+priv fn disc_space(word: u64, call: Option<DiscCall>) -> DiscStep {
+    let menu = disc_menu(disc_bits(word, 19, 4))
+    let link: DiscLink = match disc_bits(word, 23, 2) {
+        0 => .First,
+        3 => .DiscChain { number: disc_bits(word, 46, 15) },
+        kind => {
+            let .Some(m) = menu else { return .Unavailable(.Instruction) }
+            if kind == 1 { .DiscMenu { menu: m } } else {
+                .SetMenu { set: if call.is_some() { 0 } else { disc_bits(word, 31, 8) }, menu: m }
+            }
+        }
+    }
+    .Act { choice: DiscChoice {}, link: .Some(link), call }
+}
+
+priv fn disc_jump_step(word: u64) -> DiscStep {
+    let title = disc_bits(word, 22, 7)
+    match disc_bits(word, 51, 4) {
+        0 => .Nothing,
+        1 => disc_jump(.Stop),
+        2 => disc_jump(.Title { number: title }),
+        3 => disc_jump(.SetTitle { number: title, chapter: 1 }),
+        5 => disc_jump(.SetTitle { number: title, chapter: disc_bits(word, 41, 10) }),
+        6 => disc_space(word, .None),
+        8 => disc_space(word, .Some(DiscCall { cell: disc_bits(word, 31, 8) })),
+        _ => .Unavailable(.Instruction),
+    }
+}
+
+/// Fixed values only: a register operand is a feature this player lacks.
+priv fn disc_system_step(word: u64) -> DiscStep {
+    let fixed = disc_bits(word, 60, 1) == 1
+    let choice = DiscChoice {}
+    match disc_bits(word, 59, 4) {
+        0 => (),
+        1 => {
+            let parts = [disc_bits(word, 39, 8), disc_bits(word, 31, 8), disc_bits(word, 23, 8)]
+            if !fixed && (parts[0] | parts[1] | parts[2]) & 128 != 0 { return .Unavailable(.Registers) }
+            if parts[0] & 128 != 0 { choice.audio = .Some(parts[0] & 15) }
+            if parts[1] & 128 != 0 { choice.subtitle = .Some(parts[1] & 127) }
+            // The first angle is the one that plays anyway.
+            if parts[2] & 128 != 0 && parts[2] & 15 > 1 { return .Unavailable(.Angle) }
+        }
+        2 => return .Unavailable(.Timer),
+        3 => return .Unavailable(.Registers),
+        6 => {
+            if !fixed { return .Unavailable(.Registers) }
+            choice.button = disc_button(disc_bits(word, 31, 16) >> 10)
+        }
+        _ => return .Unavailable(.Instruction),
+    }
+    disc_link_step(word, choice)
+}
+
+pub fn DiscCode.decode(c: DiscCode) -> DiscStep {
+    let word = c.word
+    let kind = disc_bits(word, 63, 3)
+    if kind > 2 { return .Unavailable(if kind == 7 { .Instruction } else { .Registers }) }
+    if disc_bits(word, 54, 3) != 0 { return .Unavailable(.Compare) }
+    if kind == 2 { return disc_system_step(word) }
+    if kind == 1 { return if disc_bits(word, 60, 1) == 1 { disc_jump_step(word) } else { disc_link_step(word, DiscChoice {}) } }
+    match disc_bits(word, 51, 4) {
+        0 => .Nothing,
+        1 => .Goto { line: disc_bits(word, 7, 8) },
+        2 => .Break,
+        3 => .Unavailable(.Parental),
+        _ => .Unavailable(.Instruction),
+    }
+}

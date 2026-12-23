@@ -1,0 +1,150 @@
+namespace freemix.plugins
+
+// One strip's sound on its way through plugins that run elsewhere. Every block
+// goes into a dry line of a fixed length, and results are laid over the same
+// moments when they arrive. Playing out takes whichever is there, so a slow,
+// absent or crashed plugin costs its effect and never the sound or its timing.
+// A fade ends exactly where the results do, so neither change can click.
+
+/// Frames over which the line changes between dry and processed sound.
+pub const PLUGIN_FADE_FRAMES: u64 = 240
+
+pub struct PluginLine {
+    priv channels: u64
+    priv latency: u64
+    /// Ring length in frames. Positions are absolute and only rise.
+    priv size: u64
+    priv head: u64
+    priv played: u64
+    priv dry: Vec<f32>
+    priv wet: Vec<f32>
+    priv good: Vec<bool>
+    priv runs: Vec<u64>
+    /// Results for moments before this one are not used.
+    priv trust: u64
+    /// Weight of the processed sound, in PLUGIN_FADE_FRAMES steps.
+    priv weight: u64
+    priv late: u64
+}
+
+/// `latency` counts frames and includes PLUGIN_FADE_FRAMES. A line that will
+/// never be processed is only a delay.
+pub fn PluginLine.new(channels: u64, latency: u64, processed: bool) -> PluginLine {
+    let size = std.num.max<u64>(latency, PLUGIN_FADE_FRAMES) + AUDIO_PLUGIN_MAX_FRAMES
+    let wet = if processed { size } else { 0 }
+    PluginLine {
+        channels, latency: size - AUDIO_PLUGIN_MAX_FRAMES, size, head: size, played: 0,
+        dry: Vec.filled(size * channels, 0.0f32), wet: Vec.filled(wet * channels, 0.0f32),
+        good: Vec.filled(wet, false), runs: Vec.filled(if processed { AUDIO_PLUGIN_MAX_FRAMES } else { 0 }, 0u64),
+        trust: 0, weight: 0, late: 0,
+    }
+}
+
+pub fn PluginLine.channels(l: PluginLine) -> u64 { l.channels }
+pub fn PluginLine.latency(l: PluginLine) -> u64 { l.latency }
+/// The position the next block will have.
+pub fn PluginLine.head(l: PluginLine) -> u64 { l.head }
+/// Processed frames that arrived after their moment had been played.
+pub fn PluginLine.late(l: PluginLine) -> u64 { l.late }
+pub fn PluginLine.is_processed(l: PluginLine) -> bool { l.weight == PLUGIN_FADE_FRAMES }
+
+/// Adds at most AUDIO_PLUGIN_MAX_FRAMES. Follow it with `pull` of as many frames.
+pub fn PluginLine.push(mut l: PluginLine, block: [f32]) {
+    let frames = block.len() / l.channels
+    for f in 0..frames {
+        let at = (l.head + f) % l.size
+        for c in 0..l.channels { l.dry[at * l.channels + c] = block[f * l.channels + c] }
+        if !l.good.is_empty() { l.good[at] = false }
+    }
+    l.head += frames
+}
+
+/// Refuses results for anything before `position`, for example because a
+/// plugin joined, left or lost a block there.
+pub fn PluginLine.distrust(mut l: PluginLine, position: u64) { l.trust = std.num.max<u64>(l.trust, position) }
+
+/// Lays processed stereo over the moments it belongs to. `position` is the
+/// first input frame it was made from, less the latency of its plugins.
+pub fn PluginLine.land(mut l: PluginLine, position: u64, stereo: [f32], limit: f32) {
+    if l.good.is_empty() { return }
+    for f in 0..stereo.len() / 2 {
+        let p = position + f
+        if p < l.trust || p >= l.head { continue }
+        if p < l.played {
+            l.late = l.late.saturating_add(1)
+            continue
+        }
+        let at = p % l.size
+        let left = std.f32.max(-limit, std.f32.min(limit, stereo[2 * f]))
+        let right = std.f32.max(-limit, std.f32.min(limit, stereo[2 * f + 1]))
+        if l.channels == 1 { l.wet[at] = (left + right) * 0.5 } else {
+            l.wet[at * 2] = left
+            l.wet[at * 2 + 1] = right
+        }
+        l.good[at] = true
+    }
+}
+
+/// Takes the sound that is due, exactly `latency` frames after it was pushed.
+pub fn PluginLine.pull(mut l: PluginLine, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * l.channels)
+    let first = l.head - l.latency - frames
+    if !l.good.is_empty() {
+        // How many frames in a row are ready from each one on, as far as a fade needs.
+        let run: u64 = 0
+        for back in 0..frames + PLUGIN_FADE_FRAMES {
+            let i = frames + PLUGIN_FADE_FRAMES - 1 - back
+            run = if l.good[(first + i) % l.size] { run + 1 } else { 0 }
+            if i < frames { l.runs[i] = run }
+        }
+    }
+    for f in 0..frames {
+        let at = (first + f) % l.size
+        if !l.good.is_empty() {
+            if l.runs[f] > PLUGIN_FADE_FRAMES { l.weight = std.num.min<u64>(l.weight + 1, PLUGIN_FADE_FRAMES) }
+            else { l.weight = l.weight.saturating_sub(1) }
+        }
+        for c in 0..l.channels {
+            let k = at * l.channels + c
+            let dry = l.dry[k]
+            if l.weight == 0 { out.push(dry) }
+            else if l.weight == PLUGIN_FADE_FRAMES { out.push(l.wet[k]) }
+            else { out.push(dry + (l.wet[k] - dry) * l.weight.to_f32() / PLUGIN_FADE_FRAMES.to_f32()) }
+        }
+    }
+    l.played = first + frames
+    move out
+}
+
+/// Restart decisions for one child, by the supervisor's policy.
+pub struct CrashGate {
+    priv policy: SupervisorPolicy
+    priv crashes: Vec<u64>
+    priv restart_ms: u64
+    priv quarantined: bool
+}
+
+pub fn CrashGate.new(policy: SupervisorPolicy) -> CrashGate fails { SupervisorError } {
+    if !policy.is_valid() { fail SupervisorError.InvalidPolicy }
+    CrashGate { policy, crashes: [], restart_ms: 0, quarantined: false }
+}
+
+pub fn CrashGate.crash(mut g: CrashGate, now_ms: u64) {
+    while !g.crashes.is_empty() && now_ms.saturating_sub(g.crashes[0]) > g.policy.crash_window_ms { g.crashes.drop_front(1) }
+    g.crashes.push(now_ms)
+    if g.crashes.len() >= g.policy.crashes_before_quarantine { g.quarantined = true }
+    let wait = g.policy.initial_backoff_ms
+    for _ in 1..g.crashes.len() { wait = std.num.min<u64>(wait.saturating_mul(2), g.policy.maximum_backoff_ms) }
+    g.restart_ms = now_ms.saturating_add(wait)
+}
+
+pub fn CrashGate.may_start(g: CrashGate, now_ms: u64) -> bool { !g.quarantined && now_ms >= g.restart_ms }
+pub fn CrashGate.is_quarantined(g: CrashGate) -> bool { g.quarantined }
+pub fn CrashGate.recent(g: CrashGate) -> u64 { g.crashes.len() }
+
+/// An operator's decision; nothing else lifts a quarantine.
+pub fn CrashGate.release(mut g: CrashGate) {
+    g.crashes.clear()
+    g.restart_ms = 0
+    g.quarantined = false
+}

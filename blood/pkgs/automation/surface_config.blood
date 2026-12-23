@@ -1,0 +1,464 @@
+namespace freemix.automation
+
+// The operator's control surface file: which devices may be used, and what
+// their faders, buttons and lamps mean. Devices and OSC ports come only from
+// this file. Nothing a device sends can add one.
+
+pub const SURFACE_MAX_DEVICES: u64 = 8
+/// Faders and buttons together.
+pub const SURFACE_MAX_CONTROLS: u64 = 128
+pub const SURFACE_MAX_LAMPS: u64 = 256
+pub const SURFACE_MAX_CONFIG_BYTES: u64 = 65_536
+/// Silence, and the bottom of every fader.
+pub const SURFACE_OFF_MILLIDB: i32 = -96_000
+pub const SURFACE_TOP_MILLIDB: i32 = 12_000
+/// A smaller range would have 14-bit steps finer than a thousandth of a dB.
+pub const SURFACE_MIN_RANGE_MILLIDB: i32 = 24_000
+priv const SURFACE_MAX_NAME_BYTES: u64 = 128
+priv const SURFACE_MAX_ADDRESS_BYTES: u64 = 64
+
+/// A fader of the show's mixer.
+@derive(Copy, Eq, Hash, Show)
+pub enum SurfaceFader {
+    Strip(freemix.types.InputId)
+    Bus(freemix.types.BusId)
+    Master
+    /// 1 through 7, for A to G.
+    Aux(u8)
+}
+
+/// What a press does. `Mute` switches the mute to the other state.
+@derive(Copy, Eq, Show)
+pub enum SurfaceAction {
+    Mute(SurfaceFader)
+    Shortcut(u64)
+}
+
+/// What a lamp or display follows.
+@derive(Copy, Eq, Show)
+pub enum SurfaceSign {
+    Tally(ActivatorRule)
+    /// Seen on Program: its source, both sides of a transition, or an overlay.
+    OnAir(freemix.types.InputId)
+    Mute(SurfaceFader)
+    Level(SurfaceFader)
+}
+
+/// No `Show`: it names a device on the operator's machine.
+pub enum SurfaceLink {
+    Midi { name: str }
+    /// Feedback only, to this port on 127.0.0.1.
+    Osc { port: u16 }
+}
+
+pub struct SurfaceDevice {
+    pub link: SurfaceLink
+    /// May fire shortcuts. Otherwise it only reaches the mixer.
+    pub operator: bool
+}
+
+/// `device` is an index into the layout's devices.
+pub struct SurfaceFaderRow {
+    pub device: u64
+    pub control: ControlId
+    pub touch: Option<ControlId>
+    pub target: SurfaceFader
+    pub motor: bool
+    pub low_millidb: i32
+    pub high_millidb: i32
+}
+
+pub struct SurfaceButtonRow {
+    pub device: u64
+    pub control: ControlId
+    pub action: SurfaceAction
+}
+
+pub struct SurfaceLampRow {
+    pub device: u64
+    pub output: FeedbackTarget
+    pub sign: SurfaceSign
+    pub low_millidb: i32
+    pub high_millidb: i32
+}
+
+pub struct SurfaceLayout {
+    pub devices: Vec<SurfaceDevice>
+    pub faders: Vec<SurfaceFaderRow>
+    pub buttons: Vec<SurfaceButtonRow>
+    pub lamps: Vec<SurfaceLampRow>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission }
+
+/// Rows are numbered from 1. No message repeats anything from the file.
+@derive(Copy, Eq, Show)
+pub enum SurfaceConfigError {
+    TooLarge
+    Invalid
+    Version
+    Empty
+    TooMany
+    Device { row: u64, problem: SurfaceProblem }
+    Fader { row: u64, problem: SurfaceProblem }
+    Button { row: u64, problem: SurfaceProblem }
+    Lamp { row: u64, problem: SurfaceProblem }
+}
+
+pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
+    match p {
+        .Id => "the id is not valid or is repeated"
+        .Link => "give either a midi name or osc as 127.0.0.1:PORT, each used once"
+        .Role => "the role must be audio or operator"
+        .Device => "the device is not in this file or cannot do this"
+        .Control => "the control is not valid"
+        .Taken => "the control already has another use"
+        .Target => "the target is not valid"
+        .Range => "the level range is not valid"
+        .Output => "the output is not valid for this device"
+        .Permission => "a shortcut needs a device with the operator role"
+    }
+}
+
+pub fn SurfaceConfigError.message(e: SurfaceConfigError) -> str {
+    match e {
+        .TooLarge => "the control surface file is too large"
+        .Invalid => "the control surface file is not valid"
+        .Version => "the control surface file has an unsupported version"
+        .Empty => "the control surface file uses no control"
+        .TooMany => "the control surface file has too many entries"
+        .Device { row, problem } => "control surface device ${row}: ${problem.message()}"
+        .Fader { row, problem } => "control surface fader ${row}: ${problem.message()}"
+        .Button { row, problem } => "control surface button ${row}: ${problem.message()}"
+        .Lamp { row, problem } => "control surface lamp ${row}: ${problem.message()}"
+    }
+}
+
+// ---------------------------------------------------------------- the file
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileDevice { id: str, midi: Option<str> = .None, osc: Option<str> = .None, role: str = "audio" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileFader {
+    device: str
+    control: str
+    target: str
+    touch: Option<str> = .None
+    motor: bool = false
+    low_millidb: i32 = -60_000
+    high_millidb: i32 = 12_000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileButton { device: str, control: str, action: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFileLamp {
+    device: str
+    output: str
+    shows: str
+    on: u8 = 127
+    off: u8 = 0
+    low_millidb: i32 = -60_000
+    high_millidb: i32 = 12_000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SurfaceFile {
+    version: u64
+    devices: Vec<SurfaceFileDevice>
+    faders: Vec<SurfaceFileFader> = []
+    buttons: Vec<SurfaceFileButton> = []
+    lamps: Vec<SurfaceFileLamp> = []
+}
+
+/// The decoder keeps the last of two equal names, which hides a mistake.
+priv fn surface_repeats_name(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                for j in 0..i { if keys[i] == keys[j] { return true } }
+                if surface_repeats_name(values[i]) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if surface_repeats_name(items[i]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// ------------------------------------------------------------------ words
+
+/// Decimal digits with no second way to write the same number.
+priv fn surface_number(text: str, low: u64, high: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 || (text.len() > 1 && text.byte(0) == '0') { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    match value { .Some(n) if n >= low && n <= high => .Some(n), _ => .None }
+}
+
+priv fn surface_name(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+/// `cc.CHANNEL.NUMBER`, `cc14.CHANNEL.NUMBER`, `note.CHANNEL.NUMBER` or
+/// `bend.CHANNEL`, with channels from 1 to 16.
+priv fn surface_control(text: str) -> Option<ControlId> {
+    let words = std.text.split(text, ".")
+    if words.len() < 2 { return .None }
+    let .Some(number) = surface_number(words[1], 1, 16) else { return .None }
+    let channel = MidiChannel { index: (number - 1).to_u8() }
+    if words[0] == "bend" { return if words.len() == 2 { .Some(.MidiPitchBend { channel }) } else { .None } }
+    if words.len() != 3 { return .None }
+    let top: u64 = if words[0] == "cc14" { 31 } else { 127 }
+    let .Some(value) = surface_number(words[2], 0, top) else { return .None }
+    match words[0] {
+        "cc" => .Some(.MidiCc { channel, controller: value.to_u8() })
+        "cc14" => .Some(.MidiCc14 { channel, controller: value.to_u8() })
+        "note" => .Some(.MidiNote { channel, note: value.to_u8() })
+        _ => .None
+    }
+}
+
+/// `strip.INPUT`, `bus.BUS`, `aux.1` to `aux.7`, or `master`.
+priv fn surface_fader(words: [str]) -> Option<SurfaceFader> {
+    if words.len() == 1 && words[0] == "master" { return .Some(.Master) }
+    if words.len() != 2 { return .None }
+    match words[0] {
+        "strip" => match surface_number(words[1], 1, std.u64.MAX) {
+            .Some(value) => .Some(.Strip(freemix.types.InputId { value }))
+            .None => .None
+        }
+        "bus" => match surface_number(words[1], 1, std.u64.MAX) {
+            .Some(value) => .Some(.Bus(freemix.types.BusId { value }))
+            .None => .None
+        }
+        "aux" => match surface_number(words[1], 1, 7) {
+            .Some(value) => .Some(.Aux(value.to_u8()))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn surface_action(text: str) -> Option<SurfaceAction> {
+    let words = std.text.split(text, ".")
+    if words[0] == "shortcut" && words.len() == 2 {
+        return match surface_number(words[1], 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
+    }
+    if words[0] != "mute" { return .None }
+    match surface_fader(words.view_of()[1..words.len()]) { .Some(target) => .Some(.Mute(target)), .None => .None }
+}
+
+priv fn surface_sign(text: str) -> Option<SurfaceSign> {
+    if text == "recording" { return .Some(.Tally(.Recording)) }
+    if text == "streaming" { return .Some(.Tally(.Streaming)) }
+    let words = std.text.split(text, ".")
+    if words[0] == "mute" || words[0] == "level" {
+        let .Some(target) = surface_fader(words.view_of()[1..words.len()]) else { return .None }
+        return if words[0] == "mute" { .Some(.Mute(target)) } else { .Some(.Level(target)) }
+    }
+    if words.len() != 2 { return .None }
+    let .Some(value) = surface_number(words[1], 1, std.u64.MAX) else { return .None }
+    let input = freemix.types.InputId { value }
+    match words[0] {
+        "program" => .Some(.Tally(.Program(input)))
+        "preview" => .Some(.Tally(.Preview(input)))
+        "overlay" => .Some(.Tally(.Overlay(input)))
+        "audio" => .Some(.Tally(.AudioActive(input)))
+        "on-air" => .Some(.OnAir(input))
+        _ => .None
+    }
+}
+
+/// A range in which every step of a 14-bit fader is its own level.
+priv fn surface_range_ok(low: i32, high: i32) -> bool {
+    low >= SURFACE_OFF_MILLIDB && high <= SURFACE_TOP_MILLIDB && high >= low && high - low >= SURFACE_MIN_RANGE_MILLIDB
+}
+
+/// Two names for the same bytes on the wire. A 14-bit controller also uses
+/// the controller 32 above it.
+priv fn surface_same_control(a: ControlId, b: ControlId) -> bool {
+    if a == b { return true }
+    match (a, b) {
+        (.MidiCc14 { channel, controller }, .MidiCc { channel: other, controller: number }) =>
+            channel == other && (number == controller || number == controller + 32)
+        (.MidiCc { channel: other, controller: number }, .MidiCc14 { channel, controller }) =>
+            channel == other && (number == controller || number == controller + 32)
+        _ => false
+    }
+}
+
+/// Where the feedback for a control goes on its own device.
+priv fn surface_output(control: ControlId, on: u8, off: u8) -> Option<FeedbackTarget> {
+    match control {
+        .MidiNote { channel, note } => .Some(.MidiNote { channel, note, on_velocity: on, off_velocity: off })
+        .MidiCc { channel, controller } => .Some(.MidiCc { channel, controller, on_value: on, off_value: off })
+        .MidiCc14 { channel, controller } => .Some(.MidiCc14 { channel, controller })
+        .MidiPitchBend { channel } => .Some(.MidiPitchBend { channel })
+        _ => .None
+    }
+}
+
+// ----------------------------------------------------------------- parsing
+
+priv struct SurfaceUse { device: u64, control: ControlId }
+
+priv fn surface_taken(uses: [SurfaceUse], device: u64, control: ControlId) -> bool {
+    for row in uses { if row.device == device && surface_same_control(row.control, control) { return true } }
+    false
+}
+
+priv fn surface_device_index(rows: [SurfaceFileDevice], id: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceProblem> {
+    if !surface_name(row.id, SURFACE_MAX_ADDRESS_BYTES) { return .Err(.Id) }
+    if row.role != "audio" && row.role != "operator" { return .Err(.Role) }
+    let operator = row.role == "operator"
+    match (row.midi, row.osc) {
+        (.Some(name), .None) if surface_name(name, SURFACE_MAX_NAME_BYTES) =>
+            .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator })
+        (.None, .Some(text)) => {
+            let host = "127.0.0.1:"
+            if !text.starts_with(host) { return .Err(.Link) }
+            let port: str = text[host.len()..].clone()
+            match surface_number(port, 1, 65_535) {
+                .Some(value) => .Ok(SurfaceDevice { link: .Osc { port: value.to_u16() }, operator })
+                .None => .Err(.Link)
+            }
+        }
+        _ => .Err(.Link)
+    }
+}
+
+priv fn surface_same_link(a: SurfaceLink, b: SurfaceLink) -> bool {
+    match (a, b) {
+        (.Midi { name }, .Midi { name: other }) => name == other
+        (.Osc { port }, .Osc { port: other }) => port == other
+        _ => false
+    }
+}
+
+priv fn surface_lamp(row: SurfaceFileLamp, device: SurfaceDevice) -> Result<(FeedbackTarget, SurfaceSign), SurfaceProblem> {
+    let .Some(sign) = surface_sign(row.shows) else { return .Err(.Target) }
+    if !surface_range_ok(row.low_millidb, row.high_millidb) { return .Err(.Range) }
+    if row.on > 127 || row.off > 127 { return .Err(.Output) }
+    if device.link is .Osc { .. } {
+        if row.output.len() > SURFACE_MAX_ADDRESS_BYTES || (try validate_osc_address(row.output)).is_err() { return .Err(.Output) }
+        return .Ok((.Osc { address: row.output.clone(), format: .Float }, sign))
+    }
+    let .Some(control) = surface_control(row.output) else { return .Err(.Output) }
+    match surface_output(control, row.on, row.off) { .Some(target) => .Ok((target, sign)), .None => .Err(.Output) }
+}
+
+/// Whether a lamp's message would move or touch a fader of the same device.
+priv fn surface_lamp_moves(layout: SurfaceLayout, device: u64, output: str) -> bool {
+    let .Some(control) = surface_control(output) else { return false }
+    for row in layout.faders {
+        if row.device != device { continue }
+        if surface_same_control(row.control, control) { return true }
+        if row.touch is .Some(touch) && surface_same_control(touch, control) { return true }
+    }
+    false
+}
+
+/// Reads the whole file or refuses it.
+pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
+    if text.len() > SURFACE_MAX_CONFIG_BYTES { fail SurfaceConfigError.TooLarge }
+    let tree = std.json.decode<std.json.Value>(text) catch { _ => fail SurfaceConfigError.Invalid }
+    if surface_repeats_name(tree) { fail SurfaceConfigError.Invalid }
+    let file = std.json.decode<SurfaceFile>(text) catch { _ => fail SurfaceConfigError.Invalid }
+    if file.version != 1 { fail SurfaceConfigError.Version }
+    if file.devices.is_empty() || (file.faders.is_empty() && file.buttons.is_empty() && file.lamps.is_empty()) { fail SurfaceConfigError.Empty }
+    if file.devices.len() > SURFACE_MAX_DEVICES || file.lamps.len() > SURFACE_MAX_LAMPS ||
+        file.faders.len() + file.buttons.len() > SURFACE_MAX_CONTROLS { fail SurfaceConfigError.TooMany }
+
+    let layout = SurfaceLayout { devices: [], faders: [], buttons: [], lamps: [] }
+    for i in 0..file.devices.len() {
+        let row = i + 1
+        for j in 0..i { if file.devices[j].id == file.devices[i].id { fail SurfaceConfigError.Device { row, problem: .Id } } }
+        match surface_device(file.devices[i]) {
+            .Err(problem) => fail SurfaceConfigError.Device { row, problem }
+            .Ok(device) => {
+                for other in layout.devices {
+                    if surface_same_link(other.link, device.link) { fail SurfaceConfigError.Device { row, problem: .Link } }
+                }
+                layout.devices.push(move device)
+            }
+        }
+    }
+
+    // The router itself decides which outputs collide.
+    let router = FeedbackRouter.new()
+    let uses: Vec<SurfaceUse> = []
+    for i in 0..file.faders.len() {
+        let saved = file.faders[i]
+        let row = i + 1
+        let .Some(device) = surface_device_index(file.devices, saved.device) else { fail SurfaceConfigError.Fader { row, problem: .Device } }
+        if layout.devices[device].link is .Osc { .. } { fail SurfaceConfigError.Fader { row, problem: .Device } }
+        let .Some(control) = surface_control(saved.control) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if control is .MidiNote { .. } { fail SurfaceConfigError.Fader { row, problem: .Control } }
+        if surface_taken(uses, device, control) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
+        uses.push(SurfaceUse { device, control: control.clone() })
+        let touch: Option<ControlId> = .None
+        if saved.touch is .Some(word) {
+            let .Some(found) = surface_control(word) else { fail SurfaceConfigError.Fader { row, problem: .Control } }
+            if !(found is .MidiNote { .. }) { fail SurfaceConfigError.Fader { row, problem: .Control } }
+            if surface_taken(uses, device, found) { fail SurfaceConfigError.Fader { row, problem: .Taken } }
+            uses.push(SurfaceUse { device, control: found.clone() })
+            touch = .Some(found)
+        }
+        let .Some(target) = surface_fader(std.text.split(saved.target, ".").view_of()) else { fail SurfaceConfigError.Fader { row, problem: .Target } }
+        if !surface_range_ok(saved.low_millidb, saved.high_millidb) { fail SurfaceConfigError.Fader { row, problem: .Range } }
+        let made = SurfaceFaderRow {
+            device, control, touch, target, motor: saved.motor, low_millidb: saved.low_millidb, high_millidb: saved.high_millidb,
+        }
+        if surface_motor_binding(made, i) is .Some(binding) && (try router.add(binding)).is_err() {
+            fail SurfaceConfigError.Fader { row, problem: .Taken }
+        }
+        layout.faders.push(move made)
+    }
+    for i in 0..file.buttons.len() {
+        let saved = file.buttons[i]
+        let row = i + 1
+        let .Some(device) = surface_device_index(file.devices, saved.device) else { fail SurfaceConfigError.Button { row, problem: .Device } }
+        if layout.devices[device].link is .Osc { .. } { fail SurfaceConfigError.Button { row, problem: .Device } }
+        let .Some(control) = surface_control(saved.control) else { fail SurfaceConfigError.Button { row, problem: .Control } }
+        if !(control is .MidiNote { .. } | .MidiCc { .. }) { fail SurfaceConfigError.Button { row, problem: .Control } }
+        if surface_taken(uses, device, control) { fail SurfaceConfigError.Button { row, problem: .Taken } }
+        uses.push(SurfaceUse { device, control: control.clone() })
+        let .Some(action) = surface_action(saved.action) else { fail SurfaceConfigError.Button { row, problem: .Target } }
+        if action is .Shortcut(_) && !layout.devices[device].operator { fail SurfaceConfigError.Button { row, problem: .Permission } }
+        layout.buttons.push(SurfaceButtonRow { device, control, action })
+    }
+    for i in 0..file.lamps.len() {
+        let saved = file.lamps[i]
+        let row = i + 1
+        let .Some(device) = surface_device_index(file.devices, saved.device) else { fail SurfaceConfigError.Lamp { row, problem: .Device } }
+        match surface_lamp(saved, layout.devices[device]) {
+            .Err(problem) => fail SurfaceConfigError.Lamp { row, problem }
+            .Ok((output, sign)) => {
+                if surface_lamp_moves(layout, device, saved.output) { fail SurfaceConfigError.Lamp { row, problem: .Taken } }
+                let made = SurfaceLampRow { device, output, sign, low_millidb: saved.low_millidb, high_millidb: saved.high_millidb }
+                if (try router.add(surface_lamp_binding(made, i))).is_err() { fail SurfaceConfigError.Lamp { row, problem: .Taken } }
+                layout.lamps.push(move made)
+            }
+        }
+    }
+    layout
+}

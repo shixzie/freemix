@@ -1,0 +1,385 @@
+namespace freemix.guest
+
+// Test clock and random bytes only. Secrets are compared inside boolean
+// expressions, so a failed assertion never prints one.
+
+priv const LT_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+priv const LT_OFFER: str = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n"
+
+priv fn lt_wait(ms: u64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+
+priv fn lt_report(audio_on: bool, video_on: bool) -> LobbyReport {
+    LobbyReport {
+        preflight: LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: LatencyEchoHealth { round_trip_ms: .Some(80), echo_return_loss_db: .Some(40.0) } },
+        audio_on, video_on, jitter_ms: .Some(4), loss_permille: .Some(2),
+    }
+}
+
+/// A connected guest who waits, with both switches on.
+priv fn lt_join(lobby: u64, name: str) -> (LobbyLink, str) needs { GuestLobby } fails { LobbyRefusal } {
+    let invite = GuestLobby.invite(lobby_admin_grants(), lobby, "Link", .None, MIN_LOBBY_INVITE_MS, false)?
+    let seat = GuestLobby.claim(invite.code, .None, name, LT_KEY)?
+    let link = GuestLobby.connect(seat.token)?
+    GuestLobby.report(link, lt_report(true, true))?
+    (link, seat.token.clone())
+}
+
+priv fn lt_live(lobby: u64, name: str) -> (LobbyLink, str) needs { GuestLobby } fails { LobbyRefusal } {
+    let joined = lt_join(lobby, name)?
+    GuestLobby.run(lobby_operator_grants(), lobby, .Admit { guest: joined.0.guest, allows: LobbyAllows { audio: true, video: true } })?
+    joined
+}
+
+priv fn lt_do(lobby: u64, command: LobbyCommand) -> Option<LobbyRefusal> needs { GuestLobby } {
+    match (try GuestLobby.run(lobby_operator_grants(), lobby, command)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn lt_claim(code: str, pin: Option<str>, key: str) -> Option<LobbyRefusal> needs { GuestLobby } {
+    match (try GuestLobby.claim(code, pin, "Ana", key)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn lt_poll(link: LobbyLink) -> Option<LobbyRefusal> needs { GuestLobby } {
+    match (try GuestLobby.poll(link, 0, 0)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn lt_say(link: LobbyLink, to: LobbyAudience, body: str) -> Option<LobbyRefusal> needs { GuestLobby } {
+    match (try GuestLobby.say(link, to, body)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn lt_media(guest: GuestId, generation: u64) -> Option<LobbyRefusal> needs { GuestLobby } {
+    match (try GuestLobby.media(guest, generation)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// How often a guest's microphone goes to program, and to anyone's return.
+priv fn lt_heard(guest: GuestId) -> (u64, u64) needs { GuestLobby } {
+    let air: u64 = 0
+    let back: u64 = 0
+    for route in GuestLobby.mix().routes {
+        if route.source is .GuestMicrophone { guest_id } && guest_id == guest {
+            if route.destination is .Program { air += 1 } else { back += 1 }
+        }
+    }
+    (air, back)
+}
+
+test "guest lobby: nothing works until an authorized producer opens it" {
+    provide { GuestLobby.Off } {
+        assert (try GuestLobby.open(lobby_admin_grants())) == .Err(.Unavailable)
+        assert lt_claim("x", .None, LT_KEY) == .Some(.Unavailable)
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        assert (try GuestLobby.open(lobby_operator_grants())) is .Err(.Domain(.PermissionDenied { .. }))
+        assert (try GuestLobby.desk(lobby_admin_grants(), 0)) is .Err(.Closed)
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        assert GuestLobby.open(lobby_admin_grants())? == lobby
+        assert (try GuestLobby.invite(lobby_operator_grants(), lobby, "Link", .None, 60_000, false)) is .Err(.Domain(.PermissionDenied { .. }))
+        assert (try GuestLobby.desk([], 0)) is .Err(.Domain(.PermissionDenied { .. }))
+        let (link, token) = lt_join(lobby, "Ana")?
+        assert lt_do(lobby + 1, .Remove { guest: link.guest }) == .Some(.StaleLobby)
+        GuestLobby.close(lobby_admin_grants(), lobby)?
+        assert lt_poll(link) == .Some(.Closed)
+        let again = GuestLobby.open(lobby_admin_grants())?
+        assert again != lobby
+        assert lt_poll(link) == .Some(.StaleLobby)
+        assert (try GuestLobby.connect(token)) is .Err(.BadSeat)
+    } }
+}
+
+test "guest lobby: an invitation is claimed once, expires and can be revoked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let one = GuestLobby.invite(lobby_admin_grants(), lobby, "Ana's link", .None, 60_000, false)?
+        assert lobby_secret_formed(one.code, LOBBY_INVITE_PREFIX) && one.pin.is_none()
+        assert lt_claim("nope", .None, LT_KEY) == .Some(.Malformed)
+        assert lt_claim(one.code, .None, "short") == .Some(.Malformed)
+        let first = GuestLobby.claim(one.code, .None, "Ana", LT_KEY)?
+        // Someone else with the same link gets nothing.
+        assert lt_claim(one.code, .None, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") == .Some(.BadInvite)
+        // The same browser may ask again until it has connected.
+        let second = GuestLobby.claim(one.code, .None, "Ana", LT_KEY)?
+        assert second.guest == first.guest && second.token != first.token
+        assert (try GuestLobby.connect(first.token)) is .Err(.BadSeat)
+        let _ = GuestLobby.connect(second.token)?
+        assert lt_claim(one.code, .None, LT_KEY) == .Some(.BadInvite)
+
+        let two = GuestLobby.invite(lobby_admin_grants(), lobby, "Late", .None, 60_000, false)?
+        lt_wait(60_000)
+        assert lt_claim(two.code, .None, LT_KEY) == .Some(.BadInvite)
+        let three = GuestLobby.invite(lobby_admin_grants(), lobby, "Gone", .None, 60_000, false)?
+        assert lt_do(lobby, .Revoke { invite: three.id }) is .Some(.Domain(.PermissionDenied { .. }))
+        GuestLobby.run(lobby_admin_grants(), lobby, .Revoke { invite: three.id })?
+        assert lt_claim(three.code, .None, LT_KEY) == .Some(.BadInvite)
+        assert (try GuestLobby.invite(lobby_admin_grants(), lobby, "Long", .None, MAX_LOBBY_INVITE_MS + 1, false)) is .Err(.Domain(.InvalidExpiry))
+        for _ in 0..MAX_LOBBY_INVITES { let _ = GuestLobby.invite(lobby_admin_grants(), lobby, "Many", .None, 60_000, false)? }
+        assert (try GuestLobby.invite(lobby_admin_grants(), lobby, "Many", .None, 60_000, false)) is .Err(.Full)
+    } }
+}
+
+test "guest lobby: wrong PINs lock the invitation and nothing else" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let sent = GuestLobby.invite(lobby_admin_grants(), lobby, "Ana", .None, 600_000, true)?
+        let pin = sent.pin ?? ""
+        assert lobby_pin_formed(pin)
+        let wrong = if pin == "000000" { "000001" } else { "000000" }
+        // Asking whether one is needed costs nothing.
+        for _ in 0..9 { assert lt_claim(sent.code, .None, LT_KEY) == .Some(.BadPin) }
+        for i in 0..5 { assert lt_claim(sent.code, .Some(wrong.clone()), LT_KEY) == .Some(.BadPin) }
+        assert lt_claim(sent.code, .Some(pin), LT_KEY) == .Some(.BadInvite)
+        assert GuestLobby.desk(lobby_admin_grants(), 0)?.invites[0].locked
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.invites.is_empty()
+
+        // Strangers with made-up links do not keep anyone else out.
+        let good = GuestLobby.invite(lobby_admin_grants(), lobby, "Bo", .None, 600_000, true)?
+        let unknown = "${LOBBY_INVITE_PREFIX}${std.enc.hex_32([7u8; 32])}"
+        for _ in 0..50 { assert lt_claim(unknown, .None, LT_KEY) == .Some(.BadInvite) }
+        assert lt_claim(good.code, good.pin, LT_KEY).is_none()
+    } }
+}
+
+test "guest lobby: admission needs a ready connected guest and stops at eight" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let sent = GuestLobby.invite(lobby_admin_grants(), lobby, "Ana", .Some(GuestSlot { number: 5 }), 600_000, false)?
+        let seat = GuestLobby.claim(sent.code, .None, "Ana", LT_KEY)?
+        assert lt_do(lobby, .Admit { guest: seat.guest, allows: LobbyAllows {} }) == .Some(.Domain(.SessionDisconnected))
+        let link = GuestLobby.connect(seat.token)?
+        assert lt_do(lobby, .Admit { guest: seat.guest, allows: LobbyAllows {} }) == .Some(.Domain(.PreflightNotReady))
+        assert (try GuestLobby.ticket(link)) is .Err(.NotAdmitted)
+        GuestLobby.report(link, lt_report(true, false))?
+        assert lt_do(lobby, .Admit { guest: seat.guest, allows: LobbyAllows {} }).is_none()
+        assert GuestLobby.poll(link, 0, 0)?.stage == .Live { slot: GuestSlot { number: 5 } }
+        for i in 0..7 { let _ = lt_live(lobby, "Guest ${i}")? }
+        let (ninth, _) = lt_join(lobby, "Nine")?
+        assert lt_do(lobby, .Admit { guest: ninth.guest, allows: LobbyAllows {} }) == .Some(.Domain(.SessionLimitReached))
+        assert lt_do(lobby, .Remove { guest: link.guest }).is_none()
+        assert lt_poll(link) == .Some(.Ended(.Removed))
+        assert (try GuestLobby.connect(seat.token)) is .Err(.Ended(.Removed))
+        assert lt_do(lobby, .Admit { guest: ninth.guest, allows: LobbyAllows {} }).is_none()
+        assert GuestLobby.poll(ninth, 0, 0)?.stage == .Live { slot: GuestSlot { number: 5 } }
+        // A full waiting room does not use up the invitation.
+        for i in 0..MAX_LOBBY_WAITING { let _ = lt_join(lobby, "Wait ${i}")? }
+        let spare = GuestLobby.invite(lobby_admin_grants(), lobby, "Spare", .None, 600_000, false)?
+        assert lt_claim(spare.code, .None, LT_KEY) == .Some(.Full)
+        assert GuestLobby.desk(lobby_admin_grants(), 0)?.invites.len() == 1
+    } }
+}
+
+test "guest lobby: a reconnect keeps the slot, retires the old link and ends after the window" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (old, token) = lt_live(lobby, "Ana")?
+        let stage = GuestLobby.poll(old, 0, 0)?.stage
+        let link = GuestLobby.connect(token)?
+        assert link.epoch == old.epoch + 1
+        assert lt_poll(old) == .Some(.StaleLink)
+        assert (try GuestLobby.leave(old)) is .Err(.StaleLink)
+        assert (try GuestLobby.resolve(token, old.epoch)) is .Err(.StaleLink)
+        assert GuestLobby.resolve(token, link.epoch)? == link
+        lt_wait(LOBBY_SILENCE_MS)
+        assert lt_poll(link) == .Some(.StaleLink)
+        assert GuestLobby.mix().routes.is_empty()
+        assert !GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].connected
+        let back = GuestLobby.connect(token)?
+        assert GuestLobby.poll(back, 0, 0)?.stage == stage && !GuestLobby.mix().routes.is_empty()
+        lt_wait(LOBBY_SILENCE_MS + LOBBY_RECONNECT_MS)
+        GuestLobby.tick()
+        assert (try GuestLobby.connect(token)) is .Err(.Ended(.TimedOut))
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.people.is_empty()
+    } }
+}
+
+test "guest lobby: time never runs backwards" {
+    let s = lobby_state()
+    let _ = lobby_open(mut s, 9)
+    assert lobby_sweep(mut s, 5_000) == 5_000
+    let code = "${LOBBY_INVITE_PREFIX}${std.enc.hex_32([1u8; 32])}"
+    let token = "${LOBBY_SEAT_PREFIX}${std.enc.hex_32([2u8; 32])}"
+    let _ = lobby_invite(mut s, "Ana", .None, 60_000, code, .None, 5_000)?
+    assert lobby_sweep(mut s, 65_000) == 65_000
+    assert s.offers.is_empty() && lobby_sweep(mut s, 10) == 65_000
+    assert (try lobby_claim(mut s, code, .None, "Ana", LT_KEY, token, 10)) is .Err(.BadInvite)
+}
+
+test "guest lobby: a mute by either side silences the mix and the media path" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_live(lobby, "Ana")?
+        let ticket = GuestLobby.ticket(link)?
+        let media = GuestLobby.redeem(ticket.token)?
+        assert media.audio_in && media.video_in && media.return_video == .Program && media.generation == ticket.generation
+        // On air, and its own voice never comes back.
+        assert lt_heard(link.guest) == (1, 0)
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { video: true } }).is_none()
+        assert lt_heard(link.guest) == (0, 0)
+        let now = GuestLobby.media(link.guest, ticket.generation)?
+        assert !now.audio_in && now.video_in
+        // The producer may allow the microphone but not switch it on.
+        GuestLobby.report(link, lt_report(false, true))?
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true } }).is_none()
+        now = GuestLobby.media(link.guest, ticket.generation)?
+        assert !now.audio_in && !now.video_in && lt_heard(link.guest) == (0, 0)
+        assert lt_do(lobby, .Return { guest: link.guest, video: .Preview, audio: .Headphones }).is_none()
+        assert lt_do(lobby, .Talkback { guest: link.guest, state: .On }).is_none()
+        now = GuestLobby.media(link.guest, ticket.generation)?
+        assert now.return_video == .Preview && now.return_audio == .Headphones && now.talkback == .On
+    } }
+}
+
+test "guest lobby: a media ticket works once, briefly and for one connection" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, token) = lt_live(lobby, "Ana")?
+        let first = GuestLobby.ticket(link)?
+        let second = GuestLobby.ticket(link)?
+        assert (try GuestLobby.redeem(first.token)) is .Err(.BadTicket)
+        assert lt_media(link.guest, second.generation) == .Some(.StaleMedia)
+        let _ = GuestLobby.redeem(second.token)?
+        assert (try GuestLobby.redeem(second.token)) is .Err(.BadTicket)
+        assert lt_media(link.guest, second.generation).is_none()
+        assert lt_media(link.guest, first.generation) == .Some(.StaleMedia)
+        let third = GuestLobby.ticket(link)?
+        // Asking for a ticket ends the path before it.
+        assert lt_media(link.guest, second.generation) == .Some(.StaleMedia)
+        let next = GuestLobby.connect(token)?
+        assert (try GuestLobby.redeem(third.token)) is .Err(.BadTicket)
+        let fourth = GuestLobby.ticket(next)?
+        assert (try GuestLobby.ticket(next)) is .Err(.RateLimited)
+        lt_wait(10_000)
+        GuestLobby.pong(next, 0)?
+        lt_wait(10_000)
+        GuestLobby.pong(next, 0)?
+        lt_wait(10_000)
+        assert (try GuestLobby.redeem(fourth.token)) is .Err(.BadTicket)
+        let last = GuestLobby.ticket(next)?
+        let _ = GuestLobby.redeem(last.token)?
+        assert lt_do(lobby, .Remove { guest: next.guest }).is_none()
+        assert lt_media(next.guest, last.generation) == .Some(.Domain(.GuestNotFound))
+    } }
+}
+
+test "guest lobby: negotiation is ordered, bounded and tied to its generation" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_live(lobby, "Ana")?
+        assert (try GuestLobby.signal(link, 1, .Offer, LT_OFFER)) is .Err(.StaleMedia)
+        let ticket = GuestLobby.ticket(link)?
+        let g = ticket.generation
+        GuestLobby.signal(link, g, .Offer, LT_OFFER)?
+        assert (try GuestLobby.signal(link, g, .Offer, "hello")) is .Err(.Malformed)
+        assert (try GuestLobby.signal(link, g, .Candidate, "a\0b")) is .Err(.Malformed)
+        // The host sees nothing before the ticket is redeemed.
+        assert (try GuestLobby.take_signals(link.guest, g)) is .Err(.StaleMedia)
+        let _ = GuestLobby.redeem(ticket.token)?
+        let taken = GuestLobby.take_signals(link.guest, g)?
+        assert taken.len() == 1 && taken[0].kind == .Offer && taken[0].body == LT_OFFER
+        assert GuestLobby.take_signals(link.guest, g)?.is_empty()
+        for i in 0..MAX_LOBBY_SIGNALS { GuestLobby.answer(link.guest, g, .Candidate, "candidate:${i}")? }
+        assert (try GuestLobby.answer(link.guest, g, .Candidate, "candidate:x")) is .Err(.QueueFull)
+        let seen = GuestLobby.poll(link, 0, 0)?.signals
+        assert seen.len() == MAX_LOBBY_SIGNALS && seen[0].seq < seen[1].seq
+        // Unacknowledged messages come again.
+        assert GuestLobby.poll(link, 0, seen[9].seq)?.signals.len() == MAX_LOBBY_SIGNALS - 10
+        GuestLobby.answer(link.guest, g, .CandidatesDone, "")?
+        let big = "v=0"
+        while big.len() < MAX_LOBBY_SIGNAL_BYTES { big.push("x") }
+        for _ in 0..4 { GuestLobby.signal(link, g, .Offer, big)? }
+        assert (try GuestLobby.signal(link, g, .Candidate, "candidate:1")) is .Err(.QueueFull)
+        let _ = GuestLobby.ticket(link)?
+        assert GuestLobby.poll(link, 0, 0)?.signals.is_empty()
+        assert (try GuestLobby.answer(link.guest, g, .Answer, LT_OFFER)) is .Err(.StaleMedia)
+    } }
+}
+
+test "guest lobby: private and group messages reach only their readers and can be withdrawn" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (ana, _) = lt_live(lobby, "Ana")?
+        let (bo, _) = lt_live(lobby, "Bo")?
+        let (cy, _) = lt_join(lobby, "Cy")?
+        assert lt_say(ana, .Guest(LOBBY_PRODUCER), "secret").is_none()
+        assert lt_say(ana, .Guest(bo.guest), "psst") == .Some(.NotAllowed)
+        assert lt_say(cy, .Group(LOBBY_EVERYONE), "let me in") == .Some(.Domain(.ChatAccessDenied))
+        assert lt_say(cy, .Guest(LOBBY_PRODUCER), "hello").is_none()
+        assert lt_do(lobby, .Say { to: .Group(LOBBY_EVERYONE), body: "one minute" }).is_none()
+        assert lt_do(lobby, .Say { to: .Guest(cy.guest), body: "wait" }).is_none()
+        let bo_page = GuestLobby.poll(bo, 0, 0)?.chat
+        assert bo_page.rows.len() == 1 && bo_page.rows[0].body == .Some("one minute") && bo_page.rows[0].sender_name == "Producer"
+        assert GuestLobby.poll(ana, 0, 0)?.chat.rows.len() == 2
+        assert GuestLobby.poll(cy, 0, 0)?.chat.rows.len() == 2
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.chat.rows.len() == 4
+        assert GuestLobby.poll(bo, bo_page.cursor, 0)?.chat.rows.is_empty()
+
+        // Withdrawing sends the row again, without its text.
+        assert lt_do(lobby, .Withdraw { message: bo_page.rows[0].id }).is_none()
+        let after = GuestLobby.poll(bo, bo_page.cursor, 0)?.chat
+        assert after.rows.len() == 1 && after.rows[0].id == bo_page.rows[0].id && after.rows[0].body.is_none()
+
+        // A guest admitted later does not read what was said before.
+        assert lt_do(lobby, .Admit { guest: cy.guest, allows: LobbyAllows {} }).is_none()
+        assert GuestLobby.poll(cy, 0, 0)?.chat.rows.len() == 2
+        assert lt_do(lobby, .MakeGroup { members: [ana.guest, bo.guest].to_vec() }).is_none()
+        let groups = GuestLobby.poll(bo, 0, 0)?.groups
+        assert groups.len() == 2 && GuestLobby.poll(cy, 0, 0)?.groups.len() == 1
+        assert lt_say(bo, .Group(groups[1]), "just us").is_none()
+        assert lt_say(cy, .Group(groups[1]), "me too") == .Some(.Domain(.ChatAccessDenied))
+        assert GuestLobby.poll(cy, 0, 0)?.chat.rows.len() == 2
+        assert lt_do(lobby, .Allow { guest: bo.guest, allows: LobbyAllows { chat: false } }).is_none()
+        assert lt_say(bo, .Group(groups[1]), "muted") == .Some(.NotAllowed)
+        assert lt_do(lobby, .DropGroup { group: LOBBY_EVERYONE }) == .Some(.NotAllowed)
+        assert lt_do(lobby, .DropGroup { group: groups[1] }).is_none()
+        assert GuestLobby.poll(ana, 0, 0)?.groups.len() == 1
+        // Without the grant the producer's view has no messages either.
+        assert GuestLobby.desk([GuestManagerPermission.ViewHealth { scope: .All }].to_vec(), 0)?.chat.rows.is_empty()
+    } }
+}
+
+test "guest lobby: chat is rate limited, paged and reports what it dropped" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_live(lobby, "Ana")?
+        for i in 0..5 { assert lt_say(link, .Guest(LOBBY_PRODUCER), "note ${i}").is_none() }
+        assert lt_say(link, .Guest(LOBBY_PRODUCER), "spam") == .Some(.RateLimited)
+        assert lt_do(lobby, .Say { to: .Group(LOBBY_EVERYONE), body: "bad \u{202e} text" }) == .Some(.Domain(.InvalidChatBody))
+        assert lt_do(lobby, .Say { to: .Group(LOBBY_EVERYONE), body: " " }) == .Some(.Domain(.InvalidChatBody))
+        for i in 0..20 { assert lt_do(lobby, .Say { to: .Group(LOBBY_EVERYONE), body: "line ${i}" }).is_none() }
+        let page = GuestLobby.poll(link, 0, 0)?.chat
+        assert page.rows.len() == MAX_LOBBY_CHAT_PAGE && page.more && page.rows[0].body == .Some("note 0")
+        let rest = GuestLobby.poll(link, page.cursor, 0)?.chat
+        assert rest.rows.len() == MAX_LOBBY_CHAT_PAGE && rest.more && !rest.gap && rest.rows[0].body == .Some("line 3")
+        while rest.more { rest = GuestLobby.poll(link, rest.cursor, 0)?.chat }
+        assert rest.rows.len() == 1 && rest.rows[0].body == .Some("line 19")
+        for i in 0..MAX_CHAT_MESSAGES { assert lt_do(lobby, .Say { to: .Group(LOBBY_EVERYONE), body: "more ${i}" }).is_none() }
+        assert GuestLobby.poll(link, page.cursor, 0)?.chat.gap
+        let last = GuestLobby.poll(link, rest.cursor, 0)?.chat
+        while last.more { last = GuestLobby.poll(link, last.cursor, 0)?.chat }
+        assert !last.gap && last.rows[last.rows.len() - 1].body == .Some("more 255")
+        // A cursor from another lobby starts over.
+        assert GuestLobby.poll(link, std.u64.MAX, 0)?.chat.rows.len() == MAX_LOBBY_CHAT_PAGE
+    } }
+}
+
+test "guest lobby: the desk shows reported health and measured lag" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _) = lt_live(lobby, "Ana")?
+        let probe = GuestLobby.poll(link, 0, 0)?.probe
+        lt_wait(120)
+        GuestLobby.pong(link, probe + 1)?
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].lag_ms.is_none()
+        GuestLobby.pong(link, probe)?
+        lt_wait(500)
+        let person = GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].clone()
+        assert person.lag_ms == .Some(120) && person.report_age_ms == .Some(620) && person.name == "Ana" && person.connected
+        assert person.report is .Some(r) && r.preflight.microphone == .Ready && r.loss_permille == .Some(2)
+        // An answer counts once.
+        GuestLobby.pong(link, probe)?
+        assert GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].lag_ms == .Some(120)
+        let bad = lt_report(true, true)
+        bad.preflight.signal.echo_return_loss_db = .Some(-1.0)
+        assert (try GuestLobby.report(link, bad)) is .Err(.Domain(.InvalidEchoReturnLoss))
+        GuestLobby.leave(link)?
+        assert lt_poll(link) == .Some(.Ended(.Left))
+    } }
+}

@@ -1,0 +1,137 @@
+namespace freemixd_main
+
+// `CommandPayload.Disc` against a disc plane that only counts what reaches it. No file, child
+// or device exists here.
+
+priv service WireDiscLog { fn seen() -> Vec<DiscCommand> }
+
+/// Title 1 of three chapters, always at the first. It refuses `Up`.
+priv layer WireDiscs: DiscFeeds, WireDiscLog {
+    let kept: std.sync.Mutex<Vec<DiscCommand>> = std.sync.Mutex.new([])
+    fn seen() -> Vec<DiscCommand> { kept.with { v => v.clone() } }
+    fn start(_plans: Vec<DiscPlan>) fails { MediaError } {}
+    fn pump_once(_now_ms: u64) {}
+    fn take(_input: u64, _samples: u64, _repeat: bool, _now_ms: u64) -> Option<DiscTick> { .None }
+    fn control(_input: u64, command: DiscCommand, _now_ms: u64) fails { freemix.playback.DiscFault } {
+        if command == .Up { fail freemix.playback.DiscFault.Missing }
+        kept.with { mut v => v.push(command) }
+    }
+    fn catalogue(_input: u64) -> Vec<DiscTitleRow> { [DiscTitleRow { title: 1, chapters: 3, wide: true, audio: [], subtitles: [] }] }
+    fn health(_input: u64) -> DiscHealth { DiscHealth { state: "playing", title: 1, chapter: 1 } }
+    fn revoke(_input: u64) {}
+    fn close() {}
+}
+
+priv fn wire_disc_cmd(input: u64, key: str, operation: str) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: key.clone(), idempotency_key: key.clone(), expected_revision: .None, deadline_ms: .None
+        payload: .Disc { input: freemix.protocol.WireInputId { value: input }, operation: operation.clone() }
+    }
+}
+
+priv fn wire_disc_who(principal: u64, role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: principal, session_id: principal, role }
+}
+
+priv fn wire_disc_refused(answer: Option<freemix.protocol.CommandResult>) -> Option<freemix.protocol.RefusalCode> {
+    if answer is .Some(.Rejected { reason, .. }) { reason } else { .None }
+}
+
+test "disc wire: every allowed text is a different command" {
+    let seen: Vec<DiscCommand> = []
+    for text in ["play", "pause", "stop", "next", "previous", "resume", "up", "press", "skip-still",
+        "menu:title", "menu:root", "menu:subtitles", "menu:audio", "menu:angle", "menu:chapters",
+        "move:up", "move:down", "move:left", "move:right", "title:1", "title:12", "title:1:2", "title:99:999", "chapter:1", "chapter:2",
+        "button:1", "button:36", "point:0:0", "point:719:575", "audio:1", "audio:off", "subtitles:1", "subtitles:off"] {
+        assert freemix.protocol.valid_disc_operation(text)
+        let .Some(command) = disc_command_text(text) else { assert false; return }
+        for old in seen { assert old != command }
+        seen.push(command)
+    }
+    for text in ["title:1:1", "title:01", "chapter:+2", "audio:0", "subtitles:00", "PLAY", "play "] { assert disc_command_text(text) is .None }
+}
+
+test "disc wire: nothing reaches the disc before every check has passed" {
+    provide { WireDiscs } {
+        let p = default_demo_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let desk = DiscDesk { slots: [DiscSlot { id: p.inputs[2].id, owner: show.inputs[2].generation }] }
+        let who = wire_disc_who(9, .Operator)
+        let viewer = wire_disc_who(8, .Viewer)
+
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, viewer, wire_disc_cmd(id, "a", "play"), 0)) == .Some(.PermissionDenied)
+        for text in ["title:1:1", "title:01", "eject", ""] {
+            assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, wire_disc_cmd(id, "a", text), 0)) == .Some(.InvalidCommand)
+        }
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, wire_disc_cmd(0, "a", "play"), 0)) == .Some(.InvalidCommand)
+        let late = wire_disc_cmd(id, "a", "play")
+        late.deadline_ms = .Some(10)
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, late, 11)) == .Some(.DeadlineExceeded)
+        let stale = wire_disc_cmd(id, "a", "play")
+        stale.expected_revision = .Some(4)
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, stale, 0)) == .Some(.RevisionConflict)
+        // Nobody else answers a disc command, so another input is refused and not passed on.
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, wire_disc_cmd(9_999, "a", "play"), 0)) == .Some(.Unavailable)
+        assert WireDiscLog.seen().is_empty() && desk.answers.is_empty()
+
+        // The disc's own refusal keeps no receipt either, and the key stays free.
+        assert wire_disc_refused(disc_page_command(mut desk, show, 5, who, wire_disc_cmd(id, "a", "up"), 0)) == .Some(.InvalidCommand)
+        assert desk.answers.is_empty()
+        late.expected_revision = .Some(5)
+        assert disc_page_command(mut desk, show, 5, who, late, 10) is .Some(.Accepted { .. })
+        assert WireDiscLog.seen() == [DiscCommand.Play]
+
+        show.inputs[2].generation += 1
+        assert wire_disc_refused(disc_page_command(mut desk, show, 6, who, wire_disc_cmd(id, "b", "stop"), 0)) == .Some(.Unavailable)
+        assert WireDiscLog.seen().len() == 1
+    }
+}
+
+test "disc wire: a key answers only for its own text, input and kind" {
+    provide { WireDiscs } {
+        let p = default_demo_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let desk = DiscDesk { slots: [DiscSlot { id: p.inputs[2].id, owner: show.inputs[2].generation }] }
+        let who = wire_disc_who(9, .Operator)
+        let first = wire_disc_cmd(id, "k", "title:1")
+        first.deadline_ms = .Some(10)
+        first.expected_revision = .Some(5)
+        assert disc_page_receipt(desk, who, first, 5) is .None
+        assert disc_page_command(mut desk, show, 5, who, first, 0) is .Some(.Accepted { .. })
+
+        // A late retry, after the project moved on, learns the first answer and acts no more.
+        for answer in [disc_page_receipt(desk, who, first, 7), disc_page_command(mut desk, show, 7, who, first, 99)] {
+            assert answer is .Some(.Accepted { revision, .. }) && revision == 5
+        }
+        for text in ["title:1:2", "title:2", "chapter:1", "next"] {
+            let other = wire_disc_cmd(id, "k", text)
+            assert wire_disc_refused(disc_page_receipt(desk, who, other, 7)) == .Some(.Conflict)
+            assert wire_disc_refused(disc_page_command(mut desk, show, 7, who, other, 0)) == .Some(.Conflict)
+        }
+        // Another spelling of the same place is no retry.
+        for text in ["title:1:1", "title:01", "title:1 "] {
+            let alias = wire_disc_cmd(id, "k", text)
+            assert wire_disc_refused(disc_page_receipt(desk, who, alias, 7)) == .Some(.Conflict)
+            assert wire_disc_refused(disc_page_command(mut desk, show, 7, who, alias, 0)) == .Some(.InvalidCommand)
+        }
+        assert wire_disc_refused(disc_page_receipt(desk, who, wire_disc_cmd(id + 1, "k", "title:1"), 7)) == .Some(.Conflict)
+        let cut = freemix.protocol.CommandMessage { payload: .Cut, ..first.clone() }
+        assert wire_disc_refused(disc_page_receipt(desk, who, cut, 7)) == .Some(.Conflict)
+        assert disc_page_command(mut desk, show, 7, who, cut, 0) is .None
+        assert wire_disc_refused(disc_page_receipt(desk, wire_disc_who(9, .Viewer), first, 7)) == .Some(.PermissionDenied)
+        assert disc_page_receipt(desk, wire_disc_who(7, .Operator), first, 7) is .None
+        assert WireDiscLog.seen().len() == 1
+
+        // `next` and a page turn do the same thing, but neither answers for the other.
+        let turn = freemix.protocol.CommandMessage { payload: .PageNavigate { input: freemix.protocol.WireInputId { value: id }, navigation: .Next },
+            ..wire_disc_cmd(id, "page", "next") }
+        assert disc_page_command(mut desk, show, 7, who, turn, 0) is .Some(.Accepted { .. })
+        assert wire_disc_refused(disc_page_command(mut desk, show, 7, who, wire_disc_cmd(id, "page", "next"), 0)) == .Some(.Conflict)
+        assert disc_page_command(mut desk, show, 7, who, wire_disc_cmd(id, "step", "next"), 0) is .Some(.Accepted { .. })
+        turn.idempotency_key = "step"
+        assert wire_disc_refused(disc_page_command(mut desk, show, 7, who, turn, 0)) == .Some(.Conflict)
+        assert WireDiscLog.seen().len() == 3
+    }
+}

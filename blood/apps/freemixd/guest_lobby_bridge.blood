@@ -1,0 +1,303 @@
+namespace freemixd_main
+
+// Connects the wire records to `freemix.guest`, which owns every decision.
+// Needs `Dep { name: "freemix.guest" }` in this package.
+
+priv fn wire_guest_refusal(refusal: freemix.guest.LobbyRefusal) -> freemix.protocol.GuestRefusal {
+    match refusal {
+        .Closed => .Closed,
+        .StaleLobby => .StaleLobby,
+        .StaleLink => .StaleLink,
+        .StaleMedia => .StaleMedia,
+        .Ended(why) => match why {
+            .Declined => .Declined,
+            .Removed => .Removed,
+            .Left => .Left,
+            .TimedOut => .TimedOut,
+            .Expired => .Expired,
+            .Closed => .LobbyClosed,
+        },
+        .BadInvite => .BadInvite,
+        .BadPin => .BadPin,
+        .BadSeat => .BadSeat,
+        .BadTicket => .StaleMedia,
+        .Malformed => .Malformed,
+        .RateLimited => .RateLimited,
+        .QueueFull => .QueueFull,
+        .Full => .Full,
+        .NotAdmitted => .NotAdmitted,
+        .NotAllowed => .NotAllowed,
+        .Unavailable => .Unavailable,
+        .Domain(error) => match error {
+            .PermissionDenied { .. } => .PermissionDenied,
+            .SlotUnavailable { .. } | .SessionLimitReached | .ChatGroupLimitReached => .Full,
+            .PreflightNotReady | .SessionDisconnected => .NotReady,
+            .SessionNotFound => .NotAdmitted,
+            .ChatAccessDenied => .NotAllowed,
+            .GuestNotFound | .LobbyEntryNotFound | .LobbyEntryNotWaiting | .InvitationNotFound | .ChatGroupNotFound
+                | .ChatMessageNotFound | .ChatParticipantNotFound => .Unknown,
+            _ => .Malformed,
+        },
+    }
+}
+
+priv fn guest_allows(grant: freemix.protocol.GuestGrantSet) -> freemix.guest.LobbyAllows {
+    freemix.guest.LobbyAllows { audio: grant.audio, video: grant.video, chat: grant.chat }
+}
+
+priv fn wire_guest_grant(allows: freemix.guest.LobbyAllows) -> freemix.protocol.GuestGrantSet {
+    freemix.protocol.GuestGrantSet { audio: allows.audio, video: allows.video, chat: allows.chat }
+}
+
+priv fn guest_audience(to: freemix.protocol.GuestAddress) -> freemix.guest.LobbyAudience {
+    match to {
+        .Guest { guest } => .Guest(freemix.guest.GuestId { value: guest }),
+        .Group { group } => .Group(freemix.guest.ChatGroupId { value: group }),
+    }
+}
+
+priv fn guest_video(video: freemix.protocol.GuestReturnPicture) -> freemix.guest.ReturnVideoSelection {
+    match video {
+        .None => .None,
+        .Program => .Program,
+        .Preview => .Preview,
+        .Input { input } => .Input { input: freemix.types.InputId { value: input.value } },
+    }
+}
+
+priv fn wire_guest_video(video: freemix.guest.ReturnVideoSelection) -> freemix.protocol.GuestReturnPicture {
+    match video {
+        .None => .None,
+        .Program => .Program,
+        .Preview => .Preview,
+        .Input { input } => .Input { input: freemix.protocol.WireInputId { value: input.value } },
+    }
+}
+
+/// The request was validated, so the numbers fit.
+priv fn guest_audio(audio: freemix.protocol.GuestReturnSound) -> freemix.guest.ReturnAudioSource {
+    match audio {
+        .Master => .Master,
+        .Headphones => .Headphones,
+        .Output { number } => .Output { output: freemix.guest.ReturnOutput { number } },
+        .Aux { number } => .Aux { bus: freemix.guest.AuxBus { letter: 'A' + number - 1 } },
+    }
+}
+
+priv fn wire_guest_audio(audio: freemix.guest.ReturnAudioSource) -> freemix.protocol.GuestReturnSound {
+    match audio {
+        .Master => .Master,
+        .Headphones => .Headphones,
+        .Output { output } => .Output { number: output.number },
+        .Aux { bus } => .Aux { number: bus.letter - 'A' + 1 },
+    }
+}
+
+priv fn guest_device(device: freemix.protocol.GuestDevice) -> freemix.guest.DeviceHealth {
+    match device {
+        .Unknown => .Unknown,
+        .Ready => .Ready,
+        .Disabled => .Disabled,
+        .PermissionDenied => .PermissionDenied,
+        .Unavailable => .Unavailable,
+    }
+}
+
+priv fn wire_guest_device(device: freemix.guest.DeviceHealth) -> freemix.protocol.GuestDevice {
+    match device {
+        .Unknown => .Unknown,
+        .Ready => .Ready,
+        .Disabled => .Disabled,
+        .PermissionDenied => .PermissionDenied,
+        .Unavailable => .Unavailable,
+    }
+}
+
+priv fn guest_report(r: freemix.protocol.GuestDeviceReport) -> freemix.guest.LobbyReport {
+    let echo: Option<f32> = match r.echo_loss_db10 { .Some(n) => .Some(n.to_f32() / 10.0), .None => .None }
+    freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight {
+            camera: guest_device(r.camera), microphone: guest_device(r.microphone), speaker: guest_device(r.speaker),
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: r.round_trip_ms, echo_return_loss_db: echo },
+        },
+        audio_on: r.audio_on, video_on: r.video_on, jitter_ms: r.jitter_ms, loss_permille: r.loss_permille,
+        send_kbps: r.send_kbps, receive_kbps: r.receive_kbps,
+    }
+}
+
+priv fn wire_guest_report(r: freemix.guest.LobbyReport) -> freemix.protocol.GuestDeviceReport {
+    let echo: Option<u32> = match r.preflight.signal.echo_return_loss_db { .Some(db) => .Some((db * 10.0 + 0.5).to_u32()), .None => .None }
+    freemix.protocol.GuestDeviceReport {
+        camera: wire_guest_device(r.preflight.camera), microphone: wire_guest_device(r.preflight.microphone),
+        speaker: wire_guest_device(r.preflight.speaker), audio_on: r.audio_on, video_on: r.video_on,
+        round_trip_ms: r.preflight.signal.round_trip_ms, echo_loss_db10: echo, jitter_ms: r.jitter_ms,
+        loss_permille: r.loss_permille, send_kbps: r.send_kbps, receive_kbps: r.receive_kbps,
+    }
+}
+
+priv fn wire_guest_slot(stage: freemix.guest.LobbyStage) -> Option<u8> {
+    match stage { .Live { slot } => .Some(slot.number), .Waiting => .None }
+}
+
+priv fn wire_guest_chat(page: freemix.guest.LobbyChatPage) -> freemix.protocol.GuestChatPage {
+    let rows: Vec<freemix.protocol.GuestChatRow> = []
+    for row in page.rows {
+        let to: freemix.protocol.GuestAddress = match row.audience {
+            .Private { first, second } => .Guest { guest: if row.sender == first { second.value } else { first.value } },
+            .Group { group_id } => .Group { group: group_id.value },
+        }
+        rows.push(freemix.protocol.GuestChatRow {
+            id: row.id.value, sender: row.sender.value, sender_name: row.sender_name.clone(), to, sent_at_ms: row.sent_at_ms, body: row.body.clone(),
+        })
+    }
+    freemix.protocol.GuestChatPage { rows, cursor: page.cursor, more: page.more, gap: page.gap }
+}
+
+priv fn wire_guest_status(desk: freemix.guest.LobbyDesk) -> freemix.protocol.GuestLobbyStatus {
+    let people: Vec<freemix.protocol.GuestPerson> = []
+    for p in desk.people {
+        people.push(freemix.protocol.GuestPerson {
+            guest: p.guest.value, name: p.name.clone(), slot: wire_guest_slot(p.stage), connected: p.connected,
+            grant: wire_guest_grant(p.allows), talkback: p.talkback == .On, video: wire_guest_video(p.return_video),
+            audio: wire_guest_audio(p.return_audio),
+            report: match p.report { .Some(r) => .Some(wire_guest_report(r)), .None => .None },
+            report_age_ms: p.report_age_ms, lag_ms: p.lag_ms, media: p.media,
+        })
+    }
+    let invites: Vec<freemix.protocol.GuestInviteRow> = []
+    for row in desk.invites {
+        invites.push(freemix.protocol.GuestInviteRow {
+            invite: row.id.value, label: row.label.clone(), slot: match row.slot { .Some(s) => .Some(s.number), .None => .None },
+            pin: row.pin, locked: row.locked, expires_in_ms: row.expires_in_ms,
+        })
+    }
+    let groups: Vec<freemix.protocol.GuestGroupRow> = []
+    for row in desk.groups { groups.push(freemix.protocol.GuestGroupRow { group: row.id.value, members: row.members.map { m => m.value } }) }
+    freemix.protocol.GuestLobbyStatus { lobby: .Some(desk.lobby), people, invites, groups, chat: wire_guest_chat(desk.chat) }
+}
+
+priv fn wire_guest_signal(kind: freemix.guest.LobbySignalKind) -> freemix.protocol.GuestSignalKind {
+    match kind { .Offer => .Offer, .Answer => .Answer, .Candidate => .Candidate, .CandidatesDone => .CandidatesDone }
+}
+
+priv fn guest_signal(kind: freemix.protocol.GuestSignalKind) -> freemix.guest.LobbySignalKind {
+    match kind { .Offer => .Offer, .Answer => .Answer, .Candidate => .Candidate, .CandidatesDone => .CandidatesDone }
+}
+
+priv fn wire_guest_view(view: freemix.guest.LobbyGuestView) -> freemix.protocol.GuestPollReply {
+    let signals: Vec<freemix.protocol.GuestSignalRow> = []
+    for s in view.signals {
+        signals.push(freemix.protocol.GuestSignalRow { seq: s.seq, generation: s.generation, kind: wire_guest_signal(s.kind), body: s.body.clone() })
+    }
+    freemix.protocol.GuestPollReply {
+        guest: view.guest.value, name: view.name.clone(), generation: view.generation, slot: wire_guest_slot(view.stage),
+        grant: wire_guest_grant(view.allows), talkback: view.talkback == .On, groups: view.groups.map { g => g.value },
+        chat: wire_guest_chat(view.chat), signals, probe: view.probe,
+    }
+}
+
+priv fn guest_grants(role: freemix.protocol.Role) -> Vec<freemix.guest.GuestManagerPermission> {
+    match role {
+        .Admin => freemix.guest.lobby_admin_grants(),
+        .Operator => freemix.guest.lobby_operator_grants(),
+        _ => [],
+    }
+}
+
+/// `None` for the two commands that have operations of their own.
+priv fn guest_command(command: freemix.protocol.GuestLobbyCommand) -> Option<freemix.guest.LobbyCommand> {
+    let ready: freemix.guest.LobbyCommand = match command {
+        .Close | .Invite { .. } => return .None,
+        .Revoke { invite } => .Revoke { invite: freemix.guest.InvitationId { value: invite } },
+        .Admit { guest, grant } => .Admit { guest: freemix.guest.GuestId { value: guest }, allows: guest_allows(grant) },
+        .Remove { guest } => .Remove { guest: freemix.guest.GuestId { value: guest } },
+        .Allow { guest, grant } => .Allow { guest: freemix.guest.GuestId { value: guest }, allows: guest_allows(grant) },
+        .Return { guest, video, audio } => .Return {
+            guest: freemix.guest.GuestId { value: guest }, video: guest_video(video), audio: guest_audio(audio),
+        },
+        .Talkback { guest, on } => .Talkback { guest: freemix.guest.GuestId { value: guest }, state: if on { .On } else { .Off } },
+        .Say { to, body } => .Say { to: guest_audience(to), body: body.clone() },
+        .MakeGroup { members } => .MakeGroup { members: members.map { m => freemix.guest.GuestId { value: m } } },
+        .DropGroup { group } => .DropGroup { group: freemix.guest.ChatGroupId { value: group } },
+        .Withdraw { message } => .Withdraw { message: freemix.guest.ChatMessageId { value: message } },
+    }
+    .Some(ready)
+}
+
+priv fn run_guests(role: freemix.protocol.Role, action: freemix.protocol.GuestLobbyAction) -> freemix.protocol.GuestLobbyReply
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let grants = guest_grants(role)
+    match action {
+        .Open => .Opened { lobby: freemix.guest.GuestLobby.open(grants)? },
+        .Status { after } => match (try freemix.guest.GuestLobby.desk(grants, after)) {
+            .Ok(desk) => .Status { status: wire_guest_status(desk) },
+            .Err(.Closed) => .Status { status: freemix.protocol.GuestLobbyStatus {
+                lobby: .None, people: [], invites: [], groups: [],
+                chat: freemix.protocol.GuestChatPage { rows: [], cursor: 0, more: false, gap: false },
+            } },
+            .Err(e) => fail e,
+        },
+        .Run { lobby, command } => {
+            if guest_command(command) is .Some(ready) {
+                freemix.guest.GuestLobby.run(grants, lobby, ready)?
+                return .Done
+            }
+            let .Invite { label, slot, lifetime_ms, pin } = command else {
+                freemix.guest.GuestLobby.close(grants, lobby)?
+                return .Done
+            }
+            let place: Option<freemix.guest.GuestSlot> = match slot { .Some(number) => .Some(freemix.guest.GuestSlot { number }), .None => .None }
+            let made = freemix.guest.GuestLobby.invite(grants, lobby, label, place, lifetime_ms, pin)?
+            .Invited { secret: freemix.protocol.GuestInviteSecret {
+                invite: made.id.value, code: made.code.clone(), pin: made.pin.clone(), expires_in_ms: made.expires_in_ms,
+            } }
+        }
+    }
+}
+
+priv fn run_guest_act(link: freemix.guest.LobbyLink, act: freemix.protocol.GuestAct) -> freemix.protocol.GuestActReply
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    match act {
+        .Pong { probe } => freemix.guest.GuestLobby.pong(link, probe)?,
+        .Report { report } => freemix.guest.GuestLobby.report(link, guest_report(report))?,
+        .Say { to, body } => freemix.guest.GuestLobby.say(link, guest_audience(to), body)?,
+        .Signal { generation, kind, body } => freemix.guest.GuestLobby.signal(link, generation, guest_signal(kind), body)?,
+        .Leave => freemix.guest.GuestLobby.leave(link)?,
+        .Ticket => {
+            let made = freemix.guest.GuestLobby.ticket(link)?
+            return .Ticket { ticket: freemix.protocol.GuestTicketReply {
+                token: made.token.clone(), generation: made.generation, expires_in_ms: made.expires_in_ms,
+            } }
+        }
+    }
+    .Done
+}
+
+priv layer LobbyGuests: GuestDesk needs { freemix.guest.GuestLobby } {
+    fn manage(role: freemix.protocol.Role, action: freemix.protocol.GuestLobbyAction) -> freemix.protocol.GuestLobbyReply {
+        match (try run_guests(role, action)) { .Ok(reply) => reply, .Err(e) => .Refused { refusal: wire_guest_refusal(e) } }
+    }
+
+    fn claim(claim: freemix.protocol.GuestClaimRequest) -> freemix.protocol.GuestSeatReply fails { freemix.protocol.GuestRefusal } {
+        let seat = freemix.guest.GuestLobby.claim(claim.code, claim.pin, claim.name, claim.key) catch { e => fail wire_guest_refusal(e) }
+        freemix.protocol.GuestSeatReply { guest: seat.guest.value, token: seat.token.clone() }
+    }
+
+    fn link(token: str) -> freemix.protocol.GuestLinkReply fails { freemix.protocol.GuestRefusal } {
+        let made = freemix.guest.GuestLobby.connect(token) catch { e => fail wire_guest_refusal(e) }
+        freemix.protocol.GuestLinkReply { epoch: made.epoch }
+    }
+
+    fn poll(token: str, poll: freemix.protocol.GuestPollRequest) -> freemix.protocol.GuestPollReply fails { freemix.protocol.GuestRefusal } {
+        let link = freemix.guest.GuestLobby.resolve(token, poll.epoch) catch { e => fail wire_guest_refusal(e) }
+        let view = freemix.guest.GuestLobby.poll(link, poll.after, poll.signals_after) catch { e => fail wire_guest_refusal(e) }
+        wire_guest_view(view)
+    }
+
+    fn act(token: str, request: freemix.protocol.GuestActRequest) -> freemix.protocol.GuestActReply fails { freemix.protocol.GuestRefusal } {
+        let link = freemix.guest.GuestLobby.resolve(token, request.epoch) catch { e => fail wire_guest_refusal(e) }
+        run_guest_act(link, request.act) catch { e => fail wire_guest_refusal(e) }
+    }
+
+    fn tick() { freemix.guest.GuestLobby.tick() }
+}

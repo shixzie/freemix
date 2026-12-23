@@ -1,0 +1,241 @@
+namespace freemix.server
+
+// Guest lobby, talkback, keyframes and audio plugins. Only native sessions
+// reach these desks. Each answer goes to the session that asked, is checked
+// against its request, and never moves the session's event cursor.
+
+priv fn desk_caller(core: ServerCore, index: u64) -> Option<freemix.ingress.CallerContext> {
+    let .Some(caller) = core.sessions[index].caller else { return .None }
+    caller.web = caller.web || core.sessions[index].web
+    .Some(caller)
+}
+
+priv fn result_answers(result: freemix.protocol.CommandResult, request_id: str) -> bool {
+    match result { .Accepted { id, .. } | .Rejected { id, .. } => id == request_id }
+}
+
+/// Invitations belong to administrators, also those listed in a status.
+priv fn guest_answer_allowed(reply: freemix.protocol.GuestLobbyReply, role: freemix.protocol.Role) -> bool {
+    if role == .Admin { return true }
+    if role != .Operator { return false }
+    match reply {
+        .Opened { .. } | .Invited { .. } => false,
+        .Status { status } => status.invites.is_empty(),
+        .Done | .Refused { .. } => true,
+    }
+}
+
+priv fn guest_answer_fits(action: freemix.protocol.GuestLobbyAction, reply: freemix.protocol.GuestLobbyReply) -> bool {
+    let invites = action is .Run { command: .Invite { .. }, .. }
+    match reply {
+        .Refused { .. } => true,
+        .Opened { .. } => action is .Open,
+        .Status { .. } => action is .Status { .. },
+        .Invited { .. } => invites,
+        .Done => !invites && action is .Run { .. },
+    }
+}
+
+priv fn dispatch_guest_lobby(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.GuestLobbyRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    let need = request.action.role()
+    if caller.web || !(caller.role == .Admin || (caller.role == .Operator && need == .Operator)) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "guest lobby denied", now_ms)
+    }
+    let .Some(answer) = ProductionHost.guest_lobby(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no guest service", now_ms)
+    }
+    if answer.request_id != id || !guest_answer_fits(request.action, answer.reply) ||
+        enqueue_server_message_at(mut core, index, .GuestLobby(answer), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid guest lobby answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+priv fn talk_answer_fits(action: freemix.protocol.TalkbackAction, answer: freemix.protocol.TalkbackAnswer) -> bool {
+    match answer {
+        .Refused(_) => true,
+        .Status(_) => !(action is .Exchange { .. }),
+        .Sound(reply) => match action { .Exchange { lease, .. } => lease == reply.lease, _ => false },
+    }
+}
+
+/// In the desk's own terms, so that the client's link ends its turn and can
+/// claim again before the lease runs out. A plain error would leave it waiting.
+priv fn refuse_sound(mut core: ServerCore, index: u64, id: str, now_ms: u64) {
+    let .Some(server) = core.sessions[index].server.clone() else {
+        enqueue_error_message(mut core, index, .Some(id.clone()), "resource_exhausted", "talkback rate limit exceeded", true, now_ms)
+        return
+    }
+    let message = freemix.protocol.TalkbackMessage { request_id: id.clone(), server, answer: .Refused(.Busy) }
+    let _ = enqueue_server_message_at(mut core, index, .Talkback(message), now_ms)
+}
+
+/// The sessions whose talkback is over: closed, removed or draining. Each is
+/// returned once. It looks at what became of them, so no way to end a session
+/// has to know about talkback.
+priv fn take_ended_talk(mut core: ServerCore) -> Vec<u64> {
+    let ended: Vec<u64> = []
+    let kept: Vec<u64> = []
+    for id in core.talk_sessions {
+        let live = find_session_index(core, id) is .Some(i) && core.sessions[i].state is .Active
+        if live { kept.push(id) } else { ended.push(id) }
+    }
+    core.talk_sessions = move kept
+    move ended
+}
+
+/// The host has a lock of its own, so it is called after ours is released.
+/// None of these sessions can reach it again.
+priv fn settle_talkback(state: std.sync.Mutex<ServerCore>) needs { ProductionHost } {
+    let ended = state.with { mut core => take_ended_talk(mut core) }
+    for id in ended { ProductionHost.talkback_disconnect(id) }
+}
+
+/// Sound has a budget of its own. Whoever may not talk pays from the command
+/// budget for it, like for every other refusal.
+priv fn dispatch_talkback(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.TalkbackRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    let found = desk_caller(core, index)
+    let allowed = found is .Some(who) && !who.web && who.role.allows_transition()
+    if allowed && request.is_sound() {
+        if !(core.sessions[index].talk_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+            refuse_sound(mut core, index, id, now_ms)
+            return dispatch_report(core, session, .RateLimited { retryable: true }, false)
+        }
+    } else if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = found else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if !allowed {
+        return media_refusal(mut core, index, session, id, "permission_denied", "talkback denied", now_ms)
+    }
+    if !core.talk_sessions.contains(session) { core.talk_sessions.push(session) }
+    let .Some(answer) = ProductionHost.talkback(caller, request, now_ms) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no talkback service", now_ms)
+    }
+    if answer.request_id != id || core.sessions[index].server != .Some(answer.server.clone()) ||
+        !talk_answer_fits(request.action, answer.answer) ||
+        enqueue_server_message_at(mut core, index, .Talkback(answer), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid talkback answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+/// A page asked for at a revision that has passed is answered with the first
+/// tracks of the present one.
+priv fn animation_answer_fits(query: freemix.protocol.AnimationQuery, page: freemix.protocol.AnimationMessage) -> bool {
+    if page.owner != query.owner { return false }
+    let same = query.at == .Some(page.revision)
+    match page.reply {
+        .UnknownOwner | .Unsupported => true,
+        .Tracks { offset, .. } => if same { query.part == .Tracks && offset == query.offset } else { offset == 0 },
+        .Targets { offset, .. } => same && query.part == .Targets && offset == query.offset,
+    }
+}
+
+priv fn dispatch_animation(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.AnimationRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || !caller.role.allows_edit() {
+        return media_refusal(mut core, index, session, id, "permission_denied", "keyframe desk denied", now_ms)
+    }
+    let .Some(answer) = ProductionHost.animation_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no keyframe service", now_ms)
+    }
+    match answer {
+        .Ok(page) => {
+            if page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
+                !animation_answer_fits(request.query, page) ||
+                enqueue_server_message_at(mut core, index, .Animation(page), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid keyframe page", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid keyframe refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+priv fn plugin_answer_fits(query: freemix.protocol.PluginDeskQuery, reply: freemix.protocol.PluginDeskReply) -> bool {
+    match reply {
+        .Chains { offset, total, .. } => match query {
+            .Chains { offset: asked } => offset == std.num.min<u32>(asked, total),
+            _ => false,
+        },
+        .Parameters { input, slot, .. } => query == .Parameters { input, slot },
+    }
+}
+
+priv fn dispatch_plugins(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PluginDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if caller.web || !caller.role.allows_audio() {
+        return media_refusal(mut core, index, session, id, "permission_denied", "plugin desk denied", now_ms)
+    }
+    let .Some(page) = ProductionHost.plugin_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no plugin service or no such slot", now_ms)
+    }
+    if page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
+        !plugin_answer_fits(request.query, page.reply) ||
+        enqueue_server_message_at(mut core, index, .PluginDesk(page), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid plugin answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+/// Answered with a command result, also when refused, though it is no edit.
+priv fn dispatch_plugin_restart(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.PluginRestartRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    let revision = core.sessions[index].current_revision
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if !(core.sessions[index].command_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+        let result = rejected_command_result(id, "resource_exhausted", "inbound command rate limit exceeded",
+            revision, true, .Some(.ResourceExhausted))
+        let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        return dispatch_report(core, session, .RateLimited { retryable: true }, false)
+    }
+    core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+    let allowed = !caller.web && caller.role.allows_transition()
+    let result = if allowed {
+        ProductionHost.plugin_restart(caller, request, now_ms) ?? rejected_command_result(
+            id, "unavailable", "no plugin service", revision, false, .Some(.Unavailable))
+    } else {
+        rejected_command_result(id, "forbidden", "plugin restart denied", revision, false, .Some(.PermissionDenied))
+    }
+    if !result_answers(result, id) {
+        return media_refusal(mut core, index, session, id, "internal", "invalid plugin restart answer", now_ms)
+    }
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, session, .Handled, allowed)
+}

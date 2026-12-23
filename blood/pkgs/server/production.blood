@@ -16,6 +16,21 @@ pub service ProductionHost default ProductionHost.Unavailable {
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>>
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult>
+    /// The answer may hold an invitation secret. Never store or log it.
+    fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage>
+    fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage>
+    /// Once for every session that got as far as `talkback`, when it stops
+    /// being active for whatever reason. Called without the server's lock.
+    fn talkback_disconnect(session_id: u64)
+    fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
+        -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>>
+    /// `None` also for a slot that is not there.
+    fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
+        -> Option<freemix.protocol.PluginDeskMessage>
+    fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult>
 }
 
 pub layer ProductionHost.Unavailable: ProductionHost {
@@ -31,6 +46,17 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn delay_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
         -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> { .None }
     fn delay_control(caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> { .None }
+    fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage> { .None }
+    fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> { .None }
+    fn talkback_disconnect(_session_id: u64) {}
+    fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
+        -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>> { .None }
+    fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
+        -> Option<freemix.protocol.PluginDeskMessage> { .None }
+    fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
         -> Option<freemix.protocol.CommandResult> { .None }
 }
 

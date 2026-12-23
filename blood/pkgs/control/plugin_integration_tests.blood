@@ -1,0 +1,376 @@
+namespace freemix.control
+
+// Plugin edits through the real authority: wire, receipts, history, journal
+// and recovery. Everything is in memory, on `MemFs`.
+
+priv const PLUGA_SECRET: str = "c2VjcmV0cGx1Z2lu"
+
+/// Input 3 is off air and has a chain of two.
+priv fn pluga_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    let id = project.inputs[2].id
+    project.input_audio_strips = project.input_audio_strips.filter { s => s.input != id }
+    project.input_audio_strips.push(freemix.model.InputAudioStrip { input: id, plugins: freemix.model.PluginChain { slots: [
+        freemix.model.PluginSlot { plugin: "vendor.comp", parameters: [freemix.model.PluginParam { name: "ratio", bits: 5 }] },
+        freemix.model.PluginSlot { plugin: "vendor.gate" },
+    ] } })
+    project
+}
+
+priv fn pluga_chain(core: ControlCore) -> freemix.model.PluginChain { freemix.engine.saved_plugin_chain(core.show().inputs[2]) }
+
+priv fn pluga_template_chain(core: ControlCore) -> freemix.model.PluginChain {
+    let id = core.project_template.inputs[2].id
+    for strip in core.project_template.input_audio_strips { if strip.input == id { return strip.plugins.clone() } }
+    freemix.model.PluginChain {}
+}
+
+/// A command by a client that has just read the chain.
+priv fn pluga_cmd(core: ControlCore, tag: str, slot: u32, operation: freemix.protocol.PluginDeskOperation) -> freemix.protocol.CommandMessage {
+    let row = core.show().inputs[2].clone()
+    let cmd = pc_cmd(tag, tag, .Plugins { operation: freemix.protocol.PluginDeskCommand {
+        input: snapshot_wire_input(row.id), generation: row.generation,
+        fingerprint: plugin_desk_fingerprint(freemix.engine.saved_plugin_chain(row)), slot, operation: operation.clone(),
+    } })
+    cmd.expected_revision = .Some(core.revision())
+    move cmd
+}
+
+/// What the daemon does with a peer's command, at a given time.
+priv fn pluga_submit(mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.ingress.AuthorityError } {
+    let scoped = peer_command(caller, cmd)
+    let result = control_submit_at(mut core, caller, scoped, now_ms)?
+    peer_reply(cmd.id, scoped.id, result, core.revision())
+}
+
+/// The history in the last revision's plugin event for input 3, if it has one.
+priv fn pluga_event(core: ControlCore) -> Option<freemix.protocol.EditHistoryStatus> {
+    if core.batches.is_empty() { return .None }
+    let batch = core.batches[core.batches.len() - 1].clone()
+    for event in batch.events {
+        if event.event_type != "plugin_desk_changed" { continue }
+        let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { return .None }
+        let .PluginDeskChanged { change, history } = payload else { return .None }
+        if change != plugin_desk_change(core.show().inputs[2].id) { return .None }
+        return .Some(history)
+    }
+    .None
+}
+
+priv fn pluga_step(id: Option<u64>) -> u64 { id ?? 0 }
+
+test "plugin authority: an edit is published, undone after a reopening, redone and recovered" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "plugins.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let before = pluga_chain(core)
+        let generation = core.show().inputs[2].generation
+        assert before.slots.len() == 2
+
+        let sent = pluga_cmd(core, "edit", 0, .SetParameter { name: "ratio", value_bits: 0x3dcc_cccd })
+        let .Command(order) = freemix.protocol.decode_client_line(freemix.protocol.encode_client_line(.Command(sent.clone()))?)? else { assert false; return }
+        assert order == sent
+        assert pc_accepted_revision(pluga_submit(mut core, pc_caller(.Audio), order, 1)?) == 1
+        let after = pluga_chain(core)
+        assert after != before && after.slots[0].parameters[0].bits == 0x3dcc_cccd && pluga_template_chain(core) == after
+        let .Some(made) = pluga_event(core) else { assert false; return }
+        assert made.undo_depth == 1 && made.redo_depth == 0
+
+        // The input is closed and opened again, so it has a new generation.
+        let close = pc_cmd("close", "close", .Inputs { operation: .Close { input: snapshot_wire_input(core.show().inputs[2].id), closed: true } })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, close, 2)?) == 2
+        let reopen = pc_cmd("open", "open", .Undo { expected_edit: pluga_step(made.next_undo) + 1 })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, reopen, 3)?) == 3
+        assert core.show().inputs[2].generation != generation && pluga_chain(core) == after
+
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: pluga_step(made.next_undo) })
+        // The audio role may edit a chain, but history belongs to editors.
+        assert pluga_submit(mut core, pc_caller(.Audio), undo, 4)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        assert pc_accepted_revision(pluga_submit(mut core, admin, undo, 4)?) == 4
+        assert pluga_chain(core) == before && pluga_template_chain(core) == before
+        let .Some(undone) = pluga_event(core) else { assert false; return }
+        assert undone.undo_depth == 0 && undone.next_redo == made.next_undo
+
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: pluga_step(undone.next_redo) })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, redo, 5)?) == 5
+        assert pluga_chain(core) == after && pluga_event(core).is_some()
+        let back = recover_control_core(config, root)?
+        assert back.revision() == 5 && pluga_chain(back) == after
+        assert pc_accepted_revision(pluga_submit(mut back, pc_caller(.Audio), order, 6)?) == 1 && back.revision() == 5
+    }
+}
+
+test "plugin authority: an edit that says what is already so publishes nothing and keeps redo" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("same.freemix"), pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let edit = pluga_cmd(core, "edit", 1, .Bypass { bypassed: true })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, edit, 1)?) == 1
+        let .Some(made) = pluga_event(core) else { assert false; return }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: pluga_step(made.next_undo) })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, undo, 2)?) == 2
+        let same = pluga_cmd(core, "same", 1, .Bypass { bypassed: false })
+        assert pluga_submit(mut core, admin, same, 3)? is .Accepted { .. }
+        assert pluga_event(core).is_none()
+        let history = core.show().history
+        assert history.undo.is_empty() && history.redo.len() == 1
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: pluga_step(made.next_undo) })
+        assert pluga_submit(mut core, admin, redo, 4)? is .Accepted { .. }
+        assert pluga_chain(core).slots[1].bypassed
+    }
+}
+
+test "plugin authority: a failed append leaves show, history, events and receipts alone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "failed.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let before = pluga_chain(core)
+        let edit = pluga_cmd(core, "edit", 0, .Move { to: 1 })
+        provide { NoReturnWrites } { assert (try pluga_submit(mut core, admin, edit, 1)).is_err() }
+        assert core.revision() == 0 && core.batches.is_empty() && core.show().history.undo.is_empty()
+        assert pluga_chain(core) == before && pluga_template_chain(core) == before
+        assert read_peer_receipt(core, admin, edit).is_none()
+        assert freemix.persistence.scan_journal(root)?.records.is_empty()
+
+        // The same key is still free, so the client may simply try again.
+        assert pc_accepted_revision(pluga_submit(mut core, admin, edit, 2)?) == 1
+        let after = pluga_chain(core)
+        assert after.slots[1].plugin == "vendor.comp"
+        let .Some(made) = pluga_event(core) else { assert false; return }
+
+        // A failed undo stays available.
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: pluga_step(made.next_undo) })
+        provide { NoReturnWrites } { assert (try pluga_submit(mut core, admin, undo, 3)).is_err() }
+        assert core.revision() == 1 && core.batches.len() == 1 && pluga_chain(core) == after && pluga_template_chain(core) == after
+        assert core.show().history.undo.len() == 1 && core.show().history.redo.is_empty()
+        assert pc_accepted_revision(pluga_submit(mut core, admin, undo, 4)?) == 2
+        assert pluga_chain(core) == before && pluga_chain(recover_control_core(config, root)?) == before
+    }
+}
+
+test "plugin authority: an append that landed without an answer is applied once, by recovery" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "lost.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let audio = pc_caller(.Audio)
+        let before = pluga_chain(core)
+        let edit = pluga_cmd(core, "edit", 0, .Bypass { bypassed: true })
+        provide { LoseAppendAnswer } { assert (try pluga_submit(mut core, audio, edit, 1)).is_err() }
+        // Nobody knows yet, so the host must not hear of it and nothing may be written over it.
+        assert core.revision() == 0 && pluga_chain(core) == before && core.batches.is_empty()
+        assert read_peer_receipt(core, audio, edit).is_none()
+        assert (try pluga_submit(mut core, audio, edit, 2)).is_err()
+        let other = pluga_cmd(core, "other", 1, .Bypass { bypassed: true })
+        assert (try pluga_submit(mut core, audio, other, 2)).is_err()
+
+        let back = recover_control_core(config, root)?
+        assert back.revision() == 1 && pluga_chain(back).slots[0].bypassed && !pluga_chain(back).slots[1].bypassed
+        assert read_peer_receipt(back, audio, edit) is .Some(.Accepted { revision: 1, .. })
+        assert pc_accepted_revision(pluga_submit(mut back, audio, edit, 3)?) == 1
+        assert back.revision() == 1 && freemix.persistence.scan_journal(root)?.records.len() == 1
+    }
+}
+
+test "plugin authority: a retry key answers the same edit once and never another one" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "retry.freemix"
+        let core = ControlCore.from_project(pc_config(root).with_checkpoint_cadence(0, 0), pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let audio = pc_caller(.Audio)
+        let edit = pluga_cmd(core, "edit", 0, .SetState { state: freemix.protocol.PluginStateCode { code: "AQI" } })
+        assert read_peer_receipt(core, audio, edit).is_none()
+        assert pc_accepted_revision(pluga_submit(mut core, audio, edit, 1)?) == 1
+
+        // Back on a new session, with another request, deadline and revision guard.
+        let again = edit.clone()
+        again.id = "reconnect"
+        again.deadline_ms = .Some(5)
+        again.expected_revision = .Some(77)
+        let session = freemix.ingress.CallerContext { session_id: 99, ..audio }
+        assert read_peer_receipt(core, session, again) is .Some(.Accepted { id: "reconnect", revision: 1, .. })
+        assert pluga_submit(mut core, session, again, 1_000)? is .Accepted { id: "reconnect", revision: 1, .. }
+
+        // The same key for other state, or for another slot, is not that edit.
+        let .Plugins { operation: first } = edit.payload else { assert false; return }
+        let state = first.clone()
+        state.operation = .SetState { state: freemix.protocol.PluginStateCode { code: "AQM" } }
+        let place = first.clone()
+        place.slot = 1
+        for operation in [state, place] {
+            let other = edit.clone()
+            other.payload = .Plugins { operation: operation.clone() }
+            assert read_peer_receipt(core, audio, other) is .Some(.Rejected { code: "conflict", retryable: false, .. })
+            assert pluga_submit(mut core, audio, other, 2)? is .Rejected { code: "conflict", retryable: false, .. }
+        }
+
+        // Somebody else's key is their own: no receipt, and a stale edit.
+        let stranger = freemix.ingress.CallerContext { principal_id: 8, ..audio }
+        assert read_peer_receipt(core, stranger, edit).is_none()
+        assert pluga_submit(mut core, stranger, edit, 2)? is .Rejected { .. }
+        assert core.revision() == 1 && pluga_chain(core).slots[0].state_code == "AQI" && pluga_chain(core).slots[1].state_code == ""
+        assert freemix.persistence.scan_journal(root)?.records.len() == 1
+    }
+}
+
+/// `edit` was accepted at revision 1 from principal 3 as an operator.
+priv fn pluga_lost_access(mut core: ControlCore, edit: freemix.protocol.CommandMessage)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let after = pluga_chain(core)
+    for role in [freemix.protocol.Role.Viewer, .Graphics, .Replay] {
+        assert read_peer_receipt(core, pc_caller(role), edit).is_none()
+        assert pluga_submit(mut core, pc_caller(role), edit, 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+    }
+    // Another role that may still edit gets its answer.
+    assert read_peer_receipt(core, pc_caller(.Audio), edit) is .Some(.Accepted { revision: 1, .. })
+    // The same person in a browser: plugin edits are for native clients.
+    let web = freemix.ingress.CallerContext { web: true, ..pc_caller(.Operator) }
+    let fresh = pluga_cmd(core, "web", 1, .Bypass { bypassed: true })
+    assert pluga_submit(mut core, web, fresh, 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+    assert read_peer_receipt(core, web, edit).is_none()
+    assert pluga_submit(mut core, web, edit, 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+    assert core.revision() == 1 && pluga_chain(core) == after
+}
+
+test "plugin authority: an earlier receipt is not shown after the caller lost access" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "access.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let operator = pc_caller(.Operator)
+        let edit = pluga_cmd(core, "edit", 0, .Bypass { bypassed: true })
+        assert pc_accepted_revision(pluga_submit(mut core, operator, edit, 1)?) == 1
+        pluga_lost_access(mut core, edit)?
+        // Also with the receipts a restart brings back.
+        let back = recover_control_core(config, root)?
+        pluga_lost_access(mut back, edit)?
+        assert freemix.persistence.scan_journal(root)?.records.len() == 1
+    }
+}
+
+test "plugin authority: state is saved, but not in the audit, receipts, events or answers" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "audit.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let audio = pc_caller(.Audio)
+        let edit = pluga_cmd(core, "edit", 0, .SetState { state: freemix.protocol.PluginStateCode { code: PLUGA_SECRET.clone() } })
+        let answer = pluga_submit(mut core, audio, edit, 1)?
+        assert pc_accepted_revision(answer) == 1
+        let tune = pluga_cmd(core, "tune", 0, .SetParameter { name: "private_name", value_bits: 0 })
+        assert pc_accepted_revision(pluga_submit(mut core, audio, tune, 2)?) == 2
+        let scan = freemix.persistence.scan_journal(root)?
+        assert scan.records.len() == 2
+        let sent_both = [edit.clone(), tune.clone()].to_vec()
+        for i in 0..sent_both.len() {
+            let sent = sent_both[i].clone()
+            let .Plugins { operation } = sent.payload else { assert false; return }
+            let record = scan.records[i].clone()
+            assert record.payload == plugin_desk_audit(operation) && record.command_id == peer_fingerprint(sent.payload)
+            for text in [record.payload, record.idempotency_key, record.command_id] {
+                assert !text.contains(PLUGA_SECRET) && !text.contains("private_name") && !text.contains("vendor")
+            }
+        }
+        for batch in core.batches {
+            let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            assert !line.contains(PLUGA_SECRET) && !line.contains("private_name") && !line.contains("vendor") && !line.contains("fingerprint")
+        }
+        assert !"${edit}".contains(PLUGA_SECRET) && !"${answer}".contains(PLUGA_SECRET)
+        // Neither does a refusal repeat it.
+        let stale = edit.clone()
+        stale.idempotency_key = "stale"
+        let refused = pluga_submit(mut core, audio, stale, 3)?
+        assert refused is .Rejected { .. } && !"${refused}".contains(PLUGA_SECRET)
+        // Recovery has it from the project, also once the journal is compacted.
+        assert pluga_chain(recover_control_core(config, root)?).slots[0].state_code == PLUGA_SECRET
+        let _ = save_control_project(mut core)?
+        assert !std.json.encode(freemix.persistence.scan_journal(root)?.receipts).contains(PLUGA_SECRET)
+        let back = recover_control_core(config, root)?
+        assert pluga_chain(back) == pluga_chain(core) && read_peer_receipt(back, audio, edit) is .Some(.Accepted { revision: 1, .. })
+    }
+}
+
+test "plugin authority: an expired edit does nothing and leaves its key free" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "late.freemix"
+        let core = ControlCore.from_project(pc_config(root).with_checkpoint_cadence(0, 0), pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let audio = pc_caller(.Audio)
+        let before = pluga_chain(core)
+        let edit = pluga_cmd(core, "edit", 0, .Bypass { bypassed: true })
+        edit.deadline_ms = .Some(100)
+        assert pluga_submit(mut core, audio, edit, 101)? is .Rejected { reason: .Some(.DeadlineExceeded), .. }
+        assert core.revision() == 0 && pluga_chain(core) == before && read_peer_receipt(core, audio, edit).is_none()
+        assert freemix.persistence.scan_journal(root)?.records.is_empty()
+        // Up to the deadline itself it still counts.
+        edit.deadline_ms = .Some(200)
+        assert pc_accepted_revision(pluga_submit(mut core, audio, edit, 200)?) == 1
+        // What was done in time is answered after it.
+        assert pc_accepted_revision(pluga_submit(mut core, audio, edit, 9_000)?) == 1
+        assert read_peer_receipt(core, audio, edit) is .Some(.Accepted { revision: 1, .. }) && core.revision() == 1
+    }
+}
+
+test "plugin authority: a retry after its receipt expired cannot repeat an undone edit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("evicted.freemix"), pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let before = pluga_chain(core)
+        core.engine = core.engine.clone().with_receipt_limit(1)
+        let edit = pluga_cmd(core, "edit", 0, .Bypass { bypassed: true })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, edit, 1)?) == 1
+        let .Some(made) = pluga_event(core) else { assert false; return }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: pluga_step(made.next_undo) })
+        assert pc_accepted_revision(pluga_submit(mut core, admin, undo, 2)?) == 2
+        // The fingerprint fits again; only the revision guard tells.
+        assert read_peer_receipt(core, admin, edit).is_none() && pluga_chain(core) == before
+        assert pluga_submit(mut core, admin, edit, 3)? is .Rejected { .. }
+        assert core.revision() == 2 && pluga_chain(core) == before
+    }
+}
+
+test "plugin authority: stale and unguarded edits are refused before the journal" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "stale.freemix"
+        let core = ControlCore.from_project(pc_config(root).with_checkpoint_cadence(0, 0), pluga_project()?)?
+        let _ = save_control_project(mut core)?
+        let audio = pc_caller(.Audio)
+        let bare = pluga_cmd(core, "bare", 0, .Bypass { bypassed: true })
+        bare.expected_revision = .None
+        assert pluga_submit(mut core, audio, bare, 1)? is .Rejected { reason: .Some(.InvalidCommand), .. }
+
+        // Two people read the same chain. The second one's edit is refused.
+        let mine = pluga_cmd(core, "mine", 0, .Bypass { bypassed: true })
+        let theirs = pluga_cmd(core, "theirs", 1, .Bypass { bypassed: true })
+        assert pc_accepted_revision(pluga_submit(mut core, audio, mine, 1)?) == 1
+        let after = pluga_chain(core)
+        theirs.expected_revision = .Some(1)
+        assert pluga_submit(mut core, pc_caller(.Operator), theirs, 2)? is .Rejected { code: "conflict", .. }
+        // A current chain with an old revision is refused as well.
+        let old = pluga_cmd(core, "old", 1, .Bypass { bypassed: true })
+        old.expected_revision = .Some(0)
+        assert pluga_submit(mut core, audio, old, 3)? is .Rejected { .. }
+        // So is another generation of the input.
+        let moved = pluga_cmd(core, "moved", 1, .Bypass { bypassed: true })
+        let .Plugins { operation } = moved.payload else { assert false; return }
+        let elsewhere = operation.clone()
+        elsewhere.generation += 1
+        moved.payload = .Plugins { operation: elsewhere }
+        assert pluga_submit(mut core, audio, moved, 4)? is .Rejected { code: "conflict", .. }
+        assert core.revision() == 1 && pluga_chain(core) == after && core.batches.len() == 1
+        assert freemix.persistence.scan_journal(root)?.records.len() == 1
+    }
+}

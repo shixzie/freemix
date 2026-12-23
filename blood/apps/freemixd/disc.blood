@@ -1,0 +1,229 @@
+namespace freemixd_main
+
+// DVD-Video folders granted for one launch (IN-007): options, and loading a folder's tables.
+
+/// Holds a host path, so there is no Show and no error repeats it.
+@derive(Eq)
+priv struct DiscGrant {
+    input: u64
+    folder: str
+    start: freemix.playback.DiscStart = freemix.playback.DiscStart.First
+    /// One-based; 0 is none.
+    audio: u64 = 1
+    subtitle: u64 = 0
+}
+
+@derive(Eq)
+priv struct DiscLaunch { grants: Vec<DiscGrant> = [] }
+
+priv const MAX_DISCS: u64 = 4
+/// Title sets have at most ten files each and a copy of their table.
+priv const MAX_DISC_ENTRIES: u64 = 1200
+priv const DISC_HELP: str = "  --dvd ID=DIR                   play this absolute VIDEO_TS folder on colour or test pattern input ID\n                                (repeat up to 4; requires --native-media and ffmpeg). Only for discs\n                                you authored or may freely play: protected ones are refused, never\n                                decrypted. Discs that compute with registers play their titles, but\n                                such menu buttons are refused.\n  --dvd-start ID=first|menu|TITLE[:CHAPTER]\n                                where to begin (default: what the disc plays first)\n  --dvd-audio ID=N|off           audio stream, counted from 1 (default 1)\n  --dvd-subtitles ID=N|off       subtitle stream, counted from 1 (default off)\n"
+
+priv fn is_disc_option(name: str) -> bool {
+    name == "--dvd" || name == "--dvd-start" || name == "--dvd-audio" || name == "--dvd-subtitles"
+}
+
+priv fn disc_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// One `is_disc_option` with its value. `--dvd` comes before the others of its input.
+priv fn disc_option(mut launch: DiscLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    let at = std.text.find(value, "=") ?? 0
+    let id = std.num.parse_u64(value[0..at]) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() || at + 1 >= value.len() { fail disc_refuse("${name} needs INPUT=VALUE") }
+    let rest = value[at + 1..].clone()
+    if name == "--dvd" {
+        if launch.grants.len() >= MAX_DISCS || (launch.grants.any { g => g.input == id }) {
+            fail disc_refuse("--dvd accepts up to ${MAX_DISCS} different inputs")
+        }
+        if !rest.starts_with("/") || rest.len() > freemix.model.MAX_INPUT_SOURCE_BYTES || rest.starts_with("/dev/") ||
+            !freemix.persistence.is_safe_relative(rest[1..]) ||
+            std.text.ascii_lower_str(freemix.persistence.path_leaf(rest)) != "video_ts" {
+            fail disc_refuse("--dvd needs the absolute path of a VIDEO_TS folder")
+        }
+        launch.grants.push(DiscGrant { input: id, folder: rest })
+        return
+    }
+    for g in mut launch.grants {
+        if g.input != id { continue }
+        if name == "--dvd-start" {
+            if rest == "first" { g.start = .First; return }
+            if rest == "menu" { g.start = .Menu; return }
+            let parts = std.text.split(rest, ":")
+            let number = std.num.parse_u64(parts[0]) ?? 0
+            let chapter = if parts.len() == 1 { 1u64 } else { std.num.parse_u64(parts[1]) ?? 0 }
+            if parts.len() > 2 || number == 0 || number > 99 || chapter == 0 || chapter > 999 {
+                fail disc_refuse("--dvd-start takes first, menu or TITLE[:CHAPTER]")
+            }
+            g.start = .Title { number, chapter }
+            return
+        }
+        let audio = name == "--dvd-audio"
+        let most: u64 = if audio { 8 } else { 32 }
+        let number = if rest == "off" { 0u64 } else { std.num.parse_u64(rest) ?? 99 }
+        if number > most || (number == 0 && rest != "off") { fail disc_refuse("${name} takes 1 to ${most} or off") }
+        if audio { g.audio = number } else { g.subtitle = number }
+        return
+    }
+    fail disc_refuse("${name} ${id} needs an earlier --dvd ${id}=DIR")
+}
+
+/// After every option is known.
+priv fn check_disc_launch(launch: DiscLaunch, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if !launch.grants.is_empty() && !native { fail disc_refuse("--dvd requires --native-media") }
+}
+
+// ---------------------------------------------------------------- the folder
+
+/// One video file as it was when the disc was loaded, and where its sectors begin.
+@derive(Eq)
+priv struct DiscFile { path: str, stat: std.sys.Stat, first: u64, sectors: u64 }
+
+/// `menus[0]` is VIDEO_TS.VOB; set `n` is at `menus[n]` and `titles[n - 1]`.
+priv struct DiscVolume {
+    book: freemix.playback.DiscBook
+    menus: Vec<Vec<DiscFile>>
+    titles: Vec<Vec<DiscFile>>
+}
+
+priv fn disc_error(message: str) -> MediaError { MediaError { message: "DVD folder: ${message}" } }
+
+priv fn disc_two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// The entry's own spelling. Names on a disc are upper case, copies often are not.
+priv fn disc_find(names: Vec<std.sys.DirEntry>, name: str) -> Option<str> fails { MediaError } {
+    for e in names {
+        if std.text.ascii_upper_str(e.name) != name { continue }
+        if e.kind != .File { fail disc_error("${name} is not a regular file") }
+        return .Some(e.name.clone())
+    }
+    .None
+}
+
+priv fn disc_table_file(folder: str, names: Vec<std.sys.DirEntry>, name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { MediaError } {
+    let .Some(leaf) = disc_find(names, name)? else { fail disc_error("${name} is missing") }
+    std.sys.Fs.read_regular_bounded_nofollow("${folder}/${leaf}", freemix.playback.MAX_DISC_TABLE_BYTES) catch {
+        _ => fail disc_error("${name} cannot be read"),
+    }
+}
+
+priv fn disc_parsed(name: str, fault: freemix.playback.DiscFault) -> MediaError {
+    if fault is .Protected(_) { return disc_error("the disc is protected and will not be played") }
+    disc_error("${name}: ${fault.token()}")
+}
+
+/// Joins `parts` in order. A missing first file means there is no such video.
+priv fn disc_files(folder: str, names: Vec<std.sys.DirEntry>, parts: Vec<str>) -> Vec<DiscFile> needs { std.sys.Fs } fails { MediaError } {
+    let out: Vec<DiscFile> = []
+    let first: u64 = 0
+    for name in parts {
+        let .Some(leaf) = disc_find(names, name)? else { break }
+        let path = "${folder}/${leaf}"
+        let stat = std.sys.Fs.lstat(path) catch { _ => fail disc_error("${name} cannot be read") }
+        // Two gigabytes is beyond what the format allows a file.
+        if stat.kind != .File || stat.len % freemix.playback.DISC_SECTOR != 0 || stat.len > 2_147_483_648 {
+            fail disc_error("${name} is not a whole number of sectors")
+        }
+        let sectors = stat.len / freemix.playback.DISC_SECTOR
+        out.push(DiscFile { path, stat, first, sectors })
+        first += sectors
+    }
+    move out
+}
+
+priv fn disc_length(files: Vec<DiscFile>) -> u64 { files.fold(0u64) { sum, f => sum + f.sectors } }
+
+/// The backup answers only for a damaged table, never for a protected one.
+priv fn disc_load_index(folder: str, names: Vec<std.sys.DirEntry>) -> freemix.playback.DiscIndex needs { std.sys.Fs } fails { MediaError } {
+    let table = disc_table_file(folder, names, "VIDEO_TS.IFO")?
+    try { return freemix.playback.disc_read_index(table.view_of())? } catch {
+        e => if e != freemix.playback.DiscFault.Table { fail disc_parsed("VIDEO_TS.IFO", e) }
+    }
+    let copy = disc_table_file(folder, names, "VIDEO_TS.BUP")?
+    freemix.playback.disc_read_index(copy.view_of()) catch { e => fail disc_parsed("VIDEO_TS.BUP", e) }
+}
+
+priv fn disc_load_set(folder: str, names: Vec<std.sys.DirEntry>, stem: str) -> freemix.playback.DiscSet needs { std.sys.Fs } fails { MediaError } {
+    let table = disc_table_file(folder, names, "${stem}_0.IFO")?
+    try { return freemix.playback.disc_read_set(table.view_of())? } catch {
+        e => if e != freemix.playback.DiscFault.Table { fail disc_parsed("${stem}_0.IFO", e) }
+    }
+    let copy = disc_table_file(folder, names, "${stem}_0.BUP")?
+    freemix.playback.disc_read_set(copy.view_of()) catch { e => fail disc_parsed("${stem}_0.BUP", e) }
+}
+
+/// Reads every table, then checks every cell against the video files. Reads no video.
+priv fn disc_load(folder: str) -> DiscVolume needs { std.sys.Fs } fails { MediaError } {
+    let root = std.sys.Fs.lstat(folder) catch { _ => fail disc_error("cannot be read") }
+    if root.kind != .Dir { fail disc_error("is not a folder") }
+    let names = std.sys.Fs.list(folder) catch { _ => fail disc_error("cannot be read") }
+    if names.len() > MAX_DISC_ENTRIES { fail disc_error("has too many files") }
+    let index = disc_load_index(folder, names)?
+    let menus: Vec<Vec<DiscFile>> = [disc_files(folder, names, ["VIDEO_TS.VOB"])?]
+    let titles: Vec<Vec<DiscFile>> = []
+    let sets: Vec<freemix.playback.DiscSet> = []
+    for n in 1..=index.sets {
+        let stem = "VTS_${disc_two(n)}"
+        sets.push(disc_load_set(folder, names, stem)?)
+        menus.push(disc_files(folder, names, ["${stem}_0.VOB"])?)
+        let parts: Vec<str> = []
+        for k in 1..=9u64 { parts.push("${stem}_${k}.VOB") }
+        titles.push(disc_files(folder, names, parts)?)
+    }
+    let extents = freemix.playback.DiscExtents { menus: menus.map { f => disc_length(f) }, titles: titles.map { f => disc_length(f) } }
+    let book = freemix.playback.disc_book(index, sets, extents) catch { e => fail disc_parsed("tables", e) }
+    DiscVolume { book: move book, menus: move menus, titles: move titles }
+}
+
+/// Appends up to `count` sectors and says how many. The file must still be the one loaded.
+priv fn disc_read(v: DiscVolume, place: freemix.playback.DiscPlace, sector: u64, count: u64, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { MediaError } {
+    if place.domain == .Titles { return disc_read_files(v.titles[place.set - 1], sector, count, mut into)? }
+    disc_read_files(v.menus[place.set], sector, count, mut into)?
+}
+
+priv fn disc_read_files(files: Vec<DiscFile>, sector: u64, count: u64, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { MediaError } {
+    for f in files {
+        if sector < f.first || sector >= f.first + f.sectors { continue }
+        let n = std.num.min<u64>(count, f.first + f.sectors - sector)
+        let bytes = n * freemix.playback.DISC_SECTOR
+        let fd = std.sys.Fs.open(f.path, .ReadNonBlockNoFollow) catch { _ => fail disc_error("a video file is gone") }
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.stat_fd(fd)) != .Ok(f.stat) { fail disc_error("a video file changed") }
+        let got = std.sys.Fs.read_at(fd, (sector - f.first) * freemix.playback.DISC_SECTOR, bytes, mut into) catch {
+            _ => fail disc_error("a video file cannot be read")
+        }
+        if got != bytes { fail disc_error("a video file changed") }
+        return n
+    }
+    fail disc_error("a cell lies outside the video files")
+}
+
+// ---------------------------------------------------------------- what there is to choose
+
+@derive(Eq, Show, std.Json)
+pub struct DiscTitleRow {
+    pub title: u64
+    pub chapters: u64
+    pub wide: bool
+    pub audio: Vec<freemix.playback.DiscAudio>
+    pub subtitles: Vec<freemix.playback.DiscSubtitles>
+}
+
+/// No path, for a control surface.
+priv fn disc_catalogue(book: freemix.playback.DiscBook) -> Vec<DiscTitleRow> {
+    let out: Vec<DiscTitleRow> = []
+    for i in 0..book.index.titles.len() {
+        let t = book.index.titles[i]
+        let set = book.sets[t.set - 1]
+        out.push(DiscTitleRow {
+            title: i + 1, chapters: set.titles[t.number - 1].len(), wide: set.streams.video.wide
+            audio: set.streams.audio.clone(), subtitles: set.streams.subtitles.clone()
+        })
+    }
+    out
+}

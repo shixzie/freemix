@@ -1,0 +1,79 @@
+namespace freemix.protocol
+
+priv fn wt_lease() -> TalkLease { TalkLease { run: 7, epoch: 1 } }
+
+priv fn wt_guest() -> TalkGuest { TalkGuest { slot: 1, guest: 2, generation: 3 } }
+
+priv fn wt_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+
+priv fn wt_sound(frames: u64) -> TalkSound { TalkSound { first_frame: 9, pcm: TalkPcm.from_samples(Vec.filled(frames, 0.5f32)) } }
+
+priv fn wt_ok(action: TalkbackAction) -> bool { (try TalkbackRequest { request_id: "r", action: action.clone() }.validate()).is_ok() }
+
+test "talkback desk: sound survives the wire, is held to full scale and never shows" {
+    let pcm = TalkPcm.from_samples([0.0f32, 0.5, -0.5, 1.0, -1.0, 9.0, -9.0, std.f32.NAN])
+    let back = pcm.samples()
+    let want: Vec<f32> = [0.0, 0.5, -0.5, 1.0, -1.0, 1.0, -1.0, 0.0]
+    for i in 0..want.len() { assert std.f32.abs(back[i] - want[i]) < 0.0001 }
+
+    let req = TalkbackRequest { request_id: "r", action: .Exchange { lease: wt_lease(), key: 4, sound: wt_sound(2880) } }
+    req.validate()?
+    let line = std.json.encode(req)
+    assert line.len() < MAX_TALKBACK_LINE_BYTES && std.json.decode<TalkbackRequest>(line)? == req
+    assert req.is_sound() && req.role() == .Operator
+    let shown = "${req}"
+    assert shown.contains("[redacted sound]") && shown.len() < 400
+
+    let reply = TalkbackMessage { request_id: "r", server: wt_server(), answer: .Sound(TalkSoundReply {
+        lease: wt_lease(), expires_in_ms: 2000, key: 4, talking: true, dropped: .Some(.Late), sound: wt_sound(2880) }) }
+    reply.validate()?
+    let text = std.json.encode(reply)
+    assert text.len() < MAX_TALKBACK_LINE_BYTES && std.json.decode<TalkbackMessage>(text)? == reply
+    assert "${reply}".contains("[redacted sound]") && "${reply}".len() < 600
+}
+
+test "talkback desk: requests outside the limits are refused" {
+    for frames in [0u64, 960, 1920, 2880] { assert wt_ok(.Exchange { lease: wt_lease(), key: 0, sound: wt_sound(frames) }) }
+    for frames in [1u64, 480, 961, 3840] { assert !wt_ok(.Exchange { lease: wt_lease(), key: 0, sound: wt_sound(frames) }) }
+    // One frame more than the largest block does not even decode.
+    assert (try std.json.decode<TalkSound>(std.json.encode(wt_sound(2881)))).is_err()
+    assert (try std.json.decode<TalkSound>("{\"first_frame\":0,\"pcm\":\"***\"}")).is_err()
+    assert !wt_ok(.Exchange { lease: wt_lease(), key: 0, sound: TalkSound.none(std.u64.MAX) })
+    assert !wt_ok(.Claim { run: 0 }) && !wt_ok(.Release { lease: TalkLease { run: 7, epoch: 0 } })
+    for guest in [TalkGuest { slot: 0, guest: 2, generation: 3 }, TalkGuest { slot: 9, guest: 2, generation: 3 },
+        TalkGuest { slot: 1, guest: 1, generation: 3 }, TalkGuest { slot: 1, guest: 2, generation: 0 }] {
+        assert !wt_ok(.Talk { lease: wt_lease(), guest, on: true }) && !wt_ok(.Listen { lease: wt_lease(), guest, on: false })
+    }
+    let input = TalkInput { input: WireInputId { value: 0 }, generation: 0 }
+    assert !wt_ok(.Bind { run: 7, authority: 1, guest: wt_guest(), input: .Some(input) })
+    assert wt_ok(.Bind { run: 7, authority: 1, guest: wt_guest(), input: .None })
+    let levels = TalkLevels { gain_millidb: 12_001, muted: false, talk_gain_millidb: 0, dim: true }
+    assert !wt_ok(.Levels { run: 7, guest: wt_guest(), levels })
+    assert (try TalkbackRequest { request_id: "", action: .Status }.validate()).is_err()
+}
+
+test "talkback desk: a full status fits and contradictions are refused" {
+    let status = TalkDeskStatus { run: 7, held: true, lease: .Some(wt_lease()), expires_in_ms: 2000, key: 3, lines: [], inputs: [] }
+    for i in 0..8 {
+        let n: u64 = i
+        status.lines.push(TalkLine {
+            guest: TalkGuest { slot: (n + 1).to_u8(), guest: n + 2, generation: std.u64.MAX }, name: std.text.repeat("n", 128),
+            input: .Some(TalkInput { input: WireInputId { value: n + 1 }, generation: std.u64.MAX }), microphone: true, talking: true, listening: true,
+            levels: TalkLevels { gain_millidb: -96_000, muted: false, talk_gain_millidb: -96_000, dim: false }, fault: .Some(.Excluded),
+            delay_ms: .Some(std.u32.MAX), delay: .Unhealthy, echo: .Unhealthy })
+        status.inputs.push(TalkInputRow { input: WireInputId { value: n + 1 }, generation: .Some(n), slot: .Some((n + 1).to_u8()) })
+    }
+    let message = TalkbackMessage { request_id: "r", server: wt_server(), answer: .Status(status.clone()) }
+    message.validate()?
+    let line = std.json.encode(message)
+    assert line.len() < MAX_TALKBACK_LINE_BYTES && std.json.decode<TalkbackMessage>(line)? == message
+    let free = status.clone()
+    free.held = false
+    let twice = status.clone()
+    twice.lines[1].guest.slot = 1
+    let same = status.clone()
+    same.inputs[1].input = same.inputs[0].input
+    for bad in [free, twice, same] { assert (try bad.validate()).is_err() }
+    let refused = TalkbackMessage { request_id: "r", server: wt_server(), answer: .Refused(.NativeOnly) }
+    assert std.json.decode<TalkbackMessage>(std.json.encode(refused))? == refused
+}

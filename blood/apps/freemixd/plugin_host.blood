@@ -1,0 +1,583 @@
+namespace freemixd_main
+
+// Audio plugin chains of live inputs. An input with an approved plugin has its
+// whole chain run here, in order: built-in processors in place, the others in
+// a process each. All inputs are then delayed alike, by a length fixed at
+// launch, so they stay in step whatever is bypassed, starting or broken. A
+// plugin that is not running is left out; the sound itself never waits for one.
+
+priv enum PluginBacking {
+    BuiltIn(freemix.plugin_api.ReferenceProcessor)
+    /// Its process, by position in `PluginStrip.workers`.
+    Worker(u64)
+    /// In the project, but not approved at launch.
+    Ungranted
+}
+
+priv struct PluginStage {
+    slot: freemix.model.PluginSlot
+    backing: PluginBacking
+    /// It keeps earlier settings, because it cannot run the saved ones.
+    refused: bool = false
+}
+
+priv struct PluginStrip {
+    input: freemix.types.InputId
+    /// The generation of the row this approval was given for.
+    owner: u64
+    stages: Vec<PluginStage>
+    /// The chain this one was last matched to.
+    saved: freemix.model.PluginChain
+    workers: Vec<PluginWorker>
+    /// Rises when the chain changes. Blocks from before are then given up.
+    revision: u64 = 1
+    changed: bool = true
+}
+
+priv struct PluginLane {
+    input: freemix.types.InputId
+    generation: u64
+    layout: Option<freemix.types.ChannelLayout>
+    line: freemix.plugins.PluginLine
+    fed: bool = false
+    /// Frames since its last real block.
+    quiet: u64 = 0
+}
+
+/// One launch's audio plugins. Keep it in `MediaState` and end it with `close_plugins`.
+pub struct PluginDesk {
+    priv running: bool = false
+    priv delay: u64 = 0
+    priv strips: Vec<PluginStrip> = []
+    priv lanes: Vec<PluginLane> = []
+    priv retiring: Vec<u64> = []
+    /// Inputs whose approval ended; they need a new launch.
+    priv ended: Vec<u64> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum PluginRefusal { NotOurs, Unknown, Invalid }
+
+@derive(Eq, Show, std.Json)
+pub struct PluginSlotStatus {
+    pub input: u64
+    pub plugin: str
+    pub state: str
+    pub bypassed: bool
+    pub fault: Option<str> = .None
+    /// The last edit was refused by the plugin, which kept its settings.
+    pub edit_refused: bool = false
+    pub latency_frames: u64 = 0
+    pub starts: u64 = 0
+    pub dropped_blocks: u64 = 0
+}
+
+/// Holds no path and no text from a plugin.
+@derive(Eq, Show, std.Json)
+pub struct PluginReport {
+    /// How much later every input sounds, in 48 kHz frames.
+    pub delay_frames: u64
+    pub slots: Vec<PluginSlotStatus>
+    /// Processed frames that came too late to be used.
+    pub late_frames: u64
+    pub ended_inputs: Vec<u64>
+}
+
+priv fn plugin_state_bytes(code: str) -> Option<Vec<u8>> {
+    if code.len() > 87_382 { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(code), .UrlNoPad) catch { _ => return .None }
+    if bytes.len() > freemix.plugins.AUDIO_PLUGIN_MAX_STATE { .None } else { .Some(bytes) }
+}
+
+priv fn plugin_parameters(slot: freemix.model.PluginSlot) -> Vec<freemix.plugin_api.PluginParameter> {
+    slot.parameters.map { p => freemix.plugin_api.PluginParameter { name: p.name.clone(), bits: p.bits } }
+}
+
+priv fn built_in_processor(slot: freemix.model.PluginSlot) -> Option<freemix.plugin_api.ReferenceProcessor> {
+    let id = freemix.plugin_api.PluginId.new(slot.plugin)
+    let ready = freemix.plugin_api.PluginSlot.new(id)
+    let .Some(data) = plugin_state_bytes(slot.state_code) else { return .None }
+    if !data.is_empty() {
+        ready.snapshot = .Some(freemix.plugin_api.StateSnapshot {
+            plugin_id: id, version: freemix.plugin_api.StateVersion.new(1), data,
+        })
+    }
+    ready.parameters = plugin_parameters(slot)
+    let processor = freemix.plugin_api.resolve_slot(ready) catch { _ => return .None }
+    .Some(processor)
+}
+
+/// An input whose sound is read from a source. Generators, scenes, mix feeds
+/// and aliases have no block of their own to process.
+priv fn plugin_source(kind: freemix.model.InputKind) -> bool {
+    match kind {
+        .Media { .. } | .Device { .. } | .NetworkStream { .. } | .SystemAudio { .. } | .ScreenCapture { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn prepare_plugin_strip(
+    file: PluginFile, id: freemix.types.InputId, show: freemix.engine.ShowState, project: freemix.model.Project, root: str,
+) -> PluginStrip needs { std.sys.Fs } fails { MediaError } {
+    let .Some(row) = project.input(id) else { fail input_error(id, "unknown audio plugin grant") }
+    let .Some(at) = show.input_index(id) else { fail input_error(id, "unknown audio plugin grant") }
+    if !plugin_source(row.kind) { fail input_error(id, "an audio plugin needs an input with its own sound") }
+    if show.inputs[at].lifecycle.closed { fail input_error(id, "a closed input cannot run an audio plugin") }
+    let chain = freemix.model.PluginChain {}
+    for strip in project.input_audio_strips { if strip.input == id { chain = strip.plugins.clone() } }
+    chain.validate() catch { _ => fail input_error(id, "the saved plugin chain is not valid") }
+    let strip = PluginStrip { input: id, owner: show.inputs[at].generation, stages: [], saved: chain.clone(), workers: [] }
+    for slot in chain.slots {
+        let entry = file.plugins.find_index { e => e.input == id.value && e.plugin == slot.plugin }
+        if entry is .Some(e) {
+            if !plugin_permitted(file, id.value, slot.plugin) { fail input_error(id, "the audio plugin was not permitted") }
+            let grant = file.plugins[e]
+            let .Some(state) = plugin_state_bytes(slot.state_code) else { fail input_error(id, "a saved plugin state is not valid") }
+            let setup = freemix.plugins.AudioPluginSetup {
+                plugin: slot.plugin.clone(), state_version: grant.state_version.to_u32(), state,
+                parameters: plugin_parameters(slot), latency_limit: grant.latency_frames.to_u32(),
+            }
+            strip.workers.push(new_plugin_worker(plugin_program(id, grant.program, root)?, setup)?)
+            strip.stages.push(PluginStage { slot: slot.clone(), backing: .Worker(strip.workers.len() - 1) })
+        } else if freemix.plugin_api.is_reference_plugin(freemix.plugin_api.PluginId.new(slot.plugin)) {
+            let .Some(processor) = built_in_processor(slot) else { fail input_error(id, "a built-in plugin has invalid settings") }
+            strip.stages.push(PluginStage { slot: slot.clone(), backing: .BuiltIn(processor) })
+        } else {
+            strip.stages.push(PluginStage { slot: slot.clone(), backing: .Ungranted })
+        }
+    }
+    move strip
+}
+
+/// Checks every approval against the loaded project, before the mixer is
+/// built. It starts no process: `plugin_poll` does.
+pub fn prepare_plugins(
+    launch: PluginLaunch, show: freemix.engine.ShowState, project: freemix.model.Project,
+    native: Option<freemix.daemon_arguments.DaemonConfig>,
+) -> PluginDesk needs { std.sys.Fs } fails { MediaError } {
+    let desk = PluginDesk {}
+    let .Some(path) = launch.file else { return move desk }
+    let .Some(config) = native else { fail MediaError { message: "--audio-plugins requires --native-media" } }
+    let file = read_plugin_file(path, config.project)?
+    if file.plugins.is_empty() || file.plugins.len() > PLUGIN_MAX_WORKERS {
+        fail MediaError { message: "the audio plugin file needs 1 to ${PLUGIN_MAX_WORKERS} plugins" }
+    }
+    let rate = show.frame_rate
+    let block = (48_000 * rate.den + rate.num - 1) / rate.num
+    if block > freemix.plugins.AUDIO_PLUGIN_MAX_FRAMES { fail MediaError { message: "audio plugins do not support this frame rate" } }
+    for i in 0..file.plugins.len() {
+        let entry = file.plugins[i]
+        let id = freemix.types.InputId { value: entry.input }
+        for j in 0..i {
+            if file.plugins[j].input == entry.input && file.plugins[j].plugin == entry.plugin {
+                fail input_error(id, "an audio plugin is approved twice")
+            }
+        }
+        if entry.latency_frames > PLUGIN_MAX_DELAY || entry.state_version > std.u32.MAX.to_u64() {
+            fail input_error(id, "an audio plugin grant is out of range")
+        }
+        if !(desk.strips.any { s => s.input == id }) {
+            desk.strips.push(prepare_plugin_strip(file, id, show, project, config.project)?)
+        }
+    }
+    let workers: u64 = 0
+    for strip in desk.strips {
+        // Each process may use up to one show tick to answer.
+        let delay = strip.workers.len() * block
+        for w in strip.workers { delay += w.latency_limit }
+        desk.delay = std.num.max<u64>(desk.delay, delay)
+        workers += strip.workers.len()
+    }
+    if workers != file.plugins.len() { fail MediaError { message: "an approved audio plugin is not in its input's saved chain" } }
+    desk.delay += freemix.plugins.PLUGIN_FADE_FRAMES
+    if desk.delay > PLUGIN_MAX_DELAY { fail MediaError { message: "the audio plugins need more than half a second of delay" } }
+    desk.running = true
+    move desk
+}
+
+priv fn plugin_still_ours(strip: PluginStrip, show: freemix.engine.ShowState) -> bool {
+    let .Some(i) = show.input_index(strip.input) else { return false }
+    !show.inputs[i].lifecycle.closed && show.inputs[i].generation == strip.owner
+}
+
+/// The project the mixer should be built from. Chains run here are taken out,
+/// or the mixer would run them again; so are plugins nobody can run, which
+/// would silence the whole show. None without audio plugins: use the project.
+pub fn plugin_mixer_project(desk: PluginDesk, show: freemix.engine.ShowState, project: freemix.model.Project)
+    -> Option<freemix.model.Project> {
+    if !desk.running { return .None }
+    let out = project.clone()
+    for i in 0..out.input_audio_strips.len() {
+        let id = out.input_audio_strips[i].input
+        if (desk.strips.any { s => s.input == id && plugin_still_ours(s, show) }) {
+            out.input_audio_strips[i].plugins = freemix.model.PluginChain {}
+            continue
+        }
+        let kept: Vec<freemix.model.PluginSlot> = []
+        for slot in out.input_audio_strips[i].plugins.slots {
+            if freemix.plugin_api.is_reference_plugin(freemix.plugin_api.PluginId.new(slot.plugin)) { kept.push(slot.clone()) }
+        }
+        out.input_audio_strips[i].plugins.slots = move kept
+    }
+    .Some(move out)
+}
+
+/// Takes a block through the chain from `from` on, up to the next process.
+priv fn run_plugin_chain(
+    mut strip: PluginStrip, mut line: freemix.plugins.PluginLine, from: u64, position: u64, move sound: Vec<f32>, now_ms: u64,
+) needs { freemix.process.Processes } {
+    let samples = move sound
+    for i in from..strip.stages.len() {
+        if strip.stages[i].slot.bypassed { continue }
+        let worker: Option<u64> = .None
+        match strip.stages[i].backing {
+            .BuiltIn(processor) => freemix.plugin_api.process_samples(processor, mut samples[0..]),
+            .Worker(w) => worker = .Some(w),
+            .Ungranted => (),
+        }
+        let .Some(w) = worker else { continue }
+        if !strip.workers[w].live { continue }
+        let offer = offer_plugin(mut strip.workers[w], strip.revision, position, samples.view_of(), now_ms)
+        if offer is .Queued { fresh } && fresh { line.distrust(position + 1) }
+        return
+    }
+    line.land(position, samples.view_of(), freemix.audio.MAX_INPUT_MAGNITUDE)
+}
+
+priv fn plugin_changed(mut strip: PluginStrip) {
+    strip.revision += 1
+    strip.changed = true
+}
+
+/// On every reactor turn, beside `poll_helpers`: starts, reads, restarts and
+/// reaps the processes, and passes finished blocks on. It never waits.
+pub fn plugin_poll(mut desk: PluginDesk, now_ms: u64) needs { std.sys.Fs, freemix.process.Processes } {
+    if !desk.running && desk.retiring.is_empty() { return }
+    reap_plugins(mut desk.retiring)
+    for s in 0..desk.strips.len() {
+        for w in 0..desk.strips[s].workers.len() {
+            let was = desk.strips[s].workers[w].live
+            let replies: Vec<PluginReply> = []
+            let fault: Option<PluginFault> = .None
+            drive_plugin(mut desk.strips[s].workers[w], now_ms, mut replies) catch { e => fault = .Some(e) }
+            let id = desk.strips[s].input
+            let lane = desk.lanes.find_index { l => l.input == id }
+            let next: u64 = 0
+            for i in 0..desk.strips[s].stages.len() {
+                if desk.strips[s].stages[i].backing is .Worker(k) && k == w { next = i + 1 }
+            }
+            for reply in move replies {
+                let .Some(l) = lane else { break }
+                if reply.revision != desk.strips[s].revision { continue }
+                run_plugin_chain(mut desk.strips[s], mut desk.lanes[l].line, next, reply.position, move reply.samples, now_ms)
+            }
+            if desk.strips[s].workers[w].reverted && next > 0 {
+                // The plugin plays on with its former settings. The project
+                // keeps the saved ones, and `edit_refused` tells people.
+                desk.strips[s].workers[w].reverted = false
+                let setup = desk.strips[s].workers[w].setup.clone()
+                desk.strips[s].stages[next - 1].slot.state_code = std.enc.base64_str(setup.state.view_of(), .UrlNoPad)
+                desk.strips[s].stages[next - 1].slot.parameters = setup.parameters.map { p =>
+                    freemix.model.PluginParam { name: p.name.clone(), bits: p.bits }
+                }
+            }
+            if fault is .Some(f) { crash_plugin(mut desk.strips[s].workers[w], mut desk.retiring, f, now_ms) }
+            if desk.strips[s].workers[w].live != was { plugin_changed(mut desk.strips[s]) }
+        }
+    }
+}
+
+priv fn revoke_plugins(mut desk: PluginDesk, show: freemix.engine.ShowState) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < desk.strips.len() {
+        if plugin_still_ours(desk.strips[i], show) {
+            i += 1
+            continue
+        }
+        if desk.strips.try_remove(i) is .Some(strip) {
+            for w in mut strip.workers { end_plugin(mut w, mut desk.retiring) }
+            desk.ended.push(strip.input.value)
+        }
+    }
+    desk.lanes.retain { lane =>
+        if show.input_index(lane.input) is .Some(k) {
+            !show.inputs[k].lifecycle.closed && show.inputs[k].generation == lane.generation
+        } else { false }
+    }
+}
+
+/// Mono plugins do not exist on this wire, so mono sound is sent on both sides.
+priv fn plugin_stereo(block: [f32], channels: u64) -> Vec<f32> {
+    if channels == 2 { return block.to_vec() }
+    let out: Vec<f32> = Vec.with_capacity(block.len() * 2)
+    for i in 0..block.len() {
+        out.push(block[i])
+        out.push(block[i])
+    }
+    out
+}
+
+priv fn feed_plugin_lane(mut desk: PluginDesk, k: u64, block: [f32], now_ms: u64) needs { freemix.process.Processes } {
+    let position = desk.lanes[k].line.head()
+    desk.lanes[k].line.push(block)
+    let channels = desk.lanes[k].line.channels()
+    if channels > 2 { return }
+    let id = desk.lanes[k].input
+    let .Some(s) = desk.strips.find_index { strip => strip.input == id } else { return }
+    if desk.strips[s].changed {
+        desk.lanes[k].line.distrust(position + 1)
+        desk.strips[s].changed = false
+    }
+    run_plugin_chain(mut desk.strips[s], mut desk.lanes[k].line, 0, position, plugin_stereo(block, channels), now_ms)
+}
+
+/// Once per show tick, right before `advance_media`, with the blocks it will
+/// mix. Replaces each one with the sound that is due, processed where there is
+/// a chain. `samples` is the mixer's frame count for the tick.
+pub fn plugin_tick(
+    mut desk: PluginDesk, show: freemix.engine.ShowState, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+    samples: u64, now_ms: u64,
+) needs { std.sys.Fs, freemix.process.Processes } {
+    if !desk.running || samples == 0 || samples > freemix.plugins.AUDIO_PLUGIN_MAX_FRAMES { return }
+    plugin_poll(mut desk, now_ms)
+    revoke_plugins(mut desk, show)
+    for strip in mut desk.strips { match_plugin_strip(mut strip, show) }
+    for lane in mut desk.lanes { lane.fed = false }
+    let out: Vec<freemix.live_audio.SourceBlock> = []
+    let given: Vec<freemix.live_audio.SourceBlock> = []
+    std.mem.swap(mut given, mut blocks)
+    for block in move given {
+        let row = show.input_index(block.input)
+        if row.is_none() || block.channels == 0 || block.channels > 64 || block.samples.len() != samples * block.channels {
+            // The mixer judges what this file cannot delay.
+            out.push(move block)
+            continue
+        }
+        let id = block.input
+        let at = desk.lanes.find_index { l => l.input == id }
+        if at is .Some(k) && (desk.lanes[k].line.channels() != block.channels || desk.lanes[k].layout != block.layout) {
+            let _ = desk.lanes.try_remove(k)
+            at = .None
+            for strip in mut desk.strips { if strip.input == id { plugin_changed(mut strip) } }
+        }
+        if at.is_none() {
+            let processed = block.channels <= 2 && (desk.strips.any { s => s.input == id })
+            desk.lanes.push(PluginLane {
+                input: id, generation: show.inputs[row ?? 0].generation, layout: block.layout,
+                line: freemix.plugins.PluginLine.new(block.channels, desk.delay, processed),
+            })
+        }
+        let k = at ?? (desk.lanes.len() - 1)
+        desk.lanes[k].fed = true
+        desk.lanes[k].quiet = 0
+        feed_plugin_lane(mut desk, k, block.samples.view_of(), now_ms)
+    }
+    let k: u64 = 0
+    while k < desk.lanes.len() {
+        if !desk.lanes[k].fed {
+            // Play out what is still inside, then forget the lane.
+            if desk.lanes[k].quiet >= desk.delay {
+                let id = desk.lanes[k].input
+                let _ = desk.lanes.try_remove(k)
+                for strip in mut desk.strips { if strip.input == id { plugin_changed(mut strip) } }
+                continue
+            }
+            desk.lanes[k].quiet += samples
+            let silence: Vec<f32> = Vec.filled(samples * desk.lanes[k].line.channels(), 0.0f32)
+            feed_plugin_lane(mut desk, k, silence.view_of(), now_ms)
+        }
+        out.push(freemix.live_audio.SourceBlock {
+            input: desk.lanes[k].input, channels: desk.lanes[k].line.channels(), layout: desk.lanes[k].layout,
+            samples: desk.lanes[k].line.pull(samples),
+        })
+        k += 1
+    }
+    blocks = move out
+}
+
+/// Gives a stage new settings, or returns false and leaves it as it was.
+priv fn set_plugin_slot(mut strip: PluginStrip, i: u64, slot: freemix.model.PluginSlot) -> bool {
+    let .Some(state) = plugin_state_bytes(slot.state_code) else { return false }
+    let worker: Option<u64> = .None
+    let built_in = false
+    match strip.stages[i].backing {
+        .BuiltIn(_) => built_in = true,
+        .Worker(w) => worker = .Some(w),
+        .Ungranted => (),
+    }
+    if built_in {
+        let .Some(processor) = built_in_processor(slot) else { return false }
+        strip.stages[i].backing = .BuiltIn(processor)
+    }
+    if worker is .Some(w) {
+        strip.workers[w].setup.state = state
+        strip.workers[w].setup.parameters = plugin_parameters(slot)
+        strip.workers[w].unsent = true
+        strip.workers[w].edit_refused = false
+    }
+    strip.stages[i].slot = slot.clone()
+    true
+}
+
+/// Follows the committed show, whichever command, undo or redo changed it.
+/// Nothing else edits a running chain, so an edit that was refused or could
+/// not be saved is never heard. The processes get it at the next poll.
+priv fn match_plugin_strip(mut strip: PluginStrip, show: freemix.engine.ShowState) {
+    let .Some(index) = show.input_index(strip.input) else { return }
+    if show.inputs[index].saved_strip is .Some(row) && row.plugins == strip.saved { return }
+    let chain = freemix.engine.saved_plugin_chain(show.inputs[index])
+    if chain.slots.len() != strip.stages.len() { return }
+    for slot in chain.slots { if !(strip.stages.any { stage => stage.slot.plugin == slot.plugin }) { return } }
+    let old = strip.saved.clone()
+    strip.saved = chain.clone()
+    let audible = false
+    for to in 0..chain.slots.len() {
+        let id = chain.slots[to].plugin.clone()
+        let at = strip.stages.find_index({ stage => stage.slot.plugin == id }) ?? to
+        while at > to {
+            strip.stages.swap(at, at - 1)
+            at -= 1
+            audible = true
+        }
+    }
+    for i in 0..chain.slots.len() {
+        let slot = chain.slots[i].clone()
+        if strip.stages[i].slot.bypassed != slot.bypassed {
+            strip.stages[i].slot.bypassed = slot.bypassed
+            audible = true
+        }
+        // Compared with what was saved before, not with what runs: settings
+        // the plugin refused are not sent again by an edit of something else.
+        let same = false
+        for was in old.slots {
+            if was.plugin != slot.plugin { continue }
+            same = was.parameters == slot.parameters && was.state_code == slot.state_code
+            if was.state_code != slot.state_code { audible = true }
+        }
+        if same { continue }
+        let taken = set_plugin_slot(mut strip, i, slot)
+        strip.stages[i].refused = !taken
+    }
+    if audible { plugin_changed(mut strip) }
+}
+
+/// Whether an edit could be run, asked before it is submitted and under the
+/// same lock. It changes nothing and starts nothing. None also for an edit the
+/// authority will refuse or has already answered: submitting it decides that.
+/// It guards the mixer too, which a setting it cannot run would silence.
+pub fn plugin_edit_refusal(
+    desk: PluginDesk, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    command: freemix.protocol.PluginDeskCommand,
+) -> Option<freemix.control.ControlRefusal> {
+    let .Ok(edit) = freemix.control.plugin_desk_plan(command, show, caller) else { return .None }
+    let .Ok(next) = freemix.engine.check_plugin_chain(show, edit) else { return .None }
+    if !next.changed { return .None }
+    for slot in next.chain.slots {
+        if slot.plugin != edit.plugin { continue }
+        if freemix.plugin_api.is_reference_plugin(freemix.plugin_api.PluginId.new(slot.plugin)) {
+            if built_in_processor(slot).is_some() { continue }
+            return .Some(freemix.control.ControlRefusal.invalid("operation", "plugin_setting_refused", "the built-in plugin cannot run with this setting"))
+        }
+        if plugin_state_bytes(slot.state_code).is_none() {
+            return .Some(freemix.control.ControlRefusal.invalid("state", "invalid_plugin_state", "the plugin state is too large or damaged"))
+        }
+        if !slot.bypassed && !(desk.strips.any { s =>
+            s.input == edit.input && plugin_still_ours(s, show) &&
+                (s.stages.any { stage => stage.slot.plugin == edit.plugin && stage.backing is .Worker(_) })
+        }) {
+            return .Some(freemix.control.ControlRefusal.unsupported("slot", "plugin_not_granted", "no program was approved for this plugin; keep it bypassed"))
+        }
+    }
+    .None
+}
+
+/// Starts a process again with the saved settings. Only for `plugin_restart_target`,
+/// under the same lock. It cannot be taken back, so it is no part of any edit.
+pub fn plugin_restart(mut desk: PluginDesk, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget)
+    needs { freemix.process.Processes } fails { PluginRefusal } {
+    let .Some(s) = desk.strips.find_index { strip => strip.input == target.input } else { fail PluginRefusal.NotOurs }
+    if desk.strips[s].owner != target.generation || !plugin_still_ours(desk.strips[s], show) { fail PluginRefusal.NotOurs }
+    let .Some(i) = desk.strips[s].stages.find_index { stage => stage.slot.plugin == target.plugin } else { fail PluginRefusal.Unknown }
+    let .Worker(w) = desk.strips[s].stages[i].backing else { fail PluginRefusal.Invalid }
+    if !restart_plugin(mut desk.strips[s].workers[w], mut desk.retiring) { fail PluginRefusal.Invalid }
+    let saved = desk.strips[s].saved.clone()
+    for slot in saved.slots {
+        if slot.plugin != target.plugin { continue }
+        let taken = set_plugin_slot(mut desk.strips[s], i, slot)
+        desk.strips[s].stages[i].refused = !taken
+    }
+    plugin_changed(mut desk.strips[s])
+}
+
+priv fn plugin_worker_phase(w: PluginWorker) -> freemix.protocol.PluginDeskPhase {
+    if w.refused { .Refused } else if w.gate.is_quarantined() { .Quarantined } else if w.live { .Running }
+    else if w.child.is_some() || w.starts == 0 { .Starting } else { .Restarting }
+}
+
+priv fn plugin_phase_word(phase: freemix.protocol.PluginDeskPhase) -> str {
+    match phase {
+        .BuiltIn => "built_in", .NotGranted => "not_granted", .Starting => "starting", .Running => "running",
+        .Restarting => "restarting", .Quarantined => "quarantined", .Refused => "refused",
+    }
+}
+
+/// What each slot run here is doing, for `freemix.control.editor_plugins`.
+pub fn plugin_desk_samples(desk: PluginDesk) -> Vec<freemix.control.PluginDeskSample> {
+    let out: Vec<freemix.control.PluginDeskSample> = []
+    for strip in desk.strips {
+        for stage in strip.stages {
+            let live = freemix.protocol.PluginDeskLive { phase: .BuiltIn, edit_refused: stage.refused }
+            match stage.backing {
+                .BuiltIn(_) => (),
+                .Ungranted => live.phase = .NotGranted,
+                .Worker(k) => {
+                    let w = strip.workers[k]
+                    live.phase = plugin_worker_phase(w)
+                    // Kept after a recovery, to explain the count of starts.
+                    if w.fault is .Some(f) { live.fault = .Some(f.token()) }
+                    if w.edit_refused { live.edit_refused = true }
+                    live.latency_frames = w.latency
+                    live.starts = w.starts
+                    live.dropped_blocks = w.dropped
+                }
+            }
+            out.push(freemix.control.PluginDeskSample {
+                input: strip.input, generation: strip.owner, plugin: stage.slot.plugin.clone(), live: move live,
+            })
+        }
+    }
+    move out
+}
+
+/// For `MediaStatus`. None without audio plugins.
+pub fn describe_plugins(desk: PluginDesk) -> Option<PluginReport> {
+    if !desk.running { return .None }
+    let report = PluginReport { delay_frames: desk.delay, slots: [], late_frames: 0, ended_inputs: desk.ended.clone() }
+    for lane in desk.lanes { report.late_frames += lane.line.late() }
+    for sample in plugin_desk_samples(desk) {
+        let bypassed = false
+        for strip in desk.strips {
+            if strip.input != sample.input { continue }
+            for stage in strip.stages { if stage.slot.plugin == sample.plugin { bypassed = stage.slot.bypassed } }
+        }
+        report.slots.push(PluginSlotStatus {
+            input: sample.input.value, plugin: sample.plugin.clone(), state: plugin_phase_word(sample.live.phase), bypassed,
+            fault: sample.live.fault.clone(), edit_refused: sample.live.edit_refused, latency_frames: sample.live.latency_frames,
+            starts: sample.live.starts, dropped_blocks: sample.live.dropped_blocks,
+        })
+    }
+    .Some(move report)
+}
+
+/// Kills and reaps every process. False if the system has not ended one yet;
+/// repeating it is harmless.
+pub fn close_plugins(mut desk: PluginDesk) -> bool needs { freemix.process.Processes } {
+    for strip in mut desk.strips { for w in mut strip.workers { end_plugin(mut w, mut desk.retiring) } }
+    desk.strips.clear()
+    desk.lanes.clear()
+    desk.running = false
+    let left: Vec<u64> = []
+    for child in desk.retiring { if (try freemix.process.Processes.abort(child)).is_err() { left.push(child) } }
+    desk.retiring = move left
+    desk.retiring.is_empty()
+}

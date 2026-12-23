@@ -1,0 +1,125 @@
+namespace freemix.protocol
+
+priv const GL_HEX: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const GL_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+
+priv fn gl_command(command: GuestLobbyCommand) -> bool { (try command.validate()).is_ok() }
+
+priv fn gl_act(act: GuestAct) -> bool { (try GuestActRequest { epoch: 1, act: act.clone() }.validate()).is_ok() }
+
+priv fn gl_report() -> GuestDeviceReport {
+    GuestDeviceReport { camera: .Ready, microphone: .Ready, speaker: .Ready, audio_on: true, video_on: true }
+}
+
+priv fn gl_status() -> GuestLobbyStatus {
+    GuestLobbyStatus {
+        lobby: .Some(7), invites: [], groups: [GuestGroupRow { group: 1, members: [1, 3] }],
+        chat: GuestChatPage { rows: [], cursor: 0, more: false, gap: false },
+        people: [GuestPerson {
+            guest: 3, name: "Ana", slot: .Some(2), connected: true, grant: GuestGrantSet {}, talkback: false, video: .Program, audio: .Master,
+            report: .Some(gl_report()), report_age_ms: .Some(1), lag_ms: .None, media: false,
+        }],
+    }
+}
+
+test "guest lobby: the grant parser is strict and round-trips" {
+    for text in ["none", "mic", "camera", "chat", "mic,camera", "mic,chat", "camera,chat", "mic,camera,chat"] {
+        let .Some(grant) = parse_guest_grant(text) else { assert false; return }
+        assert grant.text() == text
+    }
+    assert parse_guest_grant("chat,mic") == .Some(GuestGrantSet { audio: true })
+    for bad in ["", "all", "Mic", "mic,", ",mic", "mic,mic", "mic camera", " mic", "none,mic", "mic,camera,chat,mic,camera,chat,mic,chat"] {
+        assert parse_guest_grant(bad).is_none()
+    }
+    // A record that leaves out audio or video does not allow it.
+    let sparse: GuestGrantSet = std.json.decode<GuestGrantSet>("{}")?
+    assert !sparse.audio && !sparse.video && sparse.chat
+    assert (try std.json.decode<GuestGrantSet>("{\"audio\":true,\"admin\":true}")).is_err()
+}
+
+test "guest lobby: producer commands are bounded and need the right role" {
+    let grant = GuestGrantSet {}
+    assert gl_command(.Invite { label: "Ana", slot: .Some(8), lifetime_ms: 60_000, pin: true })
+    assert gl_command(.Say { to: .Group { group: 1 }, body: "line\ntwo" }) && gl_command(.MakeGroup { members: [2, 3] })
+    for bad in [
+        GuestLobbyCommand.Invite { label: " ", slot: .None, lifetime_ms: 60_000, pin: false },
+        .Invite { label: "a\nb", slot: .None, lifetime_ms: 60_000, pin: false }, .Invite { label: "A\u{202e}b", slot: .None, lifetime_ms: 60_000, pin: false },
+        .Invite { label: "A", slot: .Some(9), lifetime_ms: 60_000, pin: false }, .Invite { label: "A", slot: .None, lifetime_ms: 59_999, pin: false },
+        .Invite { label: "A", slot: .None, lifetime_ms: 86_400_001, pin: false }, .Revoke { invite: 0 }, .Admit { guest: 1, grant }, .Allow { guest: 0, grant },
+        .Remove { guest: 1 }, .Return { guest: 2, video: .Input { input: WireInputId { value: 0 } }, audio: .Master },
+        .Return { guest: 2, video: .None, audio: .Output { number: 5 } }, .Return { guest: 2, video: .None, audio: .Aux { number: 0 } },
+        .Say { to: .Guest { guest: 1 }, body: "x" }, .Say { to: .Group { group: 1 }, body: "" }, .MakeGroup { members: [] },
+        .MakeGroup { members: [2, 2] }, .DropGroup { group: 1 }, .Withdraw { message: 0 },
+    ] { assert !gl_command(bad) }
+    assert GuestLobbyAction.Open.role() == .Admin && GuestLobbyAction.Status { after: 0 }.role() == .Operator
+    assert GuestLobbyAction.Run { lobby: 1, command: .Close }.role() == .Admin
+    assert GuestLobbyAction.Run { lobby: 1, command: .Remove { guest: 2 } }.role() == .Operator
+    let request = GuestLobbyRequest { request_id: "r1", action: .Run { lobby: 1, command: .Remove { guest: 2 } } }
+    request.validate()?
+    assert std.json.decode<GuestLobbyRequest>(std.json.encode(request))? == request
+    request.action = .Run { lobby: 0, command: .Close }
+    assert (try request.validate()).is_err()
+}
+
+test "guest lobby: guest page requests are bounded" {
+    let claim = GuestClaimRequest { code: "fmg1_${GL_HEX}", pin: .Some("012345"), name: "Ana", key: GL_KEY }
+    claim.validate()?
+    let copy: GuestClaimRequest = std.json.decode<GuestClaimRequest>(std.json.encode(claim))?
+    assert copy == claim
+    claim.pin = .Some("12345")
+    assert (try claim.validate()).is_err()
+    claim.pin = .None
+    claim.code = "fms1_${GL_HEX}"
+    assert (try claim.validate()).is_err()
+    copy.key = "short"
+    assert (try copy.validate()).is_err()
+    assert (try std.json.decode<GuestClaimRequest>("{\"code\":\"a\",\"name\":\"b\",\"key\":\"c\",\"role\":\"Admin\"}")).is_err()
+    assert (try GuestPollRequest { epoch: 0 }.validate()).is_err()
+    assert gl_act(.Ticket) && gl_act(.Report { report: gl_report() }) && gl_act(.Signal { generation: 1, kind: .CandidatesDone, body: "" })
+    let report = gl_report()
+    report.loss_permille = .Some(1_001)
+    for bad in [
+        GuestAct.Pong { probe: 0 }, .Report { report }, .Say { to: .Guest { guest: 0 }, body: "x" }, .Say { to: .Guest { guest: 1 }, body: "\t" },
+        .Signal { generation: 0, kind: .Candidate, body: "x" }, .Signal { generation: 1, kind: .Candidate, body: "" },
+        .Signal { generation: 1, kind: .CandidatesDone, body: "x" },
+    ] { assert !gl_act(bad) }
+}
+
+test "guest lobby: answers are checked and a full status fits one line" {
+    let status = gl_status()
+    status.validate()?
+    let twice = gl_status()
+    twice.people.push(twice.people[0].clone())
+    assert (try twice.validate()).is_err()
+    let closed = gl_status()
+    closed.lobby = .None
+    assert (try closed.validate()).is_err()
+    let secret = GuestInviteSecret { invite: 2, code: "fmg1_${GL_HEX}", pin: .Some("000001"), expires_in_ms: 60_000 }
+    GuestLobbyMessage { request_id: "r", reply: .Invited { secret: secret.clone() } }.validate()?
+    secret.pin = .Some("x")
+    assert (try GuestLobbyMessage { request_id: "r", reply: .Invited { secret } }.validate()).is_err()
+
+    // The most the lobby sends at once, with text that doubles when escaped.
+    let body = "a"
+    while body.len() < MAX_GUEST_CHAT_BYTES { body.push("\"") }
+    let name = "a"
+    while name.len() < MAX_GUEST_NAME_BYTES { name.push("\"") }
+    let full = gl_status()
+    full.people = []
+    for i in 0..16 {
+        let p = gl_status().people[0].clone()
+        p.guest = 100_000 + i
+        p.name = name.clone()
+        p.slot = if i < 8 { .Some(i.to_u8() + 1) } else { .None }
+        full.people.push(p)
+        full.invites.push(GuestInviteRow { invite: 200_000 + i, label: name.clone(), slot: .Some(8), pin: true, locked: true, expires_in_ms: 86_400_000 })
+    }
+    for i in 0..64 { full.groups.push(GuestGroupRow { group: 300_000 + i, members: [100_000, 100_001, 100_002, 100_003, 100_004, 100_005, 100_006, 100_007, 1] }) }
+    let _ = full.groups.try_remove(0)
+    for i in 0..8 {
+        full.chat.rows.push(GuestChatRow { id: 400_000 + i, sender: 100_000, sender_name: name.clone(), to: .Group { group: 300_000 }, sent_at_ms: 86_400_000, body: .Some(body.clone()) })
+    }
+    let message = GuestLobbyMessage { request_id: "r", reply: .Status { status: full } }
+    message.validate()?
+    assert std.json.encode(message).len() < MAX_LINE_BYTES - 256
+}

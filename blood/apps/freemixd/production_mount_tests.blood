@@ -1,0 +1,94 @@
+namespace freemixd_main
+
+// All of these go through the application's adapters with in-memory services.
+// No actual listener, file, display, MIDI device or decoder is opened.
+priv fn mounted_options() -> Vec<str> {
+    opt_strings(["serve", "show.freemix", "--native-media", "--web-listen=127.0.0.1:8443", "--web-tls",
+        "--control-listen=127.0.0.1:8431", "--admin-token=correctly-distinct-test-admin-token-abcdef"])
+}
+
+test "production routing: launch grants cannot claim the same picture or share private files" {
+    let args = mounted_options()
+    args.push("--guest-voice=1,2")
+    args.push("--dvd=3=/private/film/VIDEO_TS")
+    args.push("--control-surface=/private/surface.json")
+    let opts = opt_serve(args)?
+    assert opts.guests.inputs == [1u64, 2] && opts.discs.grants[0].input == 3
+    assert opts.surface_file == .Some("/private/surface.json")
+    assert !describe_runtime_options(opts).contains("private")
+    for another in ["--presentation=1=/private/talk.pptx", "--dvd=2=/private/other/VIDEO_TS",
+        "--data-feeds=/private/surface.json", "--audio-plugins=/private/surface.json"] {
+        let conflict = args.clone()
+        conflict.push(another.clone())
+        let why = opt_error(conflict)
+        assert !why.is_empty() && !why.contains("private/")
+    }
+}
+
+test "production routing: a disc, deck and edit cannot execute under one principal's key" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, WireDiscs, GuestStudio.Off, TitlePreviewQueue.Off, DataFeeds.Off,
+        freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off, freemix.live_replay.ReplayDesk.Off,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MediaDriver.Generated } {
+        let p = timed_project([.Slideshow { config: deck_settings(["asset://a.png", "asset://b.png"]) }, .Color])?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let show = freemix.engine.authority_show_view(core.engine)
+        let live = new_media()
+        live.images = mount_timed(show, p, 1)?
+        live.discs.slots.push(DiscSlot { id: p.inputs[1].id, owner: show.inputs[1].generation })
+        let op = page_caller(.Operator)
+        let retry = freemix.ingress.CallerContext { session_id: 34, ..op }
+        let staff = freemix.ingress.CallerContext { role: .Admin, ..op }
+        let disc = wire_disc_cmd(p.inputs[1].id.value, "skip", "next")
+        let slide = page_step("skip", .Next, p.inputs[0].id.value)
+        let edit = bun_command("edit", "skip", .Inputs { operation: .Close {
+            input: freemix.protocol.WireInputId { value: p.inputs[2].id.value }, closed: true } })
+        provide { DaemonControlLayer(core, move live) } {
+            assert freemix.ingress.Authority.submit(op, disc)? is .Accepted { revision: 0, .. }
+            assert refused_as(freemix.ingress.Authority.submit(op, slide)?, .Conflict)
+            assert refused_as(freemix.ingress.Authority.submit(staff, edit)?, .Conflict)
+            slide.idempotency_key = "slide"
+            assert freemix.ingress.Authority.submit(op, slide)? is .Accepted { revision: 0, .. }
+            disc.idempotency_key = "slide"
+            assert refused_as(freemix.ingress.Authority.submit(retry, disc)?, .Conflict)
+            edit.idempotency_key = "edit"
+            assert freemix.ingress.Authority.submit(staff, edit)? is .Accepted { revision: 1, .. }
+            disc.idempotency_key = "edit"
+            assert refused_as(freemix.ingress.Authority.submit(retry, disc)?, .Conflict)
+            disc.idempotency_key = "skip"
+            disc.deadline_ms = .Some(1)
+            disc.id = "lookup"
+            assert freemix.server.ProductionHost.command_receipt(retry, disc) is .Some(.Accepted { id: "lookup", revision: 0, .. })
+            assert wire_disc_refused(freemix.server.ProductionHost.command_receipt(page_caller(.Viewer), disc)) == .Some(.PermissionDenied)
+            assert WireDiscLog.seen() == [DiscCommand.NextChapter]
+            let view = SurfaceShow.read_surface([.Master])
+            assert view.revision == 1 && view.levels.len() == 1 && !view.recording
+        }
+    }
+}
+
+test "production routing: absent guests and DVD pictures cannot fall through to generated bars" {
+    provide { InputTestHost, CountedReader } {
+        let bars = freemix.model.InputKind.Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }
+        let p = timed_project([bars.clone(), bars.clone(), bars.clone(), bars.clone()])?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let voice = p.inputs[0].id
+        let disc = p.inputs[1].id
+        live.guests = prepare_guests(GuestLaunch { inputs: [voice.value] }, show, p, 3, 7)?
+        live.discs.slots.push(DiscSlot { id: disc, owner: show.inputs[1].generation })
+        prepare_inputs(mut live, mut show, p, freemix.daemon_arguments.DaemonConfig.new("show"))?
+        for id in [voice, disc] {
+            let dark = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(id), 64, 32)?
+            assert dark.data[0] == 0 && dark.data[1] == 0 && dark.data[2] == 0
+        }
+        let original = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(p.inputs[2].id), 64, 32)?
+        assert original.data[0] != 0 || original.data[1] != 0 || original.data[2] != 0
+        show.inputs[0].generation += 1
+        show.inputs[1].generation += 1
+        retire_guests(mut live, show)
+        retire_discs(mut live.discs, show, mut live.frames)
+        assert live.guests is .Some(g) && g.desk.roster.is_empty()
+        assert live.discs.slots.is_empty()
+    }
+}

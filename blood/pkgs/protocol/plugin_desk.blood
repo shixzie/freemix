@@ -1,0 +1,115 @@
+namespace freemix.protocol
+
+// Audio plugin chains on the operator's desk (AU-006), for native clients with
+// the audio permission. A slot is addressed by its place in the chain; the
+// input's generation and the chain's fingerprint prove it is the one that was
+// read. Nothing here can name a program or add a plugin, and no answer holds a
+// plugin's state.
+
+pub const MAX_PLUGIN_DESK_SLOTS: u64 = 8
+pub const MAX_PLUGIN_DESK_PARAMETERS: u64 = 64
+pub const MAX_PLUGIN_DESK_NAME_BYTES: u64 = 64
+/// Encoded. A project may hold more, but one command record cannot.
+pub const MAX_PLUGIN_DESK_STATE_BYTES: u64 = 48 * 1024
+pub const MAX_PLUGIN_DESK_PAGE_BYTES: u64 = 48 * 1024
+
+priv fn bad_plugin_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid plugin value" }
+}
+
+priv fn check_plugin_slot(slot: u32) fails { WireError } {
+    if slot.to_u64() >= MAX_PLUGIN_DESK_SLOTS { fail bad_plugin_desk("slot") }
+}
+
+priv fn check_plugin_parameter(name: str) fails { WireError } {
+    if name.trim().is_empty() || name.len() > MAX_PLUGIN_DESK_NAME_BYTES { fail bad_plugin_desk("name") }
+}
+
+/// Opaque plugin state as unpadded base64url. It never shows its text.
+@derive(Eq, std.Json)
+pub struct PluginStateCode {
+    pub code: str
+}
+
+impl std.Show for PluginStateCode {
+    fn show(_s: Self, mut out: str) { out.push("PluginStateCode([redacted])") }
+}
+
+// ------------------------------- commands -------------------------------
+
+@derive(Eq, Show, std.Json)
+pub enum PluginDeskOperation {
+    Bypass { bypassed: bool }
+    /// `value_bits` is the f32 bit pattern, as saved, so no digit is lost.
+    SetParameter { name: str, value_bits: u32 }
+    /// The plugin's own default again.
+    ClearParameter { name: str }
+    /// Empty is the plugin's own default.
+    SetState { state: PluginStateCode }
+    /// A new place in the chain, counted from zero.
+    Move { to: u32 }
+}
+
+/// Every one is a project edit, which the padlocks refuse and undo takes back.
+@derive(Eq, Show, std.Json)
+pub struct PluginDeskCommand {
+    pub input: WireInputId
+    pub generation: u64
+    pub fingerprint: u32
+    pub slot: u32
+    pub operation: PluginDeskOperation
+}
+
+pub fn PluginDeskCommand.token(cmd: PluginDeskCommand) -> str {
+    match cmd.operation {
+        .Bypass { .. } => "plugin_bypass", .SetParameter { .. } => "plugin_set_parameter",
+        .ClearParameter { .. } => "plugin_clear_parameter", .SetState { .. } => "plugin_set_state",
+        .Move { .. } => "plugin_move",
+    }
+}
+
+pub fn PluginDeskCommand.validate(cmd: PluginDeskCommand) fails { WireError } {
+    if cmd.input.value == 0 { fail bad_plugin_desk("input") }
+    check_plugin_slot(cmd.slot)?
+    match cmd.operation {
+        .Bypass { .. } => {},
+        .SetParameter { name, value_bits } => {
+            check_plugin_parameter(name)?
+            if (value_bits & 0x7f80_0000) == 0x7f80_0000 { fail bad_plugin_desk("value_bits") }
+        },
+        .ClearParameter { name } => check_plugin_parameter(name)?,
+        .SetState { state } => if state.code.len() > MAX_PLUGIN_DESK_STATE_BYTES {
+            fail WireError.FieldValueTooLong { field: "state", bytes: state.code.len(), maximum: MAX_PLUGIN_DESK_STATE_BYTES }
+        },
+        .Move { to } => if to.to_u64() >= MAX_PLUGIN_DESK_SLOTS { fail bad_plugin_desk("to") },
+    }
+}
+
+/// Starts a plugin's process again, also out of quarantine. Not a command: it
+/// changes nothing saved, has no revision and cannot be undone. Operators and
+/// administrators only.
+@derive(Eq, Show, std.Json)
+pub struct PluginRestartRequest {
+    pub request_id: str
+    pub input: WireInputId
+    pub generation: u64
+    pub fingerprint: u32
+    pub slot: u32
+}
+
+pub fn PluginRestartRequest.validate(req: PluginRestartRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.input.value == 0 { fail bad_plugin_desk("input") }
+    check_plugin_slot(req.slot)?
+}
+
+/// The durable event. It reaches every role, so it says only whose chain
+/// changed; those with the permission read it again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PluginDeskChange {
+    pub input: WireInputId
+}
+
+pub fn PluginDeskChange.validate(change: PluginDeskChange) fails { WireError } {
+    if change.input.value == 0 { fail bad_plugin_desk("input") }
+}

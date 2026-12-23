@@ -295,6 +295,8 @@ pub fn command_payload_to_engine_plan(
     match payload.clone() {
         .Inputs { operation } => catalogue_plan(operation),
         .Scene { edit } => scene_plan(edit),
+        .Animation { .. } | .Plugins { .. } => .Err(ControlRefusal.unsupported(
+            "operation", "authority_required", "this edit needs an authorized session and a current revision")),
         .Title { operation } => title_plan(show, operation, web),
         .Mixer { operation } => mixer_plan(operation, show),
         .MicAutomix { operation } => {
@@ -485,7 +487,7 @@ pub fn command_payload_to_engine_plan(
         .Redo { expected_edit } => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Redo { expected_edit: .Some(expected_edit) }],
         }),
-        .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
+        .Disc { .. } | .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
             "operation",
             "paged_unsupported",
             "paged input navigation is not supported by this engine",
@@ -663,6 +665,11 @@ pub fn payload_required_action(
             freemix.auth.Action.EditProject
         }
         .Scene { .. } => .EditProject,
+        .Animation { change } => match change.owner {
+            .Scene { .. } => .EditProject,
+            .Title { .. } => .SetTitleAnimation,
+        },
+        .Plugins { operation } => plugin_desk_action(operation),
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,
@@ -691,7 +698,7 @@ pub fn payload_required_action(
         }
         .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
-        .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
+        .Disc { .. } | .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,

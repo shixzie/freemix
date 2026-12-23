@@ -1,0 +1,262 @@
+namespace freemix.server
+
+priv const PDS_CODE: str = "fmg1_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn pds_server(id: str) -> freemix.protocol.ServerIdentity {
+    let server = test_server_identity()
+    if id == "wrong" { server.log_id = "another" }
+    server
+}
+
+priv fn pds_lease() -> freemix.protocol.TalkLease { freemix.protocol.TalkLease { run: 5, epoch: 1 } }
+
+priv layer PrivateDesks: ProductionHost needs { ProductionHost } {
+    fn guest_lobby(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage> {
+        assert !caller.web && caller.role.allows_transition()
+        let secret = freemix.protocol.GuestInviteSecret { invite: 2, code: PDS_CODE, pin: .None, expires_in_ms: 60_000 }
+        let invited: freemix.protocol.GuestLobbyReply = .Invited { secret }
+        // "leak" answers a harmless command with a secret.
+        let reply: freemix.protocol.GuestLobbyReply = if request.request_id == "leak" || request.action is .Run { command: .Invite { .. }, .. } { invited } else { .Done }
+        .Some(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply })
+    }
+    fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> {
+        assert !caller.web && caller.role.allows_transition()
+        let answer: freemix.protocol.TalkbackAnswer = if request.is_sound() {
+            .Sound(freemix.protocol.TalkSoundReply { lease: pds_lease(), expires_in_ms: 2_000, key: 0, talking: false,
+                dropped: .None, sound: freemix.protocol.TalkSound.none(0) })
+        } else { .Refused(.Busy) }
+        .Some(freemix.protocol.TalkbackMessage { request_id: request.request_id.clone(), server: pds_server(request.request_id), answer })
+    }
+    fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
+        -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>> {
+        assert !caller.web && caller.role.allows_edit()
+        .Some(.Ok(freemix.protocol.AnimationMessage { request_id: request.request_id.clone(), server: pds_server(request.request_id),
+            owner: request.query.owner, revision: 20, reply: .Unsupported }))
+    }
+    fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
+        -> Option<freemix.protocol.PluginDeskMessage> {
+        assert !caller.web && caller.role.allows_audio()
+        .Some(freemix.protocol.PluginDeskMessage { request_id: request.request_id.clone(), server: pds_server(request.request_id),
+            revision: 20, reply: .Chains { offset: 0, total: 0, chains: [] } })
+    }
+    fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)
+        -> Option<freemix.protocol.CommandResult> {
+        assert !caller.web && caller.role.allows_transition()
+        .Some(.Accepted { id: request.request_id.clone(), revision: 20, scheduled_frame: .None })
+    }
+    ..
+}
+
+priv fn pds_input() -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: 3 } }
+
+priv fn pds_guest(id: str, command: freemix.protocol.GuestLobbyCommand) -> freemix.protocol.ClientMessage {
+    .GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Run { lobby: 1, command: command.clone() } })
+}
+
+priv fn pds_sound() -> freemix.protocol.ClientMessage {
+    .Talkback(freemix.protocol.TalkbackRequest { request_id: "sound",
+        action: .Exchange { lease: pds_lease(), key: 0, sound: freemix.protocol.TalkSound.none(0) } })
+}
+
+priv fn pds_reads(id: str) -> Vec<freemix.protocol.ClientMessage> {
+    let query = freemix.protocol.AnimationQuery { owner: .Scene { scene: 7 }, part: .Tracks, offset: 0 }
+    [
+        .Talkback(freemix.protocol.TalkbackRequest { request_id: id.clone(), action: .Status }),
+        .AnimationRequest(freemix.protocol.AnimationRequest { request_id: id.clone(), query }),
+        .PluginDeskRequest(freemix.protocol.PluginDeskRequest { request_id: id.clone(), query: .Chains { offset: 0 } }),
+    ]
+}
+
+test "private desks: only the right native roles reach each desk and no answer moves the cursor" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } {
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    let may: Vec<bool> = [role.allows_transition(), role.allows_edit(), role.allows_audio()]
+                    for name in ["read", "wrong"] {
+                        let asks = pds_reads(name)
+                        for i in 0..asks.len() {
+                            let report = dispatch_managed_line(mut core, id, encode_client_or_fail(asks[i]), 1)
+                            let allowed = !web && may[i]
+                            if !allowed { assert report.outcome == .Refused { code: "permission_denied" } }
+                            else if name == "wrong" { assert report.outcome == .Refused { code: "internal" } }
+                            else { assert report.outcome == .Handled }
+                            let reply = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+                            assert (reply is .Error(_)) == !(allowed && name == "read")
+                        }
+                    }
+                    let restart: freemix.protocol.ClientMessage = .PluginRestartRequest(freemix.protocol.PluginRestartRequest {
+                        request_id: "again", input: pds_input(), generation: 1, fingerprint: 1, slot: 0 })
+                    let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(restart), 1)
+                    let result = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                    if !web && role.allows_transition() { assert result is .Accepted { id: "again", .. } }
+                    else { assert result is .Rejected { id: "again", code: "forbidden", .. } }
+                    assert core.sessions[0].current_revision == 7
+                }
+            }
+        }
+    }
+}
+
+test "private desks: an invitation secret reaches only the native administrator who asked for it" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } {
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Admin, .Operator, .Viewer] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    let invite = pds_guest("invite", .Invite { label: "Ana", slot: .None, lifetime_ms: 60_000, pin: false })
+                    let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(invite), 1)
+                    assert take_outbound(mut core, id).lines[0].contains(PDS_CODE) == (!web && role == .Admin)
+                    let leak = pds_guest("leak", .Remove { guest: 3 })
+                    let _ = dispatch_managed_line(mut core, id, encode_client_or_fail(leak), 1)
+                    assert !take_outbound(mut core, id).lines[0].contains(PDS_CODE)
+                    let remove = pds_guest("remove", .Remove { guest: 3 })
+                    assert (dispatch_managed_line(mut core, id, encode_client_or_fail(remove), 1).outcome == .Handled) == (!web && role.allows_transition())
+                    let secret = freemix.protocol.GuestInviteSecret { invite: 2, code: PDS_CODE, pin: .None, expires_in_ms: 60_000 }
+                    let direct: freemix.protocol.ServerMessage = .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "x", reply: .Invited { secret } })
+                    assert (try session_record(direct, role, web)).is_ok() == (!web && role == .Admin)
+                }
+            }
+        }
+    }
+}
+
+test "private desks: talkback sound and commands have separate budgets" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } {
+            let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 1 }, ..test_config() })?
+            let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+            let asks = pds_reads("status")
+            let status = encode_client_or_fail(asks[0])
+            assert dispatch_managed_line(mut core, id, status, 1).outcome == .Handled
+            assert dispatch_managed_line(mut core, id, status, 1).outcome is .RateLimited { .. }
+            let sound = encode_client_or_fail(pds_sound())
+            for _ in 0..24 {
+                assert dispatch_managed_line(mut core, id, sound, 1).outcome == .Handled
+                let _ = take_outbound(mut core, id)
+            }
+            assert dispatch_managed_line(mut core, id, sound, 1).outcome is .RateLimited { .. }
+            // The link only understands an answer of the desk itself.
+            let lines = take_outbound(mut core, id).lines
+            let .Talkback(refusal) = freemix.protocol.decode_server_line(lines[0])? else { assert false; return }
+            assert lines.len() == 1 && refusal.request_id == "sound" && refusal.server == test_server_identity()
+            assert refusal.answer == .Refused(.Busy) && core.sessions[0].state == .Active
+            // The budget comes back well within the time of a lease.
+            assert dispatch_managed_line(mut core, id, sound, 101).outcome == .Handled
+        }
+    }
+}
+
+test "private desks: browser commands for keyframes and plugins stop before the authority" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PrivateDesks } {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+            core.sessions[0].web = true
+            let _ = take_outbound(mut core, id)
+            let track = freemix.protocol.AnimationTrack { target: 3, property: "x", keys: "" }
+            let change = freemix.protocol.AnimationChange { owner: .Scene { scene: 7 }, tracks: [track] }
+            let operation = freemix.protocol.PluginDeskCommand { input: pds_input(), generation: 1, fingerprint: 1, slot: 0, operation: .Bypass { bypassed: true } }
+            let payloads: Vec<freemix.protocol.CommandPayload> = [.Animation { change }, .Plugins { operation }]
+            for payload in payloads {
+                let command = test_command("edit")
+                command.expected_revision = .Some(7)
+                command.payload = payload.clone()
+                let report = dispatch_managed_line(mut core, id, encode_client_or_fail(.Command(command)), 1)
+                assert report.outcome == .Refused { code: "permission_denied" } && !report.authority_invoked
+            }
+        }
+    }
+}
+
+priv service TalkEnds default TalkEnds.Memory {
+    fn ended(session_id: u64)
+    fn all() -> Vec<u64>
+}
+
+priv layer TalkEnds.Memory: TalkEnds {
+    let ids: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn ended(session_id: u64) { ids.with { mut list => list.push(session_id) } }
+    fn all() -> Vec<u64> { ids.with { list => list.clone() } }
+}
+
+priv layer CountedTalk: ProductionHost needs { ProductionHost, TalkEnds } {
+    fn talkback(caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> {
+        .Some(freemix.protocol.TalkbackMessage { request_id: request.request_id.clone(), server: test_server_identity(), answer: .Refused(.Busy) })
+    }
+    fn talkback_disconnect(session_id: u64) { TalkEnds.ended(session_id) }
+    ..
+}
+
+priv enum TalkEnding { Disconnect, IdleEmpty, IdleQueued, BadLines, ResultOverflow, MessageOverflow }
+
+priv fn pds_end(how: TalkEnding, id: u64) needs { SessionServer } {
+    match how {
+        .Disconnect => { let _ = SessionServer.disconnect(id, .ClientDisconnect) },
+        .IdleEmpty => {
+            let _ = SessionServer.take_outbound(id)
+            let _ = SessionServer.tick(5_000)
+        },
+        .IdleQueued => { let _ = SessionServer.tick(5_000) },
+        .BadLines => for _ in 0..3 { let _ = SessionServer.submit_client_line(id, "bad\n", 2) },
+        .ResultOverflow => for _ in 0..8 {
+            let _ = SessionServer.enqueue_command_result(id, .Accepted { id: "x", revision: 7, scheduled_frame: .None }, 2)
+        },
+        .MessageOverflow => for sequence in 0..8 {
+            let beat = freemix.protocol.HeartbeatMessage { server: test_server_identity(), sequence, sent_at_ms: 2, last_applied: .None }
+            let _ = SessionServer.enqueue_message(id, .Heartbeat(beat), 2)
+        },
+    }
+}
+
+test "private desks: every way a session ends takes it off the talkback once and at once" {
+    let status = encode_client_or_fail(.Talkback(freemix.protocol.TalkbackRequest { request_id: "status", action: .Status }))
+    let ways: Vec<TalkEnding> = [.Disconnect, .IdleEmpty, .IdleQueued, .BadLines, .ResultOverflow, .MessageOverflow]
+    for how in ways {
+        for talked in [false, true] {
+            let core = ready_core(ServerConfig { max_outbound_messages: 6, ..test_config() })?
+            let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+            let _ = take_outbound(mut core, id)
+            provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable, RolePolicy.DenyAll, TalkEnds.Memory } {
+                provide { CountedTalk } {
+                    provide { SessionServer.Managed(core) } {
+                        if talked { assert SessionServer.submit_client_line(id, status, 1).outcome == .Handled }
+                        // A session that goes on keeps its lease.
+                        let _ = SessionServer.tick(2)
+                        assert TalkEnds.all().is_empty() && SessionServer.active_session_count() == 1
+                        pds_end(how, id)
+                        let want: Vec<u64> = if talked { [id] } else { [] }
+                        assert TalkEnds.all() == want && SessionServer.active_session_count() == 0
+                        let _ = SessionServer.take_outbound(id)
+                        let _ = SessionServer.tick(6_000)
+                        let _ = SessionServer.disconnect(id, .ServerShutdown)
+                        assert TalkEnds.all() == want
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "private desks: revoking a principal ends only that session's talkback" {
+    let core = ready_core(test_config())?
+    let first = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let second = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    core.sessions[1].principal_id = 8
+    core.talk_sessions = [first, second]
+    assert take_ended_talk(mut core).is_empty()
+    assert revoke_principal(mut core, 8) == 1
+    // Still draining, but no longer allowed to talk.
+    assert take_ended_talk(mut core) == [second].to_vec() && core.talk_sessions == [first].to_vec()
+    assert take_ended_talk(mut core).is_empty()
+}

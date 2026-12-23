@@ -1,0 +1,279 @@
+namespace freemix.protocol
+
+// The keyframes of one scene or one title input, for an editor. A client reads
+// them in pages of one revision and sends back whole tracks. Keys travel as
+// text, because thousands of them written out as JSON would not fit a record.
+
+/// Most bytes of packed keys in one page or change.
+pub const MAX_ANIMATION_KEY_BYTES: u64 = 40 * 1024
+pub const MAX_ANIMATION_TRACKS: u64 = 256
+pub const MAX_ANIMATION_TRACK_KEYS: u64 = 1_024
+/// Most keys in one animation, and so in one page or change.
+pub const MAX_ANIMATION_KEYS: u64 = 4_096
+pub const MAX_ANIMATION_TARGETS: u64 = 1_024
+pub const MAX_ANIMATION_TARGET_PAGE: u64 = 64
+pub const MAX_ANIMATION_NAME_BYTES: u64 = 128
+/// Last time of a scene key, in frames of a 30/1 clock.
+pub const MAX_ANIMATION_FRAME: u32 = 1_080_000
+/// Last time of a title key, and longest title time.
+pub const MAX_ANIMATION_TIME_MS: u32 = 3_600_000
+/// Curves a title may name: 0 is linear, the others follow the title easings.
+pub const MAX_ANIMATION_CURVES: u32 = 20
+pub const MAX_ANIMATION_SIDE: u32 = 65_536
+
+/// A title's animation belongs to its input. Other inputs that use the same
+/// template keep theirs.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnimationOwner { Scene { scene: u64 }, Title { input: u64 } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnimationPart { Tracks, Targets }
+
+/// `at` is the revision of the first page. If the show has moved on, the
+/// answer is of the newer revision and the client starts over.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AnimationQuery {
+    pub owner: AnimationOwner
+    pub part: AnimationPart
+    pub offset: u32
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnimationRequest {
+    pub request_id: str
+    pub query: AnimationQuery
+}
+
+/// One property of one layer or element. `keys` is "time,value,curve" joined
+/// by ";", in plain decimals, times increasing. In a change, empty `keys`
+/// remove the track.
+@derive(Eq, Show, std.Json)
+pub struct AnimationTrack {
+    pub target: u64
+    pub property: str
+    pub keys: str
+}
+
+/// One key of a track, read from its text.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AnimationKey {
+    pub time: u32
+    pub value: i32
+    pub curve: u32
+}
+
+/// Zero for scenes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AnimationTimes {
+    pub in_ms: u32
+    pub out_ms: u32
+    pub stagger_ms: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AnimationCrop {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// A layer or element at rest. Rotations are clockwise millidegrees.
+@derive(Eq, Show, std.Json)
+pub struct AnimationTarget {
+    pub id: u64
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub rotation: i32
+    pub tilt: i32
+    pub opacity: u8
+    pub crop: Option<AnimationCrop> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AnimationReply {
+    /// `width` and `height` are the canvas.
+    Tracks { width: u32, height: u32, times: AnimationTimes, offset: u32, total: u32, tracks: Vec<AnimationTrack> }
+    Targets { offset: u32, total: u32, targets: Vec<AnimationTarget> }
+    UnknownOwner
+    /// It holds something these records cannot carry, or something this
+    /// session may not see. It cannot be edited without losing that.
+    Unsupported
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AnimationMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub owner: AnimationOwner
+    pub revision: u64
+    pub reply: AnimationReply
+}
+
+/// Replaces the tracks it names and leaves the others. All of it is applied or
+/// none. The command carries the server and the expected revision.
+@derive(Eq, Show, std.Json)
+pub struct AnimationChange {
+    pub owner: AnimationOwner
+    pub times: Option<AnimationTimes> = .None
+    pub tracks: Vec<AnimationTrack>
+}
+
+priv fn bad_animation(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid animation" }
+}
+
+priv fn too_many_animation(field: str, count: u64, maximum: u64) -> WireError {
+    .TooManyItems { field: field.clone(), count, maximum }
+}
+
+pub fn AnimationOwner.is_title(owner: AnimationOwner) -> bool { owner is .Title { .. } }
+
+/// The number of the scene or input.
+pub fn AnimationOwner.id(owner: AnimationOwner) -> u64 {
+    match owner {
+        .Scene { scene } => scene,
+        .Title { input } => input,
+    }
+}
+
+pub fn AnimationOwner.validate(owner: AnimationOwner) fails { WireError } {
+    if owner.id() == 0 { fail bad_animation("owner") }
+}
+
+/// Whether this kind of animation has a property of that name.
+pub fn AnimationOwner.has_property(owner: AnimationOwner, property: str) -> bool {
+    if owner.is_title() {
+        return match property {
+            "OffsetX" | "OffsetY" | "Scale" | "Rotation" | "Opacity" => true,
+            _ => false,
+        }
+    }
+    match property {
+        "x" | "y" | "width" | "height" | "scale" | "rotation" | "tilt" | "opacity"
+        | "crop_x" | "crop_y" | "crop_width" | "crop_height" => true,
+        _ => false,
+    }
+}
+
+/// The text of `keys`, as `AnimationTrack.points` reads it.
+pub fn pack_animation_keys(keys: [AnimationKey]) -> str {
+    let out = ""
+    for k in keys {
+        if !out.is_empty() { out.push(";") }
+        out.push("${k.time},${k.value},${k.curve}")
+    }
+    out
+}
+
+// One spelling only: no plus, no leading zeros, no "-0".
+priv fn animation_value(text: str) -> Option<i32> {
+    let below = text.starts_with("-")
+    let digits = if below { text[1..text.len()].clone() } else { text.clone() }
+    let .Some(size) = parse_canonical_u64(digits) else { return .None }
+    if below {
+        if size == 0 || size > 2_147_483_648 { return .None }
+        return .Some((-(size.to_i64())).to_i32())
+    }
+    if size > 2_147_483_647 { return .None }
+    .Some(size.to_i32())
+}
+
+/// Reads and checks the keys of a track of `owner`. Empty text has no keys.
+pub fn AnimationTrack.points(track: AnimationTrack, owner: AnimationOwner) -> Vec<AnimationKey> fails { WireError } {
+    let out: Vec<AnimationKey> = []
+    if track.keys.is_empty() { return out }
+    if track.keys.len() > MAX_ANIMATION_KEY_BYTES {
+        fail WireError.FieldValueTooLong { field: "keys", bytes: track.keys.len(), maximum: MAX_ANIMATION_KEY_BYTES }
+    }
+    let last: u64 = if owner.is_title() { MAX_ANIMATION_TIME_MS.to_u64() } else { MAX_ANIMATION_FRAME.to_u64() }
+    let curves: u64 = if owner.is_title() { MAX_ANIMATION_CURVES.to_u64() } else { 1 }
+    for part in track.keys.split(";") {
+        if out.len() >= MAX_ANIMATION_TRACK_KEYS { fail too_many_animation("keys", out.len() + 1, MAX_ANIMATION_TRACK_KEYS) }
+        let three = part.split(",")
+        if three.len() != 3 { fail bad_animation("keys") }
+        let .Some(time) = parse_canonical_u64(three[0]) else { fail bad_animation("keys") }
+        let .Some(value) = animation_value(three[1]) else { fail bad_animation("keys") }
+        let .Some(curve) = parse_canonical_u64(three[2]) else { fail bad_animation("keys") }
+        if time > last || curve >= curves { fail bad_animation("keys") }
+        if out.len() > 0 && time <= out[out.len() - 1].time.to_u64() { fail bad_animation("keys") }
+        out.push(AnimationKey { time: time.to_u32(), value, curve: curve.to_u32() })
+    }
+    out
+}
+
+priv fn check_animation_tracks(owner: AnimationOwner, tracks: [AnimationTrack], removable: bool) fails { WireError } {
+    if tracks.len() > MAX_ANIMATION_TRACKS { fail too_many_animation("tracks", tracks.len(), MAX_ANIMATION_TRACKS) }
+    let bytes: u64 = 0
+    let keys: u64 = 0
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if t.target == 0 || !owner.has_property(t.property) { fail bad_animation("tracks") }
+        for j in 0..i { if tracks[j].target == t.target && tracks[j].property == t.property { fail bad_animation("tracks") } }
+        if t.keys.is_empty() && !removable { fail bad_animation("keys") }
+        bytes += t.keys.len()
+        if bytes > MAX_ANIMATION_KEY_BYTES { fail WireError.FieldValueTooLong { field: "keys", bytes, maximum: MAX_ANIMATION_KEY_BYTES } }
+        keys += t.points(owner)?.len()
+        if keys > MAX_ANIMATION_KEYS { fail too_many_animation("keys", keys, MAX_ANIMATION_KEYS) }
+    }
+}
+
+pub fn AnimationTimes.is_zero(times: AnimationTimes) -> bool { times.in_ms == 0 && times.out_ms == 0 && times.stagger_ms == 0 }
+
+pub fn AnimationTimes.validate(times: AnimationTimes, owner: AnimationOwner) fails { WireError } {
+    if !owner.is_title() && !times.is_zero() { fail bad_animation("times") }
+    if times.in_ms > MAX_ANIMATION_TIME_MS || times.out_ms > MAX_ANIMATION_TIME_MS || times.stagger_ms > MAX_ANIMATION_TIME_MS {
+        fail bad_animation("times")
+    }
+}
+
+pub fn AnimationRequest.validate(req: AnimationRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    req.query.owner.validate()?
+    let most = if req.query.part == .Tracks { MAX_ANIMATION_TRACKS } else { MAX_ANIMATION_TARGETS }
+    if req.query.offset.to_u64() > most { fail bad_animation("offset") }
+}
+
+/// A change that would do nothing is refused too.
+pub fn AnimationChange.validate(change: AnimationChange) fails { WireError } {
+    change.owner.validate()?
+    if change.times is .Some(times) {
+        // Scenes keep no times, so there are none to change.
+        if !change.owner.is_title() { fail bad_animation("times") }
+        times.validate(change.owner)?
+    } else if change.tracks.is_empty() { fail bad_animation("tracks") }
+    check_animation_tracks(change.owner, change.tracks, true)?
+}
+
+// A page that brings nothing before the end would be asked for forever.
+priv fn check_animation_page(field: str, offset: u32, count: u64, total: u32, maximum: u64) fails { WireError } {
+    if total.to_u64() > maximum { fail too_many_animation(field, total.to_u64(), maximum) }
+    if offset > total || count > (total - offset).to_u64() || (count == 0 && offset != total) { fail bad_animation(field) }
+}
+
+pub fn AnimationMessage.validate(msg: AnimationMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    msg.owner.validate()?
+    match msg.reply {
+        .UnknownOwner => {},
+        .Unsupported => {},
+        .Tracks { width, height, times, offset, total, tracks } => {
+            if width == 0 || height == 0 || width > MAX_ANIMATION_SIDE || height > MAX_ANIMATION_SIDE { fail bad_animation("canvas") }
+            times.validate(msg.owner)?
+            check_animation_page("tracks", offset, tracks.len(), total, MAX_ANIMATION_TRACKS)?
+            check_animation_tracks(msg.owner, tracks, false)?
+        },
+        .Targets { offset, total, targets } => {
+            if targets.len() > MAX_ANIMATION_TARGET_PAGE { fail too_many_animation("targets", targets.len(), MAX_ANIMATION_TARGET_PAGE) }
+            check_animation_page("targets", offset, targets.len(), total, MAX_ANIMATION_TARGETS)?
+            for i in 0..targets.len() {
+                if targets[i].id == 0 || !valid_label(targets[i].name, MAX_ANIMATION_NAME_BYTES) { fail bad_animation("targets") }
+                for j in 0..i { if targets[j].id == targets[i].id { fail bad_animation("targets") } }
+            }
+        },
+    }
+}

@@ -1,0 +1,390 @@
+namespace freemix.playback
+
+// A small authored disc built in memory: a menu with two buttons, and one title of three cells
+// in two chapters with two sound streams and one subtitle stream. No file is read.
+
+priv const MENU_CALL: u64 = 0x3008_0000_0042_0000
+priv const TO_MENU: u64 = 0x3006_0000_0042_0000
+priv const TO_TITLE: u64 = 0x3002_0000_0001_0000
+/// g[1] = 1
+priv const REGISTER: u64 = 0x7100_0001_0001_0000
+
+priv fn put2(mut b: Vec<u8>, at: u64, v: u64) { b.put_u16_be(at, v.to_u16()) }
+priv fn put4(mut b: Vec<u8>, at: u64, v: u64) { b.put_u32_be(at, v.to_u32()) }
+
+priv fn put_text(mut b: Vec<u8>, at: u64, s: str) { for i in 0..s.len() { b[at + i] = s.byte(i) } }
+
+priv struct Draft {
+    /// First and last sector, still and cell command.
+    cells: Vec<(u64, u64, u64, u64)> = []
+    programs: Vec<u64> = [1]
+    before: Vec<u64> = []
+    after: Vec<u64> = []
+    codes: Vec<u64> = []
+    next: u64 = 0
+    prohibited: u64 = 0
+}
+
+priv fn put_chain(mut b: Vec<u8>, at: u64, d: Draft) {
+    if !d.cells.is_empty() { b[at + 2] = d.programs.len().to_u8() }
+    b[at + 3] = d.cells.len().to_u8()
+    put4(mut b, at + 8, d.prohibited)
+    put2(mut b, at + 0x9C, d.next)
+    b[at + 0x0C] = 0x80
+    b[at + 0x0E] = 0x81
+    b[at + 0x1C] = 0x80
+    for i in 0..16 { put4(mut b, at + 0xA4 + i * 4, 0x108080) }
+    put4(mut b, at + 0xA8, 0xEB8080)
+    let rows = 0xECu64
+    put2(mut b, at + 0xE4, rows)
+    put2(mut b, at + rows, d.before.len())
+    put2(mut b, at + rows + 2, d.after.len())
+    put2(mut b, at + rows + 4, d.codes.len())
+    let to = at + rows + 8
+    for list in [d.before.clone(), d.after.clone(), d.codes.clone()] { for w in list { b.put_u64_be(to, w); to += 8 } }
+    put2(mut b, at + 0xE6, to - at)
+    for p in d.programs { b[to] = p.to_u8(); to += 1 }
+    put2(mut b, at + 0xE8, to - at)
+    for c in d.cells {
+        b[to + 2] = c.2.to_u8()
+        b[to + 3] = c.3.to_u8()
+        b[to + 6] = 0x01
+        b[to + 7] = 0xC0
+        put4(mut b, to + 8, c.0)
+        put4(mut b, to + 20, c.1)
+        to += 24
+    }
+}
+
+priv fn index_bytes(first: u64) -> Vec<u8> {
+    let b = Vec.zeroed_u8(3 * 2048)
+    put_text(mut b, 0, "DVDVIDEO-VMG")
+    put2(mut b, 0x3E, 1)
+    put4(mut b, 0x84, 0x400)
+    put_chain(mut b, 0x400, Draft { before: [first] })
+    put4(mut b, 0xC4, 1)
+    put2(mut b, 2048, 1)
+    put2(mut b, 2048 + 10, 2)
+    b[2048 + 14] = 1
+    b[2048 + 15] = 1
+    put4(mut b, 0xC8, 2)
+    // The menu streams: 4:3 with one subpicture.
+    b[0x100] = 0x40
+    put2(mut b, 0x154, 1)
+    put2(mut b, 4096, 1)
+    put4(mut b, 4096 + 12, 16)
+    put2(mut b, 4112, 1)
+    b[4112 + 8] = 0x82
+    put4(mut b, 4112 + 12, 16)
+    put_chain(mut b, 4128, Draft { cells: [(0, 1, 255, 0)] })
+    b
+}
+
+priv fn set_bytes(title: Draft) -> Vec<u8> {
+    let b = Vec.zeroed_u8(3 * 2048)
+    put_text(mut b, 0, "DVDVIDEO-VTS")
+    b[0x200] = 0x4C
+    put2(mut b, 0x202, 2)
+    b[0x204] = 0x04
+    b[0x205] = 0x01
+    put_text(mut b, 0x206, "en")
+    b[0x20C] = 0x04
+    b[0x20D] = 0x05
+    put_text(mut b, 0x20E, "FR")
+    put2(mut b, 0x254, 1)
+    b[0x256] = 0x01
+    put_text(mut b, 0x258, "en")
+    put4(mut b, 0xC8, 1)
+    put2(mut b, 2048, 1)
+    put4(mut b, 2052, 19)
+    put4(mut b, 2056, 12)
+    for i in 0..2 { put2(mut b, 2060 + i * 4, 1); put2(mut b, 2062 + i * 4, i + 1) }
+    put4(mut b, 0xCC, 2)
+    put2(mut b, 4096, 1)
+    b[4104] = 0x81
+    put4(mut b, 4108, 16)
+    put_chain(mut b, 4112, title)
+    b
+}
+
+priv fn title_draft() -> Draft {
+    Draft { cells: [(0, 2, 0, 0), (3, 4, 0, 0), (5, 6, 2, 0)], programs: [1, 2], after: [MENU_CALL] }
+}
+
+priv fn book_with(first: u64, title: Draft) -> DiscBook fails { DiscFault } {
+    disc_book(disc_read_index(index_bytes(first))?, [disc_read_set(set_bytes(title))?], DiscExtents { menus: [2, 0], titles: [7] })?
+}
+
+priv fn faulted(b: Vec<u8>) -> Option<DiscFault> {
+    match (try disc_read_index(b)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "disc navigation: tables become titles, chapters and streams, and nothing points outside" {
+    let book = book_with(TO_MENU, title_draft())?
+    assert book.index.titles == [DiscTitle { set: 1, number: 1, chapters: 2 }]
+    let set = book.sets[0]
+    assert set.streams.video == DiscVideo { wide: true, pal: false } && set.streams.video.lines() == 480
+    assert set.streams.audio[0] == DiscAudio { sound: .Ac3, channels: 2, language: "en" }
+    assert set.streams.audio[1].language == "fr" && set.streams.audio[1].channels == 6
+    assert set.titles[0] == [DiscChapter { chain: 1, program: 1 }, DiscChapter { chain: 1, program: 2 }]
+    assert set.chains[0].cells[2].still == 2 && set.chains[0].cells[0].ms == 1_000 && set.chains[0].programs == [1u64, 2]
+
+    let barred = index_bytes(TO_MENU)
+    barred[0x23] = 0xFE
+    assert faulted(barred) == .Some(.Protected(.Region))
+    assert faulted(index_bytes(TO_MENU)[0..4096].to_vec()) == .Some(.Table) && faulted([]) == .Some(.Table)
+    let index = disc_read_index(index_bytes(TO_MENU))?
+    let sets: Vec<DiscSet> = [disc_read_set(set_bytes(title_draft()))?]
+    assert (try disc_book(index, sets, DiscExtents { menus: [2, 0], titles: [6] })) is .Err(e) && e == .Extent
+    assert (try disc_book(index, sets, DiscExtents { menus: [1, 0], titles: [7] })) is .Err(f) && f == .Extent
+}
+
+test "disc navigation: damaged tables are refused or stay walkable, and never trap" (seed: u64, mut t: std.Tape) {
+    // Eight seeds of four discs. The damage lands where the tables are, not in the padding.
+    let bases = [0x40u64, 0x200, 0x400, 2048, 4096]
+    for _ in 0..4 {
+        let index = index_bytes(TO_MENU)
+        let set = set_bytes(title_draft())
+        for _ in 0..t.uint_span(1, 6) {
+            let at = bases[t.uint_span(0, 4)] + t.uint_span(0, 380)
+            let to = bases[t.uint_span(0, 4)] + t.uint_span(0, 380)
+            index[at] = t.uint_span(0, 255).to_u8()
+            set[to] = t.uint_span(0, 255).to_u8()
+        }
+        let .Ok(i) = (try disc_read_index(index)) else { continue }
+        let .Ok(s) = (try disc_read_set(set)) else { continue }
+        let .Ok(book) = (try disc_book(i, [s], DiscExtents { menus: [2, 0], titles: [7] })) else { continue }
+        let .Ok(nav) = (try DiscNavigator.open(book, .Title { number: 1, chapter: 1 })) else { continue }
+        for _ in 0..8 {
+            let .Ok(run) = (try nav.run(book)) else { break }
+            assert run.last_cell >= run.place.cell && run.last_cell <= book.chain(run.place)?.cells.len()
+            let .Ok(next) = (try nav.finished(book, run)) else { break }
+            nav = next
+        }
+    }
+}
+
+test "disc navigation: the disc opens its menu, plays, steps by chapter and comes back" {
+    let book = book_with(TO_MENU, title_draft())?
+    let menu = DiscNavigator.open(book, .First)?
+    assert menu.place == DiscPlace { domain: .DiscMenu, set: 0, chain: 1 } && menu.run(book)?.still == 255
+    assert menu.text(book)? == .Some(0) && menu.sound(book)? is .None && menu.chapter(book) is .None
+
+    let play = menu.press(book, DiscCode { word: TO_TITLE })?
+    assert play.chapter(book) == .Some((1, 1)) && play.sound(book)? == .Some((DiscSound.Ac3, 0))
+    // Three cells run together; the last holds its picture for two seconds.
+    let run = play.run(book)?
+    assert run.place.cell == 1 && run.last_cell == 3 && run.still == 2
+    let second = play.step_chapter(book, true)?
+    assert second.place.cell == 2 && second.chapter(book) == .Some((1, 2)) && second.serial > play.serial
+    assert (try second.step_chapter(book, true)) is .Err(a) && a == .Missing
+    assert (try play.step_chapter(book, false)) is .Err(b) && b == .Missing
+    assert (try play.go_chapter(book, 3)).is_err() && play.go_chapter(book, 2)?.place == second.place
+
+    let french = second.pick_audio(book, .Some(1))?
+    assert french.sound(book)? == .Some((DiscSound.Ac3, 1)) && french.place == second.place
+    assert (try second.pick_audio(book, .Some(2))).is_err() && second.pick_audio(book, .None)?.sound(book)? is .None
+    assert second.pick_subtitle(book, .Some(0))?.text(book)? == .Some(0) && (try second.pick_subtitle(book, .Some(1))).is_err()
+
+    let away = french.menu(book, .Title)?
+    assert away.place.domain == .DiscMenu && away.leave_menu(book)?.place == second.place
+    assert away.leave_menu(book)?.audio == .Some(1) && (try menu.leave_menu(book)).is_err()
+    // The chain's last instruction calls the menu.
+    let ended = play.finished(book, run)?
+    assert ended.place.domain == .DiscMenu && ended.state == .Playing
+    let plain = title_draft()
+    plain.after = []
+    let quiet = book_with(TO_MENU, plain)?
+    let only = DiscNavigator.open(quiet, .Title { number: 1, chapter: 2 })?
+    assert only.finished(quiet, only.run(quiet)?)?.state == .Stopped
+}
+
+test "disc navigation: features this player lacks are named, skipped in lists and refused on buttons" {
+    assert DiscCode { word: REGISTER }.decode() == .Unavailable(.Registers)
+    assert DiscCode { word: 0x30A2_0001_0001_0000 }.decode() == .Unavailable(.Compare)
+    assert DiscCode { word: 0x5200_0005_0000_0000 }.decode() == .Unavailable(.Timer)
+    assert DiscCode { word: 0 }.decode() == .Nothing && DiscCode { word: 0x2001_0000_0000_0010 }.decode() is .Act { link, .. } && link == .Some(.Resume)
+    // Fixed streams with no link: sound 2 and subtitle 1 shown.
+    let pick = DiscCode { word: 0x5100_0081_C000_0000 }
+    let title = title_draft()
+    title.before = [REGISTER, TO_MENU]
+    let book = book_with(TO_MENU, title)?
+    let play = DiscNavigator.open(book, .Title { number: 1, chapter: 1 })?
+    assert play.skipped == .Some(.Registers) && play.place.domain == .Titles
+    assert (try play.press(book, DiscCode { word: REGISTER })) is .Err(e) && e == .Unavailable(.Registers)
+    let chosen = play.press(book, pick)?
+    assert chosen.audio == .Some(1) && chosen.subtitle == .Some(0) && chosen.serial == play.serial
+
+    // A title whose first instruction enters itself again never plays.
+    title.before = [TO_TITLE]
+    let loops = book_with(TO_MENU, title)?
+    assert (try DiscNavigator.open(loops, .Title { number: 1, chapter: 1 })) is .Err(f) && f == .Endless
+    let locked = title_draft()
+    locked.prohibited = NO_NEXT | NO_PAUSE
+    let strict = book_with(TO_MENU, locked)?
+    let held = DiscNavigator.open(strict, .Title { number: 1, chapter: 1 })?
+    assert (try held.step_chapter(strict, true)) is .Err(g) && g == .Prohibited && !held.may_pause(strict)
+}
+
+// ---------------------------------------------------------------- packs
+
+priv fn blank_pack() -> Vec<u8> {
+    let b = Vec.zeroed_u8(2048)
+    put4(mut b, 0, 0x1BA)
+    b[4] = 0x44
+    b[13] = 0xF8
+    b
+}
+
+priv fn nav_pack(sector: u64, length: u64, start: u64, end: u64) -> Vec<u8> {
+    let b = blank_pack()
+    put4(mut b, 14, 0x1BB)
+    put2(mut b, 18, 18)
+    put4(mut b, 0x26, 0x1BF)
+    put2(mut b, 0x2A, 0x3D4)
+    put4(mut b, 0x2D, sector)
+    put4(mut b, 0x2D + 12, start)
+    put4(mut b, 0x2D + 16, end)
+    put4(mut b, 0x400, 0x1BF)
+    put2(mut b, 0x404, 0x3FA)
+    b[0x406] = 1
+    put4(mut b, 0x407 + 4, sector)
+    put4(mut b, 0x407 + 8, length)
+    b
+}
+
+/// Two buttons side by side; the first one plays the title.
+priv fn put_buttons(mut b: Vec<u8>, start: u64) {
+    let h = 0x2Du64 + 96
+    put2(mut b, h, 1)
+    put4(mut b, h + 2, start)
+    put2(mut b, h + 14, 0x1000)
+    b[h + 17] = 2
+    put4(mut b, h + 22, 0x0010_00F0)
+    for i in 0..2 {
+        let at = h + 46 + i * 18
+        let across = 1u64 << 22 | (100 + i * 100) << 12 | (150 + i * 100)
+        let down = 200u64 << 12 | 240
+        put2(mut b, at, across >> 8)
+        b[at + 2] = (across & 255).to_u8()
+        put2(mut b, at + 3, down >> 8)
+        b[at + 5] = (down & 255).to_u8()
+        b[at + 8] = 1
+        b[at + 9] = 2
+        b.put_u64_be(at + 10, if i == 0 { TO_TITLE } else { REGISTER })
+    }
+}
+
+priv fn packet_pack(id: u64, substream: u64, pts: u64, payload: Vec<u8>) -> Vec<u8> {
+    let b = blank_pack()
+    let head = if id == 0xBD { 1u64 } else { 0 }
+    let size = 3 + 5 + head + payload.len()
+    put4(mut b, 14, 0x100 | id)
+    put2(mut b, 18, size)
+    b[20] = 0x81
+    b[21] = 0x80
+    b[22] = 5
+    b[23] = 0x21
+    disc_put_stamp(mut b, 23, pts)
+    if head == 1 { b[28] = substream.to_u8() }
+    for i in 0..payload.len() { b[28 + head + i] = payload[i] }
+    let rest = 20 + size
+    put4(mut b, rest, 0x1BE)
+    put2(mut b, rest + 4, 2048 - rest - 6)
+    b
+}
+
+priv fn test_streams() -> DiscStreams { DiscStreams { video: DiscVideo { wide: true, pal: false } } }
+
+test "disc navigation: packs keep one clock across a gap and only the chosen streams" {
+    let p = DiscPacks.new(test_streams(), .Some((DiscSound.Ac3, 1)), .Some(0))
+    let out: Vec<u8> = []
+    p.push(nav_pack(10, 2, 5_000, 50_000), 10, 1, 13, true, mut out)?
+    assert out.is_empty() && p.read_to() == DISC_ORIGIN + 45_000
+    p.push(packet_pack(0xE0, 0, 6_000, [7, 7]), 11, 1, 13, false, mut out)?
+    let first = out.len()
+    assert first == 14 + 16 && out[17] == 0xE0 && disc_stamp(out, 23)? == DISC_ORIGIN + 1_000
+    // The first sound stream is not the chosen one.
+    p.push(packet_pack(0xBD, 0x80, 6_000, [1]), 12, 1, 13, false, mut out)?
+    assert out.len() == first
+    // The next cell's own clock starts over; the output does not.
+    p.push(nav_pack(20, 1, 900_000, 945_000), 20, 2, 21, true, mut out)?
+    p.push(packet_pack(0xBD, 0x81, 900_090, [1]), 21, 2, 21, false, mut out)?
+    assert disc_stamp(out, first + 23)? == DISC_ORIGIN + 45_090
+    assert p.marks == [DiscMark { at: DISC_ORIGIN, cell: 1, sector: 10 }, DiscMark { at: DISC_ORIGIN + 45_000, cell: 2, sector: 20 }]
+
+    p.push(nav_pack(22, 1, 945_000, 990_000), 22, 2, 23, true, mut out)?
+    p.push(packet_pack(0xBD, 0x20, 946_000, [0, 5, 1, 2, 3]), 23, 2, 23, false, mut out)?
+    assert p.events.len() == 1 && p.events[0].at == DISC_ORIGIN + 91_000 && p.events[0].news is .Text(unit) && unit == [0u8, 5, 1, 2, 3]
+}
+
+priv fn pack_fault(pack: Vec<u8>, opens: bool) -> Option<DiscFault> {
+    let p = DiscPacks.new(test_streams(), .None, .None)
+    let out: Vec<u8> = []
+    if !opens { let _ = try p.push(nav_pack(4, 1, 0, 3_000), 4, 1, 5, true, mut out) }
+    match (try p.push(pack, if opens { 4 } else { 5 }, 1, 5, opens, mut out)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "disc navigation: scrambled or misplaced packs end the run" {
+    assert pack_fault(nav_pack(4, 1, 0, 3_000), true) is .None
+    let secret = packet_pack(0xE0, 0, 100, [1])
+    assert pack_fault(secret, false) is .None
+    secret[20] = 0x91
+    assert pack_fault(secret, false) == .Some(.Protected(.Scrambled))
+    let analog = nav_pack(4, 1, 0, 3_000)
+    analog[0x2D + 4] = 0x40
+    assert pack_fault(analog, true) == .Some(.Protected(.Analog))
+    assert pack_fault(nav_pack(3, 1, 0, 3_000), true) == .Some(.Pack) && pack_fault(nav_pack(4, 2, 0, 3_000), true) == .Some(.Pack)
+    assert pack_fault(nav_pack(4, 1, 3_000, 3_000), true) == .Some(.Pack) && pack_fault(secret[0..2047].to_vec(), false) == .Some(.Pack)
+}
+
+test "disc navigation: menu buttons move, answer a point and carry their instruction" {
+    let nav = nav_pack(0, 0, 1_000, 4_000)
+    put_buttons(mut nav, 1_000)
+    let p = DiscPacks.new(DiscStreams {}, .None, .Some(0))
+    let out: Vec<u8> = []
+    p.push(nav, 0, 1, 0, true, mut out)?
+    assert p.events.len() == 1 && p.events[0].at == DISC_ORIGIN
+    let .Buttons(.Some(b)) = p.events[0].news else { assert false; return }
+    assert b.buttons.len() == 2 && b.buttons[1].left == 200 && b.buttons[1].right == 250 && b.buttons[1].top == 200 && b.buttons[1].bottom == 240
+    assert b.move_from(1, .Right) == 2 && b.move_from(2, .Left) == 1 && b.move_from(1, .Up) == 1 && b.move_from(9, .Up) == 1
+    assert b.hit(225, 220) == .Some(2) && b.hit(175, 220) is .None
+    let book = book_with(TO_MENU, title_draft())?
+    let menu = DiscNavigator.open(book, .First)?
+    assert menu.press(book, DiscCode { word: b.buttons[0].code })?.chapter(book) == .Some((1, 1))
+    assert (try menu.press(book, DiscCode { word: b.buttons[1].code })).is_err()
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// Eight by two pixels at (96, 200): value 1 across the first line, 2 then 0 on the second.
+priv fn small_unit() -> Vec<u8> {
+    // Line one: eight of value 1 is 0x21. Line two: four of 2 is 0x12, then 0 to the end.
+    let b: Vec<u8> = [0, 0, 0, 10, 0x21, 0x12, 0x00, 0x00, 0, 0]
+    for x in [0u8, 0, 0, 34, 3, 0x32, 0x10, 4, 0x0F, 0xF0, 5, 0x06, 0x00, 0x67, 0x0C, 0x80, 0xC9, 6, 0, 4, 0, 5, 1, 255] { b.push(x) }
+    for x in [0u8, 10, 0, 34, 2, 255] { b.push(x) }
+    put2(mut b, 0, b.len())
+    b
+}
+
+test "disc navigation: subpictures decode, time out and keep the picture's shape" {
+    let p = disc_picture(small_unit())?
+    assert p.left == 96 && p.top == 200 && p.width == 8 && p.height == 2
+    assert p.pixels == [1u8, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0]
+    assert p.look(0).is_some() && p.look(10_239).is_some() && p.look(10_240) is .None
+    for n in 0..small_unit().len() { let _ = try disc_picture(small_unit()[0..n].to_vec()) }
+
+    let palette: Vec<u32> = []
+    for i in 0..16 { palette.push(if i == 1 { 0xEB8080 } else { 0x108080 }) }
+    let canvas = Vec.zeroed_u8(720 * 480 * 4)
+    let whole = DiscFit { x: 0, y: 0, width: 720, height: 480 }
+    p.draw(p.look(0), .None, palette, 480, whole, 720, mut canvas)
+    let at = (200u64 * 720 + 96) * 4
+    assert canvas[at] >= 254 && canvas[at + 3] == 255 && canvas[at + 32] == 0 && canvas[at + 35] == 0
+    // Value 2 is black but solid; value 0 on that line stays clear.
+    assert canvas[at + 2880] == 0 && canvas[at + 2883] == 255 && canvas[at + 2899] == 0
+
+    assert disc_fit(1920, 1080, true) == DiscFit { x: 0, y: 0, width: 1920, height: 1080 }
+    assert disc_fit(1920, 1080, false) == DiscFit { x: 240, y: 0, width: 1440, height: 1080 }
+    assert disc_fit(1080, 1920, true) == DiscFit { x: 0, y: 656, width: 1080, height: 608 }
+}

@@ -1,0 +1,49 @@
+namespace freemixd_main
+
+priv const GB_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+
+priv fn gb_status() -> freemix.protocol.GuestLobbyStatus needs { GuestDesk } fails { std.NotFound } {
+    let .Status { status } = GuestDesk.manage(.Admin, .Status { after: 0 }) else { fail std.NotFound {} }
+    status.clone()
+}
+
+test "guest lobby: a guest joins, talks, gets a ticket and is removed through wire records" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } { provide { LobbyGuests } {
+        assert gb_status()?.lobby.is_none()
+        assert GuestDesk.manage(.Operator, .Open) == .Refused { refusal: .PermissionDenied }
+        let .Opened { lobby } = GuestDesk.manage(.Admin, .Open) else { assert false; return }
+        let .Invited { secret } = GuestDesk.manage(.Admin, .Run { lobby, command: .Invite { label: "Ana", slot: .Some(4), lifetime_ms: 60_000, pin: true } })
+            else { assert false; return }
+        let request = freemix.protocol.GuestClaimRequest { code: secret.code.clone(), pin: .None, name: "Ana", key: GB_KEY }
+        assert (try GuestDesk.claim(request)) is .Err(.BadPin)
+        request.pin = secret.pin.clone()
+        let seat = GuestDesk.claim(request)?
+        let epoch = GuestDesk.link(seat.token)?.epoch
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Admit { guest: seat.guest, grant: freemix.protocol.GuestGrantSet { audio: true } } })
+            == .Refused { refusal: .NotReady }
+        let report = freemix.protocol.GuestDeviceReport { camera: .Ready, microphone: .Ready, speaker: .Ready, audio_on: true, video_on: true,
+            round_trip_ms: .Some(40), echo_loss_db10: .Some(403) }
+        assert GuestDesk.act(seat.token, .{ epoch, act: .Report { report } })? == .Done
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Admit { guest: seat.guest, grant: freemix.protocol.GuestGrantSet { audio: true } } }) == .Done
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Return { guest: seat.guest, video: .Preview, audio: .Aux { number: 7 } } }) == .Done
+        assert GuestDesk.act(seat.token, .{ epoch, act: .Say { to: .Guest { guest: 1 }, body: "hello" } })? == .Done
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Say { to: .Guest { guest: seat.guest }, body: "hi" } }) == .Done
+
+        let status = gb_status()?
+        status.validate()?
+        let person = status.people[0].clone()
+        assert person.slot == .Some(4) && person.report == .Some(report) && person.audio == .Aux { number: 7 } && person.video == .Preview
+        assert status.chat.rows[0].to == .Guest { guest: 1 } && status.chat.rows[1].to == .Guest { guest: seat.guest }
+        let view = GuestDesk.poll(seat.token, .{ epoch })?
+        view.validate()?
+        assert view.slot == .Some(4) && view.grant.audio && !view.grant.video && view.groups.len() == 1 && view.groups[0] == 1 && view.chat.rows.len() == 2
+
+        let .Ticket { ticket } = GuestDesk.act(seat.token, .{ epoch, act: .Ticket })? else { assert false; return }
+        let media = freemix.guest.GuestLobby.redeem(ticket.token)?
+        assert media.audio_in && !media.video_in && media.generation == ticket.generation
+        assert GuestDesk.manage(.Operator, .Run { lobby: lobby + 1, command: .Remove { guest: seat.guest } }) == .Refused { refusal: .StaleLobby }
+        assert GuestDesk.manage(.Operator, .Run { lobby, command: .Remove { guest: seat.guest } }) == .Done
+        assert (try GuestDesk.poll(seat.token, .{ epoch })) is .Err(.Removed)
+        assert GuestDesk.manage(.Admin, .Run { lobby, command: .Close }) == .Done && gb_status()?.lobby.is_none()
+    } } }
+}

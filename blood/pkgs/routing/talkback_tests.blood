@@ -1,0 +1,127 @@
+namespace freemix.routing
+
+priv const RT_LEASE: freemix.protocol.TalkLease = freemix.protocol.TalkLease { run: 7, epoch: 2 }
+
+priv fn rt_input(n: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: n } }
+
+priv fn rt_status(talking: bool, key: u64) -> freemix.protocol.TalkDeskStatus {
+    let line = freemix.protocol.TalkLine {
+        guest: freemix.protocol.TalkGuest { slot: 2, guest: 5, generation: 3 }, name: "Ana", input: .None, microphone: true, talking, listening: false,
+        levels: freemix.protocol.TalkLevels { gain_millidb: 0, muted: false, talk_gain_millidb: 0, dim: true },
+        fault: .None, delay_ms: .Some(40), delay: .Healthy, echo: .Unknown }
+    freemix.protocol.TalkDeskStatus { run: 7, held: true, lease: .Some(RT_LEASE), expires_in_ms: 2000, key, lines: [line], inputs: [
+        freemix.protocol.TalkInputRow { input: rt_input(4), generation: .Some(1), slot: .None },
+        freemix.protocol.TalkInputRow { input: rt_input(6), generation: .None, slot: .None },
+        freemix.protocol.TalkInputRow { input: rt_input(8), generation: .Some(2), slot: .Some(1) }] }
+}
+
+priv fn rt_message(id: str, answer: freemix.protocol.TalkbackAnswer) -> freemix.protocol.TalkbackMessage {
+    freemix.protocol.TalkbackMessage { request_id: id.clone(), answer: answer.clone(),
+        server: freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" } }
+}
+
+priv fn rt_sound(key: u64, talking: bool, frames: u64) -> freemix.protocol.TalkbackAnswer {
+    .Sound(freemix.protocol.TalkSoundReply { lease: RT_LEASE, expires_in_ms: 2000, key, talking, dropped: .None,
+        sound: freemix.protocol.TalkSound { first_frame: 0, pcm: freemix.protocol.TalkPcm.from_samples(Vec.filled(frames, 0.25f32)) } })
+}
+
+/// Sends a status request and answers it.
+priv fn rt_tell(mut link: TalkLink, talking: bool, key: u64) -> bool {
+    let .Some(req) = link.ask(.Status) else { return false }
+    link.answer(rt_message(req.request_id, .Status(rt_status(talking, key))))
+}
+
+priv fn rt_frames(req: freemix.protocol.TalkbackRequest) -> u64 {
+    match req.action { .Exchange { sound, .. } => sound.pcm.frames(), _ => 9999 }
+}
+
+test "talkback desk: the console names slots and binds to the status that was seen" {
+    let good: Vec<(str, TalkBoardAction)> = [("talk", .Status), ("talk help", .Help), ("talk claim", .Claim), ("talk release", .Release),
+        ("talk to 2 on", .To { slot: 2, on: true }), ("talk hear 8 off", .Hear { slot: 8, on: false }),
+        ("talk bind 2 4", .Bind { slot: 2, input: .Some(4) }), ("talk bind 2 none", .Bind { slot: 2, input: .None }),
+        ("talk gain 2 -6", .Gain { slot: 2, db: -6 }), ("talk mute 2 on", .Mute { slot: 2, on: true }), ("talk dim 2 off", .Dim { slot: 2, on: false })]
+    for row in good { assert parse_talk_board(std.text.split_whitespace(row.0))? == row.1 }
+    for bad in ["talkx", "talk to 9 on", "talk to 0 on", "talk to 1 SECRET", "talk SECRET", "talk bind 1 0", "talk gain 1 13", "talk gain 1 -97", "talk claim 1"] {
+        let .Err(e) = (try parse_talk_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+    let status = rt_status(false, 1)
+    let guest = status.lines[0].guest
+    assert bind_talk_board(status, 9, .To { slot: 2, on: true }) == .Ok(.Talk { lease: RT_LEASE, guest, on: true })
+    assert bind_talk_board(status, 9, .To { slot: 1, on: true }) == .Err(.Stale)
+    assert bind_talk_board(status, 9, .Bind { slot: 2, input: .Some(4) }) is .Ok(.Bind { run: 7, authority: 9, input: .Some(_), .. })
+    assert bind_talk_board(status, 9, .Bind { slot: 2, input: .Some(5) }) == .Err(.NotGranted)
+    assert bind_talk_board(status, 9, .Bind { slot: 2, input: .Some(6) }) == .Err(.Stale)
+    assert bind_talk_board(status, 9, .Bind { slot: 2, input: .Some(8) }) == .Err(.InputBusy)
+    let .Ok(.Levels { levels, .. }) = bind_talk_board(status, 9, .Gain { slot: 2, db: -6 }) else { assert false; return }
+    assert levels.gain_millidb == -6000 && levels.dim
+    let other = status.clone()
+    other.lease = .None
+    assert bind_talk_board(other, 9, .Claim) == .Err(.Busy) && bind_talk_board(other, 9, .Hear { slot: 2, on: true }) == .Err(.Lapsed)
+    let text = talk_board_text(status)
+    assert text.contains("talk slot 2 guest=5 input=none") && text.contains("voice input 6 closed") && !text.contains("Ana")
+}
+
+test "talkback desk: the microphone is sent only while a guest hears it" {
+    let link = TalkLink.new("t", 20)
+    link.hear(Vec.filled(960, 0.5f32))
+    assert link.next(0).is_none()
+    assert rt_tell(mut link, false, 1)
+    // Listening alone: empty exchanges at the block's pace.
+    link.hear(Vec.filled(960, 0.5f32))
+    let .Some(idle) = link.next(100) else { assert false; return }
+    assert rt_frames(idle) == 0 && link.next(110).is_none() && link.next(120).is_some()
+
+    assert rt_tell(mut link, true, 2) && link.live()
+    link.hear(Vec.filled(1000, 0.5f32))
+    let .Some(first) = link.next(121) else { assert false; return }
+    let .Exchange { key, sound, .. } = first.action else { assert false; return }
+    // 1920 frames were recorded before anyone listened. They count, but stay here.
+    assert key == 2 && sound.first_frame == 1920 && sound.pcm.frames() == 960 && link.next(122).is_none()
+
+    // Another choice of guests: the 40 frames left were not for them.
+    assert rt_tell(mut link, true, 3)
+    link.hear(Vec.filled(960, 0.5f32))
+    let .Some(next) = link.next(140) else { assert false; return }
+    let .Exchange { key: newer, sound: after, .. } = next.action else { assert false; return }
+    assert newer == 3 && after.first_frame == 2920
+
+    // The key goes up here first, and the daemon can also end it.
+    link.hear(Vec.filled(960, 0.5f32))
+    link.mute(true)
+    assert !link.live() && link.next(141).is_none()
+    link.mute(false)
+    assert link.answer(rt_message(next.request_id, rt_sound(3, false, 0))) && !link.live()
+}
+
+test "talkback desk: a slow session drops old sound and a reconnect starts clean" {
+    let link = TalkLink.new("t", 20)
+    assert rt_tell(mut link, true, 1)
+    let sent: Vec<str> = []
+    for i in 0..30 {
+        link.hear(Vec.filled(960, 0.5f32))
+        while link.next(i * 20) is .Some(req) { sent.push(req.request_id.clone()) }
+    }
+    assert sent.len() == TALK_IN_FLIGHT
+    assert link.answer(rt_message(sent[0], rt_sound(1, true, 960)))
+    let .Some(req) = link.next(600) else { assert false; return }
+    let .Exchange { sound, .. } = req.action else { assert false; return }
+    // The newest 120 ms of 600 are left.
+    assert sound.first_frame == 24 * 960 && sound.pcm.frames() == 960
+
+    // The monitor starts with 40 ms, and is silent when it runs dry.
+    assert link.monitor(480)[0] == 0.0
+    assert link.answer(rt_message(sent[1], rt_sound(1, true, 1920)))
+    let ear = link.monitor(2880)
+    assert ear[0] > 0.2 && ear[2879] > 0.2
+    let dry = link.monitor(480)
+    assert dry.len() == 480 && dry[0] == 0.0
+    assert !link.answer(rt_message("other-1", rt_sound(1, true, 960)))
+
+    link.disconnected()
+    assert link.lease().is_none() && link.next(700).is_none() && !link.live()
+    assert !link.answer(rt_message(sent[2], rt_sound(1, true, 2880))) && link.monitor(480)[0] == 0.0
+    assert rt_tell(mut link, true, 5)
+    let .Some(poll) = link.next(701) else { assert false; return }
+    assert rt_frames(poll) == 0 && link.answer(rt_message(poll.request_id, .Refused(.Lapsed))) && link.lease().is_none()
+}

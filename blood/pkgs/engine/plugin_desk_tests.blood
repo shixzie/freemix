@@ -1,0 +1,85 @@
+namespace freemix.engine
+
+priv fn pd_show() -> ShowState {
+    let show = ShowState.demo()
+    let chain = freemix.model.PluginChain { slots: [
+        freemix.model.PluginSlot { plugin: "a", state_code: "AQI", parameters: [
+            freemix.model.PluginParam { name: "z", bits: 1 }, freemix.model.PluginParam { name: "b", bits: 2 },
+        ] },
+        freemix.model.PluginSlot { plugin: "b" },
+        freemix.model.PluginSlot { plugin: "c", bypassed: true },
+    ] }
+    let strip = freemix.model.InputAudioStrip { input: show.inputs[0].id, label: "Vocal", plugins: chain }
+    show.inputs[0].saved_strip = .Some(strip)
+    show.inputs[0].locked = false
+    show.project_locked = false
+    show
+}
+
+priv fn pd_edit(show: ShowState, plugin: str, change: PluginChainChange) -> PluginChainEdit {
+    PluginChainEdit { input: show.inputs[0].id, generation: show.inputs[0].generation, plugin: plugin.clone(), change: change.clone() }
+}
+
+priv fn pd_issue(show: ShowState, edit: PluginChainEdit) -> str {
+    match check_plugin_chain(show, edit) {
+        .Ok(_) => "",
+        .Err(why) => if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() },
+    }
+}
+
+test "plugin desk: every edit is taken back and made again exactly" {
+    let show = pd_show()
+    let before = show.inputs[0].saved_strip.clone()
+    let changes: Vec<PluginChainChange> = [
+        .Bypass { bypassed: true }, .Parameters { parameters: [] }, .State { state_code: "" }, .Move { to: 2 },
+    ]
+    for change in changes {
+        let edit = pd_edit(show, "a", change)
+        let .Some(back) = plugin_chain_inverse(show, edit) else { assert false; return }
+        assert apply_plugin_chain(mut show, edit) is .Ok(changed) && changed
+        let after = show.inputs[0].saved_strip.clone()
+        assert after != before
+        // The same edit again is no change, so it makes no event and no undo step.
+        assert apply_plugin_chain(mut show, edit) is .Ok(again) && !again
+        // Undo and redo still work after the row was reopened.
+        show.inputs[0].generation += 1
+        assert replay_plugin_chain(mut show, back) is .Ok(undone) && undone
+        assert show.inputs[0].saved_strip == before
+        assert replay_plugin_chain(mut show, edit) is .Ok(redone) && redone
+        assert show.inputs[0].saved_strip == after
+        assert replay_plugin_chain(mut show, back) is .Ok(last) && last
+    }
+    let up = pd_edit(show, "c", .Move { to: 0 })
+    assert apply_plugin_chain(mut show, up) is .Ok(moved) && moved
+    let order = saved_plugin_chain(show.inputs[0]).slots.map { s => s.plugin.clone() }
+    assert order == ["c".clone(), "a".clone(), "b".clone()].to_vec()
+}
+
+test "plugin desk: guards, padlocks and limits refuse without a change" {
+    let show = pd_show()
+    let on: PluginChainChange = .Bypass { bypassed: true }
+    let stale = pd_edit(show, "a", on)
+    stale.generation += 1
+    assert pd_issue(show, stale) == "input_changed"
+    assert pd_issue(show, pd_edit(show, "vendor.new", on)) == "unknown_plugin"
+    assert pd_issue(show, pd_edit(show, "a", .Move { to: 3 })) == "out_of_range"
+    assert pd_issue(show, pd_edit(show, "a", .State { state_code: "a*b" })) == "invalid_plugin_state"
+    let endless = freemix.model.PluginParam { name: "z", bits: 0x7f80_0000 }
+    assert pd_issue(show, pd_edit(show, "a", .Parameters { parameters: [endless] })) == "invalid_parameter"
+    let twice = freemix.model.PluginParam { name: "z", bits: 0 }
+    assert pd_issue(show, pd_edit(show, "a", .Parameters { parameters: [twice.clone(), twice] })) == "invalid_plugin_chain"
+    let missing = pd_edit(show, "a", on)
+    missing.input = freemix.types.InputId { value: 999 }
+    assert pd_issue(show, missing) == "unknown_input"
+    // After a project was replaced, an old step passes instead of blocking the others.
+    assert replay_plugin_chain(mut show, missing) is .Ok(a) && !a
+    assert replay_plugin_chain(mut show, pd_edit(show, "gone", on)) is .Ok(b) && !b
+    let edit = pd_edit(show, "a", on)
+    show.inputs[0].locked = true
+    assert pd_issue(show, edit) == "input_locked" && replay_plugin_chain(mut show, edit).is_err()
+    show.inputs[0].locked = false
+    show.project_locked = true
+    assert pd_issue(show, edit) == "project_locked" && replay_plugin_chain(mut show, edit).is_err()
+    show.project_locked = false
+    assert show == pd_show()
+}

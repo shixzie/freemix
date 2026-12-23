@@ -1,0 +1,102 @@
+namespace freemix.guest
+
+// The bytes of a guest's media requests. One request carries a guest's sound
+// or picture and its answer the studio's. Numbers are little endian.
+//
+//   request:  1, 0, 0, 0, u32 sequence, then s16 mono or a JPEG
+//   answer:   1, flags, 0, 0, u32 length, u64 number, then s16 stereo or a JPEG
+//
+// `length` counts stereo frames, or JPEG bytes. `number` is the position of
+// the first frame in the return, or the picture's number.
+
+pub const MEDIA_REQUEST_HEAD: u64 = 8
+pub const MEDIA_ANSWER_HEAD: u64 = 16
+/// 400 ms of mono at 48 kHz.
+pub const MAX_MEDIA_SAMPLES: u64 = 19_200
+pub const MAX_MEDIA_JPEG: u64 = 131_072
+pub const MAX_MEDIA_SIDE: u64 = 1280
+pub const MAX_MEDIA_PIXELS: u64 = 921_600
+
+pub const MEDIA_HEARS_GUEST: u8 = 1
+pub const MEDIA_SEES_GUEST: u8 = 2
+pub const MEDIA_TALKBACK: u8 = 4
+pub const MEDIA_RETURN_PICTURE: u8 = 8
+
+/// What may flow now, for the page. It stops sending what is not allowed.
+pub fn media_flags(media: LobbyMedia) -> u8 {
+    let flags = 0u8
+    if media.audio_in { flags += MEDIA_HEARS_GUEST }
+    if media.video_in { flags += MEDIA_SEES_GUEST }
+    if media.talkback == .On { flags += MEDIA_TALKBACK }
+    if media.return_video != .None { flags += MEDIA_RETURN_PICTURE }
+    flags
+}
+
+/// The sequence number of a request. `None` for another format.
+pub fn media_request(body: [u8]) -> Option<u64> {
+    if body.len() < MEDIA_REQUEST_HEAD || body[0] != 1 || body[1] != 0 || body[2] != 0 || body[3] != 0 { return .None }
+    .Some(body[4].to_u64() + body[5].to_u64() * 256 + body[6].to_u64() * 65_536 + body[7].to_u64() * 16_777_216)
+}
+
+pub fn media_samples(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len() % 2 != 0 || bytes.len() / 2 > MAX_MEDIA_SAMPLES { return .None }
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 {
+        let raw = bytes[i * 2].to_i64() + bytes[i * 2 + 1].to_i64() * 256
+        let signed = if raw >= 32_768 { raw - 65_536 } else { raw }
+        out.push(signed.to_f32() / 32_768.0)
+    }
+    .Some(move out)
+}
+
+priv fn media_answer(flags: u8, length: u64, number: u64, room: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(MEDIA_ANSWER_HEAD + room)
+    out.push_byte(1)
+    out.push_byte(flags)
+    out.push_u16_le(0)
+    out.push_u32_le(length.to_u32())
+    out.push_u64_le(number)
+    out
+}
+
+pub fn media_sound_answer(sound: MediaSound) -> Vec<u8> {
+    let out = media_answer(media_flags(sound.media), sound.samples.len() / 2, sound.first_frame, sound.samples.len() * 2)
+    for v in sound.samples {
+        let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+        let n = (held * 32_767.0).to_i64()
+        if n < 0 { n += 65_536 }
+        out.push_u16_le(n.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn media_picture_answer(picture: MediaPicture) -> Vec<u8> {
+    let out = media_answer(media_flags(picture.media), picture.jpeg.len(), picture.number, picture.jpeg.len())
+    out.push_bytes(picture.jpeg.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The size of a picture that may be decoded: a complete baseline JPEG, which
+/// is what browsers make, within the limits. Reads the headers only, so an
+/// oversized picture costs nothing.
+pub fn media_jpeg_size(b: [u8]) -> Option<(u64, u64)> {
+    let n = b.len()
+    if n < 4 || n > MAX_MEDIA_JPEG || b[0] != 0xff || b[1] != 0xd8 || b[n - 2] != 0xff || b[n - 1] != 0xd9 { return .None }
+    let at = 2u64
+    while at + 4 <= n {
+        let kind = b[at + 1]
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        if b[at] != 0xff || size < 2 || at + 2 + size > n { return .None }
+        if kind == 0xc0 {
+            if size < 11 || b[at + 4] != 8 || (b[at + 9] != 1 && b[at + 9] != 3) { return .None }
+            let height = b[at + 5].to_u64() * 256 + b[at + 6].to_u64()
+            let width = b[at + 7].to_u64() * 256 + b[at + 8].to_u64()
+            if width == 0 || height == 0 || width > MAX_MEDIA_SIDE || height > MAX_MEDIA_SIDE || width * height > MAX_MEDIA_PIXELS { return .None }
+            return .Some((width, height))
+        }
+        // Tables, application data and comments may come first, nothing else.
+        if kind != 0xc4 && kind != 0xdb && kind != 0xdd && kind != 0xfe && !(kind >= 0xe0 && kind <= 0xef) { return .None }
+        at += 2 + size
+    }
+    .None
+}

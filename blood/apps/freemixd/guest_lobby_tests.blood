@@ -1,0 +1,109 @@
+namespace freemixd_main
+
+priv const GR_HEX: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const GR_ORIGIN: str = "https://mix.local:8443"
+
+priv layer GuestInnerApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/hello", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, "hello") }
+}
+
+/// Accepts one invitation and one seat. Records what reached it.
+priv layer GuestDeskProbe: GuestDesk {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn manage(_role: freemix.protocol.Role, action: freemix.protocol.GuestLobbyAction) -> freemix.protocol.GuestLobbyReply {
+        if action is .Status { .. } { return .Opened { lobby: 1 + calls.with { mut n => n } } }
+        .Done
+    }
+    fn claim(claim: freemix.protocol.GuestClaimRequest) -> freemix.protocol.GuestSeatReply fails { freemix.protocol.GuestRefusal } {
+        calls.with { mut n => n += 1 }
+        if claim.pin != .Some("123456") { fail freemix.protocol.GuestRefusal.BadPin }
+        freemix.protocol.GuestSeatReply { guest: 3, token: "fms1_${GR_HEX}" }
+    }
+    fn link(_token: str) -> freemix.protocol.GuestLinkReply fails { freemix.protocol.GuestRefusal } {
+        calls.with { mut n => n += 1 }
+        freemix.protocol.GuestLinkReply { epoch: 4 }
+    }
+    fn poll(_token: str, _poll: freemix.protocol.GuestPollRequest) -> freemix.protocol.GuestPollReply fails { freemix.protocol.GuestRefusal } {
+        fail freemix.protocol.GuestRefusal.Removed
+    }
+    fn act(_token: str, request: freemix.protocol.GuestActRequest) -> freemix.protocol.GuestActReply fails { freemix.protocol.GuestRefusal } {
+        if request.epoch != 4 { fail freemix.protocol.GuestRefusal.StaleLink }
+        .Done
+    }
+    fn tick() {}
+}
+
+priv fn gr_post(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("Host", "mix.local:8443").header("Origin", GR_ORIGIN)
+        .header("Content-Type", "application/json").body_text(body)
+}
+
+priv fn gr_seat(path: str, body: str) -> http.TestReq { gr_post(path, body).header("Authorization", "Bearer fms1_${GR_HEX}") }
+
+priv fn gr_claim(pin: str) -> http.TestReq {
+    gr_post("/v1/guest/claim", "{\"code\":\"fmg1_${GR_HEX}\",\"pin\":\"${pin}\",\"name\":\"Ana\",\"key\":\"abcdefghijklmnopqrstuvwxyz012345\"}")
+}
+
+test "guest lobby: the page's routes need TLS, our origin, JSON and a seat token" {
+    provide { GuestInnerApp, GuestDeskProbe } {
+        provide { GuestRoutes(false) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(gr_claim("123456")).status == 503
+            assert server.call(http.TestReq.get("/hello")).status == 200
+            assert GuestDesk.manage(.Admin, .Status { after: 0 }) == .Opened { lobby: 1 }
+        } }
+        provide { GuestRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let claim = "/v1/guest/claim"
+            assert server.call(http.TestReq.get("/hello")).status == 200
+            assert server.call(http.TestReq.post(claim).header("Host", "mix.local:8443").header("Content-Type", "application/json").body_text("{}")).status == 403
+            assert server.call(http.TestReq.post(claim).header("Host", "mix.local:8443").header("Origin", "http://mix.local:8443").body_text("{}")).status == 403
+            assert server.call(gr_claim("123456").header("Sec-Fetch-Site", "cross-site")).status == 403
+            assert server.call(http.TestReq.post(claim).header("Host", "mix.local:8443").header("Origin", GR_ORIGIN).header("Content-Type", "text/plain").body_text("{}")).status == 415
+            for bad in ["", "{", "[]", "{}", "{\"code\":\"x\",\"name\":\"a\",\"key\":\"b\"}"] { assert server.call(gr_post(claim, bad)).status == 400 }
+            // None of these reached the lobby.
+            assert GuestDesk.manage(.Admin, .Status { after: 0 }) == .Opened { lobby: 1 }
+
+            let wrong = server.call(gr_claim("000000"))
+            assert wrong.status == 403 && wrong.body_text()? == "{\"refusal\":\"BadPin\"}"
+            let seat = server.call(gr_claim("123456"))
+            assert seat.status == 200 && seat.header("Cache-Control") is .Some(rule) && rule == "no-store"
+            let made: freemix.protocol.GuestSeatReply = seat.json<freemix.protocol.GuestSeatReply>()?
+            let formed = freemix.protocol.valid_guest_secret(made.token, "fms1_")
+            assert formed
+
+            assert server.call(gr_post("/v1/guest/link", "{}")).status == 401
+            assert server.call(gr_post("/v1/guest/link", "{}").header("Authorization", "Bearer admin")).status == 401
+            assert server.call(gr_seat("/v1/guest/link", "{}")).body_text()? == "{\"epoch\":4}"
+            let over = server.call(gr_seat("/v1/guest/poll", "{\"epoch\":4}"))
+            assert over.status == 401 && over.body_text()? == "{\"refusal\":\"Removed\"}"
+            assert server.call(gr_seat("/v1/guest/poll", "{\"epoch\":0}")).status == 400
+            let ticket = std.json.encode(freemix.protocol.GuestActRequest { epoch: 4, act: .Ticket })
+            assert server.call(gr_seat("/v1/guest/act", ticket)).status == 200
+            let old = std.json.encode(freemix.protocol.GuestActRequest { epoch: 3, act: .Leave })
+            assert server.call(gr_seat("/v1/guest/act", old)).status == 409
+            let long = "x"
+            while long.len() <= freemix.protocol.MAX_GUEST_BODY_BYTES { long.push("x") }
+            assert server.call(gr_seat("/v1/guest/act", long)).status == 413
+        } }
+    }
+}
+
+test "guest lobby: the control session's role and listener decide before the lobby is asked" {
+    let open = freemix.protocol.GuestLobbyRequest { request_id: "r1", action: .Open }
+    let remove = freemix.protocol.GuestLobbyRequest { request_id: "r2", action: .Run { lobby: 1, command: .Remove { guest: 3 } } }
+    let broken = freemix.protocol.GuestLobbyRequest { request_id: "r3", action: .Run { lobby: 0, command: .Close } }
+    provide { GuestDeskProbe } {
+        assert manage_guests(.Admin, true, open).reply == .Done && manage_guests(.Admin, true, open).request_id == "r1"
+        assert manage_guests(.Operator, true, open).reply == .Refused { refusal: .PermissionDenied }
+        assert manage_guests(.Operator, true, remove).reply == .Done
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+            assert manage_guests(role, true, remove).reply == .Refused { refusal: .PermissionDenied }
+        }
+        assert manage_guests(.Admin, false, open).reply == .Refused { refusal: .Unavailable }
+        assert manage_guests(.Admin, true, broken).reply == .Refused { refusal: .Malformed }
+    }
+    provide { GuestDesk.Off } { assert manage_guests(.Admin, true, open).reply == .Refused { refusal: .Unavailable } }
+}

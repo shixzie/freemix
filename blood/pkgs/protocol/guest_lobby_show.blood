@@ -1,0 +1,7 @@
+namespace freemix.protocol
+
+// An answer may hold an invitation code and its PIN, or private chat. The
+// message unions derive `Show`, so what they show of it is fixed here.
+impl std.Show for GuestLobbyMessage {
+    fn show(_message: Self, mut out: str) { out.push("GuestLobbyMessage([redacted])") }
+}

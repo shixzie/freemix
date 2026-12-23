@@ -17,6 +17,7 @@ priv enum LiveCommandJson {
     StreamStart { target: WireStreamTargetId }
     StreamStop { target: WireStreamTargetId }
     PageNavigate { input: WireInputId, navigation: PagedNavigation }
+    Disc { input: WireInputId, operation: str }
     Playlist { operation: PlaylistOperation }
     Cue { operation: CueDeskCommand }
     ProductionClock { operation: ClockDeskCommand }
@@ -37,6 +38,8 @@ priv enum DeskCommandJson {
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
     MicAutomix { operation: MicDeskCommand }
+    Animation { change: AnimationChange }
+    Plugins { operation: PluginDeskCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
     AddInput { input: WireInputId, name: str, source: LiveInputSource }
@@ -67,6 +70,7 @@ priv fn live_command(move value: LiveCommandJson) -> CommandPayload {
         .StreamStart { target } => .StreamStart { target },
         .StreamStop { target } => .StreamStop { target },
         .PageNavigate { input, navigation } => .PageNavigate { input, navigation },
+        .Disc { input, operation } => .Disc { input, operation },
         .Playlist { operation } => .Playlist { operation },
         .Cue { operation } => .Cue { operation },
         .ProductionClock { operation } => .ProductionClock { operation },
@@ -88,6 +92,8 @@ priv fn desk_command(move value: DeskCommandJson) -> CommandPayload {
         .Title { operation } => .Title { operation },
         .Mixer { operation } => .Mixer { operation },
         .MicAutomix { operation } => .MicAutomix { operation },
+        .Animation { change } => .Animation { change },
+        .Plugins { operation } => .Plugins { operation },
         .ReorderInputs { inputs } => .ReorderInputs { inputs },
         .RenameInput { input, name } => .RenameInput { input, name },
         .AddInput { input, name, source } => .AddInput { input, name, source },
@@ -120,6 +126,7 @@ impl std.Json for CommandPayload {
             .StreamStart { target } => .StreamStart { target },
             .StreamStop { target } => .StreamStop { target },
             .PageNavigate { input, navigation } => .PageNavigate { input, navigation: navigation.clone() },
+            .Disc { input, operation } => .Disc { input, operation: operation.clone() },
             .Playlist { operation } => .Playlist { operation: operation.clone() },
             .Cue { operation } => .Cue { operation },
             .ProductionClock { operation } => .ProductionClock { operation: operation.clone() },
@@ -138,6 +145,8 @@ impl std.Json for CommandPayload {
                     .Title { operation } => .Title { operation: operation.clone() },
                     .Mixer { operation } => .Mixer { operation: operation.clone() },
                     .MicAutomix { operation } => .MicAutomix { operation: operation.clone() },
+                    .Animation { change } => .Animation { change: change.clone() },
+                    .Plugins { operation } => .Plugins { operation: operation.clone() },
                     .ReorderInputs { inputs } => .ReorderInputs { inputs: inputs.clone() },
                     .RenameInput { input, name } => .RenameInput { input, name: name.clone() },
                     .AddInput { input, name, source } => .AddInput { input, name: name.clone(), source: source.clone() },

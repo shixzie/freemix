@@ -1,0 +1,345 @@
+namespace freemix.protocol
+
+// The producer's talkback on the wire (AU-008, RC-002): private talk to
+// guests, private listening, and the input that carries each guest's voice.
+// Native Operator and Admin sessions only; a browser session gets a refusal.
+//
+// Sound goes both ways in one exchange: a request carries what the microphone
+// heard, its answer what the producer listens to. Nothing is pushed, so a
+// slow client only loses its own sound. Sound never shows in a log.
+
+pub const TALKBACK_RATE_HZ: u64 = 48_000
+/// 20 ms. A block has one, two or three packets, or nothing.
+pub const TALKBACK_PACKET_FRAMES: u64 = 960
+pub const MAX_TALKBACK_BLOCK_FRAMES: u64 = 2_880
+/// Voice inputs granted at launch: one for each public slot.
+pub const MAX_TALKBACK_INPUTS: u64 = 8
+pub const MAX_TALKBACK_LEASE_MS: u64 = 10_000
+/// Largest request or answer, a quarter of the line limit.
+pub const MAX_TALKBACK_LINE_BYTES: u64 = 16 * 1024
+/// Positions stay exact in a JSON number.
+priv const MAX_TALKBACK_FRAME: u64 = 9_007_199_254_740_000
+
+/// Mono 16-bit little-endian at 48 kHz, as unpadded base64url.
+@derive(Eq)
+pub struct TalkPcm { pub raw: Vec<u8> }
+
+impl std.Show for TalkPcm {
+    fn show(_pcm: Self, mut out: str) { out.push("[redacted sound]") }
+}
+
+impl std.Json for TalkPcm {
+    fn to_json(pcm: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<str>(std.enc.base64_str(pcm.raw, .UrlNoPad), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<TalkPcm>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let value = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let bad = std.json.Bad { at: start, field: .Some("pcm"), expected: "bounded base64url", found: .Str }
+        if value.len() > std.enc.base64_encoded_len(MAX_TALKBACK_BLOCK_FRAMES * 2, .UrlNoPad) { fail bad }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(value), .UrlNoPad) catch { _ => fail bad }
+        TalkPcm { raw: move raw }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("pcm"), expected: "base64url", found: .Missing }
+    }
+}
+
+pub fn TalkPcm.frames(pcm: TalkPcm) -> u64 { pcm.raw.len() / 2 }
+
+pub fn TalkPcm.from_samples(samples: [f32]) -> TalkPcm {
+    let raw: Vec<u8> = Vec.with_capacity(samples.len() * 2)
+    for v in samples {
+        let held: f32 = if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+        let n = (held * 32_767.0).to_i64()
+        if n < 0 { n += 65_536 }
+        raw.push((n % 256).to_u8())
+        raw.push((n / 256).to_u8())
+    }
+    TalkPcm { raw: move raw }
+}
+
+pub fn TalkPcm.samples(pcm: TalkPcm) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(pcm.frames())
+    for i in 0..pcm.frames() {
+        let n = pcm.raw[i * 2].to_i64() + pcm.raw[i * 2 + 1].to_i64() * 256
+        if n >= 32_768 { n -= 65_536 }
+        out.push(n.to_f32() / 32_768.0)
+    }
+    move out
+}
+
+/// `first_frame` is the position in the sender's stream. It goes on where
+/// sound was dropped, so old and repeated blocks can be told from new ones.
+@derive(Eq, Show, std.Json)
+pub struct TalkSound { pub first_frame: u64, pub pcm: TalkPcm }
+
+pub fn TalkSound.none(first_frame: u64) -> TalkSound { TalkSound { first_frame, pcm: TalkPcm { raw: [] } } }
+
+/// The right to talk and listen. One session has it, for as long as it keeps
+/// asking. `run` changes when the daemon restarts, `epoch` with every claim.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalkLease { pub run: u64, pub epoch: u64 }
+
+/// One guest on one connection, in a public slot (1 to 8).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalkGuest { pub slot: u8, pub guest: u64, pub generation: u64 }
+
+/// One input as it is now; a replaced source has another generation.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalkInput { pub input: WireInputId, pub generation: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalkLevels {
+    /// -96 dB, which is silence, to +12 dB.
+    pub gain_millidb: i64
+    pub muted: bool
+    pub talk_gain_millidb: i64
+    /// Lower the guest's return while the producer talks.
+    pub dim: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TalkbackAction {
+    Status
+    /// `run` is that of the last status. Repeating it keeps the same lease.
+    Claim { run: u64 }
+    Release { lease: TalkLease }
+    Talk { lease: TalkLease, guest: TalkGuest, on: bool }
+    Listen { lease: TalkLease, guest: TalkGuest, on: bool }
+    /// Sends microphone sound, takes monitor sound, and keeps the lease. The
+    /// sound is dropped unless `key` is the present one: words spoken before
+    /// a guest was added are not for that guest.
+    Exchange { lease: TalkLease, key: u64, sound: TalkSound }
+    /// Puts a guest's voice on an input that was granted at launch, or takes
+    /// it off. `authority` is the server's state epoch. This is heard on air
+    /// if the input is.
+    Bind { run: u64, authority: u64, guest: TalkGuest, input: Option<TalkInput> }
+    Levels { run: u64, guest: TalkGuest, levels: TalkLevels }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TalkbackRequest {
+    pub request_id: str
+    pub action: TalkbackAction
+}
+
+/// The least role, also to look: the status names the guests.
+pub fn TalkbackRequest.role(_req: TalkbackRequest) -> Role { .Operator }
+
+/// Exchanges come many times a second and have a budget of their own.
+pub fn TalkbackRequest.is_sound(req: TalkbackRequest) -> bool { req.action is .Exchange { .. } }
+
+/// Why a request did nothing. Each has one fixed text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TalkFault {
+    Invalid
+    Forbidden
+    NativeOnly
+    Unavailable
+    Busy
+    Lapsed
+    Stale
+    NotGranted
+    InputBusy
+    Closing
+}
+
+pub fn TalkFault.message(f: TalkFault) -> str {
+    match f {
+        .Invalid => "the talkback request is invalid",
+        .Forbidden => "talkback needs an operator or administrator",
+        .NativeOnly => "talkback works only in the native applications",
+        .Unavailable => "guests or talkback are switched off",
+        .Busy => "another producer has the talkback",
+        .Lapsed => "the talkback lease is over; claim it again",
+        .Stale => "the guest, input or project changed; read the status again",
+        .NotGranted => "this input was not granted for guest voices at launch",
+        .InputBusy => "this input already carries another guest",
+        .Closing => "the daemon is closing talkback",
+    }
+}
+
+pub fn TalkFault.retryable(f: TalkFault) -> bool { f == .Busy }
+
+/// Why microphone sound was not used. The rest of the exchange went ahead.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TalkDrop {
+    /// No guest is being talked to.
+    Off
+    /// It was recorded for another choice of guests.
+    Key
+    Repeated
+    /// It took too long to get here.
+    Late
+    /// More sound than time has passed.
+    TooMuch
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TalkHealth { Unknown, Healthy, Degraded, Unhealthy }
+
+/// Why a guest's chosen return is silent.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TalkReturnFault { Missing, Excluded, Capacity }
+
+@derive(Eq, Show, std.Json)
+pub struct TalkLine {
+    pub guest: TalkGuest
+    pub name: str
+    pub input: Option<TalkInput>
+    /// The guest's microphone may be used.
+    pub microphone: bool
+    pub talking: bool
+    pub listening: bool
+    pub levels: TalkLevels
+    pub fault: Option<TalkReturnFault>
+    pub delay_ms: Option<u32>
+    pub delay: TalkHealth
+    /// As the guest's browser reports it.
+    pub echo: TalkHealth
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalkInputRow {
+    pub input: WireInputId
+    /// None while the input is closed or not in the project.
+    pub generation: Option<u64>
+    /// The slot whose guest it carries.
+    pub slot: Option<u8>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TalkDeskStatus {
+    pub run: u64
+    /// A session has the lease, and it is this one if `lease` is there.
+    pub held: bool
+    pub lease: Option<TalkLease>
+    pub expires_in_ms: u64
+    pub key: u64
+    pub lines: Vec<TalkLine>
+    /// Everything granted at launch.
+    pub inputs: Vec<TalkInputRow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TalkSoundReply {
+    pub lease: TalkLease
+    pub expires_in_ms: u64
+    pub key: u64
+    /// Some guest hears the producer. False after the last one was lost.
+    pub talking: bool
+    pub dropped: Option<TalkDrop>
+    pub sound: TalkSound
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TalkbackAnswer {
+    /// Also the answer to every request that changed something.
+    Status(TalkDeskStatus)
+    Sound(TalkSoundReply)
+    Refused(TalkFault)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TalkbackMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub answer: TalkbackAnswer
+}
+
+// ---- Checks --------------------------------------------------------------
+
+priv fn bad_talk(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid talkback" } }
+
+pub fn TalkSound.validate(sound: TalkSound) fails { WireError } {
+    let bytes = sound.pcm.raw.len()
+    if bytes % (TALKBACK_PACKET_FRAMES * 2) != 0 || bytes > MAX_TALKBACK_BLOCK_FRAMES * 2 { fail bad_talk("pcm") }
+    if sound.first_frame > MAX_TALKBACK_FRAME { fail bad_talk("first_frame") }
+}
+
+priv fn talk_lease_valid(lease: TalkLease) fails { WireError } {
+    if lease.run == 0 || lease.epoch == 0 { fail bad_talk("lease") }
+}
+
+pub fn TalkGuest.validate(g: TalkGuest) fails { WireError } {
+    // Guest 1 is the producer.
+    if g.slot == 0 || g.slot > MAX_GUEST_SLOTS || g.guest < 2 || g.generation == 0 { fail bad_talk("guest") }
+}
+
+pub fn TalkLevels.validate(l: TalkLevels) fails { WireError } {
+    for gain in [l.gain_millidb, l.talk_gain_millidb] { if gain < -96_000 || gain > 12_000 { fail bad_talk("gain") } }
+}
+
+pub fn TalkbackRequest.validate(req: TalkbackRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.action {
+        .Status => {},
+        .Claim { run } => if run == 0 { fail bad_talk("run") },
+        .Release { lease } => talk_lease_valid(lease)?,
+        .Talk { lease, guest, .. } => {
+            talk_lease_valid(lease)?
+            guest.validate()?
+        },
+        .Listen { lease, guest, .. } => {
+            talk_lease_valid(lease)?
+            guest.validate()?
+        },
+        .Exchange { lease, sound, .. } => {
+            talk_lease_valid(lease)?
+            sound.validate()?
+        },
+        .Bind { run, guest, input, .. } => {
+            if run == 0 { fail bad_talk("run") }
+            guest.validate()?
+            if input is .Some(row) && row.input.value == 0 { fail bad_talk("input") }
+        },
+        .Levels { run, guest, levels } => {
+            if run == 0 { fail bad_talk("run") }
+            guest.validate()?
+            levels.validate()?
+        },
+    }
+}
+
+pub fn TalkDeskStatus.validate(s: TalkDeskStatus) fails { WireError } {
+    if s.run == 0 { fail bad_talk("run") }
+    if s.expires_in_ms > MAX_TALKBACK_LEASE_MS { fail bad_talk("expires_in_ms") }
+    if s.lease is .Some(lease) {
+        talk_lease_valid(lease)?
+        if !s.held || lease.run != s.run { fail bad_talk("lease") }
+    }
+    if s.lines.len() > MAX_GUEST_SLOTS.to_u64() { fail bad_talk("lines") }
+    for i in 0..s.lines.len() {
+        let line = s.lines[i]
+        line.guest.validate()?
+        line.levels.validate()?
+        if line.name.len() > MAX_GUEST_NAME_BYTES { fail bad_talk("name") }
+        for j in 0..i { if s.lines[j].guest.slot == line.guest.slot || s.lines[j].guest.guest == line.guest.guest { fail bad_talk("lines") } }
+    }
+    if s.inputs.len() > MAX_TALKBACK_INPUTS { fail bad_talk("inputs") }
+    for i in 0..s.inputs.len() {
+        if s.inputs[i].input.value == 0 { fail bad_talk("inputs") }
+        if s.inputs[i].slot is .Some(slot) && (slot == 0 || slot > MAX_GUEST_SLOTS) { fail bad_talk("slot") }
+        for j in 0..i { if s.inputs[j].input == s.inputs[i].input { fail bad_talk("inputs") } }
+    }
+}
+
+pub fn TalkbackMessage.validate(m: TalkbackMessage) fails { WireError } {
+    validate_request_id(m.request_id)?
+    match m.answer {
+        .Status(status) => status.validate()?,
+        .Sound(reply) => {
+            talk_lease_valid(reply.lease)?
+            if reply.expires_in_ms > MAX_TALKBACK_LEASE_MS { fail bad_talk("expires_in_ms") }
+            reply.sound.validate()?
+        },
+        .Refused(_) => {},
+    }
+}

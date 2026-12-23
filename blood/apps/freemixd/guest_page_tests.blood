@@ -1,0 +1,120 @@
+namespace freemixd_main
+
+priv const GP_HEX: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv layer GuestMediaProbe: GuestMedia {
+    fn open(ticket: str) fails { freemix.protocol.GuestRefusal } {
+        if ticket != "fmt1_${GP_HEX}" { fail freemix.protocol.GuestRefusal.StaleMedia }
+    }
+    fn script() -> str { "" }
+}
+
+priv const GP_SCRIPT: str = "globalThis.FreeMixGuestMedia={start(host){return {update(){},close(){}};}};"
+
+priv layer GuestScriptProbe(text: str): GuestMedia {
+    fn open(_ticket: str) fails { freemix.protocol.GuestRefusal } { fail freemix.protocol.GuestRefusal.Unavailable }
+    fn script() -> str { text.clone() }
+}
+
+priv fn gp_media(ticket: str) -> http.TestReq {
+    http.TestReq.post("/v1/guest/media").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+        .header("Content-Type", "application/json").header("Authorization", "Bearer fms1_${GP_HEX}").body_text("{\"ticket\":\"${ticket}\"}")
+}
+
+priv fn gp_act(json: str) -> bool {
+    match (try std.json.decode<freemix.protocol.GuestActRequest>("{\"epoch\":4,\"act\":${json}}")) {
+        .Ok(request) => (try request.validate()).is_ok(),
+        .Err(_) => false,
+    }
+}
+
+test "guest lobby: the page runs only its own script and is served only over TLS" {
+    provide { GuestInnerApp, GuestMedia.Off } {
+        provide { GuestPage(false) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(http.TestReq.get("/guest")).status == 503
+        } }
+        provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(http.TestReq.get("/hello")).status == 200 && server.call(http.TestReq.post("/guest")).status == 405
+            for path in ["/guest", "/guest?lang=es"] {
+                let page = server.call(http.TestReq.get(path))
+                assert page.status == 200 && page.headers_all("Cache-Control")[0] == "no-store" && page.headers_all("Referrer-Policy")[0] == "no-referrer"
+                let html = page.body_text()?
+                let policy = page.headers_all("Content-Security-Policy")[0].clone()
+                assert html.split("<script>").len() == 2 && html.split("<style>").len() == 2 && !html.contains(" style=") && !html.contains(" src=")
+                let script = html.split("<script>")[1].split("</script>")[0].clone()
+                let style = html.split("<style>")[1].split("</style>")[0].clone()
+                assert policy.contains("script-src 'sha256-${std.enc.base64_str(std.crypto.sha256(script), .Standard)}'")
+                assert policy.contains("style-src 'sha256-${std.enc.base64_str(std.crypto.sha256(style), .Standard)}'")
+                assert policy.contains("default-src 'none'") && policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe")
+                // Every element the script names is on the page exactly once.
+                let parts = script.split("$('")
+                for i in 1..parts.len() {
+                    let id = parts[i].split("'")[0].clone()
+                    assert html.split(" id='${id}'").len() == 2
+                }
+                for id in ["micon", "micoff", "micstate", "micshare", "camon", "camoff", "camstate", "camshare"] { assert html.split(" id='${id}'").len() == 2 }
+            }
+            assert server.call(http.TestReq.get("/guest?lang=es")).body_text()?.contains("<html lang='es'>")
+            assert server.call(gp_media("fmt1_${GP_HEX}")).status == 503
+        } }
+    }
+}
+
+test "guest lobby: the media host's script is allowed by its own hash and cannot leave its element" {
+    let hash = std.enc.base64_str(std.crypto.sha256(GP_SCRIPT), .Standard)
+    provide { GuestInnerApp, GuestScriptProbe(GP_SCRIPT) } { provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
+        let server = http.TestServer.new()?
+        let page = server.call(http.TestReq.get("/guest"))
+        let policy = page.headers_all("Content-Security-Policy")[0].clone()
+        assert policy.contains("' 'sha256-${hash}'; media-src blob:; style-src") && !policy.contains("unsafe")
+        // It runs first, so the page's own script finds it.
+        assert page.body_text()?.contains("<script>${GP_SCRIPT}</script><script>")
+    } } }
+    for bad in ["x</script><script>y", "<!-- x"] {
+        provide { GuestInnerApp, GuestScriptProbe(bad.clone()) } { provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let page = server.call(http.TestReq.get("/guest"))
+            assert page.body_text()?.split("<script>").len() == 2 && !page.headers_all("Content-Security-Policy")[0].contains("blob:")
+        } } }
+    }
+    // The script is handed requests that carry the seat token, not the token.
+    assert GUEST_SCRIPT.contains("ticket:ticket.token,generation:") && !GUEST_SCRIPT.contains("token,token") && GUEST_SCRIPT.contains("url.origin!==location.origin")
+}
+
+test "guest lobby: the script keeps secrets out of logs, markup and lasting storage" {
+    for never in ["console.", "innerHTML", "insertAdjacentHTML", "document.write", "localStorage", "document.cookie", "eval(", "</", "<!--"] {
+        assert !GUEST_SCRIPT.contains(never)
+    }
+    assert GUEST_SCRIPT.contains("history.replaceState(null,'',location.pathname+location.search)")
+    // One place opens a device, and only button and picker handlers call it.
+    assert GUEST_SCRIPT.split("getUserMedia(").len() == 2 && GUEST_SCRIPT.split("open(mic,").len() == 3 && GUEST_SCRIPT.split("open(cam,").len() == 3
+    // Sharing starts off, and a device that closes stops sharing.
+    assert GUEST_SCRIPT.contains("mic={track:null,share:false") && GUEST_SCRIPT.contains("cam={track:null,share:false") && GUEST_SCRIPT.contains("device.track=null;device.share=false;")
+}
+
+test "guest lobby: the shapes the script sends are the ones the lobby reads" {
+    for good in [
+        "{\"Pong\":{\"probe\":9}}", "\"Ticket\"", "\"Leave\"", "{\"Say\":{\"to\":{\"Guest\":{\"guest\":1}},\"body\":\"hi\"}}",
+        "{\"Say\":{\"to\":{\"Group\":{\"group\":1}},\"body\":\"hi\"}}", "{\"Signal\":{\"generation\":2,\"kind\":\"CandidatesDone\",\"body\":\"\"}}",
+        "{\"Report\":{\"report\":{\"camera\":\"Disabled\",\"microphone\":\"PermissionDenied\",\"speaker\":\"Unknown\",\"audio_on\":false,\"video_on\":false,\"round_trip_ms\":4}}}",
+    ] { assert gp_act(good) }
+    let ticket = freemix.protocol.GuestActReply.Ticket { ticket: freemix.protocol.GuestTicketReply { token: "x", generation: 2, expires_in_ms: 3 } }
+    assert std.json.encode(ticket) == "{\"Ticket\":{\"ticket\":{\"token\":\"x\",\"generation\":2,\"expires_in_ms\":3}}}"
+    let row = freemix.protocol.GuestSignalRow { seq: 1, generation: 2, kind: .Answer, body: "v=0" }
+    assert std.json.encode(row) == "{\"seq\":1,\"generation\":2,\"kind\":\"Answer\",\"body\":\"v=0\"}"
+}
+
+test "guest lobby: a media ticket is checked before the host sees it" {
+    provide { GuestInnerApp, GuestMediaProbe } { provide { GuestPage(true) } { provide { http.Exchange.FromApp } {
+        let server = http.TestServer.new()?
+        assert server.call(gp_media("fmt1_${GP_HEX}")).status == 200
+        assert server.call(gp_media("fms1_${GP_HEX}")).status == 400
+        assert server.call(gp_media("fmt1_${GP_HEX}").header("Sec-Fetch-Site", "cross-site")).status == 403
+        assert server.call(http.TestReq.get("/v1/guest/media")).status == 405
+        let bare = http.TestReq.post("/v1/guest/media").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+            .header("Content-Type", "application/json").body_text("{\"ticket\":\"fmt1_${GP_HEX}\"}")
+        assert server.call(bare).status == 401
+    } } }
+}

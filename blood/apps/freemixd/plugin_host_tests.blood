@@ -1,0 +1,343 @@
+namespace freemixd_main
+
+// The children are the in-tree plugin host's own state machine, in memory. No
+// process is started and no real file is opened.
+
+priv struct ChainChild {
+    spec: freemix.process.ProcSpec
+    state: freemix.plugins.ChildHostState
+    out: Vec<u8> = []
+    ended: bool = false
+    gone: bool = false
+    /// Takes requests without answering.
+    silent: bool = false
+}
+
+priv service ChainStage {
+    fn count() -> u64
+    fn live() -> u64
+    fn program(id: u64) -> freemix.process.ProcSpec
+    fn end(id: u64)
+    fn hush(id: u64, on: bool)
+}
+
+priv fn chain_child() -> freemix.plugins.ChildHostState
+    fails { freemix.plugin_api.HostError, freemix.plugins.IpcError } {
+    let api = freemix.plugin_api.ApiVersion.new(freemix.plugins.AUDIO_API_MAJOR, freemix.plugins.AUDIO_API_MINOR)
+    let host = freemix.plugin_api.PluginHost.new(api, freemix.plugin_api.ProtocolLimits.default_limits(),
+        freemix.plugin_api.StateEpoch.new(1))?
+    freemix.plugins.ChildHostState.new(api, host, freemix.plugins.audio_ipc_limits())?
+}
+
+priv layer ChainPipes: freemix.process.Processes, ChainStage {
+    let kids: std.sync.Mutex<Vec<ChainChild>> = std.sync.Mutex.new([])
+    fn count() -> u64 { kids.with { k => k.len() } }
+    fn live() -> u64 { kids.with { k => k.count { c => !c.gone } } }
+    fn program(id: u64) -> freemix.process.ProcSpec { kids.with { k => k[id - 1].spec.clone() } }
+    fn end(id: u64) { kids.with { mut k => k[id - 1].ended = true } }
+    fn hush(id: u64, on: bool) { kids.with { mut k => k[id - 1].silent = on } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let state = chain_child() catch { _ => fail freemix.process.ProcError.Unsupported }
+        kids.with { mut k =>
+            k.push(ChainChild { spec: spec.clone(), state: state.clone() })
+            k.len()
+        }
+    }
+    fn write(id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        // A pipe takes part of a block at a time.
+        let part = bytes[0..std.num.min<u64>(bytes.len(), 9_001)].to_vec()
+        let n = part.len()
+        kids.with { mut k =>
+            if !k[id - 1].silent {
+                for reply in freemix.plugins.handle_host_message(mut k[id - 1].state, part.view_of()) {
+                    let frame = freemix.plugins.encode_host_reply(reply, freemix.plugins.audio_ipc_limits()) catch { _ => [] }
+                    k[id - 1].out.push_bytes(frame.view_of())
+                }
+            }
+        }
+        .Moved { bytes: n }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let room = std.num.min<u64>(into.len(), 7_001)
+        let (data, ended) = kids.with { mut k =>
+            let n = std.num.min<u64>(room, k[id - 1].out.len())
+            let d = k[id - 1].out[0..n].to_vec()
+            k[id - 1].out.consume(n)
+            (d, k[id - 1].ended)
+        }
+        for i in 0..data.len() { into[i] = data[i] }
+        if !data.is_empty() { .Moved { bytes: data.len() } } else if ended { .Closed } else { .Blocked }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let ended = kids.with { k => k[id - 1].ended }
+        freemix.process.ProcStatus { id, pid: 1, phase: if ended { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 0 }
+    }
+    fn close(_id: u64, _port: freemix.process.ProcPort) {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn stderr(_id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn stop(id: u64, _policy: freemix.process.StopPolicy) { kids.with { mut k => k[id - 1].ended = true } }
+    fn release(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+    fn abort(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+}
+
+/// MemFs with the permission bits a real disk would report.
+priv layer ChainDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .File {
+            st.mode = if path.ends_with("helper") { 0o100755 } else if path.ends_with("shared") { 0o100644 } else { 0o100600 }
+            if st.inode == 0 { st.inode = 7 }
+        }
+        st
+    }
+    ..
+}
+
+priv fn chain_config(p: freemix.model.Project) -> freemix.daemon_arguments.DaemonConfig {
+    let c = iso_config(p)
+    c.project = "/show.freemix"
+    c
+}
+
+priv const CHAIN_TRIM: str = "freemix.reference.trim"
+priv const CHAIN_FLIP: str = "freemix.reference.polarity"
+
+/// Input 0 runs a trim of -20 dB in a process, a built-in polarity change and
+/// a plugin nobody approved.
+priv fn chain_project() -> freemix.model.Project fails { BootError } {
+    let p = iso_project()?
+    let id = p.inputs[0].id
+    p.input_audio_strips.retain { s => s.input != id }
+    let gain = freemix.model.PluginParam { name: "gain_millidb", bits: std.f32.to_bits(-20_000.0) }
+    p.input_audio_strips.push(freemix.model.InputAudioStrip {
+        input: id,
+        plugins: freemix.model.PluginChain { slots: [
+            freemix.model.PluginSlot { plugin: CHAIN_TRIM.clone(), parameters: [gain] },
+            freemix.model.PluginSlot { plugin: CHAIN_FLIP.clone() },
+            freemix.model.PluginSlot { plugin: "vendor.unknown" },
+        ] },
+    })
+    move p
+}
+
+priv fn chain_files(p: freemix.model.Project, plugin: str, program: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tools")?
+    std.sys.Fs.make_dir_all("/show.freemix")?
+    for path in ["/tools/helper", "/tools/page", "/show.freemix/helper"] { std.sys.Fs.write_atomic(path, b"fixture")? }
+    let text = "{\"version\":1,\"plugins\":[{\"input\":${p.inputs[0].id.value},\"plugin\":\"${plugin}\",\"program\":\"${program}\"}]}"
+    std.sys.Fs.write_atomic("/tools/plugins", std.bytes.of_str(text))?
+}
+
+priv fn chain_launch(path: str) -> PluginLaunch { PluginLaunch { file: .Some(path.clone()) } }
+
+priv fn chain_sound(p: freemix.model.Project, value: f32) -> Vec<freemix.live_audio.SourceBlock> {
+    [freemix.live_audio.SourceBlock { input: p.inputs[0].id, samples: Vec.filled(3200, value) },
+        freemix.live_audio.SourceBlock { input: p.inputs[1].id, samples: Vec.filled(3200, value) }]
+}
+
+/// One tick and the reactor turns after it. Returns the last sample of each input.
+priv fn chain_step(mut desk: PluginDesk, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64) -> (f32, f32)
+    needs { std.sys.Fs, freemix.process.Processes } {
+    let blocks = chain_sound(p, 0.5)
+    plugin_tick(mut desk, show, mut blocks, 1600, now_ms)
+    for _ in 0..4 { plugin_poll(mut desk, now_ms) }
+    let sound: (f32, f32) = (9.0, 9.0)
+    for b in blocks {
+        if b.input == p.inputs[0].id { sound.0 = b.samples[3199] }
+        if b.input == p.inputs[1].id { sound.1 = b.samples[3199] }
+    }
+    sound
+}
+
+priv fn chain_command(show: freemix.engine.ShowState, slot: u32, operation: freemix.protocol.PluginDeskOperation)
+    -> freemix.protocol.PluginDeskCommand {
+    let row = show.inputs[0]
+    freemix.protocol.PluginDeskCommand {
+        input: freemix.protocol.WireInputId { value: row.id.value }, generation: row.generation,
+        fingerprint: freemix.control.plugin_desk_fingerprint(freemix.engine.saved_plugin_chain(row)), slot, operation: operation.clone(),
+    }
+}
+
+/// Commits an edit to the show, as the authority does.
+priv fn chain_edit(mut show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, slot: u32,
+    operation: freemix.protocol.PluginDeskOperation) {
+    match freemix.control.plugin_desk_plan(chain_command(show, slot, operation), show, caller) {
+        .Ok(edit) => {
+            let done = freemix.engine.apply_plugin_chain(mut show, edit)
+            assert done is .Ok(changed) && changed
+        },
+        .Err(_) => { assert false },
+    }
+}
+
+priv fn chain_target(show: freemix.engine.ShowState, plugin: str) -> freemix.control.PluginRestartTarget {
+    freemix.control.PluginRestartTarget { input: show.inputs[0].id, generation: show.inputs[0].generation, plugin: plugin.clone() }
+}
+
+priv fn chain_near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0001 }
+
+priv fn chain_slot(desk: PluginDesk, i: u64) -> PluginSlotStatus {
+    let report = describe_plugins(desk) ?? PluginReport { delay_frames: 0, slots: [], late_frames: 0, ended_inputs: [] }
+    report.slots[i].clone()
+}
+
+test "plugin live: the option and the file are exact, private and never repeated" {
+    let (rest, launch) = take_plugin_options(opt_strings(["serve", "--audio-plugins", "/tools/plugins", "--port", "1"]))?
+    assert rest == opt_strings(["serve", "--port", "1"]) && launch == chain_launch("/tools/plugins")
+    for words in [opt_strings(["--audio-plugins", "hidden"]), opt_strings(["--audio-plugins=hidden"])] {
+        assert (try take_plugin_options(words)) is .Err(e) && !e.message.contains("hidden")
+    }
+    assert (try take_plugin_options(opt_strings(["--audio-plugins=/a", "--audio-plugins=/b"]))).is_err()
+    provide { std.sys.MemFs } { provide { ChainDisk } {
+        let p = chain_project()?
+        let show = freemix.engine.from_project(p)?
+        let config = chain_config(p)
+        chain_files(p, CHAIN_TRIM, "/tools/helper")?
+        assert (try prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(config.clone()))).is_ok()
+        assert (try prepare_plugins(chain_launch("/tools/plugins"), show, p, .None)).is_err()
+        assert describe_plugins(prepare_plugins(PluginLaunch {}, show, p, .None)?).is_none()
+        std.sys.Fs.write_atomic("/tools/shared", std.sys.Fs.read("/tools/plugins")?)?
+        std.sys.Fs.write_atomic("/show.freemix/plugins", std.sys.Fs.read("/tools/plugins")?)?
+        for path in ["/tools/shared", "/show.freemix/plugins", "/tools/missing"] {
+            assert (try prepare_plugins(chain_launch(path), show, p, .Some(config.clone()))) is .Err(e) && !e.message.contains(path)
+        }
+        for (plugin, program) in [("vendor.other", "/tools/helper"), (CHAIN_TRIM, "/tools/page"), (CHAIN_TRIM, "/show.freemix/helper"), (CHAIN_TRIM, "helper")] {
+            chain_files(p, plugin, program)?
+            assert (try prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(config.clone()))) is .Err(e) && !e.message.contains(program)
+        }
+        chain_files(p, CHAIN_TRIM, "/tools/helper")?
+        let color = p.clone()
+        color.inputs[0].kind = .Color
+        assert (try prepare_plugins(chain_launch("/tools/plugins"), show, color, .Some(config.clone()))).is_err()
+    } }
+}
+
+test "plugin live: a chain runs in order, stays in step, survives crashes and takes edits" {
+    provide { std.sys.MemFs, ChainPipes } { provide { ChainDisk } {
+        let p = chain_project()?
+        let show = freemix.engine.from_project(p)?
+        chain_files(p, CHAIN_TRIM, "/tools/helper")?
+        let desk = prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(chain_config(p)))?
+        assert ChainStage.count() == 0
+        // The mixer must run neither this chain nor a plugin it does not know.
+        let mixed = plugin_mixer_project(desk, show, p) ?? p.clone()
+        for s in mixed.input_audio_strips { assert s.plugins.slots.is_empty() }
+        assert freemix.live_audio.LiveAudio.new(mixed, show)?.next_frames() == 1600
+
+        // Before the plugin is up its place is skipped. Both inputs are equally late.
+        let first = chain_step(mut desk, show, p, 0)
+        assert first.0 == 0.0 && first.1 == 0.0
+        let spec = ChainStage.program(1)
+        assert spec.program == "/tools/helper" && spec.args == opt_strings(["--mode", "native"]) && spec.stdin && spec.stdout
+        let now: u64 = 0
+        let sound: (f32, f32) = (0.0, 0.0)
+        for _ in 0..8 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert chain_near(sound.0, -0.05) && sound.1 == 0.5
+        let report = describe_plugins(desk) ?? PluginReport { delay_frames: 0, slots: [], late_frames: 0, ended_inputs: [] }
+        assert report.delay_frames == 1840 && report.slots.len() == 3
+        assert report.slots[0].state == "running" && report.slots[1].state == "built_in" && report.slots[2].state == "not_granted"
+        assert !std.json.encode(report).contains("tools")
+
+        let operator = freemix.ingress.CallerContext { role: .Operator, ..bun_viewer() }
+        chain_edit(mut show, operator, 1, .Bypass { bypassed: true })
+        chain_edit(mut show, operator, 0, .SetParameter { name: "gain_millidb", value_bits: std.f32.to_bits(0.0) })
+        for _ in 0..6 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert chain_near(sound.0, 0.5) && sound.1 == 0.5
+        // A setting the preflight stops never reaches the show. If one gets
+        // through, the plugin refuses it and plays on with its own.
+        let loud: freemix.protocol.PluginDeskOperation = .SetParameter { name: "gain_millidb", value_bits: std.f32.to_bits(90_000.0) }
+        assert plugin_edit_refusal(desk, show, operator, chain_command(show, 0, loud)) is .Some(why) && why.issue == "plugin_setting_refused"
+        chain_edit(mut show, operator, 0, loud)
+        for _ in 0..3 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert chain_slot(desk, 0).edit_refused && chain_slot(desk, 0).state == "running" && chain_near(sound.0, 0.5)
+        // An edit of something else does not send it again.
+        chain_edit(mut show, operator, 1, .Bypass { bypassed: false })
+        for _ in 0..6 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert chain_slot(desk, 0).edit_refused && chain_near(sound.0, -0.5)
+        chain_edit(mut show, operator, 0, .SetParameter { name: "gain_millidb", value_bits: std.f32.to_bits(0.0) })
+        chain_edit(mut show, operator, 0, .Move { to: 1 })
+        for _ in 0..6 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert chain_slot(desk, 0).plugin == CHAIN_FLIP && !chain_slot(desk, 1).edit_refused && chain_near(sound.0, -0.5)
+        assert ChainStage.count() == 1
+
+        // Three crashes: sound goes on with the rest of the chain, then the plugin stays out.
+        for crash in 0..3 {
+            ChainStage.end(ChainStage.count())
+            for _ in 0..4 { now += 33; sound = chain_step(mut desk, show, p, now) }
+            assert chain_near(sound.0, -0.5) && sound.1 == 0.5
+            now += 500
+            for _ in 0..4 { now += 33; sound = chain_step(mut desk, show, p, now) }
+            let state = chain_slot(desk, 1).state
+            assert state == (if crash < 2 { "running" } else { "quarantined" })
+        }
+        assert ChainStage.count() == 3 && ChainStage.live() == 0 && chain_slot(desk, 1).fault == .Some("exited")
+        let samples = plugin_desk_samples(desk)
+        assert samples[1].live.phase is .Quarantined && samples[0].live.phase is .BuiltIn && samples[2].live.phase is .NotGranted
+        let target = chain_target(show, CHAIN_TRIM)
+        let old = freemix.control.PluginRestartTarget { generation: target.generation + 1, ..target.clone() }
+        assert (try plugin_restart(mut desk, show, old)) is .Err(.NotOurs)
+        assert (try plugin_restart(mut desk, show, chain_target(show, CHAIN_FLIP))) is .Err(.Invalid)
+        plugin_restart(mut desk, show, target)?
+        for _ in 0..4 { now += 33; sound = chain_step(mut desk, show, p, now) }
+        assert ChainStage.count() == 4 && chain_slot(desk, 1).state == "running"
+
+        // A silent plugin costs its effect, not the sound, and is then ended.
+        ChainStage.hush(4, true)
+        for _ in 0..12 { now += 33; sound = chain_step(mut desk, show, p, now); assert sound.1 == 0.5 }
+        assert chain_slot(desk, 1).dropped_blocks > 0 && chain_near(sound.0, 0.5)
+        now += 1_000
+        plugin_poll(mut desk, now)
+        assert chain_slot(desk, 1).fault == .Some("stalled")
+
+        assert close_plugins(mut desk) && close_plugins(mut desk) && ChainStage.live() == 0
+    } }
+}
+
+test "plugin live: a reopened row and a changed program end the approval" {
+    provide { std.sys.MemFs, ChainPipes } { provide { ChainDisk } {
+        let p = chain_project()?
+        let show = freemix.engine.from_project(p)?
+        chain_files(p, CHAIN_TRIM, "/tools/helper")?
+        let desk = prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(chain_config(p)))?
+        for i in 0..4 { let _ = chain_step(mut desk, show, p, i * 33) }
+        assert ChainStage.live() == 1
+        show.inputs[0].generation += 1
+        for i in 4..10 { let _ = chain_step(mut desk, show, p, i * 33) }
+        assert ChainStage.count() == 1 && ChainStage.live() == 0
+        let report = describe_plugins(desk) ?? PluginReport { delay_frames: 0, slots: [], late_frames: 0, ended_inputs: [] }
+        assert report.slots.is_empty() && report.ended_inputs == [p.inputs[0].id.value].to_vec()
+        // The sound goes on without the chain, still in step.
+        let sound = chain_step(mut desk, show, p, 400)
+        assert sound.0 == 0.5 && sound.1 == 0.5
+        assert close_plugins(mut desk)
+
+        show.inputs[0].generation -= 1
+        let again = prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(chain_config(p)))?
+        std.sys.Fs.write_atomic("/tools/helper", b"another program")?
+        for i in 0..3 { let _ = chain_step(mut again, show, p, i * 33) }
+        assert ChainStage.count() == 1 && chain_slot(again, 0).state == "refused"
+        assert chain_slot(again, 0).fault == .Some("program_changed")
+        assert (try plugin_restart(mut again, show, chain_target(show, CHAIN_TRIM))) is .Err(.Invalid)
+        assert close_plugins(mut again)
+    } }
+}
+
+test "plugin live: a preflight never lets an edit silence the mixer" {
+    let p = chain_project()?
+    let show = freemix.engine.from_project(p)?
+    show.inputs[0].locked = false
+    let operator = freemix.ingress.CallerContext { role: .Operator, ..bun_viewer() }
+    let off = PluginDesk {}
+    // Without approvals the mixer runs the chain, and it only knows the built-in ones.
+    chain_edit(mut show, operator, 2, .Bypass { bypassed: true })
+    let on = chain_command(show, 2, .Bypass { bypassed: false })
+    assert plugin_edit_refusal(off, show, operator, on) is .Some(why) && why.issue == "plugin_not_granted"
+    assert plugin_edit_refusal(off, show, operator, chain_command(show, 0, .Move { to: 2 })).is_none()
+    let bad: freemix.protocol.PluginDeskOperation = .SetParameter { name: "gain_millidb", value_bits: std.f32.to_bits(90_000.0) }
+    assert plugin_edit_refusal(off, show, operator, chain_command(show, 0, bad)) is .Some(why) && why.issue == "plugin_setting_refused"
+    // Stale and forbidden commands are the authority's to answer.
+    on.fingerprint ^= 1
+    assert plugin_edit_refusal(off, show, operator, on).is_none()
+    assert plugin_edit_refusal(off, show, bun_viewer(), chain_command(show, 0, bad)).is_none()
+}

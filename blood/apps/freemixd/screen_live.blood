@@ -54,9 +54,16 @@ priv fn pick_screen_window(windows: Vec<freemix.devices.ScreenWindow>, selector:
 /// Resolves one launch grant. Runs queries, so call it before the reactor
 /// starts. A named window wins over the display number, which counts from 1.
 priv fn grant_screen(mut host: ScreenLive, row: freemix.model.Input, ticket: InputTicket)
-    needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs } fails { MediaError } {
+    needs { freemix.live_source.KitFeeds, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { MediaError } {
     let id = row.id
     let .ScreenCapture { config } = row.kind else { fail input_error(id, "expected screen capture") }
+    if freemix.live_source.KitFeeds.available() {
+        // Never falls back to a capture tool, which could ask for permission.
+        let target = screenkit_target(id, config)?
+        host.grants.push(ScreenGrant { ticket, source: row.kind.clone(), target })
+        return
+    }
     let target = try {
         if !config.window.trim().is_empty() {
             freemix.devices.ScreenTarget.Window(pick_screen_window(freemix.devices.screen_windows()?, config.window)?)

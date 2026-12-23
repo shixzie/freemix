@@ -1,0 +1,491 @@
+namespace freemixd_main
+
+// The producer's side of `Talkback` over a control session (AU-008, RC-002).
+//
+//   native session --TalkbackRequest--> talk_desk_request --> Talkback, GuestLobby
+//   every tick --------> talk_desk_tick --> who may still talk, and to whom
+//
+// `Talkback` moves sound and `GuestLobby` knows the guests; this decides
+// which session may use them, for how long, and which inputs may carry a
+// guest's voice. It lives beside `Talkback` under the media lock, and has no
+// device, socket or thread. Nothing here is saved or journaled.
+//
+// Whoever is talked to is only ever set here. The tick takes back a talk key
+// that something else pressed, so nobody can open this producer's microphone
+// to a guest, and a key never outlives its lease or the guest's connection.
+
+/// A lease ends unless its session asks for something within this time.
+priv const TALK_LEASE_MS: u64 = 2_000
+/// Microphone sound that comes later than this is dropped.
+priv const TALK_LATE_FRAMES: i64 = 7_200
+/// Microphone sound waiting for the mixer: 120 ms.
+priv const TALK_WAIT_FRAMES: u64 = 5_760
+/// How much sound may come at once after a pause: 200 ms.
+priv const TALK_SPARE_FRAMES: u64 = 9_600
+priv const TALK_VOICE_OPTION: str = "--guest-voice"
+
+/// The lease and what it holds down. Meaningless while `held` is false.
+priv struct TalkHold {
+    held: bool = false
+    principal: u64 = 0
+    session: u64 = 0
+    epoch: u64 = 0
+    until_ms: u64 = 0
+    talk: Vec<freemix.protocol.TalkGuest> = []
+    /// Where the next microphone block may start.
+    next_frame: u64 = 0
+    /// Position minus time of the most punctual block, in frames.
+    lead: Option<i64> = .None
+    lead_ms: u64 = 0
+    /// Frames that may still come, as of `spare_ms`.
+    spare: u64 = TALK_SPARE_FRAMES
+    spare_ms: u64 = 0
+    waiting: Vec<f32> = []
+}
+
+/// The guest whose voice an input carries. It outlives a lost connection of
+/// that guest, but not another slot, input generation or project.
+priv struct TalkBinding {
+    guest: freemix.protocol.TalkGuest
+    input: freemix.protocol.TalkInput
+}
+
+priv struct TalkDesk {
+    run: u64
+    authority: u64
+    grants: Vec<u64>
+    roster: Vec<freemix.protocol.TalkInput>
+    bindings: Vec<TalkBinding> = []
+    hold: TalkHold = TalkHold {}
+    /// Both only grow, so nothing late can fit a newer lease.
+    epochs: u64 = 0
+    key: u64 = 0
+    closing: bool = false
+}
+
+// ---- Launch --------------------------------------------------------------
+
+/// The open inputs of the running show.
+priv fn talk_roster(show: freemix.engine.ShowState) -> Vec<freemix.protocol.TalkInput> {
+    let out: Vec<freemix.protocol.TalkInput> = []
+    for input in show.inputs {
+        if input.lifecycle.closed { continue }
+        out.push(freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: input.id.value }, generation: input.generation })
+    }
+    out
+}
+
+priv fn talk_option_error(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// The value of one `--guest-voice`: input IDs joined by commas.
+priv fn parse_talk_grants(text: str) -> Vec<u64> fails { freemix.daemon_arguments.ArgError } {
+    let out: Vec<u64> = []
+    for word in std.text.split(text, ",") {
+        let id = freemix.protocol.parse_canonical_u64(word) ?? 0
+        if id == 0 || out.len() >= freemix.protocol.MAX_TALKBACK_INPUTS || out.contains(id) {
+            fail talk_option_error("${TALK_VOICE_OPTION} needs up to 8 different input IDs, joined by commas")
+        }
+        out.push(id)
+    }
+    out
+}
+
+/// `run` must be fresh and nonzero. Every granted ID must be an open input of
+/// the show that was loaded.
+priv fn new_talk_desk(run: u64, authority: u64, grants: [u64], roster: [freemix.protocol.TalkInput]) -> TalkDesk
+    fails { freemix.daemon_arguments.ArgError } {
+    if run == 0 { fail talk_option_error("cannot establish a talkback run identity") }
+    let allowed: Vec<u64> = []
+    for id in grants {
+        if id == 0 || allowed.contains(id) || allowed.len() >= freemix.protocol.MAX_TALKBACK_INPUTS {
+            fail talk_option_error("${TALK_VOICE_OPTION} needs up to 8 different input IDs, joined by commas")
+        }
+        if !(roster.any { row => row.input.value == id }) { fail talk_option_error("${TALK_VOICE_OPTION} input ${id} is not in the project") }
+        allowed.push(id)
+    }
+    TalkDesk { run, authority, grants: move allowed, roster: roster.to_vec() }
+}
+
+// ---- Lease ---------------------------------------------------------------
+
+/// Every key goes up and all waiting sound is dropped. The lobby hears of it
+/// at once, or in the next tick.
+priv fn talk_desk_end(mut d: TalkDesk, mut t: Talkback) needs { freemix.guest.GuestLobby } {
+    if !d.hold.held { return }
+    let session = d.hold.session
+    for guest in d.hold.talk { let _ = talk_lobby_set(guest.guest, false) }
+    d.hold = TalkHold {}
+    release_talk(mut t, session)
+}
+
+/// Call for every session that ends, whatever the reason.
+priv fn talk_desk_disconnect(mut d: TalkDesk, mut t: Talkback, session: u64) needs { freemix.guest.GuestLobby } {
+    if d.hold.held && d.hold.session == session { talk_desk_end(mut d, mut t) }
+}
+
+/// Shutdown, or the lobby is switched off. Follow it with `close_talkback`.
+priv fn close_talk_desk(mut d: TalkDesk, mut t: Talkback) needs { freemix.guest.GuestLobby } {
+    talk_desk_end(mut d, mut t)
+    while !d.bindings.is_empty() { talk_unbind(mut d, mut t, 0) }
+    d.closing = true
+}
+
+priv fn talk_desk_expire(mut d: TalkDesk, mut t: Talkback, now_ms: u64) needs { freemix.guest.GuestLobby } {
+    if d.hold.held && now_ms >= d.hold.until_ms { talk_desk_end(mut d, mut t) }
+}
+
+priv fn talk_lobby_set(guest: u64, on: bool) -> bool needs { freemix.guest.GuestLobby } {
+    let done = try {
+        let grants = freemix.guest.lobby_operator_grants()
+        let lobby = freemix.guest.GuestLobby.desk(grants, 0)?.lobby
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+            .Talkback { guest: freemix.guest.GuestId { value: guest }, state: if on { .On } else { .Off } })?
+    }
+    done.is_ok()
+}
+
+/// Sound from before now is for nobody.
+priv fn talk_clear_mic(mut d: TalkDesk, mut t: Talkback) {
+    d.hold.waiting.clear()
+    if t.seat.take() is .Some(seat) {
+        match (try output_side(t.config)) { .Ok(mic) => seat.mic = move mic, .Err(_) => {} }
+        t.seat = .Some(move seat)
+    }
+}
+
+// ---- Bindings ------------------------------------------------------------
+
+priv fn talk_voice(mut t: Talkback, guest: u64, input: Option<u64>) -> bool {
+    let id: Option<freemix.types.InputId> = match input { .Some(value) => .Some(freemix.types.InputId { value }), .None => .None }
+    (try freemix.guest.run_guest_return(mut t.desk, freemix.guest.lobby_operator_grants(),
+        .Voice { guest: freemix.guest.GuestId { value: guest }, input: id })).is_ok()
+}
+
+priv fn talk_unbind(mut d: TalkDesk, mut t: Talkback, i: u64) {
+    if d.bindings.try_remove(i) is .Some(row) { let _ = talk_voice(mut t, row.guest.guest, .None) }
+}
+
+priv fn talk_binding(d: TalkDesk, guest: u64) -> Option<u64> {
+    for i in 0..d.bindings.len() { if d.bindings[i].guest.guest == guest { return .Some(i) } }
+    .None
+}
+
+/// The guests with an open line, each with the slot they have now.
+priv fn talk_people(t: Talkback) -> Vec<(freemix.protocol.TalkGuest, bool)> needs { freemix.guest.GuestLobby } {
+    let out: Vec<(freemix.protocol.TalkGuest, bool)> = []
+    for line in t.desk.lines() {
+        let .Ok(media) = (try freemix.guest.GuestLobby.media(line.guest, line.generation)) else { continue }
+        out.push((freemix.protocol.TalkGuest { slot: media.slot.number, guest: line.guest.value, generation: line.generation }, media.talkback == .On))
+    }
+    out
+}
+
+// ---- Every tick ----------------------------------------------------------
+
+/// Step 0, after `pull_guest_sound` and before `begin_talkback`, also when no
+/// session is connected. `authority` is the server's state epoch, `now_ms`
+/// the clock that `talk_desk_request` gets.
+priv fn talk_desk_tick(mut d: TalkDesk, mut t: Talkback, roster: [freemix.protocol.TalkInput], authority: u64, now_ms: u64)
+    needs { freemix.guest.GuestLobby } {
+    if authority != d.authority {
+        talk_desk_end(mut d, mut t)
+        while !d.bindings.is_empty() { talk_unbind(mut d, mut t, 0) }
+        d.authority = authority
+    }
+    d.roster = roster.to_vec()
+    talk_desk_expire(mut d, mut t, now_ms)
+    if d.hold.held && !(t.seat is .Some(seat) && seat.session == d.hold.session) { talk_desk_end(mut d, mut t) }
+    freemix.guest.refresh_guest_returns(mut t.desk)
+    let people = talk_people(t)
+
+    let i = 0u64
+    while i < d.bindings.len() {
+        let row = d.bindings[i].input
+        let guest = d.bindings[i].guest
+        let moved = people.any { p => p.0.guest == guest.guest && p.0.slot != guest.slot }
+        if moved || !d.roster.contains(row) { talk_unbind(mut d, mut t, i) } else { i += 1 }
+    }
+    // First take away, then give, as no two guests may share an input.
+    for give in [false, true] {
+        for line in t.desk.lines() {
+            let want: Option<u64> = match talk_binding(d, line.guest.value) { .Some(k) => .Some(d.bindings[k].input.input.value), .None => .None }
+            let have: Option<u64> = match line.input { .Some(id) => .Some(id.value), .None => .None }
+            if want != have { let _ = talk_voice(mut t, line.guest.value, if give { want } else { .None }) }
+        }
+    }
+
+    // A guest who left, connected again or was switched off elsewhere has to
+    // be chosen again. A key that was not pressed here goes up.
+    let was = d.hold.talk.clone()
+    d.hold.talk.retain { g => people.any { p => p.0 == g && p.1 } }
+    for guest in was { if !d.hold.talk.contains(guest) { let _ = talk_lobby_set(guest.guest, false) } }
+    for person in people { if person.1 && !d.hold.talk.contains(person.0) { let _ = talk_lobby_set(person.0.guest, false) } }
+
+    talk_feed_mic(mut d, mut t)
+}
+
+/// Moves on what the mixer's queue has room for; the rest waits here.
+priv fn talk_feed_mic(mut d: TalkDesk, mut t: Talkback) {
+    if d.hold.talk.is_empty() {
+        d.hold.waiting.clear()
+        return
+    }
+    let fill: u64 = match t.seat { .Some(seat) => seat.mic.fill_frames(), .None => return }
+    let room = std.num.min<u64>(t.config.max_fill_frames.saturating_sub(fill), TALK_MOST)
+    let n = std.num.min<u64>(room, d.hold.waiting.len())
+    if n == 0 { return }
+    let _ = push_talk(mut t, d.hold.session, d.hold.waiting[0..n])
+    d.hold.waiting.drop_front(n)
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn talk_fault(refusal: freemix.guest.LobbyRefusal) -> freemix.protocol.TalkFault {
+    match refusal {
+        .Unavailable | .Closed => .Unavailable,
+        .Full => .Busy,
+        .Malformed => .Invalid,
+        .Domain(.PermissionDenied { .. }) => .Forbidden,
+        _ => .Stale,
+    }
+}
+
+priv fn talk_leased(d: TalkDesk, caller: freemix.ingress.CallerContext, lease: freemix.protocol.TalkLease) fails { freemix.protocol.TalkFault } {
+    let h = d.hold
+    if !h.held || h.session != caller.session_id || h.principal != caller.principal_id || lease.run != d.run || lease.epoch != h.epoch {
+        fail freemix.protocol.TalkFault.Lapsed
+    }
+}
+
+/// The guest is still in that slot, on that connection.
+priv fn talk_present(t: Talkback, guest: freemix.protocol.TalkGuest) needs { freemix.guest.GuestLobby } fails { freemix.protocol.TalkFault } {
+    if !(talk_people(t).any { p => p.0 == guest }) { fail freemix.protocol.TalkFault.Stale }
+}
+
+priv fn talk_claim(mut d: TalkDesk, mut t: Talkback, caller: freemix.ingress.CallerContext, run: u64, now_ms: u64) fails { freemix.protocol.TalkFault } {
+    if run != d.run { fail freemix.protocol.TalkFault.Stale }
+    if d.hold.held {
+        if d.hold.session != caller.session_id || d.hold.principal != caller.principal_id { fail freemix.protocol.TalkFault.Busy }
+        return
+    }
+    claim_talk(mut t, caller.session_id, caller.role) catch { e => fail talk_fault(e) }
+    d.epochs += 1
+    d.key += 1
+    d.hold = TalkHold { held: true, principal: caller.principal_id, session: caller.session_id, epoch: d.epochs, spare_ms: now_ms }
+}
+
+priv fn talk_choose(mut d: TalkDesk, mut t: Talkback, guest: freemix.protocol.TalkGuest, on: bool)
+    needs { freemix.guest.GuestLobby } fails { freemix.protocol.TalkFault } {
+    if !on {
+        // Letting go works whatever became of the guest.
+        d.hold.talk.retain { g => g.guest != guest.guest }
+        let _ = talk_lobby_set(guest.guest, false)
+        if d.hold.talk.is_empty() { talk_clear_mic(mut d, mut t) }
+        return
+    }
+    talk_present(t, guest)?
+    if d.hold.talk.contains(guest) { return }
+    if !talk_lobby_set(guest.guest, true) { fail freemix.protocol.TalkFault.Stale }
+    d.hold.talk.retain { g => g.guest != guest.guest }
+    d.hold.talk.push(guest)
+    // What was said until now was not meant for this guest.
+    d.key += 1
+    talk_clear_mic(mut d, mut t)
+}
+
+priv fn talk_bind(mut d: TalkDesk, mut t: Talkback, authority: u64, guest: freemix.protocol.TalkGuest, input: Option<freemix.protocol.TalkInput>)
+    needs { freemix.guest.GuestLobby } fails { freemix.protocol.TalkFault } {
+    if authority != d.authority { fail freemix.protocol.TalkFault.Stale }
+    talk_present(t, guest)?
+    let .Some(row) = input else {
+        if talk_binding(d, guest.guest) is .Some(i) { talk_unbind(mut d, mut t, i) }
+        return
+    }
+    if !d.grants.contains(row.input.value) { fail freemix.protocol.TalkFault.NotGranted }
+    if !d.roster.contains(row) { fail freemix.protocol.TalkFault.Stale }
+    let people = talk_people(t)
+    for other in d.bindings {
+        if other.input.input == row.input && other.guest.guest != guest.guest && (people.any { p => p.0.guest == other.guest.guest }) {
+            fail freemix.protocol.TalkFault.InputBusy
+        }
+    }
+    // Also gives up what a lost guest had, in this slot or on this input.
+    let i = 0u64
+    while i < d.bindings.len() {
+        let old = d.bindings[i].guest
+        if old.guest == guest.guest || old.slot == guest.slot || d.bindings[i].input.input == row.input { talk_unbind(mut d, mut t, i) } else { i += 1 }
+    }
+    if !talk_voice(mut t, guest.guest, .Some(row.input.value)) { fail freemix.protocol.TalkFault.InputBusy }
+    d.bindings.push(TalkBinding { guest, input: row })
+}
+
+/// Queues one microphone block, or says why not. A block that is refused
+/// changes nothing for the next.
+priv fn talk_take_mic(mut d: TalkDesk, key: u64, sound: freemix.protocol.TalkSound, now_ms: u64) -> Option<freemix.protocol.TalkDrop> {
+    let frames = sound.pcm.frames()
+    if frames == 0 { return .None }
+    // 2% above real time, for a microphone whose clock is fast.
+    let earned = now_ms.saturating_sub(d.hold.spare_ms).saturating_mul(49)
+    d.hold.spare = std.num.min<u64>(d.hold.spare.saturating_add(earned), TALK_SPARE_FRAMES)
+    d.hold.spare_ms = now_ms
+    if frames > d.hold.spare { return .Some(.TooMuch) }
+    d.hold.spare -= frames
+    if sound.first_frame < d.hold.next_frame { return .Some(.Repeated) }
+    d.hold.next_frame = sound.first_frame + frames
+
+    // The most punctual block sets the measure. It fades by a thousandth, so
+    // a microphone whose clock is a little slow never counts as late.
+    let lead = sound.first_frame.to_i64() - now_ms.saturating_mul(48).to_i64()
+    let best = lead
+    if d.hold.lead is .Some(old) {
+        let faded = old - (now_ms.saturating_sub(d.hold.lead_ms) * 48 / 1000).to_i64()
+        if faded > best { best = faded }
+        // Keep the remainder of a short step.
+        if faded != old || best == lead {
+            d.hold.lead = .Some(best)
+            d.hold.lead_ms = now_ms
+        }
+    } else {
+        d.hold.lead = .Some(lead)
+        d.hold.lead_ms = now_ms
+    }
+    if best - lead > TALK_LATE_FRAMES { return .Some(.Late) }
+    if d.hold.talk.is_empty() { return .Some(.Off) }
+    if key != d.key { return .Some(.Key) }
+    for v in sound.pcm.samples() { d.hold.waiting.push(v) }
+    if d.hold.waiting.len() > TALK_WAIT_FRAMES { d.hold.waiting.drop_front(d.hold.waiting.len() - TALK_WAIT_FRAMES) }
+    .None
+}
+
+/// Up to 60 ms without a gap. The guests are in the middle, so the left side
+/// has everything at full level.
+priv fn talk_monitor_sound(mut t: Talkback, session: u64) -> freemix.protocol.TalkSound {
+    let first: Option<u64> = .None
+    let mono: Vec<f32> = []
+    while mono.len() < freemix.protocol.MAX_TALKBACK_BLOCK_FRAMES {
+        let .Some(packet) = take_talk_monitor(mut t, session) else { break }
+        if first.is_none() { first = .Some(packet.first_frame) }
+        for i in 0..packet.samples.len() / 2 { mono.push(packet.samples[i * 2]) }
+    }
+    freemix.protocol.TalkSound { first_frame: first ?? 0, pcm: freemix.protocol.TalkPcm.from_samples(mono) }
+}
+
+priv fn talk_wire_health(text: str) -> freemix.protocol.TalkHealth {
+    match text { "healthy" => .Healthy, "degraded" => .Degraded, "unhealthy" => .Unhealthy, _ => .Unknown }
+}
+
+priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.CallerContext, now_ms: u64) -> freemix.protocol.TalkDeskStatus
+    needs { freemix.guest.GuestLobby } {
+    let who: Vec<freemix.guest.LobbyPerson> = []
+    if (try freemix.guest.GuestLobby.desk(talk_grants(caller.role), 0)) is .Ok(desk) { who = desk.people.clone() }
+    let health = talkback_status(t, who)
+    let people = talk_people(t)
+    let lines: Vec<freemix.protocol.TalkLine> = []
+    for line in t.desk.lines() {
+        for person in people {
+            if person.0.guest != line.guest.value { continue }
+            let name = ""
+            for p in who { if p.guest == line.guest { name = p.name.clone() } }
+            let input: Option<freemix.protocol.TalkInput> = match talk_binding(d, line.guest.value) { .Some(i) => .Some(d.bindings[i].input), .None => .None }
+            let out = freemix.protocol.TalkLine {
+                guest: person.0, name, input, microphone: line.audio_in, talking: d.hold.talk.contains(person.0), listening: line.listen,
+                levels: freemix.protocol.TalkLevels { gain_millidb: line.levels.gain_millidb, muted: line.levels.muted,
+                    talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim },
+                fault: .None, delay_ms: .None, delay: .Unknown, echo: .Unknown,
+            }
+            for row in health {
+                if row.guest != line.guest.value { continue }
+                out.fault = match row.fault { .Some("missing") => .Some(.Missing), .Some("excluded") => .Some(.Excluded), .Some("capacity") => .Some(.Capacity), _ => .None }
+                out.delay_ms = row.delay_ms
+                out.delay = talk_wire_health(row.delay)
+                out.echo = talk_wire_health(row.echo)
+            }
+            lines.push(move out)
+        }
+    }
+    let inputs: Vec<freemix.protocol.TalkInputRow> = []
+    for id in d.grants {
+        let row = freemix.protocol.TalkInputRow { input: freemix.protocol.WireInputId { value: id }, generation: .None, slot: .None }
+        for open in d.roster { if open.input.value == id { row.generation = .Some(open.generation) } }
+        for bound in d.bindings {
+            // A lost guest keeps the input until someone else is given it.
+            if bound.input.input.value == id && (people.any { p => p.0.guest == bound.guest.guest }) { row.slot = .Some(bound.guest.slot) }
+        }
+        inputs.push(row)
+    }
+    let yours = d.hold.held && d.hold.session == caller.session_id && d.hold.principal == caller.principal_id
+    let lease: Option<freemix.protocol.TalkLease> = if yours { .Some(freemix.protocol.TalkLease { run: d.run, epoch: d.hold.epoch }) } else { .None }
+    freemix.protocol.TalkDeskStatus {
+        run: d.run, held: d.hold.held, lease, expires_in_ms: if yours { d.hold.until_ms.saturating_sub(now_ms) } else { 0 }, key: d.key, lines, inputs,
+    }
+}
+
+priv fn talk_desk_answer(mut d: TalkDesk, mut t: Talkback, caller: freemix.ingress.CallerContext, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+    -> freemix.protocol.TalkbackAnswer needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } fails { freemix.protocol.TalkFault } {
+    // A session that may no longer do this must not keep the lease either.
+    let refused: Option<freemix.protocol.TalkFault> = if caller.web { .Some(.NativeOnly) }
+        else if !caller.role.allows_transition() || ptz_denied(caller, request.request_id, true, 0).is_some() { .Some(.Forbidden) }
+        else { .None }
+    if refused is .Some(why) {
+        talk_desk_disconnect(mut d, mut t, caller.session_id)
+        fail why
+    }
+    if (try request.validate()).is_err() { fail freemix.protocol.TalkFault.Invalid }
+    if d.closing { fail freemix.protocol.TalkFault.Closing }
+    talk_desk_expire(mut d, mut t, now_ms)
+    match request.action {
+        .Status => {},
+        .Claim { run } => {
+            talk_claim(mut d, mut t, caller, run, now_ms)?
+            d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
+        },
+        .Release { lease } => {
+            talk_leased(d, caller, lease)?
+            talk_desk_end(mut d, mut t)
+        },
+        .Talk { lease, guest, on } => {
+            talk_leased(d, caller, lease)?
+            d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
+            talk_choose(mut d, mut t, guest, on)?
+        },
+        .Listen { lease, guest, on } => {
+            talk_leased(d, caller, lease)?
+            d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
+            if on { talk_present(t, guest)? }
+            let to: freemix.guest.GuestTalkTarget = .Guest(freemix.guest.GuestId { value: guest.guest })
+            let _ = run_talkback(mut t, caller.session_id, caller.role, .Listen { to, on }) catch { e => fail talk_fault(e) }
+        },
+        .Exchange { lease, key, sound } => {
+            talk_leased(d, caller, lease)?
+            d.hold.until_ms = now_ms.saturating_add(TALK_LEASE_MS)
+            let dropped = talk_take_mic(mut d, key, sound, now_ms)
+            return .Sound(freemix.protocol.TalkSoundReply {
+                lease, expires_in_ms: TALK_LEASE_MS, key: d.key, talking: !d.hold.talk.is_empty(), dropped, sound: talk_monitor_sound(mut t, caller.session_id),
+            })
+        },
+        .Bind { run, authority, guest, input } => {
+            if run != d.run { fail freemix.protocol.TalkFault.Stale }
+            talk_bind(mut d, mut t, authority, guest, input)?
+        },
+        .Levels { run, guest, levels } => {
+            if run != d.run { fail freemix.protocol.TalkFault.Stale }
+            talk_present(t, guest)?
+            let to = freemix.guest.GuestReturnLevels { gain_millidb: levels.gain_millidb, muted: levels.muted,
+                talk_gain_millidb: levels.talk_gain_millidb, dim: levels.dim }
+            let id = freemix.guest.GuestId { value: guest.guest }
+            let _ = run_talkback(mut t, caller.session_id, caller.role, .Levels { guest: id, levels: to }) catch { e => fail talk_fault(e) }
+        },
+    }
+    .Status(talk_desk_status(d, t, caller, now_ms))
+}
+
+/// Answers one request of an authenticated session, always. `caller` comes
+/// from the accepting transport, with `web` set for every browser session.
+priv fn talk_desk_request(mut d: TalkDesk, mut t: Talkback, caller: freemix.ingress.CallerContext, server: freemix.protocol.ServerIdentity,
+    request: freemix.protocol.TalkbackRequest, now_ms: u64) -> freemix.protocol.TalkbackMessage
+    needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } {
+    let answer: freemix.protocol.TalkbackAnswer = match (try talk_desk_answer(mut d, mut t, caller, request, now_ms)) { .Ok(value) => value, .Err(why) => freemix.protocol.TalkbackAnswer.Refused(why) }
+    freemix.protocol.TalkbackMessage { request_id: request.request_id.clone(), server: server.clone(), answer }
+}

@@ -1,0 +1,411 @@
+namespace freemixd_main
+
+// Memory files and a memory `Processes` only. The disc is a few hand-made sectors: one title of
+// two chapters, and a menu with two buttons. No child, disk or device is touched.
+
+priv const DISC_DIR: str = "/show/VIDEO_TS"
+
+priv struct DiscFake {
+    spec: freemix.process.ProcSpec
+    stdin: Vec<u8> = []
+    open: bool = true
+    out: Vec<u8> = []
+    sound: Vec<u8> = []
+    exit: Option<u8> = .None
+    gone: bool = false
+}
+
+priv service DiscStage {
+    fn count() -> u64
+    fn child(id: u64) -> DiscFake
+    /// `pictures` of one shade each and `samples` sample frames of 0.25.
+    fn give(id: u64, bytes: u64, pictures: Vec<u8>, samples: u64)
+    fn end(id: u64, code: u8)
+}
+
+priv layer DiscPipes: freemix.process.Processes, DiscStage {
+    let kids: std.sync.Mutex<Vec<DiscFake>> = std.sync.Mutex.new([])
+    fn count() -> u64 { kids.with { k => k.len() } }
+    fn child(id: u64) -> DiscFake { kids.with { k => k[id - 1].clone() } }
+    fn give(id: u64, bytes: u64, pictures: Vec<u8>, samples: u64) {
+        kids.with { mut k =>
+            for p in pictures { k[id - 1].out.push_bytes(Vec.filled(bytes, p).view_of()) }
+            for _ in 0..samples * 2 { k[id - 1].sound.push_bytes([0u8, 0, 0x80, 0x3E]) }
+        }
+    }
+    fn end(id: u64, code: u8) { kids.with { mut k => k[id - 1].exit = .Some(code) } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        kids.with { mut k =>
+            k.push(DiscFake { spec: spec.clone() })
+            k.len()
+        }
+    }
+    fn write(id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let n = std.num.min<u64>(bytes.len(), 9_001)
+        kids.with { mut k => k[id - 1].stdin.push_bytes(bytes[0..n]) }
+        .Moved { bytes: n }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let (data, over) = kids.with { mut k =>
+            let extra = port == .Extra
+            let n = std.num.min<u64>(std.num.min<u64>(into.len(), 5_003), if extra { k[id - 1].sound.len() } else { k[id - 1].out.len() })
+            let d = if extra { k[id - 1].sound[0..n].to_vec() } else { k[id - 1].out[0..n].to_vec() }
+            if extra { k[id - 1].sound.consume(n) } else { k[id - 1].out.consume(n) }
+            (move d, k[id - 1].exit.is_some())
+        }
+        for i in 0..data.len() { into[i] = data[i] }
+        if !data.is_empty() { .Moved { bytes: data.len() } } else if over { .Closed } else { .Blocked }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) { if port == .Stdin { kids.with { mut k => k[id - 1].open = false } } }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exit = kids.with { k => k[id - 1].exit }
+        freemix.process.ProcStatus { id, pid: 1, phase: if exit is .Some(code) { .Exited { exit: .Code { code } } } else { .Running },
+            stdin_open: true, stdout_open: true, extra_open: true, stderr_bytes: 0 }
+    }
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn stderr(_id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) {}
+    fn release(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+    fn abort(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+}
+
+// ---------------------------------------------------------------- the disc
+
+priv fn dvd2(mut b: Vec<u8>, at: u64, v: u64) { b.put_u16_be(at, v.to_u16()) }
+priv fn dvd4(mut b: Vec<u8>, at: u64, v: u64) { b.put_u32_be(at, v.to_u32()) }
+priv fn dvd_text(mut b: Vec<u8>, at: u64, s: str) { for i in 0..s.len() { b[at + i] = s.byte(i) } }
+
+/// Cells are first sector, last sector and still. `before` is one instruction or 0.
+priv fn dvd_chain(mut b: Vec<u8>, at: u64, cells: Vec<(u64, u64, u64)>, before: u64) {
+    b[at + 2] = cells.len().to_u8()
+    b[at + 3] = cells.len().to_u8()
+    b[at + 0x0C] = 0x80
+    b[at + 0x1C] = 0x80
+    let to = at + 0xEC
+    dvd2(mut b, at + 0xE4, 0xEC)
+    if before != 0 { dvd2(mut b, to, 1); b.put_u64_be(to + 8, before) }
+    dvd2(mut b, at + 0xE6, 0xEC + 16)
+    dvd2(mut b, at + 0xE8, 0xEC + 32)
+    for i in 0..cells.len() {
+        b[to + 16 + i] = (i + 1).to_u8()
+        let row = to + 32 + i * 24
+        b[row + 2] = cells[i].2.to_u8()
+        dvd4(mut b, row + 8, cells[i].0)
+        dvd4(mut b, row + 20, cells[i].1)
+    }
+}
+
+priv fn dvd_index() -> Vec<u8> {
+    let b = Vec.zeroed_u8(3 * 2048)
+    dvd_text(mut b, 0, "DVDVIDEO-VMG")
+    dvd2(mut b, 0x3E, 1)
+    dvd4(mut b, 0x84, 0x400)
+    dvd_chain(mut b, 0x400, [], 0x3006_0000_0042_0000)
+    dvd4(mut b, 0xC4, 1)
+    dvd2(mut b, 2048, 1)
+    dvd2(mut b, 2058, 2)
+    b[2062] = 1
+    b[2063] = 1
+    dvd4(mut b, 0xC8, 2)
+    dvd2(mut b, 0x154, 1)
+    dvd2(mut b, 4096, 1)
+    dvd4(mut b, 4108, 16)
+    dvd2(mut b, 4112, 1)
+    b[4120] = 0x82
+    dvd4(mut b, 4124, 16)
+    dvd_chain(mut b, 4128, [(0, 1, 255)], 0)
+    b
+}
+
+priv fn dvd_set() -> Vec<u8> {
+    let b = Vec.zeroed_u8(3 * 2048)
+    dvd_text(mut b, 0, "DVDVIDEO-VTS")
+    b[0x200] = 0x4C
+    dvd2(mut b, 0x202, 1)
+    b[0x204] = 0x04
+    b[0x205] = 0x01
+    dvd_text(mut b, 0x206, "en")
+    dvd4(mut b, 0xC8, 1)
+    dvd2(mut b, 2048, 1)
+    dvd4(mut b, 2052, 19)
+    dvd4(mut b, 2056, 12)
+    for i in 0..2 { dvd2(mut b, 2060 + i * 4, 1); dvd2(mut b, 2062 + i * 4, i + 1) }
+    dvd4(mut b, 0xCC, 2)
+    dvd2(mut b, 4096, 1)
+    b[4104] = 0x81
+    dvd4(mut b, 4108, 16)
+    dvd_chain(mut b, 4112, [(0, 1, 0), (2, 3, 0)], 0)
+    b
+}
+
+priv fn dvd_blank() -> Vec<u8> {
+    let b = Vec.zeroed_u8(2048)
+    dvd4(mut b, 0, 0x1BA)
+    b[4] = 0x44
+    b[13] = 0xF8
+    b
+}
+
+priv fn dvd_nav(sector: u64, start: u64, buttons: bool) -> Vec<u8> {
+    let b = dvd_blank()
+    dvd4(mut b, 14, 0x1BB)
+    dvd2(mut b, 18, 18)
+    dvd4(mut b, 0x26, 0x1BF)
+    dvd2(mut b, 0x2A, 0x3D4)
+    dvd4(mut b, 0x2D, sector)
+    dvd4(mut b, 0x39, start)
+    dvd4(mut b, 0x3D, start + 45_000)
+    dvd4(mut b, 0x400, 0x1BF)
+    dvd2(mut b, 0x404, 0x3FA)
+    b[0x406] = 1
+    dvd4(mut b, 0x40B, sector)
+    dvd4(mut b, 0x40F, 1)
+    if !buttons { return b }
+    let h = 0x8Du64
+    dvd2(mut b, h, 1)
+    dvd4(mut b, h + 2, start)
+    dvd2(mut b, h + 14, 0x1000)
+    b[h + 17] = 2
+    // Button one plays title 1; button two needs registers. Both lie at the top left.
+    for i in 0..2 {
+        let at = h + 46 + i * 18
+        b[at + 2] = 9
+        b[at + 5] = 9
+        b[at + 8] = 1
+        b[at + 9] = 2
+        b.put_u64_be(at + 10, if i == 0 { 0x3002_0000_0001_0000 } else { 0x7100_0001_0001_0000 })
+    }
+    b
+}
+
+priv fn dvd_video(start: u64) -> Vec<u8> {
+    let b = dvd_blank()
+    dvd4(mut b, 14, 0x1E0)
+    dvd2(mut b, 18, 2_028)
+    b[20] = 0x81
+    b[21] = 0x80
+    b[22] = 5
+    b[23] = 0x21
+    b[24] = (start >> 22 & 255).to_u8()
+    b[25] = ((start >> 15 & 127) << 1 | 1).to_u8()
+    b[26] = (start >> 7 & 255).to_u8()
+    b[27] = ((start & 127) << 1 | 1).to_u8()
+    b
+}
+
+priv fn put_dvd(scrambled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DISC_DIR)?
+    std.sys.Fs.write("${DISC_DIR}/VIDEO_TS.IFO", dvd_index())?
+    std.sys.Fs.write("${DISC_DIR}/VTS_01_0.IFO", dvd_set())?
+    let menu = dvd_nav(0, 500, true)
+    menu.push_bytes(dvd_video(500).view_of())
+    std.sys.Fs.write("${DISC_DIR}/VIDEO_TS.VOB", menu)?
+    let title = dvd_nav(0, 1_000, false)
+    title.push_bytes(dvd_video(1_000).view_of())
+    title.push_bytes(dvd_nav(2, 46_000, false).view_of())
+    title.push_bytes(dvd_video(46_000).view_of())
+    if scrambled { title[2048 + 20] = 0x91 }
+    std.sys.Fs.write("${DISC_DIR}/VTS_01_1.VOB", title)?
+}
+
+priv const DISC_CANVAS: freemix.live_source.Canvas = freemix.live_source.Canvas { width: 64, height: 48, rate: freemix.types.FrameRate { num: 30, den: 1 } }
+priv const DISC_PICTURE: u64 = 64 * 48 * 4
+
+priv fn dvd_grant(input: u64) -> DiscGrant { DiscGrant { input, folder: DISC_DIR.clone() } }
+
+priv fn dvd_options(args: Vec<(str, str)>) -> DiscLaunch fails { freemix.daemon_arguments.ArgError } {
+    let launch = DiscLaunch {}
+    for a in args {
+        assert_option(is_disc_option(a.0))?
+        disc_option(mut launch, a.0, a.1)?
+    }
+    launch
+}
+
+priv fn assert_option(known: bool) fails { freemix.daemon_arguments.ArgError } { if !known { fail disc_refuse("unknown option") } }
+
+priv fn dvd_red(tick: Option<DiscTick>) -> Option<u8> {
+    if tick is .Some(t) && t.picture is .Some(p) { .Some(p.data[0]) } else { .None }
+}
+
+test "disc navigation: options grant one folder per input and never repeat it" {
+    assert (try dvd_options([("--dvd", "4=/private/film/VIDEO_TS"), ("--dvd-start", "4=title")])).is_err()
+    let good = dvd_options([("--dvd", "4=/private/film/VIDEO_TS"), ("--dvd-start", "4=2:5"), ("--dvd-audio", "4=off"), ("--dvd-subtitles", "4=3")])?
+    assert good.grants[0].start == .Title { number: 2, chapter: 5 } && good.grants[0].audio == 0 && good.grants[0].subtitle == 3
+    check_disc_launch(good, true)?
+    assert (try check_disc_launch(good, false)).is_err()
+    for bad in [("--dvd", "4=private/VIDEO_TS"), ("--dvd", "4=/dev/VIDEO_TS"), ("--dvd", "4=/private/film.iso"), ("--dvd", "4=/private/../VIDEO_TS"),
+        ("--dvd", "0=/private/VIDEO_TS"), ("--dvd-start", "4=menu"), ("--dvd", "/private/VIDEO_TS")] {
+        assert (try dvd_options([(bad.0.clone(), bad.1.clone())])) is .Err(e) && !e.message.contains("private")
+    }
+    assert disc_command_text("title:2:5") == .Some(.Title { number: 2, chapter: 5 }) && disc_command_text("menu:root") == .Some(.Menu(.Root))
+    assert disc_command_text("subtitles:off") == .Some(.Subtitles { stream: 0 }) && disc_command_text("chapter:0") is .None
+    assert disc_command_text("title") is .None && disc_command_text("next") == .Some(.NextChapter)
+}
+
+test "disc navigation: pages are chapters, both ends hold and menus have none" {
+    assert disc_page_step(.Next, 1, 3) == .Go(.NextChapter) && disc_page_step(.Next, 3, 3) == .Stay
+    assert disc_page_step(.Previous, 3, 3) == .Go(.PreviousChapter) && disc_page_step(.Previous, 1, 3) == .Stay
+    assert disc_page_step(.Last, 1, 3) == .Go(.Chapter { number: 3 }) && disc_page_step(.First, 2, 3) == .Go(.Chapter { number: 1 })
+    assert disc_page_step(.Goto(1), 1, 3) == .Go(.Chapter { number: 2 }) && disc_page_step(.Goto(99), 3, 3) == .Stay
+    assert disc_page_step(.Next, 0, 3) == .Unready && disc_page_step(.Next, 1, 0) == .Unready
+}
+
+test "disc navigation: a folder loads only when its tables and video files agree" {
+    provide { std.sys.MemFs } {
+        put_dvd(false)?
+        let v = disc_load(DISC_DIR)?
+        let rows = disc_catalogue(v.book)
+        assert rows.len() == 1 && rows[0].chapters == 2 && rows[0].wide && rows[0].audio[0].language == "en"
+        // A damaged table falls back to its copy; a region mask does not.
+        std.sys.Fs.write("${DISC_DIR}/VTS_01_0.BUP", dvd_set())?
+        std.sys.Fs.write("${DISC_DIR}/VTS_01_0.IFO", Vec.zeroed_u8(2048))?
+        assert disc_load(DISC_DIR)?.book == v.book
+        std.sys.Fs.write("${DISC_DIR}/VIDEO_TS.BUP", dvd_index())?
+        let barred = dvd_index()
+        barred[0x23] = 1
+        std.sys.Fs.write("${DISC_DIR}/VIDEO_TS.IFO", barred)?
+        assert (try disc_load(DISC_DIR)) is .Err(e) && e.message.contains("protected") && !e.message.contains("/show")
+        std.sys.Fs.write("${DISC_DIR}/VIDEO_TS.IFO", dvd_index())?
+        std.sys.Fs.write("${DISC_DIR}/VTS_01_1.VOB", Vec.zeroed_u8(3 * 2048))?
+        assert (try disc_load(DISC_DIR)) is .Err(f) && f.message.contains("bad_extent")
+        // The files that were checked are the only ones ever read.
+        let bytes = std.bytes.Bytes.new()
+        let place = freemix.playback.DiscPlace { domain: .Titles, set: 1, chain: 1 }
+        assert (try disc_read(v, place, 0, 1, mut bytes)).is_err()
+    }
+}
+
+test "disc navigation: the menu holds, a button plays the title and only clear packets leave" {
+    provide { std.sys.MemFs, DiscPipes, std.sys.Env.Empty } { provide { DiscFeeds.Live } {
+        put_dvd(false)?
+        DiscFeeds.start([DiscPlan { grant: dvd_grant(3), canvas: DISC_CANVAS }])?
+        assert DiscStage.count() == 0 && DiscFeeds.health(3).menu
+        for n in 0..4 { DiscFeeds.pump_once(n) }
+        let first = DiscStage.child(1)
+        for a in first.spec.args { assert !a.contains("VIDEO_TS") && !a.contains("dvd") }
+        assert first.spec.args.contains("pipe:0") && first.spec.extra == .Off && !first.open
+        // The pack header and one picture packet; navigation stays here.
+        assert first.stdin.len() == 2_048 && first.stdin[17] == 0xE0
+
+        DiscStage.give(1, DISC_PICTURE, [40], 0)
+        DiscStage.end(1, 0)
+        for n in 4..12 { DiscFeeds.pump_once(n) }
+        assert dvd_red(DiscFeeds.take(3, 1_600, false, 20)) == .Some(40)
+        let _ = DiscFeeds.take(3, 1_600, false, 40)
+        let h = DiscFeeds.health(3)
+        assert h.state == "still" && h.buttons == 2 && h.button == 1
+        assert DiscFeeds.take(3, 1_600, false, 9_000_000) is .None && dvd_red(DiscFeeds.take(3, 1_600, true, 9_000_000)) == .Some(40)
+        assert (try DiscFeeds.control(3, .NextChapter, 0)).is_err()
+        DiscFeeds.control(3, .Move(.Right), 0)?
+        assert DiscFeeds.health(3).button == 2
+        assert (try DiscFeeds.control(3, .Press, 0)) is .Err(e) && e == .Unavailable(.Registers)
+        assert DiscFeeds.health(3).state == "still"
+        DiscFeeds.control(3, .Button { number: 1 }, 0)?
+        DiscFeeds.control(3, .Press, 0)?
+
+        for n in 0..4 { DiscFeeds.pump_once(9_000_100 + n) }
+        let title = DiscStage.child(2)
+        assert title.spec.extra == .FromChild && title.stdin.len() == 4_096
+        DiscStage.give(2, DISC_PICTURE, Vec.filled(16, 90u8), 16 * 1_600)
+        for n in 0..40 { DiscFeeds.pump_once(9_000_110 + n) }
+        let tick = DiscFeeds.take(3, 1_600, false, 9_000_200)
+        assert tick is .Some(t) && t.sound is .Some(s) && s.len() == 3_200 && s[0] == 0.25
+        assert dvd_red(tick) == .Some(90) && DiscFeeds.health(3).chapter == 1 && !DiscFeeds.health(3).menu
+        // The second cell begins half a second in, which is picture fifteen.
+        for n in 0..15 { DiscFeeds.pump_once(9_000_201 + n); let _ = DiscFeeds.take(3, 1_600, false, 9_000_201 + n) }
+        assert DiscFeeds.health(3).chapter == 2
+        DiscFeeds.control(3, .Pause, 0)?
+        assert DiscFeeds.take(3, 1_600, false, 9_000_300) is .None && DiscFeeds.health(3).state == "paused"
+        DiscFeeds.control(3, .PreviousChapter, 0)?
+        assert DiscStage.child(2).gone && DiscFeeds.health(3).state == "buffering"
+        DiscFeeds.revoke(3)
+        assert DiscFeeds.health(3).state == "off"
+    } }
+}
+
+test "disc navigation: scrambled video and failing decoders stop for good" {
+    provide { std.sys.MemFs, DiscPipes, std.sys.Env.Empty } { provide { DiscFeeds.Live } {
+        put_dvd(true)?
+        let grant = dvd_grant(3)
+        grant.start = .Title { number: 1, chapter: 1 }
+        DiscFeeds.start([DiscPlan { grant: grant.clone(), canvas: DISC_CANVAS }])?
+        for n in 0..5 { DiscFeeds.pump_once(n) }
+        let h = DiscFeeds.health(3)
+        assert h.state == "failed" && h.fault == .Some("protected") && DiscStage.count() == 1
+        assert DiscStage.child(1).gone && DiscStage.child(1).stdin.is_empty()
+
+        put_dvd(false)?
+        DiscFeeds.start([DiscPlan { grant: grant.clone(), canvas: DISC_CANVAS }])?
+        DiscFeeds.pump_once(10)
+        DiscStage.end(2, 1)
+        for n in 11..15 { DiscFeeds.pump_once(n) }
+        assert DiscFeeds.health(3).fault == .Some("decoder") && DiscStage.count() == 2
+        DiscFeeds.control(3, .Play, 0)?
+        DiscFeeds.pump_once(20)
+        DiscFeeds.pump_once(10_100)
+        assert DiscStage.count() == 3 && DiscFeeds.health(3).fault == .Some("stalled")
+    } }
+}
+
+test "disc navigation: a disc stands in for its own input, and a repeated request acts once" {
+    provide { std.sys.MemFs, DiscPipes, std.sys.Env.Empty } { provide { DiscFeeds.Live } {
+        put_dvd(false)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+        p.settings.frame_rate = freemix.types.FPS_30
+        p.inputs[2].kind = .Color
+        p.inputs[3].kind = .Device { stable_key: "cam", capture: freemix.model.CaptureConfig {} }
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        assert (try prepare_discs(DiscLaunch { grants: [dvd_grant(p.inputs[3].id.value)] }, show, p)).is_err()
+        assert (try prepare_discs(DiscLaunch { grants: [dvd_grant(9_999)] }, show, p)).is_err()
+        let grant = dvd_grant(id)
+        grant.start = .Title { number: 1, chapter: 1 }
+        let desk = prepare_discs(DiscLaunch { grants: [grant] }, show, p)?
+        DiscFeeds.pump_once(0)
+        DiscStage.give(1, DISC_PICTURE, [70, 71], 3_200)
+        for n in 1..12 { DiscFeeds.pump_once(n) }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        disc_receive_tick(mut desk, show, 1_600, 20, mut frames, mut blocks)
+        assert frames.len() == 1 && frames[0].input == id && frames[0].frame.data[0] == 70 && blocks[0].samples.len() == 3_200
+
+        let who = freemix.ingress.CallerContext { principal_id: 9, session_id: 9, role: .Operator }
+        let viewer = freemix.ingress.CallerContext { principal_id: 8, session_id: 8, role: .Viewer }
+        assert disc_command(mut desk, show, 5, viewer, "a", "a", id, .NextChapter, 0) is .Rejected { .. }
+        assert disc_command(mut desk, show, 5, who, "b", "b", id, .NextChapter, 0) is .Accepted { .. }
+        assert DiscFeeds.health(id).chapter == 2
+        // Again, it would be past the last chapter.
+        assert disc_command(mut desk, show, 5, who, "b", "b", id, .NextChapter, 0) is .Accepted { .. }
+        assert disc_command(mut desk, show, 5, who, "b", "b", id, .Pause, 0) is .Rejected { .. }
+        assert disc_command(mut desk, show, 5, who, "c", "c", id, .NextChapter, 0) is .Rejected { .. }
+        assert !std.json.encode(describe_discs(desk)).contains("VIDEO_TS")
+
+        // Paged control: the last chapter holds, a retry acts once and keys are not shared.
+        let turn = freemix.protocol.CommandMessage {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "p1", idempotency_key: "p1", expected_revision: .None, deadline_ms: .None
+            payload: .PageNavigate { input: freemix.protocol.WireInputId { value: id }, navigation: .Next }
+        }
+        assert disc_page_command(mut desk, show, 5, who, turn, 0) is .Some(.Accepted { .. }) && DiscFeeds.health(id).chapter == 2
+        let back = freemix.protocol.CommandMessage { id: "p2", idempotency_key: "p2",
+            payload: .PageNavigate { input: freemix.protocol.WireInputId { value: id }, navigation: .Previous }, ..turn.clone() }
+        assert disc_page_command(mut desk, show, 5, viewer, back, 0) is .Some(.Rejected { .. })
+        assert disc_page_command(mut desk, show, 5, who, back, 0) is .Some(.Accepted { .. }) && DiscFeeds.health(id).chapter == 1
+        assert disc_page_command(mut desk, show, 5, who, turn, 0) is .Some(.Accepted { .. }) && DiscFeeds.health(id).chapter == 1
+        assert disc_command(mut desk, show, 5, who, "p1", "p1", id, .NextChapter, 0) is .Rejected { .. }
+        let other = freemix.protocol.CommandMessage { id: "p3", idempotency_key: "p3",
+            payload: .PageNavigate { input: freemix.protocol.WireInputId { value: 9_999 }, navigation: .Next }, ..turn.clone() }
+        assert disc_page_command(mut desk, show, 5, who, other, 0) is .None
+
+        show.inputs[2].generation += 1
+        // Refused from the change on, even before anyone retires it.
+        assert disc_command(mut desk, show, 6, who, "d", "d", id, .Play, 0) is .Rejected { .. }
+        retire_discs(mut desk, show, mut frames)
+        assert desk.slots.is_empty() && frames.is_empty() && DiscFeeds.health(id).state == "off"
+        assert disc_retire(mut desk, show, mut frames).is_empty()
+        // A late retry still learns what happened; a new turn is no longer a disc's.
+        assert disc_page_command(mut desk, show, 6, who, turn, 0) is .Some(.Accepted { .. })
+        assert disc_page_receipt(desk, who, other, 6) is .None
+    } }
+}

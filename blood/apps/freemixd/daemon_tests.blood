@@ -1,7 +1,10 @@
 namespace freemixd_main
 
 // A test must explicitly opt into either of the asynchronous host services.
-priv bundle DetachedWorkers = { TitlePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off }
+priv bundle DetachedGuestsAndDiscs = { GuestStudio.Off, DiscFeeds.Off }
+priv bundle DetachedWorkers = {
+    TitlePreviewQueue.Off, DataFeeds.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off, DetachedGuestsAndDiscs,
+}
 
 priv fn daemon_options(bundle: str) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
     let command = resolve_options([

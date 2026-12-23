@@ -264,10 +264,11 @@ pub struct PageDesk {
 /// vice versa). The original command retains its unscoped request ID.
 priv fn peer_page(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
     caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, lookup: bool)
-    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
-    let turning = cmd.payload is .PageNavigate { .. }
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate, DiscFeeds } {
+    let turning = cmd.payload is .PageNavigate { .. } | .Disc { .. }
     if !turning && !(media.with { live =>
-        live.pages.answers.any { row => row.principal == caller.principal_id && row.key == cmd.idempotency_key }
+        (live.pages.answers.any { row => row.principal == caller.principal_id && row.key == cmd.idempotency_key }) ||
+            (live.discs.answers.any { row => row.principal == caller.principal_id && row.key == cmd.idempotency_key })
     }) { return .None }
     let revision = core.revision()
     if (try cmd.validate()).is_err() {
@@ -278,8 +279,13 @@ priv fn peer_page(media: std.sync.Mutex<MediaState>, core: freemix.control.Contr
     }
     if turning && freemix.control.read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
     media.with { mut live =>
-        if lookup || !turning { return page_receipt(live.pages, caller, cmd, revision) }
+        if page_receipt(live.pages, caller, cmd, revision) is .Some(answer) { return .Some(answer) }
+        if disc_page_receipt(live.discs, caller, cmd, revision) is .Some(answer) { return .Some(answer) }
+        if lookup || !turning { return .None }
         let show = freemix.engine.authority_show_view(core.engine)
+        if disc_page_command(mut live.discs, show, revision, caller, cmd, core.now_ms) is .Some(answer) {
+            return .Some(answer)
+        }
         .Some(page_command(mut live.pages, mut live.images, show, revision, caller, cmd, core.now_ms))
     }
 }

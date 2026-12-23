@@ -57,7 +57,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. } | .SetLiveLan { .. }
         | .SetStreamArmed { .. } | .AddStream { .. } | .RemoveStream { .. } => [EngineDomain.Stream].to_vec(),
         .RecordStart { .. } | .RecordStop { .. } | .ArmRecorder { .. } => [EngineDomain.Record].to_vec(),
-        .SetInputAudioStrip { .. } | .SetInputChannelMap { .. } | .SetStripGain { .. } | .SetStripBalance { .. }
+        .SetInputAudioStrip { .. } | .SetInputChannelMap { .. } | .SetInputPlugins { .. } | .SetStripGain { .. } | .SetStripBalance { .. }
         | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .SetBusGain { .. }

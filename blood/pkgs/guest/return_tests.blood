@@ -1,0 +1,116 @@
+namespace freemix.guest
+
+// The lobby's own service with a test clock; nothing leaves memory.
+
+priv const RT_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"
+
+priv fn rt_live(lobby: u64, name: str, slot: u8) -> (GuestId, str) needs { GuestLobby } fails { LobbyRefusal } {
+    let invite = GuestLobby.invite(lobby_admin_grants(), lobby, "Link", .Some(GuestSlot { number: slot }), MIN_LOBBY_INVITE_MS, false)?
+    let seat = GuestLobby.claim(invite.code, .None, name, RT_KEY)?
+    let link = GuestLobby.connect(seat.token)?
+    GuestLobby.report(link, LobbyReport {
+        preflight: LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: LatencyEchoHealth { round_trip_ms: .Some(80), echo_return_loss_db: .Some(25.0) } },
+        audio_on: true, video_on: false,
+    })?
+    GuestLobby.run(lobby_operator_grants(), lobby, .Admit { guest: seat.guest, allows: LobbyAllows { audio: true } })?
+    (seat.guest, seat.token.clone())
+}
+
+priv fn rt_path(mut r: GuestReturns, token: str) -> LobbyMedia needs { GuestLobby } fails { LobbyRefusal } {
+    let link = GuestLobby.connect(token)?
+    let ticket = GuestLobby.ticket(link)?
+    open_guest_return(mut r, ticket.token)?
+}
+
+priv fn rt_refused(mut r: GuestReturns, grants: [GuestManagerPermission], command: GuestReturnCommand) -> Option<LobbyRefusal> {
+    match (try run_guest_return(mut r, grants, command)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "talkback live: a line follows the live grant and returns with its levels after a reconnect" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let r = GuestReturns.new()
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (ana, token) = rt_live(lobby, "Ana", 1)?
+        let first = rt_path(mut r, token)?
+        let input: Option<freemix.types.InputId> = .Some(freemix.types.InputId { value: 7 })
+        let levels = GuestReturnLevels { gain_millidb: -6000, dim: false }
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Voice { guest: ana, input })?
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Levels { guest: ana, levels })?
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Listen { to: .Guest(ana), on: true })?
+        GuestLobby.run(lobby_operator_grants(), lobby, .Return { guest: ana, video: .None, audio: .Aux { bus: AuxBus { letter: 'C' } } })?
+        GuestLobby.run(lobby_operator_grants(), lobby, .Talkback { guest: ana, state: .On })?
+        assert !r.lines()[0].talk
+        refresh_guest_returns(mut r)
+        let line = r.lines()[0]
+        assert line.source == .Aux { bus: AuxBus { letter: 'C' } } && line.levels == levels && line.input == input
+        assert line.talk && line.listen && line.audio_in && line.generation == first.generation
+        // Taking the microphone away also ends listening to it.
+        GuestLobby.run(lobby_operator_grants(), lobby, .Allow { guest: ana, allows: LobbyAllows { audio: false } })?
+        refresh_guest_returns(mut r)
+        assert !r.lines()[0].audio_in && !r.lines()[0].listen
+        GuestLobby.run(lobby_operator_grants(), lobby, .Allow { guest: ana, allows: LobbyAllows { audio: true } })?
+
+        // A lost guest has no line; the seat keeps the settings.
+        std.sys.Clock.Test.advance(std.time.millis(LOBBY_SILENCE_MS.to_i64()))
+        refresh_guest_returns(mut r)
+        assert r.lines().is_empty() && rt_refused(mut r, lobby_operator_grants(), .Listen { to: .Guest(ana), on: true }) == .Some(.StaleMedia)
+        let second = rt_path(mut r, token)?
+        assert second.generation > first.generation
+        close_guest_return(mut r, ana, first.generation)
+        assert r.lines().len() == 1 && r.lines()[0].levels == levels && r.lines()[0].input == input && !r.lines()[0].listen
+        assert r.lines()[0].generation == second.generation
+
+        GuestLobby.run(lobby_operator_grants(), lobby, .Remove { guest: ana })?
+        refresh_guest_returns(mut r)
+        assert r.lines().is_empty() && r.rows.is_empty()
+    } }
+}
+
+test "talkback live: talk groups need the permission for every member and end with their guests" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let r = GuestReturns.new()
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (ana, one) = rt_live(lobby, "Ana", 1)?
+        let (bo, two) = rt_live(lobby, "Bo", 2)?
+        let (cy, three) = rt_live(lobby, "Cy", 3)?
+        for token in [one.clone(), two.clone(), three.clone()] { let _ = rt_path(mut r, token)? }
+        let only_ana = [GuestManagerPermission.UseTalkback { scope: .Guest { guest_id: ana } }]
+        assert rt_refused(mut r, only_ana, .MakeGroup { members: [ana, bo] }) is .Some(.Domain(.PermissionDenied { .. }))
+        assert rt_refused(mut r, [], .Listen { to: .Guest(ana), on: true }) is .Some(.Domain(.PermissionDenied { .. }))
+        assert rt_refused(mut r, only_ana, .Levels { guest: ana, levels: GuestReturnLevels {} }) is .Some(.Domain(.PermissionDenied { .. }))
+        let .Some(group) = run_guest_return(mut r, lobby_operator_grants(), .MakeGroup { members: [ana, bo, ana] })? else { assert false; return }
+        assert r.groups()[0].members.len() == 2
+        assert rt_refused(mut r, only_ana, .Talk { group, on: true }) is .Some(.Domain(.PermissionDenied { .. }))
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Talk { group, on: true })?
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Listen { to: .Group(group), on: true })?
+        let lines = r.lines()
+        assert lines[0].talk && lines[1].talk && !lines[2].talk && lines[0].listen && lines[1].listen && !lines[2].listen
+        release_guest_talk(mut r)
+        assert !(r.lines().any { l => l.talk || l.listen })
+
+        let input: Option<freemix.types.InputId> = .Some(freemix.types.InputId { value: 7 })
+        let _ = run_guest_return(mut r, lobby_operator_grants(), .Voice { guest: ana, input })?
+        assert rt_refused(mut r, lobby_operator_grants(), .Voice { guest: bo, input }) == .Some(.NotAllowed)
+        assert rt_refused(mut r, lobby_operator_grants(), .Levels { guest: bo, levels: GuestReturnLevels { gain_millidb: 12_001 } }) == .Some(.Malformed)
+        for guest in [ana, bo] { GuestLobby.run(lobby_operator_grants(), lobby, .Remove { guest })? }
+        refresh_guest_returns(mut r)
+        assert r.groups().is_empty() && r.lines().len() == 1 && r.lines()[0].guest == cy
+        GuestLobby.close(lobby_admin_grants(), lobby)?
+        refresh_guest_returns(mut r)
+        assert r.rows.is_empty()
+    } }
+}
+
+test "talkback live: delay adds what waits here, and an old report says nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let _ = rt_live(lobby, "Ana", 1)?
+        let person = GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].clone()
+        let h = guest_return_health(person, 100)
+        assert h.delay_ms == .Some(180) && h.delay == .Degraded && h.echo == .Degraded && !h.stale
+        person.report_age_ms = .Some(LOBBY_SILENCE_MS + 1)
+        let old = guest_return_health(person, 100)
+        assert old.stale && old.delay_ms.is_none() && old.echo == .Unknown
+    } }
+}

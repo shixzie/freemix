@@ -121,6 +121,11 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .IsoControlRequest(req) => req.validate()?,
         .LiveDelayRequest(req) => req.validate()?,
         .LiveDelayStatusRequest(req) => req.validate()?,
+        .GuestLobby(req) => req.validate()?,
+        .Talkback(req) => req.validate()?,
+        .AnimationRequest(req) => req.validate()?,
+        .PluginDeskRequest(req) => req.validate()?,
+        .PluginRestartRequest(req) => req.validate()?,
         .TitlePreviewRequest(req) => req.validate()?,
         .ScreenCaptureTargetsRequest(req) => validate_request_id(req.request_id)?,
         .WebAccessRequest(req) => validate_web_access_request(req)?,
@@ -142,7 +147,8 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
     match payload {
         .InputLifecycleChanged { history, .. } | .ShortcutChanged { history, .. } |
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } |
-        .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } => .Some(history),
+        .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } |
+        .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -153,6 +159,8 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .TitleChanged { change, .. } => change.validate()?,
         .MixerChanged { change, .. } => change.validate()?,
         .MicAutomixChanged { .. } => (),
+        .PluginDeskChanged { change, .. } => change.validate()?,
+        .AnimationChanged { owner, .. } => owner.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
         _ => return,
     }
@@ -212,6 +220,10 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .ClockDesk(msg) => msg.validate()?,
         .IsoDesk(msg) => msg.validate()?,
         .LiveDelayStatus(msg) => msg.validate()?,
+        .GuestLobby(msg) => msg.validate()?,
+        .Talkback(msg) => msg.validate()?,
+        .Animation(msg) => msg.validate()?,
+        .PluginDesk(msg) => msg.validate()?,
         .TitlePreviewPart(msg) => msg.validate()?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
         .SecondaryMixStatus(msg) => msg.validate()?,

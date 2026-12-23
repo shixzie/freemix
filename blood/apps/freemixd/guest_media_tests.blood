@@ -1,0 +1,203 @@
+namespace freemixd_main
+
+// The real lobby, media links, mixer and JPEG code with made-up sound and
+// pictures. The server is `http.TestServer`: no socket, device or process.
+
+priv fn gm_req(path: str, key: str, move body: Vec<u8>) -> http.TestReq {
+    http.TestReq.post("/v1/guest/media/${path}").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+        .header("Content-Type", "application/octet-stream").header("X-FreeMix-Media", key).body_bytes(body)
+}
+
+priv fn gm_body(seq: u8, load: [u8]) -> Vec<u8> {
+    let out = [1u8, 0, 0, 0, seq, 0, 0, 0].to_vec()
+    out.push_bytes(load)
+    out
+}
+
+priv fn gm_open(seat: str, ticket: str) -> http.TestReq {
+    http.TestReq.post("/v1/guest/media/open").header("Host", "mix.local:8443").header("Origin", "https://mix.local:8443")
+        .header("Content-Type", "application/json").header("Authorization", "Bearer ${seat}").body_text("{\"ticket\":\"${ticket}\"}")
+}
+
+/// An admitted guest who shares both, and may.
+priv fn gm_join(lobby: u64, name: str) -> (freemix.guest.LobbyLink, str) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let invite = freemix.guest.GuestLobby.invite(freemix.guest.lobby_admin_grants(), lobby, "Link", .None, 60_000, false)?
+    let seat = freemix.guest.GuestLobby.claim(invite.code, .None, name, "abcdefghijklmnopqrstuvwxyz012345")?
+    let link = freemix.guest.GuestLobby.connect(seat.token)?
+    freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .None } },
+        audio_on: true, video_on: true,
+    })?
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Admit { guest: seat.guest, allows: freemix.guest.LobbyAllows { audio: true, video: true } })?
+    (link, seat.token.clone())
+}
+
+priv fn gm_wait(ms: u64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+
+priv fn gm_jpeg(red: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..2304 { pixels.push_bytes([red, 0u8, 0, 255]) }
+    image.jpeg_encode_420(image.Image { w: 64, h: 36, pixels }, 90)?
+}
+
+test "guest media: the page gets the host script and one worklet file, over TLS only" {
+    assert !GUEST_MEDIA_SCRIPT.contains("</") && !GUEST_MEDIA_SCRIPT.contains("<!--")
+    for never in ["console.", "innerHTML", "eval(", "Storage", "cookie", "getUserMedia", "RTCPeerConnection"] { assert !GUEST_MEDIA_SCRIPT.contains(never) }
+    provide { GuestInnerApp, GuestMediaHost, freemix.guest.MediaLinks.Off } { provide { GuestPage(true) } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(http.TestReq.get("/hello")).status == 200
+            let page = server.call(http.TestReq.get("/guest").header("Host", "mix.local:8443"))
+            assert page.status == 200 && page.body_text()?.contains("globalThis.FreeMixGuestMedia=")
+            let policy = page.headers_all("Content-Security-Policy")
+            assert policy.len() == 1 && policy[0].contains("script-src https://mix.local:8443/guest/audio.js 'sha256-") && !policy[0].contains("unsafe")
+            let file = server.call(http.TestReq.get("/guest/audio.js").header("Host", "mix.local:8443"))
+            assert file.status == 200 && file.body_text()? == GUEST_AUDIO_SCRIPT
+        } }
+        provide { GuestMediaRoutes(false) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert server.call(http.TestReq.get("/guest/audio.js")).status == 503
+            assert server.call(gm_req("sound", "x", gm_body(1, []))).status == 503
+        } }
+    } }
+}
+
+test "guest media: sound and pictures travel only with this guest's key and from our page" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (link, seat) = gm_join(lobby, "Ana")?
+            let ticket = freemix.guest.GuestLobby.ticket(link)?
+            assert server.call(gm_open(seat, ticket.token).header("Sec-Fetch-Site", "cross-site")).status == 403
+            let opened = server.call(gm_open(seat, ticket.token))
+            assert opened.status == 200
+            let key = opened.json<GuestMediaKey>()?
+            assert server.call(gm_open(seat, ticket.token)).status == 409
+            let g = key.generation
+            assert freemix.guest.MediaLinks.give_sound(link.guest, g, [0.5f32, -0.5].to_vec())
+            let back = server.call(gm_req("sound", key.token, gm_body(1, Vec.filled(1920, 0u8))))
+            assert back.status == 200 && back.body.len() == 20 && back.body[1] == 11 && back.body[4] == 1
+            assert back.headers_all("Cache-Control")[0] == "no-store"
+            let jpeg = gm_jpeg(200)?
+            assert server.call(gm_req("picture", key.token, gm_body(1, jpeg))).status == 200
+            assert freemix.guest.MediaLinks.take_photo(link.guest, g) == .Some(jpeg)
+            // The seat token is no key, and no request may come from elsewhere.
+            assert server.call(gm_req("sound", seat, gm_body(2, []))).status == 409
+            assert server.call(gm_req("sound", key.token, gm_body(2, [])).header("Sec-Fetch-Site", "same-site")).status == 403
+            assert server.call(gm_req("sound", key.token, gm_body(2, [0u8]))).status == 400
+            assert server.call(gm_req("sound", key.token, Vec.filled(40_000, 0u8))).status == 413
+            assert server.call(http.TestReq.get("/v1/guest/media/sound")).status == 405
+            freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: link.guest })?
+            assert server.call(gm_req("sound", key.token, gm_body(2, []))).status == 400
+            assert server.call(gm_req("sound", key.token, gm_body(3, []))).status == 409
+        } }
+    } } }
+}
+
+test "guest media: voices reach the mix and every guest hears it without their own" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let keys: Vec<str> = []
+        let guests: Vec<freemix.guest.GuestId> = []
+        for name in ["Ana", "Bo"] {
+            let (link, seat) = gm_join(lobby, name)?
+            keys.push(freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone())
+            guests.push(link.guest)
+        }
+        pull_guest_sound(mut rig.t, 960)
+        for i in 0..2 {
+            let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: guests[i], input: .Some(rig.show.inputs[i].id) })?
+        }
+        let heard = [0.0f32, 0.0]
+        for step in 0..30 {
+            for i in 0..2 {
+                let level = if i == 0 { 0.5f32 } else { 0.25 }
+                let back = freemix.guest.MediaLinks.sound(keys[i], step + 1, Vec.filled(1920, level))?
+                if !back.samples.is_empty() { heard[i] = back.samples[back.samples.len() - 1] }
+            }
+            for _ in 0..2 {
+                pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+                tb_tick(mut rig)?
+                push_guest_sound(mut rig.t)
+            }
+            gm_wait(40)
+        }
+        assert tb_near(tb_on_air(rig), 0.75) && tb_near(heard[0], 0.25) && tb_near(heard[1], 0.5)
+        // Muted by the producer: gone from the air in the next tick.
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Allow { guest: guests[0], allows: freemix.guest.LobbyAllows {} })?
+        pull_guest_sound(mut rig.t, rig.mixer.next_frames())
+        tb_tick(mut rig)?
+        assert tb_near(tb_on_air(rig), 0.25)
+        freemix.guest.MediaLinks.close(keys[1])
+        assert !freemix.guest.MediaLinks.give_sound(guests[1], rig.t.paths[0].generation, [0.0f32, 0.0].to_vec())
+    } } }
+}
+
+test "guest media: a camera reaches its input and leaves with the permission" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
+        pull_guest_sound(mut rig.t, 960)
+        let input = rig.show.inputs[0].id
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(input) })?
+        let g = new_guest_pictures()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let format = rig.project.settings.video
+        let _ = freemix.guest.MediaLinks.picture(key, 1, gm_jpeg(200)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 0)
+        assert frames.is_empty() && guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 10)
+        assert frames.len() == 1 && frames[0].input == input.value
+        let d = frames[0].frame.format.dims
+        assert std.num.max(d.width, d.height) == GUEST_PHOTO_SIDE && frames[0].frame.data.len() == d.width * d.height * 4
+        let middle = (d.height / 2 * d.width + d.width / 2) * 4
+        assert frames[0].frame.data[middle] > 190 && frames[0].frame.data[middle + 1] < 15
+
+        // Muted while the next one is decoded: it never arrives, the old one goes.
+        gm_wait(200)
+        let _ = freemix.guest.MediaLinks.picture(key, 2, gm_jpeg(100)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 210)
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Allow { guest: link.guest, allows: freemix.guest.LobbyAllows { audio: true } })?
+        assert guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 220)
+        assert frames.is_empty() && g.photos.is_empty() && g.decoding.is_empty()
+        close_guest_pictures(mut g, mut frames)
+        GuestPictureQueue.close()
+        assert !guest_picture_step()
+    } } }
+}
+
+test "guest media: a return picture is drawn once for all and only for those who may see it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, ana_seat) = gm_join(lobby, "Ana")?
+        let (bo, bo_seat) = gm_join(lobby, "Bo")?
+        let ana_key = freemix.guest.MediaLinks.open(ana_seat, freemix.guest.GuestLobby.ticket(ana)?.token)?.token.clone()
+        let bo_key = freemix.guest.MediaLinks.open(bo_seat, freemix.guest.GuestLobby.ticket(bo)?.token)?.token.clone()
+        let g = new_guest_pictures()
+        let cache = freemix.live_video.Cache.new()
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 0)
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 200)
+        assert g.screens.len() == 1 && g.screens[0].busy
+        // Bo loses the picture before it is ready.
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Return { guest: bo.guest, video: .None, audio: .Master })?
+        assert guest_picture_step()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        guest_pictures_in(mut g, rig.t, rig.show, rig.project.settings.video, mut frames, 210)
+        assert freemix.guest.MediaLinks.picture(bo_key, 1, [])?.jpeg.is_empty()
+        let shown = freemix.guest.MediaLinks.picture(ana_key, 1, [])?
+        let .Some((width, height)) = freemix.guest.media_jpeg_size(shown.jpeg) else { assert false; return }
+        assert std.num.max(width, height) == GUEST_SCREEN_SIDE && !g.screens[0].busy
+        // Not before it is due.
+        guest_pictures_out(mut g, mut cache, rig.show, rig.project, [], 100)
+        assert !g.screens[0].busy
+        GuestPictureQueue.close()
+    } } }
+}

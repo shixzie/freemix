@@ -1,0 +1,316 @@
+namespace freemixd_main
+
+// Joins the granted DVD folders to the show. A disc takes the place of a colour or test pattern
+// input, so the project never names the folder and opens without it.
+
+priv struct DiscSlot {
+    id: freemix.types.InputId
+    /// The input row this approval was given for.
+    owner: u64
+    generation: u64 = 0
+    queue: PictureDelay = PictureDelay {}
+    fault: Option<str> = .None
+    health: DiscHealth = DiscHealth {}
+}
+
+/// What a key was used for. A page turn and a disc command never answer for each other.
+@derive(Copy, Eq, Show)
+priv enum DiscAsk { Disc(DiscCommand), Page(freemix.protocol.PagedNavigation) }
+
+priv struct DiscAnswer { principal: u64, key: str, input: u64, ask: DiscAsk, revision: u64 }
+
+/// Answers kept for repeated requests, so a lost reply never skips two chapters.
+priv const MAX_DISC_ANSWERS: u64 = 64
+
+/// One launch's discs, kept beside the driver's media state.
+pub struct DiscDesk {
+    slots: Vec<DiscSlot> = []
+    answers: Vec<DiscAnswer> = []
+}
+
+/// Checks every approval against the show, then loads the tables. Starts no child.
+priv fn prepare_discs(launch: DiscLaunch, show: freemix.engine.ShowState, project: freemix.model.Project) -> DiscDesk
+    needs { DiscFeeds } fails { MediaError } {
+    let desk = DiscDesk {}
+    if launch.grants.is_empty() { return move desk }
+    let canvas = native_canvas(project)?
+    if canvas.width < 32 || canvas.height < 32 { fail MediaError { message: "DVD input needs a larger picture size" } }
+    let plans: Vec<DiscPlan> = []
+    for g in launch.grants {
+        let id = freemix.types.InputId { value: g.input }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown DVD grant") }
+        let .Some(row) = project.input(id) else { fail input_error(id, "unknown DVD grant") }
+        // The normal mixer falls back to a test pattern's tone whenever
+        // there is no block. A paused or silent disc must stay silent.
+        if !(row.kind is .Color | .Simulated { audio: .Silence, .. }) || show.inputs[i].lifecycle.closed {
+            fail input_error(id, "a DVD needs an open colour or silent test pattern input")
+        }
+        desk.slots.push(DiscSlot { id, owner: show.inputs[i].generation })
+        plans.push(DiscPlan { grant: g.clone(), canvas })
+    }
+    DiscFeeds.start(plans)?
+    move desk
+}
+
+/// A closed or replaced input loses its approval for good.
+priv fn disc_still_ours(slot: DiscSlot, show: freemix.engine.ShowState) -> bool {
+    let .Some(i) = show.input_index(slot.id) else { return false }
+    !show.inputs[i].lifecycle.closed && show.inputs[i].generation == slot.owner
+}
+
+priv fn disc_slot_tick(mut slot: DiscSlot, show: freemix.engine.ShowState, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>) needs { DiscFeeds } {
+    let id = slot.id
+    let .Some(i) = show.input_index(id) else { return }
+    let input = show.inputs[i]
+    slot.health = DiscFeeds.health(id.value)
+    slot.fault = slot.health.fault.clone()
+    // The show's own pause holds the disc: unlike a live input it can wait.
+    if !freemix.live_video.acquisition_needed(show, id) { return }
+    if slot.health.state == "stopped" || slot.health.state == "failed" || slot.health.state == "off" {
+        slot.queue.pending.clear()
+        if !freezes_slot(show, input) { clear_picture(mut frames, id.value) }
+        return
+    }
+    let tick = DiscFeeds.take(id.value, samples, input.video_delay_frames > 0, now_ms)
+    if slot.health.generation != slot.generation {
+        slot.generation = slot.health.generation
+        slot.queue.pending.clear()
+    }
+    let .Some(got) = tick else { return }
+    if got.sound is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: pcm.clone() }) }
+    if freezes_slot(show, input) { return }
+    if got.picture is .Some(p) {
+        if (try deliver_picture(mut slot.queue, mut frames, input, p.clone())).is_err() { slot.fault = .Some("delay_capacity") }
+    }
+}
+
+/// Takes every closed, removed or replaced input off the desk and its picture off the show, and
+/// returns their ids. Pure: the caller must `DiscFeeds.revoke` each id, as `retire_discs` does.
+/// A retired input never comes back in this launch. Answers to past requests stay.
+priv fn disc_retire(mut desk: DiscDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    let i: u64 = 0
+    while i < desk.slots.len() {
+        if disc_still_ours(desk.slots[i], show) { i += 1; continue }
+        let id = desk.slots[i].id.value
+        clear_picture(mut frames, id)
+        gone.push(id)
+        let _ = desk.slots.try_remove(i)
+    }
+    gone
+}
+
+/// Call right after any change to the show's inputs, before the next picture is drawn.
+priv fn retire_discs(mut desk: DiscDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) needs { DiscFeeds } {
+    for id in disc_retire(mut desk, show, mut frames) { DiscFeeds.revoke(id) }
+}
+
+/// Once per show frame, after `DiscFeeds.pump_once` and the other sources: publishes each disc's
+/// next picture and `samples` sample frames of sound. It retires first, in case nobody did.
+priv fn disc_receive_tick(mut desk: DiscDesk, show: freemix.engine.ShowState, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>) needs { DiscFeeds } {
+    retire_discs(mut desk, show, mut frames)
+    for slot in mut desk.slots { disc_slot_tick(mut slot, show, samples, now_ms, mut frames, mut blocks) }
+}
+
+priv fn disc_owned(desk: DiscDesk, show: freemix.engine.ShowState, input: u64) -> bool {
+    desk.slots.any { s => s.id.value == input && disc_still_ours(s, show) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DiscPageStep {
+    /// No chapters are on air: a menu, a stopped disc or a cell outside the title's chapters.
+    Unready
+    /// Already there. Like a slideshow, both ends hold.
+    Stay
+    Go(DiscCommand)
+}
+
+/// Pages are the chapters of the title on air. `chapter` counts from one, 0 is none.
+priv fn disc_page_step(navigation: freemix.protocol.PagedNavigation, chapter: u64, chapters: u64) -> DiscPageStep {
+    if chapter == 0 || chapter > chapters || chapters > 999 { return .Unready }
+    let page = chapter - 1
+    let target = navigation.target(page.to_u32(), chapters.to_u32()).to_u64()
+    if target == page { return .Stay }
+    // Single steps keep their own names, because a disc may forbid them separately.
+    match navigation {
+        .Next => .Go(.NextChapter), .Previous => .Go(.PreviousChapter), _ => .Go(.Chapter { number: target + 1 }),
+    }
+}
+
+/// `play`, `pause`, `stop`, `next`, `previous`, `resume`, `up`, `press`, `skip-still`, `title:2`,
+/// `title:2:5`, `chapter:5`, `menu:root`, `move:left`, `button:3`, `point:360:240`, `audio:1`,
+/// `subtitles:off`. The protocol allows one spelling for each, so equal commands mean equal texts.
+priv fn disc_command_text(text: str) -> Option<DiscCommand> {
+    if !freemix.protocol.valid_disc_operation(text) { return .None }
+    let parts = std.text.split(text, ":")
+    if parts.len() == 1 {
+        return match text {
+            "play" => .Some(.Play), "pause" => .Some(.Pause), "stop" => .Some(.Stop), "next" => .Some(.NextChapter)
+            "previous" => .Some(.PreviousChapter), "resume" => .Some(.Resume), "up" => .Some(.Up), "press" => .Some(.Press)
+            "skip-still" => .Some(.SkipStill), _ => .None,
+        }
+    }
+    let word = parts[1]
+    if parts.len() == 2 && parts[0] == "menu" {
+        return match word {
+            "title" => .Some(.Menu(.Title)), "root" => .Some(.Menu(.Root)), "subtitles" => .Some(.Menu(.Subtitles))
+            "audio" => .Some(.Menu(.Audio)), "angle" => .Some(.Menu(.Angle)), "chapters" => .Some(.Menu(.Chapters)), _ => .None,
+        }
+    }
+    if parts.len() == 2 && parts[0] == "move" {
+        return match word {
+            "up" => .Some(.Move(.Up)), "down" => .Some(.Move(.Down)), "left" => .Some(.Move(.Left)), "right" => .Some(.Move(.Right)), _ => .None,
+        }
+    }
+    let off = word == "off" && (parts[0] == "audio" || parts[0] == "subtitles")
+    let n = if off { 0u64 } else { std.num.parse_u64(word) catch { _ => return .None } }
+    if parts.len() == 3 {
+        let m = std.num.parse_u64(parts[2]) catch { _ => return .None }
+        return match parts[0] { "title" => .Some(.Title { number: n, chapter: m }), "point" => .Some(.Point { x: n, y: m }), _ => .None }
+    }
+    if parts.len() != 2 || (n == 0 && !off) { return .None }
+    match parts[0] {
+        "title" => .Some(.Title { number: n, chapter: 1 }), "chapter" => .Some(.Chapter { number: n }), "button" => .Some(.Button { number: n })
+        "audio" => .Some(.Audio { stream: n }), "subtitles" => .Some(.Subtitles { stream: n }), _ => .None,
+    }
+}
+
+priv fn disc_refusal(id: str, revision: u64, fault: freemix.playback.DiscFault) -> freemix.protocol.CommandResult {
+    match fault {
+        .Missing => import_refusal(id, revision, .InvalidCommand, "the disc has no such place, stream or button here"),
+        .Prohibited => import_refusal(id, revision, .Unavailable, "the disc does not allow this here"),
+        .Unavailable(_) => import_refusal(id, revision, .Unavailable, "this needs a DVD player feature FreeMix does not have"),
+        _ => import_refusal(id, revision, .Unavailable, "the disc cannot do this (${fault.token()})"),
+    }
+}
+
+priv fn disc_remember(mut desk: DiscDesk, principal: u64, key: str, input: u64, ask: DiscAsk, revision: u64) {
+    if desk.answers.len() >= MAX_DISC_ANSWERS { let _ = desk.answers.try_remove(0) }
+    desk.answers.push(DiscAnswer { principal, key: key.clone(), input, ask, revision })
+}
+
+/// The answer to a key this desk has seen, or None. It changes nothing. `ask` None is any
+/// command that is not for a disc, which conflicts.
+priv fn disc_receipt(desk: DiscDesk, caller: freemix.ingress.CallerContext, id: str, key: str, input: u64,
+    ask: Option<DiscAsk>, revision: u64) -> Option<freemix.protocol.CommandResult> {
+    for old in desk.answers {
+        if old.principal != caller.principal_id || old.key != key { continue }
+        if !caller.role.allows_transition() {
+            return .Some(import_refusal(id, revision, .PermissionDenied, "controlling a disc needs an operator"))
+        }
+        if old.input != input || ask != .Some(old.ask) {
+            return .Some(import_refusal(id, revision, .Conflict, "the key belongs to another disc command"))
+        }
+        return .Some(.Accepted { id: id.clone(), revision: old.revision, scheduled_frame: .None })
+    }
+    .None
+}
+
+/// Answers one operator command for a disc, like a page turn: live and not journaled. Call it
+/// with the authority and the media state held.
+priv fn disc_command(mut desk: DiscDesk, show: freemix.engine.ShowState, revision: u64, caller: freemix.ingress.CallerContext,
+    id: str, key: str, input: u64, command: DiscCommand, now_ms: u64) -> freemix.protocol.CommandResult needs { DiscFeeds } {
+    if key.is_empty() || key.len() > 256 { return import_refusal(id, revision, .InvalidCommand, "invalid disc command") }
+    if !caller.role.allows_transition() { return import_refusal(id, revision, .PermissionDenied, "controlling a disc needs an operator") }
+    if disc_receipt(desk, caller, id, key, input, .Some(DiscAsk.Disc(command)), revision) is .Some(answer) { return answer }
+    if !disc_owned(desk, show, input) { return import_refusal(id, revision, .Unavailable, "the input plays no disc") }
+    if (try DiscFeeds.control(input, command, now_ms)) is .Err(fault) { return disc_refusal(id, revision, fault) }
+    disc_remember(mut desk, caller.principal_id, key, input, DiscAsk.Disc(command), revision)
+    .Accepted { id: id.clone(), revision, scheduled_frame: .None }
+}
+
+/// The input and request of a command this desk may answer. None for any other command, and for
+/// a disc operation the protocol does not know.
+priv fn disc_wire_ask(cmd: freemix.protocol.CommandMessage) -> Option<(u64, DiscAsk)> {
+    match cmd.payload {
+        .PageNavigate { input, navigation } => .Some((input.value, DiscAsk.Page(navigation))),
+        .Disc { input, operation } => {
+            let .Some(command) = disc_command_text(operation) else { return .None }
+            .Some((input.value, DiscAsk.Disc(command)))
+        }
+        _ => .None,
+    }
+}
+
+/// The answer to any command whose key already did something here. Ask before the command goes
+/// anywhere else, also for late read-only retries. A page turn, a disc operation and an unknown
+/// operation never answer for each other.
+priv fn disc_page_receipt(desk: DiscDesk, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
+    revision: u64) -> Option<freemix.protocol.CommandResult> {
+    if disc_wire_ask(cmd) is .Some(asked) {
+        return disc_receipt(desk, caller, cmd.id, cmd.idempotency_key, asked.0, .Some(asked.1), revision)
+    }
+    disc_receipt(desk, caller, cmd.id, cmd.idempotency_key, 0, .None, revision)
+}
+
+/// `Disc`, or `PageNavigate` by chapter. A `Disc` is always answered here. A page turn is None
+/// when the input plays no disc, so the slideshow pages answer it by the same rules: ends hold
+/// and a retry acts once. Nothing reaches the disc before every check has passed.
+priv fn disc_page_command(mut desk: DiscDesk, show: freemix.engine.ShowState, revision: u64, caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage, now_ms: u64) -> Option<freemix.protocol.CommandResult> needs { DiscFeeds } {
+    let direct = cmd.payload is .Disc { .. }
+    if !direct && !(cmd.payload is .PageNavigate { .. }) { return .None }
+    if direct {
+        if !caller.role.allows_transition() {
+            return .Some(import_refusal(cmd.id, revision, .PermissionDenied, "controlling a disc needs an operator"))
+        }
+        if (try cmd.validate()).is_err() { return .Some(import_refusal(cmd.id, revision, .InvalidCommand, "invalid disc command")) }
+    }
+    if disc_page_receipt(desk, caller, cmd, revision) is .Some(answer) { return .Some(answer) }
+    let .Some(asked) = disc_wire_ask(cmd) else {
+        return .Some(import_refusal(cmd.id, revision, .InvalidCommand, "invalid disc command"))
+    }
+    let id = asked.0
+    let owned = disc_owned(desk, show, id)
+    if !direct {
+        if !owned { return .None }
+        if (try cmd.validate()).is_err() { return .Some(import_refusal(cmd.id, revision, .InvalidCommand, "invalid page command")) }
+        if !caller.role.allows_transition() {
+            return .Some(import_refusal(cmd.id, revision, .PermissionDenied, "turning pages needs an operator"))
+        }
+    }
+    if cmd.deadline_exceeded(now_ms) {
+        return .Some(import_refusal(cmd.id, revision, .DeadlineExceeded, "disc command deadline exceeded", true))
+    }
+    if cmd.expected_revision is .Some(expected) && expected != revision {
+        return .Some(import_refusal(cmd.id, revision, .RevisionConflict, "the project changed", true))
+    }
+    if !owned { return .Some(import_refusal(cmd.id, revision, .Unavailable, "the input plays no disc")) }
+    let step = match asked.1 {
+        .Disc(command) => DiscPageStep.Go(command),
+        .Page(navigation) => {
+            let health = DiscFeeds.health(id)
+            let chapters: u64 = 0
+            for row in DiscFeeds.catalogue(id) { if row.title == health.title { chapters = row.chapters } }
+            disc_page_step(navigation, health.chapter, chapters)
+        }
+    }
+    match step {
+        .Unready => return .Some(import_refusal(cmd.id, revision, .Unavailable, "no chapters are playing", true)),
+        .Stay => (),
+        .Go(command) => {
+            if (try DiscFeeds.control(id, command, now_ms)) is .Err(fault) { return .Some(disc_refusal(cmd.id, revision, fault)) }
+        }
+    }
+    disc_remember(mut desk, caller.principal_id, cmd.idempotency_key, id, asked.1, revision)
+    .Some(.Accepted { id: cmd.id.clone(), revision, scheduled_frame: .None })
+}
+
+/// Holds no path.
+@derive(Eq, Show, std.Json)
+pub struct DiscReport { pub input: u64, pub health: DiscHealth }
+
+priv fn describe_discs(desk: DiscDesk) -> Vec<DiscReport> {
+    desk.slots.map { s =>
+        let health = s.health.clone()
+        if health.fault.is_none() { health.fault = s.fault.clone() }
+        DiscReport { input: s.id.value, health }
+    }
+}
+
+priv fn close_discs(mut desk: DiscDesk) needs { DiscFeeds } {
+    desk.slots = []
+    DiscFeeds.close()
+}

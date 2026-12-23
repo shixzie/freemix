@@ -1,0 +1,487 @@
+namespace freemix.control
+
+// Keyframes of one scene or one title input, between the wire and the show.
+// Reads are pages of one revision. A save replaces whole tracks and becomes
+// one complete animation, so the engine can apply and undo it as one edit.
+// Nothing here changes the show.
+
+/// Room for a page's records. The rest of the 64 KiB line is the envelope's.
+priv const ANIMATION_PAGE_BYTES: u64 = 56 * 1024
+/// Shorter values are compared whole, as they occur in many plain names.
+priv const ANIMATION_PRIVATE_BYTES: u64 = 4
+
+/// In the order of the wire's curve numbers.
+priv const ANIMATION_EASINGS: [freemix.titles.Easing; 20] = [
+    freemix.titles.Easing.Linear, freemix.titles.Easing.Smoothstep,
+    freemix.titles.Easing.QuadIn, freemix.titles.Easing.QuadOut, freemix.titles.Easing.QuadInOut,
+    freemix.titles.Easing.CubicIn, freemix.titles.Easing.CubicOut, freemix.titles.Easing.CubicInOut,
+    freemix.titles.Easing.SineIn, freemix.titles.Easing.SineOut, freemix.titles.Easing.SineInOut,
+    freemix.titles.Easing.ExpoIn, freemix.titles.Easing.ExpoOut, freemix.titles.Easing.ExpoInOut,
+    freemix.titles.Easing.BackIn, freemix.titles.Easing.BackOut, freemix.titles.Easing.BackInOut,
+    freemix.titles.Easing.ElasticIn, freemix.titles.Easing.ElasticOut, freemix.titles.Easing.ElasticInOut,
+]
+
+/// A checked save, whole. Commit it as one undoable edit.
+@derive(Eq, Show)
+pub enum AnimationPlan {
+    /// The scene as it will be. Only `animation` differs from the show's.
+    Scene { scene: freemix.model.Scene }
+    /// For this input alone. Its template and other inputs keep theirs.
+    Title { input: freemix.types.InputId, animation: freemix.titles.TitleAnimation }
+}
+
+/// One whole animation in wire form.
+priv struct AnimationSheet {
+    width: u32
+    height: u32
+    times: freemix.protocol.AnimationTimes
+    tracks: Vec<freemix.protocol.AnimationTrack>
+    targets: Vec<freemix.protocol.AnimationTarget>
+}
+
+priv enum AnimationMiss { Unknown, Unsupported, Refused(ControlRefusal) }
+
+/// Keyframes belong to native Graphics and Admin sessions, also for reading.
+priv fn animation_access(caller: freemix.ingress.CallerContext) -> Result<(), ControlRefusal> {
+    if !caller.web && caller.role is .Graphics | .Admin { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "keyframes need a native Graphics or Admin session"))
+}
+
+// ------------------------------- labels -------------------------------
+
+priv fn animation_path_like(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 92 { return true }
+        if b != 47 { continue }
+        // "Home / Away" is a name; "media/home.mov" is not.
+        let spaced = i > 0 && i + 1 < name.len() && name.byte(i - 1) == 32 && name.byte(i + 1) == 32
+        if !spaced { return true }
+    }
+    false
+}
+
+/// Imported designs name an element after its text or its file. Such a name
+/// is replaced by a plain one.
+priv fn animation_label(name: str, fallback: str, private: [str]) -> str {
+    if animation_path_like(name) { return fallback.clone() }
+    let own = name.trim()
+    if own.is_empty() { return fallback.clone() }
+    for text in private {
+        if text == own { return fallback.clone() }
+        if own.len() >= ANIMATION_PRIVATE_BYTES && text.contains(own) { return fallback.clone() }
+        if text.len() >= ANIMATION_PRIVATE_BYTES && own.contains(text) { return fallback.clone() }
+    }
+    title_label(own, fallback)
+}
+
+priv fn animation_private_texts(scene: freemix.titles.TitleScene) -> Vec<str> {
+    let out: Vec<str> = []
+    let values = scene.fields.values.clone()
+    for definition in scene.fields.definitions { values.push(definition.default.clone()) }
+    for value in values {
+        let text = match value {
+            .Image(uri) => uri.clone(),
+            _ => value.display_text() ?? "",
+        }
+        let own = text.trim()
+        if !own.is_empty() { out.push(own) }
+    }
+    for element in scene.elements {
+        if element.kind is .Text { runs, .. } {
+            for run in runs {
+                let own = run.text.trim()
+                if !own.is_empty() { out.push(own) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn animation_element_kind(kind: freemix.titles.ElementKind) -> str {
+    match kind {
+        .Text { .. } => "Text",
+        .Image { .. } => "Image",
+        .Shape { .. } => "Shape",
+        .Clock { .. } => "Clock",
+        .ProductionClock { .. } => "Clock",
+        .Ticker { .. } => "Ticker",
+    }
+}
+
+// ------------------------------- to the wire -------------------------------
+
+/// `None` unless every page of the sheet can be sent and a save of any track
+/// would lose nothing.
+priv fn checked_animation(owner: freemix.protocol.AnimationOwner, move sheet: AnimationSheet) -> Option<AnimationSheet> {
+    let side = freemix.protocol.MAX_ANIMATION_SIDE
+    if sheet.width == 0 || sheet.height == 0 || sheet.width > side || sheet.height > side { return .None }
+    if (try sheet.times.validate(owner)).is_err() { return .None }
+    if sheet.targets.len() > freemix.protocol.MAX_ANIMATION_TARGETS { return .None }
+    let ids: Map<u64, bool> = Map.new()
+    for target in sheet.targets {
+        if target.id == 0 || ids.contains(target.id) { return .None }
+        ids.insert(target.id, true)
+    }
+    if sheet.tracks.len() > freemix.protocol.MAX_ANIMATION_TRACKS { return .None }
+    let keys: u64 = 0
+    for i in 0..sheet.tracks.len() {
+        let track = sheet.tracks[i].clone()
+        if !ids.contains(track.target) || !owner.has_property(track.property) { return .None }
+        for j in 0..i {
+            if sheet.tracks[j].target == track.target && sheet.tracks[j].property == track.property { return .None }
+        }
+        let .Ok(points) = (try track.points(owner)) else { return .None }
+        keys += points.len()
+    }
+    if keys > freemix.protocol.MAX_ANIMATION_KEYS { return .None }
+    .Some(move sheet)
+}
+
+/// Tracks without keys do nothing and are left out, here and by a save.
+priv fn scene_animation_sheet(show: freemix.engine.ShowState, scene: freemix.model.Scene) -> Option<AnimationSheet> {
+    let side = freemix.protocol.MAX_ANIMATION_SIDE.to_u64()
+    if show.canvas.width > side || show.canvas.height > side { return .None }
+    let targets: Vec<freemix.protocol.AnimationTarget> = []
+    for layer in scene.layers {
+        let g = layer.geometry
+        let crop: Option<freemix.protocol.AnimationCrop> = .None
+        if layer.crop is .Some(c) {
+            crop = .Some(freemix.protocol.AnimationCrop { x: c.x, y: c.y, width: c.width, height: c.height })
+        }
+        targets.push(freemix.protocol.AnimationTarget {
+            id: layer.id.value, name: animation_label(layer.name, "Layer ${layer.id.value}", []),
+            x: g.translation_x, y: g.translation_y, width: g.width, height: g.height,
+            rotation: g.rotation.quarter_turns().to_i32() * 90_000, tilt: g.tilt_millidegrees,
+            opacity: layer.opacity, crop,
+        })
+    }
+    let tracks: Vec<freemix.protocol.AnimationTrack> = []
+    for track in scene.animation.tracks {
+        if track.keyframes.is_empty() { continue }
+        if track.keyframes.len() > freemix.protocol.MAX_ANIMATION_TRACK_KEYS { return .None }
+        let keys: Vec<freemix.protocol.AnimationKey> = []
+        for k in track.keyframes {
+            if k.frame > freemix.protocol.MAX_ANIMATION_FRAME.to_u64() { return .None }
+            keys.push(freemix.protocol.AnimationKey { time: k.frame.to_u32(), value: k.value, curve: 0 })
+        }
+        tracks.push(freemix.protocol.AnimationTrack { target: track.layer.value, property: track.property.clone(),
+            keys: freemix.protocol.pack_animation_keys(keys) })
+    }
+    checked_animation(.Scene { scene: scene.id.value }, AnimationSheet {
+        width: show.canvas.width.to_u32(), height: show.canvas.height.to_u32(),
+        times: freemix.protocol.AnimationTimes { in_ms: 0, out_ms: 0, stagger_ms: 0 }, tracks, targets,
+    })
+}
+
+priv fn title_property_name(property: freemix.titles.AnimationProperty) -> str {
+    match property {
+        .Opacity => "Opacity",
+        .OffsetX => "OffsetX",
+        .OffsetY => "OffsetY",
+        .Scale => "Scale",
+        .Rotation => "Rotation",
+    }
+}
+
+priv fn title_property(name: str) -> Option<freemix.titles.AnimationProperty> {
+    match name {
+        "Opacity" => .Some(.Opacity),
+        "OffsetX" => .Some(.OffsetX),
+        "OffsetY" => .Some(.OffsetY),
+        "Scale" => .Some(.Scale),
+        "Rotation" => .Some(.Rotation),
+        _ => .None,
+    }
+}
+
+priv fn title_curve(easing: freemix.titles.Easing) -> u32 {
+    for i in 0..20u64 { if ANIMATION_EASINGS[i] == easing { return i.to_u32() } }
+    // Past the last number, so the sheet is refused.
+    freemix.protocol.MAX_ANIMATION_CURVES
+}
+
+priv fn title_animation_sheet(input: freemix.types.InputId, scene: freemix.titles.TitleScene) -> Option<AnimationSheet> {
+    let last = freemix.protocol.MAX_ANIMATION_TIME_MS.to_u64()
+    let own = scene.animation
+    if own.in_duration_ms > last || own.out_duration_ms > last || own.stagger_ms > last { return .None }
+    let private = animation_private_texts(scene)
+    let targets: Vec<freemix.protocol.AnimationTarget> = []
+    for element in scene.elements {
+        let b = element.bounds
+        targets.push(freemix.protocol.AnimationTarget {
+            id: element.id.value,
+            name: animation_label(element.name, "${animation_element_kind(element.kind)} ${element.id.value}", private),
+            x: b.x, y: b.y, width: b.width, height: b.height, rotation: 0, tilt: 0, opacity: element.opacity, crop: .None,
+        })
+    }
+    let tracks: Vec<freemix.protocol.AnimationTrack> = []
+    for track in own.tracks {
+        if track.keyframes.is_empty() { continue }
+        if track.keyframes.len() > freemix.protocol.MAX_ANIMATION_TRACK_KEYS { return .None }
+        let keys: Vec<freemix.protocol.AnimationKey> = []
+        for k in track.keyframes {
+            if k.time_ms > last || k.value > 2_147_483_647 || k.value < -2_147_483_648 { return .None }
+            keys.push(freemix.protocol.AnimationKey { time: k.time_ms.to_u32(), value: k.value.to_i32(), curve: title_curve(k.easing) })
+        }
+        tracks.push(freemix.protocol.AnimationTrack { target: track.element.value, property: title_property_name(track.property),
+            keys: freemix.protocol.pack_animation_keys(keys) })
+    }
+    checked_animation(.Title { input: input.value }, AnimationSheet {
+        width: scene.width, height: scene.height,
+        times: freemix.protocol.AnimationTimes { in_ms: own.in_duration_ms.to_u32(), out_ms: own.out_duration_ms.to_u32(),
+            stagger_ms: own.stagger_ms.to_u32() },
+        tracks, targets,
+    })
+}
+
+priv fn animation_sheet(show: freemix.engine.ShowState, owner: freemix.protocol.AnimationOwner)
+    -> Result<AnimationSheet, AnimationMiss> {
+    let sheet: Option<AnimationSheet> = match owner {
+        .Scene { scene } => {
+            let .Some(i) = show.scene_index(freemix.types.SceneId { value: scene }) else { return .Err(.Unknown) }
+            scene_animation_sheet(show, show.scenes[i])
+        },
+        .Title { input } => {
+            let id = freemix.types.InputId { value: input }
+            match title_index(show, id) {
+                .Ok(i) => title_animation_sheet(id, show.titles[i].runtime.scene),
+                // A template still loading is worth asking for again.
+                .Err(why) => return .Err(if why.reason == .Some(.Unavailable) { .Refused(why) } else { .Unknown }),
+            }
+        },
+    }
+    match move sheet { .Some(found) => .Ok(move found), .None => .Err(.Unsupported) }
+}
+
+/// As many tracks from `offset` as fit both bounds, and at least one if any
+/// is left: the longest track is well under either.
+priv fn animation_track_page(sheet: AnimationSheet, offset: u64) -> freemix.protocol.AnimationReply {
+    let tracks: Vec<freemix.protocol.AnimationTrack> = []
+    let keys: u64 = 0
+    let bytes: u64 = 0
+    for i in offset..sheet.tracks.len() {
+        let track = sheet.tracks[i].clone()
+        keys += track.keys.len()
+        bytes += std.json.encode(track).len() + 1
+        if !tracks.is_empty() && (keys > freemix.protocol.MAX_ANIMATION_KEY_BYTES || bytes > ANIMATION_PAGE_BYTES) { break }
+        tracks.push(track)
+    }
+    .Tracks { width: sheet.width, height: sheet.height, times: sheet.times, offset: offset.to_u32(),
+        total: sheet.tracks.len().to_u32(), tracks }
+}
+
+priv fn animation_target_page(sheet: AnimationSheet, offset: u64) -> freemix.protocol.AnimationReply {
+    let targets: Vec<freemix.protocol.AnimationTarget> = []
+    let bytes: u64 = 0
+    for i in offset..sheet.targets.len() {
+        let target = sheet.targets[i].clone()
+        bytes += std.json.encode(target).len() + 1
+        let full = targets.len() >= freemix.protocol.MAX_ANIMATION_TARGET_PAGE || bytes > ANIMATION_PAGE_BYTES
+        if !targets.is_empty() && full { break }
+        targets.push(target)
+    }
+    .Targets { offset: offset.to_u32(), total: sheet.targets.len().to_u32(), targets }
+}
+
+/// Answers one page from one consistent show at `revision`. A page asked for
+/// at another revision is answered with the first page of this one, which
+/// makes the client start over. A loading title is a retryable refusal.
+pub fn animation_query_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.AnimationRequest)
+    -> Result<freemix.protocol.AnimationMessage, ControlRefusal> {
+    animation_access(caller)?
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("animation", "invalid_animation_query", "the animation query is invalid"))
+    }
+    let query = request.query
+    let part = query.part
+    let offset = query.offset.to_u64()
+    if query.at is .Some(at) {
+        if at != revision {
+            part = .Tracks
+            offset = 0
+        }
+    } else if part != .Tracks || offset != 0 {
+        return .Err(ControlRefusal.invalid("at", "missing_revision", "a later page must name the revision of the first"))
+    }
+    let reply: freemix.protocol.AnimationReply = match animation_sheet(show, query.owner) {
+        .Err(.Unknown) => .UnknownOwner,
+        .Err(.Unsupported) => .Unsupported,
+        .Err(.Refused(why)) => return .Err(why.clone()),
+        .Ok(sheet) => {
+            let total = if part == .Tracks { sheet.tracks.len() } else { sheet.targets.len() }
+            if offset > total {
+                return .Err(ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end"))
+            }
+            if part == .Tracks { animation_track_page(sheet, offset) } else { animation_target_page(sheet, offset) }
+        },
+    }
+    .Ok(freemix.protocol.AnimationMessage { request_id: request.request_id.clone(), server: server.clone(),
+        owner: query.owner, revision, reply })
+}
+
+// ------------------------------- saving -------------------------------
+
+/// The values a save may set, as the keyframe editor has them.
+priv fn animation_limits(property: str) -> (i64, i64) {
+    match property {
+        "x" | "y" | "OffsetX" | "OffsetY" => (-1_000_000, 1_000_000),
+        "rotation" | "tilt" | "Rotation" => (-36_000_000, 36_000_000),
+        "scale" | "Scale" => (0, 100_000),
+        "opacity" | "Opacity" => (0, 255),
+        _ => (0, 16_384),
+    }
+}
+
+priv fn animation_locks(show: freemix.engine.ShowState, owner: freemix.protocol.AnimationOwner) -> Result<(), ControlRefusal> {
+    if show.project_locked {
+        return .Err(title_refusal(.Conflict, "lock", "project_locked", "the project padlock is engaged"))
+    }
+    for row in show.inputs {
+        if !row.locked { continue }
+        // A scene has the padlock of every input that shows it.
+        let held = match owner {
+            .Scene { scene } => row.source is .Scene { scene: shown } && shown.value == scene,
+            .Title { input } => row.id.value == input,
+        }
+        if held { return .Err(title_refusal(.Conflict, "input", "input_locked", "input ${row.id.value}'s padlock is engaged")) }
+    }
+    .Ok(())
+}
+
+priv fn bad_animation_change(field: str) -> ControlRefusal {
+    ControlRefusal.invalid(field, "invalid_animation_change", "the animation change has an invalid ${field}")
+}
+
+/// The tracks after the change. Values past the limits are taken only where
+/// the replaced track already had them, so retiming an old file still works.
+priv fn merged_animation(sheet: AnimationSheet, change: freemix.protocol.AnimationChange)
+    -> Result<Vec<freemix.protocol.AnimationTrack>, ControlRefusal> {
+    let out = sheet.tracks.clone()
+    for track in change.tracks {
+        if !(sheet.targets.any { t => t.id == track.target }) {
+            return .Err(title_refusal(.NotFound, "tracks", "unknown_target", "there is no layer or element ${track.target}"))
+        }
+        let at: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].target == track.target && out[i].property == track.property { at = .Some(i) }
+        }
+        if track.keys.is_empty() {
+            let .Some(i) = at else {
+                return .Err(title_refusal(.NotFound, "tracks", "unknown_track", "the track to remove is not there"))
+            }
+            let _ = out.try_remove(i)
+            continue
+        }
+        let .Ok(points) = (try track.points(change.owner)) else { return .Err(bad_animation_change("keys")) }
+        let (low, high) = animation_limits(track.property)
+        let known: Option<Vec<freemix.protocol.AnimationKey>> = .None
+        for k in points {
+            if k.value.to_i64() >= low && k.value.to_i64() <= high { continue }
+            if known.is_none() {
+                let old: Vec<freemix.protocol.AnimationKey> = []
+                if at is .Some(i) && (try out[i].points(change.owner)) is .Ok(had) { old = had }
+                known = .Some(old)
+            }
+            let kept = if known is .Some(old) { old.any { o => o.value == k.value } } else { false }
+            if !kept {
+                return .Err(ControlRefusal.invalid("keys", "out_of_range", "a key is outside what ${track.property} allows"))
+            }
+        }
+        if at is .Some(i) { out[i] = track.clone() } else { out.push(track.clone()) }
+    }
+    let keys: u64 = 0
+    for track in out {
+        let .Ok(points) = (try track.points(change.owner)) else { return .Err(bad_animation_change("keys")) }
+        keys += points.len()
+    }
+    if out.len() > freemix.protocol.MAX_ANIMATION_TRACKS || keys > freemix.protocol.MAX_ANIMATION_KEYS {
+        return .Err(title_refusal(.ResourceExhausted, "tracks", "too_many_keys", "the animation would hold too many tracks or keys"))
+    }
+    .Ok(out)
+}
+
+priv fn planned_scene(scene: freemix.model.Scene, owner: freemix.protocol.AnimationOwner,
+    tracks: [freemix.protocol.AnimationTrack]) -> Result<AnimationPlan, ControlRefusal> {
+    let made: Vec<freemix.model.LayerAnimationTrack> = []
+    for track in tracks {
+        let .Ok(points) = (try track.points(owner)) else { return .Err(bad_animation_change("keys")) }
+        made.push(freemix.model.LayerAnimationTrack {
+            layer: freemix.types.LayerId { value: track.target }, property: track.property.clone(),
+            keyframes: points.map { k => freemix.model.AnimationKeyframe { frame: k.time.to_u64(), value: k.value } },
+        })
+    }
+    let next = scene.clone()
+    next.animation = freemix.model.SceneAnimation { tracks: made }
+    if (try next.check_animation()).is_err() { return .Err(bad_animation_change("tracks")) }
+    .Ok(.Scene { scene: next })
+}
+
+priv fn planned_title(input: freemix.types.InputId, scene: freemix.titles.TitleScene, owner: freemix.protocol.AnimationOwner,
+    times: freemix.protocol.AnimationTimes, tracks: [freemix.protocol.AnimationTrack]) -> Result<AnimationPlan, ControlRefusal> {
+    let made: Vec<freemix.titles.AnimationTrack> = []
+    for track in tracks {
+        let .Ok(points) = (try track.points(owner)) else { return .Err(bad_animation_change("keys")) }
+        let .Some(property) = title_property(track.property) else { return .Err(bad_animation_change("tracks")) }
+        made.push(freemix.titles.AnimationTrack {
+            element: freemix.titles.ElementId.new(track.target), property,
+            keyframes: points.map { k => freemix.titles.Keyframe {
+                time_ms: k.time.to_u64(), value: k.value.to_i64(), easing: ANIMATION_EASINGS[k.curve.to_u64()] } },
+        })
+    }
+    let animation = freemix.titles.TitleAnimation {
+        in_duration_ms: times.in_ms.to_u64(), out_duration_ms: times.out_ms.to_u64(), stagger_ms: times.stagger_ms.to_u64(),
+        tracks: made,
+    }
+    // The titles package has the last word on what its design may play.
+    let errors = freemix.titles.validate_template_structure(freemix.titles.TitleTemplate {
+        id: scene.template_id, name: "Title", width: scene.width, height: scene.height, background: scene.background,
+        fields: scene.fields.definitions.clone(), elements: scene.elements.clone(), animation: animation.clone(),
+    })
+    if !errors.is_empty() { return .Err(bad_animation_change("tracks")) }
+    .Ok(.Title { input, animation })
+}
+
+/// Checks a save against the show it will be applied to and returns the whole
+/// result. `expected_revision` is the command's and must be `revision`: whole
+/// tracks from an older read would undo what others did since. The engine
+/// checks padlocks again.
+pub fn animation_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, change: freemix.protocol.AnimationChange) -> Result<AnimationPlan, ControlRefusal> {
+    animation_access(caller)?
+    if (try change.validate()) is .Err(why) {
+        let field = match why {
+            .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+            _ => "animation",
+        }
+        return .Err(bad_animation_change(field))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "an animation save must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the save is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    animation_locks(show, change.owner)?
+    let sheet = match animation_sheet(show, change.owner) {
+        .Ok(found) => move found,
+        .Err(.Refused(why)) => return .Err(why.clone()),
+        .Err(.Unknown) => return .Err(title_refusal(.NotFound, "owner", "unknown_owner", "the scene or title is not part of this show")),
+        .Err(.Unsupported) => return .Err(title_refusal(.Conflict, "owner", "unsupported_animation",
+            "the saved animation holds something this edit would lose")),
+    }
+    let tracks = merged_animation(sheet, change)?
+    match change.owner {
+        .Scene { scene } => {
+            let .Some(i) = show.scene_index(freemix.types.SceneId { value: scene }) else { return .Err(bad_animation_change("owner")) }
+            planned_scene(show.scenes[i], change.owner, tracks)
+        },
+        .Title { input } => {
+            let id = freemix.types.InputId { value: input }
+            let i = title_index(show, id)?
+            planned_title(id, show.titles[i].runtime.scene, change.owner, change.times ?? sheet.times, tracks)
+        },
+    }
+}

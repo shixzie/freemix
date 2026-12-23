@@ -1,0 +1,94 @@
+namespace freemixd_main
+
+pub const SURFACE_HELP: str = "  --control-surface FILE         use the MIDI devices and local OSC ports named in this file\n                                (an absolute path outside every project)\n"
+
+priv const SURFACE_OPTION: str = "--control-surface"
+
+/// No message repeats a path, device name or port.
+@derive(Copy, Eq, Show)
+pub enum SurfaceFileError {
+    NotAbsolute
+    Project
+    InsideProject
+    Unreadable
+    Unprotected
+    /// An OSC port in the file belongs to this daemon.
+    OwnPort
+    /// An OSC address in the file is one that fires shortcuts.
+    TriggerAddress
+    Config(freemix.automation.SurfaceConfigError)
+}
+
+pub fn SurfaceFileError.message(e: SurfaceFileError) -> str {
+    match e {
+        .NotAbsolute => "--control-surface needs an absolute file path"
+        .Project => "the project folder could not be checked; create its parent folder, then start again"
+        .InsideProject => "the control surface file must not be inside a project"
+        .Unreadable => "the control surface file could not be read as a regular file"
+        .Unprotected => "the control surface file or its folder can be changed by other users"
+        .OwnPort => "the control surface file sends OSC to a port of this daemon"
+        .TriggerAddress => "the control surface file sends OSC to a shortcut address"
+        .Config(why) => why.message()
+    }
+}
+
+/// Takes `--control-surface` out of `args` and returns the rest with its path.
+pub fn take_surface_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let path: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${SURFACE_OPTION}=")
+        if raw != SURFACE_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if path.is_some() { fail osc_arg_error("duplicate option `--control-surface`") }
+        let value: str = ""
+        if joined {
+            value = raw[SURFACE_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail osc_arg_error("missing value for --control-surface") }
+        path = .Some(value)
+    }
+    (rest, path)
+}
+
+/// Feedback must not come back in as a command to this daemon. `own` holds
+/// every port it listens on.
+pub fn check_surface_ports(layout: freemix.automation.SurfaceLayout, own: [u16]) fails { SurfaceFileError } {
+    for device in layout.devices {
+        if device.link is .Osc { port } { for used in own { if used == port { fail SurfaceFileError.OwnPort } } }
+    }
+    for lamp in layout.lamps {
+        if lamp.output is .Osc { address, .. } && address.starts_with(freemix.protocol.SHORTCUT_OSC_PREFIX) { fail SurfaceFileError.TriggerAddress }
+    }
+}
+
+/// Read once at startup, with the same file rules as `--data-feeds`.
+pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.SurfaceLayout
+    needs { std.sys.Fs } fails { SurfaceFileError } {
+    if !feed_absolute(path) { fail SurfaceFileError.NotAbsolute }
+    let read: Result<std.bytes.Bytes, FeedManifestError> = try {
+        let project = feed_project_root(bundle)?
+        .Ok(read_feed_file(path, project)?)
+    } catch { why => .Err(why) }
+    match read {
+        .Err(.Project) => fail SurfaceFileError.Project
+        .Err(.InsideProject) => fail SurfaceFileError.InsideProject
+        .Err(.Unprotected) => fail SurfaceFileError.Unprotected
+        .Err(.TooLarge) => fail SurfaceFileError.Config(.TooLarge)
+        .Err(_) => fail SurfaceFileError.Unreadable
+        .Ok(bytes) => {
+            let text = bytes.to_str() catch { _ => fail SurfaceFileError.Config(.Invalid) }
+            let layout = freemix.automation.parse_surface(text) catch { why => fail SurfaceFileError.Config(why) }
+            check_surface_ports(layout, own)?
+            layout
+        }
+    }
+}

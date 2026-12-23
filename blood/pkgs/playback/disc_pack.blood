@@ -1,0 +1,261 @@
+namespace freemix.playback
+
+// The program stream of one run, pack by pack. Keeps the picture and one sound stream for the
+// decoder, moves their clocks onto one line without gaps, and takes out subpictures and buttons.
+
+/// Output time of a run's first picture, which leaves room for sound that starts before it.
+pub const DISC_ORIGIN: u64 = 900_000
+priv const MAX_DISC_WAITING: u64 = 256
+priv const DISC_TIME_LIMIT: u64 = 1 << 33
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiscButton {
+    pub left: u64
+    pub right: u64
+    pub top: u64
+    pub bottom: u64
+    pub to_up: u64
+    pub to_down: u64
+    pub to_left: u64
+    pub to_right: u64
+    /// Selecting it presses it.
+    pub auto: bool
+    /// Which of the menu's colour pairs it uses, or 0 for none.
+    pub colours: u64
+    pub code: u64
+}
+
+/// The buttons of one stretch of picture.
+@derive(Eq, Show)
+pub struct DiscButtons {
+    pub buttons: Vec<DiscButton> = []
+    /// Selected and pressed looks: four colour nibbles, then four contrast nibbles.
+    pub looks: Vec<(u32, u32)> = []
+    /// The button the disc insists on, or 0.
+    pub forced: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiscMove { Up, Down, Left, Right }
+
+/// Stays where it is when the disc names no such neighbour.
+pub fn DiscButtons.move_from(b: DiscButtons, button: u64, to: DiscMove) -> u64 {
+    if button == 0 || button > b.buttons.len() { return if b.buttons.is_empty() { 0 } else { 1 } }
+    let at = b.buttons[button - 1]
+    let next = match to { .Up => at.to_up, .Down => at.to_down, .Left => at.to_left, .Right => at.to_right }
+    if next == 0 || next > b.buttons.len() { button } else { next }
+}
+
+/// The button under a point of the 720-column picture.
+pub fn DiscButtons.hit(b: DiscButtons, x: u64, y: u64) -> Option<u64> {
+    for i in 0..b.buttons.len() {
+        let r = b.buttons[i]
+        if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom { return .Some(i + 1) }
+    }
+    .None
+}
+
+pub enum DiscNews {
+    /// New buttons from here on; None takes them away.
+    Buttons(Option<DiscButtons>)
+    /// One whole subpicture unit.
+    Text(Vec<u8>)
+}
+
+/// `at` is output time.
+pub struct DiscEvent { pub at: u64, pub news: DiscNews }
+
+/// A picture group that decoding may start from.
+@derive(Copy, Eq, Show)
+pub struct DiscMark { pub at: u64, pub cell: u64, pub sector: u64 }
+
+pub struct DiscPacks {
+    /// Packet identifiers: 0xBD with a substream, or 0xC0 and up.
+    priv sound: Option<(u64, u64)>
+    priv text: Option<u64>
+    priv wide: bool
+    /// The clock at the end of the last group, and what to add to the disc's own.
+    priv clock: u64 = DISC_ORIGIN
+    priv last_end: Option<u64> = .None
+    priv ahead: bool = true
+    priv shift: u64 = 0
+    /// Last sector of the group being read.
+    priv group_end: u64 = 0
+    priv unit: Vec<u8> = []
+    priv unit_size: u64 = 0
+    priv unit_at: u64 = 0
+    priv shown: bool = false
+    pub marks: Vec<DiscMark> = []
+    pub events: Vec<DiscEvent> = []
+}
+
+pub fn DiscPacks.new(streams: DiscStreams, sound: Option<(DiscSound, u64)>, text: Option<u64>) -> DiscPacks {
+    let chosen: Option<(u64, u64)> = .None
+    if sound is .Some(s) {
+        chosen = .Some(match s.0 { .Ac3 => (0xBD, 0x80 + s.1), .Dts => (0xBD, 0x88 + s.1), .Lpcm => (0xBD, 0xA0 + s.1), .Mpeg => (0xC0 + s.1, 0) })
+    }
+    DiscPacks { sound: chosen, text, wide: streams.video.wide }
+}
+
+/// Output time up to which every packet has been read.
+pub fn DiscPacks.read_to(p: DiscPacks) -> u64 { p.clock }
+
+priv fn disc_clip(b: [u8], at: u64, bytes: u64) -> u64 fails { DiscFault } {
+    if at + bytes > b.len() { fail DiscFault.Pack }
+    if bytes == 4 { std.bytes.load_u32_be(b, at).to_u64() } else if bytes == 2 { std.bytes.load_u16_be(b, at).to_u64() } else { b[at].to_u64() }
+}
+
+priv fn DiscPacks.moved(p: DiscPacks, time: u64) -> u64 fails { DiscFault } {
+    let out = if p.ahead { time + p.shift } else if time >= p.shift { time - p.shift } else { fail DiscFault.Pack }
+    if out >= DISC_TIME_LIMIT { fail DiscFault.Pack }
+    out
+}
+
+priv fn disc_stamp(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    if at + 5 > b.len() || b[at] & 1 == 0 || b[at + 2] & 1 == 0 || b[at + 4] & 1 == 0 { fail DiscFault.Pack }
+    ((b[at].to_u64() >> 1) & 7) << 30 | b[at + 1].to_u64() << 22 | (b[at + 2].to_u64() >> 1) << 15 | b[at + 3].to_u64() << 7 | b[at + 4].to_u64() >> 1
+}
+
+priv fn disc_put_stamp(mut out: Vec<u8>, at: u64, t: u64) {
+    out[at] = (out[at] & 0xF0) | ((t >> 30 & 7) << 1 | 1).to_u8()
+    out[at + 1] = (t >> 22 & 255).to_u8()
+    out[at + 2] = ((t >> 15 & 127) << 1 | 1).to_u8()
+    out[at + 3] = (t >> 7 & 255).to_u8()
+    out[at + 4] = ((t & 127) << 1 | 1).to_u8()
+}
+
+priv fn DiscPacks.announce(mut p: DiscPacks, at: u64, move news: DiscNews) fails { DiscFault } {
+    if p.events.len() >= MAX_DISC_WAITING { fail DiscFault.Backlog }
+    p.events.push(DiscEvent { at, news: move news })
+}
+
+/// `b` is the highlight part of a navigation packet.
+priv fn disc_buttons(b: [u8], wide: bool) -> DiscButtons fails { DiscFault } {
+    let layout = disc_clip(b, 14, 2)?
+    let groups = (layout >> 12) & 3
+    let count = disc_clip(b, 17, 1)?
+    if groups == 0 || count == 0 || count > MAX_DISC_BUTTONS / groups { fail DiscFault.Pack }
+    // Each group repeats the buttons for one way of showing the picture. Bit 0 is wide.
+    let group: u64 = 0
+    for g in 0..groups {
+        let kind = (layout >> (8 - g * 4)) & 7
+        if wide == (kind & 1 == 1) { group = g; break }
+    }
+    let out = DiscButtons { forced: disc_clip(b, 20, 1)? & 63 }
+    if out.forced > count { out.forced = 0 }
+    for i in 0..3 { out.looks.push((disc_clip(b, 22 + i * 8, 4)?.to_u32(), disc_clip(b, 26 + i * 8, 4)?.to_u32())) }
+    for i in 0..count {
+        let at = 46 + (group * (MAX_DISC_BUTTONS / groups) + i) * 18
+        let across = disc_clip(b, at, 4)? >> 8
+        let down = disc_clip(b, at + 3, 4)? >> 8
+        let button = DiscButton {
+            left: across >> 12 & 1023, right: across & 1023, top: down >> 12 & 1023, bottom: down & 1023
+            to_up: disc_clip(b, at + 6, 1)? & 63, to_down: disc_clip(b, at + 7, 1)? & 63
+            to_left: disc_clip(b, at + 8, 1)? & 63, to_right: disc_clip(b, at + 9, 1)? & 63
+            auto: down >> 22 == 1, colours: across >> 22
+            code: disc_clip(b, at + 10, 4)? << 32 | disc_clip(b, at + 14, 4)?
+        }
+        if button.left > button.right || button.top > button.bottom || button.right >= 720 || button.bottom >= 576 { fail DiscFault.Pack }
+        out.buttons.push(button)
+    }
+    out
+}
+
+/// The first pack of a group: its address, length, clock and buttons.
+priv fn DiscPacks.group(mut p: DiscPacks, pack: [u8], sector: u64, cell: u64, cell_last: u64) fails { DiscFault } {
+    // The two navigation packets have fixed places.
+    if disc_clip(pack, 0x26, 4)? != 0x1BF || disc_clip(pack, 0x2A, 2)? != 0x3D4 || pack[0x2C] != 0 ||
+        disc_clip(pack, 0x400, 4)? != 0x1BF || disc_clip(pack, 0x404, 2)? != 0x3FA || pack[0x406] != 1 { fail DiscFault.Pack }
+    let info = pack[0x2D..0x400]
+    let data = pack[0x407..]
+    let length = disc_clip(data, 8, 4)?
+    if disc_clip(info, 0, 4)? != sector || disc_clip(data, 4, 4)? != sector || sector + length > cell_last { fail DiscFault.Pack }
+    if disc_clip(info, 4, 2)? >> 14 != 0 { fail DiscFault.Protected(.Analog) }
+    p.group_end = sector + length
+    let start = disc_clip(info, 12, 4)?
+    let end = disc_clip(info, 16, 4)?
+    // A still's group may last as long as the still.
+    if end <= start || end - start > 600 * DISC_CLOCK { fail DiscFault.Pack }
+    if p.last_end != .Some(start) {
+        p.ahead = p.clock >= start
+        p.shift = if p.ahead { p.clock - start } else { start - p.clock }
+    }
+    p.last_end = .Some(end)
+    if p.marks.len() >= MAX_DISC_WAITING { fail DiscFault.Backlog }
+    p.marks.push(DiscMark { at: p.clock, cell, sector })
+    let status = disc_clip(info, 96, 2)? & 3
+    if status == 0 {
+        if p.shown { p.announce(p.clock, .Buttons(.None))? }
+        p.shown = false
+    } else if status != 2 || !p.shown {
+        // 2 repeats the buttons before it. 3 changes only their instructions.
+        let buttons = disc_buttons(info[96..], p.wide)?
+        let at = if status == 1 { std.num.max<u64>(p.moved(disc_clip(info, 98, 4)?) ?? p.clock, p.clock) } else { p.clock }
+        p.announce(at, .Buttons(.Some(buttons)))?
+        p.shown = true
+    }
+    p.clock += end - start
+    if p.clock >= DISC_TIME_LIMIT { fail DiscFault.Pack }
+}
+
+priv fn DiscPacks.take_text(mut p: DiscPacks, body: [u8], at: Option<u64>) fails { DiscFault } {
+    if at is .Some(t) {
+        // A new time starts a new unit; an unfinished one is lost.
+        p.unit.clear()
+        p.unit_size = 0
+        p.unit_at = t
+    } else if p.unit.is_empty() { return }
+    p.unit.push_bytes(body)
+    if p.unit_size == 0 && p.unit.len() >= 2 { p.unit_size = disc_clip(p.unit, 0, 2)? }
+    if p.unit_size == 0 || p.unit.len() < p.unit_size { return }
+    let unit: Vec<u8> = []
+    std.mem.swap(mut unit, mut p.unit)
+    unit.truncate(p.unit_size)
+    p.unit_size = 0
+    p.announce(p.unit_at, .Text(move unit))?
+}
+
+/// Reads the pack at `sector` of `cell` and appends to `out` what the decoder needs of it.
+/// `opens` marks the first pack of a cell or of a run.
+pub fn DiscPacks.push(mut p: DiscPacks, pack: [u8], sector: u64, cell: u64, cell_last: u64, opens: bool, mut out: Vec<u8>)
+    fails { DiscFault } {
+    if pack.len() != DISC_SECTOR || disc_clip(pack, 0, 4)? != 0x1BA || pack[4] >> 6 != 1 { fail DiscFault.Pack }
+    if opens || sector > p.group_end { p.group(pack, sector, cell, cell_last)? }
+    let headed = false
+    let at = 14 + (pack[13] & 7).to_u64()
+    while at + 6 <= DISC_SECTOR {
+        let code = disc_clip(pack, at, 4)?
+        let end = at + 6 + disc_clip(pack, at + 4, 2)?
+        if code >> 8 != 1 || end > DISC_SECTOR { fail DiscFault.Pack }
+        let id = code & 255
+        let from = at
+        at = end
+        // System header, padding and navigation.
+        if id == 0xBB || id == 0xBE || id == 0xBF { continue }
+        if id != 0xBD && id != 0xE0 && (id < 0xC0 || id > 0xDF) { fail DiscFault.Pack }
+        if end < from + 9 || pack[from + 6] >> 6 != 2 { fail DiscFault.Pack }
+        if pack[from + 6] >> 4 & 3 != 0 { fail DiscFault.Protected(.Scrambled) }
+        let flags = pack[from + 7] >> 6
+        let extra = pack[from + 8].to_u64()
+        let body = from + 9 + extra
+        if body > end || flags == 1 || (flags == 2 && extra < 5) || (flags == 3 && extra < 10) { fail DiscFault.Pack }
+        let shown: Option<u64> = if flags >= 2 { .Some(p.moved(disc_stamp(pack, from + 9)?)?) } else { .None }
+        let substream = if id == 0xBD { disc_clip(pack, body, 1)? } else { 0 }
+        if id == 0xBD && p.text is .Some(t) && substream == 0x20 + t {
+            p.take_text(pack[body + 1..end], shown)?
+            continue
+        }
+        if id != 0xE0 && p.sound != .Some((id, substream)) { continue }
+        if !headed {
+            // The mandatory pack header without its stuffing.
+            out.push_bytes(pack[0..13])
+            out.push(0xF8)
+            headed = true
+        }
+        let start = out.len()
+        out.push_bytes(pack[from..end])
+        if shown is .Some(t) { disc_put_stamp(mut out, start + 9, t) }
+        if flags == 3 { disc_put_stamp(mut out, start + 14, p.moved(disc_stamp(pack, from + 14)?)?) }
+    }
+    if at != DISC_SECTOR { fail DiscFault.Pack }
+}

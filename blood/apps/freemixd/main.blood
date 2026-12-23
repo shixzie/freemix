@@ -40,16 +40,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
             provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } {
                 provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
                     if std.os.target() is .MacOs {
-                        provide { freemix.presenter.PresenterSys, freemix.presenter.Stage.Mac(true),
-                            freemix.presenter.Presenter.Live, DisplayProbe.Off,
-                            freemix.discovery.BonjourSys, freemix.discovery.Responder.Bonjour,
-                            freemix.discovery.Discovery.Live } { run_with_renderer(options) }
+                        provide { std.Unsafe, freemix.devices.KitSys, CoreMidiSys } {
+                            provide { freemix.devices.ScreenKit.Mac, freemix.live_source.KitFeeds.Live,
+                                MidiSystem.CoreMidi, freemix.presenter.PresenterSys, freemix.presenter.Stage.Mac(true),
+                                freemix.presenter.Presenter.Live, DisplayProbe.Off,
+                                freemix.discovery.BonjourSys, freemix.discovery.Responder.Bonjour,
+                                freemix.discovery.Discovery.Live } { run_with_renderer(options) }
+                        }
                     } else if std.os.target() is .Linux {
-                        provide { freemix.presenter.Presenter.Off, DisplayProbe.Off,
+                        provide { freemix.live_source.KitFeeds.Off, MidiSystem.Off, freemix.presenter.Presenter.Off, DisplayProbe.Off,
                             freemix.discovery.Responder.Avahi("avahi-publish-service"),
                             freemix.discovery.Discovery.Live } { run_with_renderer(options) }
                     } else {
-                        provide { freemix.presenter.Presenter.Off, DisplayProbe.Off,
+                        provide { freemix.live_source.KitFeeds.Off, MidiSystem.Off, freemix.presenter.Presenter.Off, DisplayProbe.Off,
                             freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
                             run_with_renderer(options)
                         }
@@ -63,6 +66,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 /// One device and buffer pool per process. Only opening the layer can fail;
 /// a serve error must never lead to running the whole show a second time.
 priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.metal.MetalSys, freemix.devices.Displays, freemix.live_source.Sources,
@@ -81,6 +85,7 @@ priv fn run_with_renderer(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
@@ -95,6 +100,7 @@ priv fn run_with_devices(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem,
     std.tasks.Tasks, freemix.process.Processes,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Host, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources,
@@ -128,6 +134,21 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem,
+    std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.discovery.Responder, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+} {
+    if freemix.live_source.KitFeeds.available() {
+        provide { ScreenKitFeeds } { return serve_media(options) }
+    }
+    provide { freemix.live_source.ScreenFeeds.Tools } { serve_media(options) }
+}
+
+priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -140,7 +161,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
             return 2
         }
     }
-    provide { freemix.live_web.LiveWeb.Live(listeners), SrtFeeds.Live, freemix.live_source.ScreenFeeds.Tools } {
+    provide { freemix.live_web.LiveWeb.Live(listeners), SrtFeeds.Live, DiscFeeds.Live } {
         let addresses = freemix.live_web.LiveWeb.open() catch {
             error => {
                 std.sys.Stdio.eprintln("freemixd: could not open media listener (${std.text.show(error)})")
@@ -170,7 +191,8 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    freemix.live_source.KitFeeds, MidiSystem,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -229,7 +251,8 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
 }
 
 priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    freemix.live_source.KitFeeds, MidiSystem,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, DataFeeds,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -253,13 +276,30 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
 }
 
 priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    freemix.live_source.KitFeeds, MidiSystem,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
     freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
 } {
+    let surface = SurfaceConfig { layout: .None, run: 0 }
+    if options.surface_file is .Some(file) {
+        let own = listener_ports(options, delivery)
+        if relay is .Some(link) { own.push(link.listen.port) }
+        let layout = load_surface(file, options.bundle, own.view_of()) catch {
+            fault => {
+                std.sys.Stdio.eprintln("freemixd: control surface: ${fault.message()}")
+                return 1
+            }
+        }
+        let .Some(run) = new_desk_run() else {
+            std.sys.Stdio.eprintln("freemixd: cannot establish a fresh control surface identity")
+            return 1
+        }
+        surface = SurfaceConfig { layout: .Some(move layout), run }
+    }
     let import_files = grant_files(options.import_files) catch {
         fault => {
             std.sys.Stdio.eprintln("freemixd: could not grant a requested media file: ${std.text.show(fault)}")
@@ -417,7 +457,8 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
         }
     }
     let delay_run = if options.delays.grants.is_empty() { 0 } else { new_desk_run() ?? 0 }
-    let initial = prepare_media(mut core, options, delivery, relay, delay_run) catch {
+    let guest_run = if guest_enabled(options.guests) { new_desk_run() ?? 0 } else { 0 }
+    let initial = prepare_media(mut core, options, delivery, relay, delay_run, guest_run) catch {
         error => {
             std.sys.Stdio.eprintln("freemixd: media error: ${error.message}")
             return 1u8
@@ -444,7 +485,8 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
     let clips = initial.delay_movie.take()
     if DataFeeds.enabled() { bind_feed_titles(core) }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live,
-        TitlePreviewQueue.Live, freemix.ptz.PtzDesk.Live(ptz), LiveClipMovies(clips), DirectControl.Live(job.plans.len()) } {
+        TitlePreviewQueue.Live, freemix.ptz.PtzDesk.Live(ptz), LiveClipMovies(clips), DirectControl.Live(job.plans.len()),
+        GuestPictureQueue.Live, freemix.guest.GuestLobby.Live, freemix.guest.MediaLinks.Live, LobbyGuests, GuestStudio.Live } {
         if options.mic_automix.is_some() && (try freemix.control.apply_mic_launch(mut core, wanted_mics)) != .Ok(true) {
             close_relay(mut initial.relay)
             std.sys.Stdio.eprintln("freemixd: could not commit the microphone groups")
@@ -457,7 +499,8 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
         if recording is .Some(c) {
             let quad = freemix.live_replay.QuadConfig { cameras: c.store.cameras.clone() }
             provide { freemix.live_replay.ReplayDesk.Live(c.clone()), freemix.live_replay.QuadDesk.Live(move quad),
-                QuadMonitor.Live, MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
+                QuadMonitor.Live, MediaDriver.Connected, DaemonControlLayer(core, move initial),
+                SurfaceMidi.Live, ControlSurface.Live(surface) } {
                 // The replay worker owns the store. The monitor renders only
                 // completed sets of angles and never blocks a deck request.
                 let (started, result, joined) = scope {
@@ -488,7 +531,7 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
             }
         }
         provide { freemix.live_replay.ReplayDesk.Off, freemix.live_replay.QuadDesk.Off, QuadMonitor.Off,
-            MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
+            MediaDriver.Connected, DaemonControlLayer(core, move initial), SurfaceMidi.Live, ControlSurface.Live(surface) } {
             let served = run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files, job)
             finish_project(options, drain_media(served))
         }
@@ -498,7 +541,7 @@ priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay
 priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>, job: DirectJob)
     -> Result<(), str> needs {
-        std.os.Libc, std.sys.ProcSys, DirectControl,
+        std.os.Libc, std.sys.ProcSys, DirectControl, GuestPictureQueue, GuestDesk, freemix.guest.MediaLinks, ControlSurface,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, TitlePreviewQueue, DataFeeds, freemix.live_sink.VolumeSys,
@@ -509,6 +552,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     let root = options.bundle.clone()
     let enabled = !files.is_empty()
     let native = options.native.is_some()
+    let guests = guest_enabled(options.guests)
     let cameras = !options.ptz.is_empty()
     if cameras { ptz_start() catch { fault => return .Err(fault.message.clone()) } }
     let ending = std.sync.Atomic.new(false)
@@ -520,6 +564,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
             let pictures = fork { if native { timed_image_worker() } }
             let previews = fork { title_preview_worker() }
+            let guest_images = fork { if guests { guest_picture_worker() } }
             let copier = fork {
                 if enabled { provide { freemix.live_sink.Volume.Posix } { import_worker(root) } }
                 else { true }
@@ -531,6 +576,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             InputQueue.close()
             TimedImageQueue.close()
             TitlePreviewQueue.close()
+            GuestPictureQueue.close()
             ProgressQueue.close()
             if std.tasks.Task.join(move motion).is_err() {
                 // A lost worker cannot leave its last drive running.
@@ -538,6 +584,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
                 if result.is_ok() { result = .Err("PTZ worker failed; check that all cameras stopped") }
             }
             if std.tasks.Task.join(move previews) is .Err(_) && result.is_ok() { result = .Err("title preview worker failed") }
+            if std.tasks.Task.join(move guest_images).is_err() && result.is_ok() { result = .Err("guest picture worker failed") }
             let _ = std.tasks.Task.join(move pictures)
             let _ = std.tasks.Task.join(move loader)
             let _ = std.tasks.Task.join(move writer)
@@ -557,6 +604,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
 priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
+        GuestDesk, freemix.guest.MediaLinks, ControlSurface,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
         ProgressQueue, DataFeeds, freemix.server.ImportHost, freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost,
         freemix.server.PtzHost,
@@ -576,6 +624,7 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
 priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
+        GuestDesk, freemix.guest.MediaLinks, ControlSurface,
         freemix.live_replay.ReplayDesk, freemix.live_replay.QuadDesk, QuadMonitor,
         ProgressQueue, DataFeeds, freemix.server.ImportHost, SecureSockets, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
         freemix.server.ProductionHost, freemix.server.PtzHost,
@@ -583,6 +632,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
+    let guests = guest_enabled(options.guests) && gateway.reach.tls()
     provide {
         StaticTokens(options.keys),
         freemix.web_access.DeviceTokens,
@@ -603,15 +653,19 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
             let osc_port = OscReceiver.open()?
             defer OscReceiver.close()
             if osc_port is .Some(port) { std.sys.Stdio.eprintln("freemixd: OSC UDP 127.0.0.1:${port} (operator token required)") }
+            let devices = ControlSurface.open() catch { fault => return .Err(fault.message()) }
+            defer ControlSurface.close()
+            if devices > 0 { std.sys.Stdio.eprintln("freemixd: ${devices} control surface devices configured") }
             announce_delivery(delivery)
             defer { let _ = try freemix.server.SessionServer.begin_draining() }
             let started_ms = std.sys.Clock.now() / 1_000_000
             provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
                 DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
                 provide { freemix.web_access.PairingApi, SessionTicker(server) } {
-                    provide { OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                    provide { SurfaceTicker, OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
-                            provide { DataPush, WebBoundary(gateway, options.port) } {
+                            provide { DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
+                                GuestMediaRoutes(guests), WebBoundary(gateway, options.port) } {
                                 provide { http.Exchange.FromApp, ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
                                     http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                     serve_web(options, gateway, watcher)?

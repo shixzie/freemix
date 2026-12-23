@@ -1,0 +1,250 @@
+namespace freemix.routing
+
+// Guest lobby control shared by the CLI, the Studio console and the Studio
+// Guests page (RC-001, RC-003): the grammar, the request it becomes, and the
+// text. The daemon checks every command again.
+
+pub const GUEST_BOARD_USAGE: str = "guests | guest open|close | guest invite [for:TIME] [slot:1-8] [pin] name:TEXT | guest revoke INVITE | guest admit|allow ID GRANT | guest mic|camera|chat|talk ID on|off | guest return ID PICTURE SOUND | guest remove ID | guest say ID|all|group:N TEXT | guest group ID [ID...] | guest ungroup N | guest withdraw MESSAGE"
+pub const GUEST_BOARD_VALUES: str = "TIME = 30m or 24h, 1h if absent. GRANT = none, or mic,camera,chat. PICTURE = none, program, preview or input:N. SOUND = master, headphones, output:1-4 or aux:A-G."
+
+@derive(Copy, Eq, Show)
+pub enum GuestSwitch { Mic, Camera, Chat }
+
+@derive(Eq, Show)
+pub enum GuestBoardAction {
+    Help
+    Status
+    Open
+    Run(freemix.protocol.GuestLobbyCommand)
+    /// Changes one part of the grant in the status at hand.
+    Switch { guest: u64, part: GuestSwitch, on: bool }
+}
+
+pub fn guest_board_help() -> str { "  ${GUEST_BOARD_USAGE}\n    ${GUEST_BOARD_VALUES}\n" }
+
+/// Whether `parse_guest_board` takes this line.
+pub fn is_guest_board(words: [str]) -> bool { !words.is_empty() && (words[0] == "guest" || words[0] == "guests") }
+
+pub fn GuestBoardAction.role(action: GuestBoardAction) -> freemix.protocol.Role {
+    match action {
+        .Help => .Viewer,
+        .Status | .Switch { .. } => .Operator,
+        .Open => .Admin,
+        .Run(command) => freemix.protocol.GuestLobbyAction.Run { lobby: 1, command: command.clone() }.role(),
+    }
+}
+
+priv fn guest_time(text: str) -> Option<u64> {
+    if text.len() < 2 { return .None }
+    let n = cue_digits(text[0..text.len() - 1].clone())?
+    let ms = if text.ends_with("m") { n * 60_000 } else if text.ends_with("h") { n * 3_600_000 } else { return .None }
+    if ms < freemix.protocol.MIN_GUEST_INVITE_MS || ms > freemix.protocol.MAX_GUEST_INVITE_MS { return .None }
+    .Some(ms)
+}
+
+/// The words from `from` on. Runs of spaces come out as one.
+priv fn guest_rest(words: [str], from: u64) -> str {
+    let out = ""
+    for i in from..words.len() {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn guest_grant(text: str) -> freemix.protocol.GuestGrantSet fails { Usage } {
+    let .Some(grant) = freemix.protocol.parse_guest_grant(text) else { fail problem(GUEST_BOARD_VALUES) }
+    grant
+}
+
+priv fn guest_on(text: str) -> bool fails { Usage } {
+    match text { "on" => true, "off" => false, _ => fail problem(GUEST_BOARD_USAGE) }
+}
+
+priv fn guest_invite(words: [str]) -> freemix.protocol.GuestLobbyCommand fails { Usage } {
+    let lifetime: Option<u64> = .None
+    let slot: Option<u8> = .None
+    let pin = false
+    for i in 2..words.len() {
+        let word = words[i]
+        if word.starts_with("name:") {
+            let label = guest_rest(words, i)
+            return .Invite { label: label[5..].clone(), slot, lifetime_ms: lifetime ?? 3_600_000, pin }
+        }
+        if word.starts_with("for:") && lifetime.is_none() {
+            lifetime = guest_time(word[4..].clone())
+            if lifetime.is_none() { fail problem(GUEST_BOARD_VALUES) }
+        } else if word.starts_with("slot:") && slot.is_none() {
+            let n = positive(word[5..].clone(), "slot")?
+            if n > 8 { fail problem("slot must be 1-8") }
+            slot = .Some(n.to_u8())
+        } else if word == "pin" && !pin {
+            pin = true
+        } else { fail problem(GUEST_BOARD_USAGE) }
+    }
+    fail problem(GUEST_BOARD_USAGE)
+}
+
+priv fn guest_picture(text: str) -> freemix.protocol.GuestReturnPicture fails { Usage } {
+    match text {
+        "none" => .None,
+        "program" => .Program,
+        "preview" => .Preview,
+        _ => {
+            if !text.starts_with("input:") { fail problem(GUEST_BOARD_VALUES) }
+            .Input { input: input_id(text[6..])? }
+        }
+    }
+}
+
+priv fn guest_sound(text: str) -> freemix.protocol.GuestReturnSound fails { Usage } {
+    if text == "master" { return .Master }
+    if text == "headphones" { return .Headphones }
+    if text.starts_with("output:") && text.len() == 8 && text.byte(7) >= '1' && text.byte(7) <= '4' {
+        return .Output { number: text.byte(7) - '0' }
+    }
+    if text.starts_with("aux:") && text.len() == 5 {
+        let b = text.byte(4)
+        if b >= 'A' && b <= 'G' { return .Aux { number: b - 'A' + 1 } }
+        if b >= 'a' && b <= 'g' { return .Aux { number: b - 'a' + 1 } }
+    }
+    fail problem(GUEST_BOARD_VALUES)
+}
+
+/// Parses a line that starts with `guest` or `guests`. Errors repeat no
+/// argument.
+pub fn parse_guest_board(words: [str]) -> GuestBoardAction fails { Usage } {
+    if !is_guest_board(words) { fail problem(GUEST_BOARD_USAGE) }
+    let count = words.len()
+    if count == 2 && words[1] == "help" { return .Help }
+    if words[0] == "guests" {
+        if count == 1 { return .Status }
+        fail problem(GUEST_BOARD_USAGE)
+    }
+    if count < 2 { fail problem(GUEST_BOARD_USAGE) }
+    let part: Option<GuestSwitch> = match words[1] { "mic" => .Some(.Mic), "camera" => .Some(.Camera), "chat" => .Some(.Chat), _ => .None }
+    if part is .Some(which) && count == 4 { return .Switch { guest: positive(words[2], "guest ID")?, part: which, on: guest_on(words[3])? } }
+    let command: freemix.protocol.GuestLobbyCommand = match words[1] {
+        "open" if count == 2 => return .Open,
+        "close" if count == 2 => .Close,
+        "invite" => guest_invite(words)?,
+        "revoke" if count == 3 => .Revoke { invite: positive(words[2], "invitation ID")? },
+        "admit" if count == 4 => .Admit { guest: positive(words[2], "guest ID")?, grant: guest_grant(words[3])? },
+        "allow" if count == 4 => .Allow { guest: positive(words[2], "guest ID")?, grant: guest_grant(words[3])? },
+        "remove" if count == 3 => .Remove { guest: positive(words[2], "guest ID")? },
+        "talk" if count == 4 => .Talkback { guest: positive(words[2], "guest ID")?, on: guest_on(words[3])? },
+        "return" if count == 5 => .Return {
+            guest: positive(words[2], "guest ID")?, video: guest_picture(words[3])?, audio: guest_sound(words[4])?,
+        },
+        "say" if count > 3 => {
+            let to: freemix.protocol.GuestAddress = if words[2] == "all" { .Group { group: freemix.protocol.GUEST_EVERYONE_ID } }
+                else if words[2].starts_with("group:") { .Group { group: positive(words[2][6..].clone(), "group")? } }
+                else { .Guest { guest: positive(words[2], "guest ID")? } }
+            .Say { to, body: guest_rest(words, 3) }
+        }
+        "group" if count > 2 => {
+            let members: Vec<u64> = []
+            for i in 2..count { members.push(positive(words[i], "guest ID")?) }
+            .MakeGroup { members }
+        }
+        "ungroup" if count == 3 => .DropGroup { group: positive(words[2], "group")? },
+        "withdraw" if count == 3 => .Withdraw { message: positive(words[2], "message ID")? },
+        _ => fail problem(GUEST_BOARD_USAGE),
+    }
+    if (try command.validate()).is_err() { fail problem(GUEST_BOARD_USAGE) }
+    .Run(command)
+}
+
+/// The request for the lobby in `status`, or why there is none yet. Asking
+/// for a status first ties the command to the lobby the operator sees.
+pub fn guest_board_request(action: GuestBoardAction, status: Option<freemix.protocol.GuestLobbyStatus>)
+    -> freemix.protocol.GuestLobbyAction fails { freemix.protocol.GuestRefusal } {
+    let command: freemix.protocol.GuestLobbyCommand = match action {
+        .Help => fail freemix.protocol.GuestRefusal.Malformed,
+        .Status => return .Status { after: 0 },
+        .Open => return .Open,
+        .Run(ready) => ready.clone(),
+        .Switch { guest, part, on } => {
+            let .Some(known) = status else { fail freemix.protocol.GuestRefusal.Closed }
+            let grant: Option<freemix.protocol.GuestGrantSet> = .None
+            for p in known.people { if p.guest == guest { grant = .Some(p.grant) } }
+            let .Some(next) = grant else { fail freemix.protocol.GuestRefusal.Unknown }
+            match part { .Mic => next.audio = on, .Camera => next.video = on, .Chat => next.chat = on }
+            .Allow { guest, grant: next }
+        }
+    }
+    let .Some(now) = status else { fail freemix.protocol.GuestRefusal.Closed }
+    let .Some(lobby) = now.lobby else { fail freemix.protocol.GuestRefusal.Closed }
+    .Run { lobby, command }
+}
+
+// ---- Text ----------------------------------------------------------------
+
+/// Whether the browser reported what admission takes.
+pub fn guest_board_ready(person: freemix.protocol.GuestPerson) -> bool {
+    let .Some(r) = person.report else { return false }
+    let far = (r.round_trip_ms ?? 0) > 300 || (r.echo_loss_db10 is .Some(e) && e < 200)
+    person.connected && (r.camera == .Ready || r.camera == .Disabled) && r.microphone == .Ready && r.speaker == .Ready && !far
+}
+
+priv fn guest_optional(value: Option<u32>) -> str { match value { .Some(n) => "${n}", .None => "-" } }
+
+pub fn guest_board_text(status: freemix.protocol.GuestLobbyStatus) -> str {
+    let .Some(lobby) = status.lobby else { return "Guest lobby closed.\n" }
+    let out = "Guest lobby ${lobby}\n"
+    for p in status.people {
+        let place = match p.slot { .Some(n) => "slot=${n}", .None => if guest_board_ready(p) { "waiting ready" } else { "waiting not-ready" } }
+        let link = if p.connected { "connected" } else { "lost" }
+        out.push("  guest ${p.guest} name=${std.json.encode(p.name)} ${place} ${link} grant=${p.grant.text()} lag_ms=${guest_optional(p.lag_ms)}")
+        if p.report is .Some(r) {
+            let mic = if r.audio_on { "on" } else { "off" }
+            let camera = if r.video_on { "on" } else { "off" }
+            out.push(" mic=${mic} camera=${camera} rtt_ms=${guest_optional(r.round_trip_ms)} jitter_ms=${guest_optional(r.jitter_ms)} loss_permille=${guest_optional(r.loss_permille)}")
+        }
+        out.push("\n")
+    }
+    for row in status.invites {
+        let place = match row.slot { .Some(n) => " slot=${n}", .None => "" }
+        let guard = if row.locked { " locked" } else if row.pin { " pin" } else { "" }
+        out.push("  invite ${row.invite} name=${std.json.encode(row.label)}${place}${guard} minutes_left=${row.expires_in_ms / 60_000}\n")
+    }
+    for row in status.groups {
+        out.push("  group ${row.group}")
+        for id in row.members { out.push(" ${id}") }
+        out.push("\n")
+    }
+    for row in status.chat.rows {
+        let to = match row.to { .Guest { guest } => "guest:${guest}", .Group { group } => "group:${group}" }
+        let body = match row.body { .Some(text) => std.json.encode(text), .None => "withdrawn" }
+        out.push("  message ${row.id} from=${std.json.encode(row.sender_name)} to=${to} ${body}\n")
+    }
+    out
+}
+
+/// What a refusal means, in English and Spanish.
+pub fn guest_board_words(refusal: freemix.protocol.GuestRefusal) -> (str, str) {
+    match refusal {
+        .PermissionDenied => ("Your role does not allow this.", "Tu rol no permite esto."),
+        .Unavailable => ("Guests need the web gateway with TLS.", "Los invitados requieren la web con TLS."),
+        .Closed | .LobbyClosed => ("The guest lobby is closed.", "La sala de invitados está cerrada."),
+        .StaleLobby => ("The lobby was opened again. Refresh and retry.", "La sala se abrió de nuevo. Actualiza y reintenta."),
+        .StaleLink => ("This guest connected again elsewhere.", "Este invitado se conectó de nuevo en otro lugar."),
+        .StaleMedia => ("The media connection has started over.", "La conexión de medios empezó de nuevo."),
+        .BadInvite => ("This link is not valid or was already used.", "El enlace no es válido o ya se usó."),
+        .BadPin => ("The PIN is missing or wrong.", "Falta el PIN o es incorrecto."),
+        .BadSeat => ("This session is not valid.", "La sesión no es válida."),
+        .Malformed => ("The request is not valid.", "La solicitud no es válida."),
+        .RateLimited => ("Too many requests. Wait a moment.", "Demasiadas solicitudes. Espera un momento."),
+        .QueueFull => ("Too much is waiting. Connect media again.", "Hay demasiado en espera. Reconecta los medios."),
+        .Full => ("There is no free place.", "No hay lugar libre."),
+        .NotAdmitted => ("The guest has not been admitted.", "El invitado no ha sido admitido."),
+        .NotAllowed => ("The producer has not allowed this.", "El productor no lo ha permitido."),
+        .NotReady => ("The guest's devices are not ready.", "Los dispositivos del invitado no están listos."),
+        .Unknown => ("That guest, invitation, group or message is gone.", "Ese invitado, invitación, grupo o mensaje ya no existe."),
+        .Declined => ("The producer declined the request to join.", "El productor rechazó la solicitud."),
+        .Removed => ("The producer ended the session.", "El productor terminó la sesión."),
+        .Left => ("The guest left.", "El invitado salió."),
+        .TimedOut => ("The guest was away too long.", "El invitado estuvo ausente demasiado tiempo."),
+        .Expired => ("The session reached its time limit.", "La sesión llegó a su límite de tiempo."),
+    }
+}

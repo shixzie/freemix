@@ -1,0 +1,319 @@
+namespace freemixd_main
+
+// Drives `SurfaceMidi` over a system MIDI service: finds the granted devices
+// by name, follows them through unplugging, and bounds everything that waits.
+// CoreMIDI is in surface_midi_mac.blood, a simulation in surface_midi_sim.blood.
+
+/// Look for devices this often. Also the pause before a broken connection starts again.
+priv const MIDI_SCAN_NS: u64 = 500_000_000
+/// Input that waits for one device. More than this starts the connection over.
+priv const MIDI_WAITING_BYTES: u64 = 4_096
+/// Input events taken from the system in one call.
+pub const MIDI_TAKE_EVENTS: u64 = 256
+/// Endpoints looked at in one scan.
+pub const MIDI_MAX_ENDPOINTS: u64 = 256
+/// The longest message that can be sent.
+pub const MIDI_SEND_BYTES: u64 = 256
+/// Every event has this size, so a queue never holds a part of one.
+pub const MIDI_RECORD_BYTES: u64 = 16
+
+/// One present input or output of the system. `owners` are the entity and the
+/// device it belongs to, whose changes concern it too.
+pub struct MidiEndpoint { id: u32, name: str, input: bool, owners: Vec<u32> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum MidiEvent {
+    /// One whole channel message, from the source connected with `tag`.
+    Short { tag: u64, count: u64, first: u8, second: u8, third: u8 }
+    /// An object was added, removed or changed.
+    Changed { object: u32 }
+}
+
+/// The operating system's MIDI. Call it from one thread. No call waits for a device.
+pub service MidiSystem default MidiSystem.Off {
+    fn open() -> bool
+    /// Lets the system report what was plugged in or removed.
+    fn pump()
+    /// Only what is present now, at most `MIDI_MAX_ENDPOINTS`.
+    fn endpoints() -> Vec<MidiEndpoint>
+    fn connect(source: u32, tag: u64) -> bool
+    fn disconnect(source: u32)
+    /// At most `MIDI_TAKE_EVENTS`, oldest first.
+    fn take() -> Vec<MidiEvent>
+    /// How many events were dropped since `open`, because nobody took them in time.
+    fn lost() -> u64
+    fn send(destination: u32, bytes: [u8]) -> bool
+    fn close()
+}
+
+/// For systems without an adapter: a file that names a MIDI device cannot open.
+pub layer MidiSystem.Off: MidiSystem {
+    fn open() -> bool { false }
+    fn pump() { () }
+    fn endpoints() -> Vec<MidiEndpoint> { [] }
+    fn connect(source: u32, tag: u64) -> bool { false }
+    fn disconnect(source: u32) { () }
+    fn take() -> Vec<MidiEvent> { [] }
+    fn lost() -> u64 { 0 }
+    fn send(destination: u32, bytes: [u8]) -> bool { false }
+    fn close() { () }
+}
+
+// ------------------------------------------------------------------ parsing
+
+@overflow(wrap)
+priv fn midi_size(status: u8) -> u64 {
+    if status < 0xF0 { return if status >= 0xC0 && status < 0xE0 { 2 } else { 3 } }
+    match status { 0xF1 | 0xF3 => 2, 0xF2 => 3, _ => 1 }
+}
+
+/// Finds the next whole channel message of a packet at or after `at`: where it
+/// starts and its size. Clock and other system messages are passed over.
+/// System exclusive data fills its packet, so it ends the search, as does
+/// anything malformed. Allocates nothing: the system's MIDI thread runs this.
+@overflow(wrap)
+priv fn midi_next(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < bytes.len {
+        let status = bytes[i]
+        if status < 0x80 || status == 0xF0 || status == 0xF7 { return .None }
+        let size = midi_size(status)
+        if size > bytes.len - i { return .None }
+        for j in 1..size { if bytes[i + j] >= 0x80 { return .None } }
+        if status < 0xF0 { return .Some((i, size)) }
+        i += size
+    }
+    .None
+}
+
+priv const MIDI_KIND_SHORT: u8 = 1
+priv const MIDI_KIND_CHANGED: u8 = 2
+
+@overflow(wrap)
+priv fn midi_record(kind: u8, count: u8, bytes: [u8; 3], value: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = kind
+    out[1] = count
+    for i in 0..3 { out[2 + i] = bytes[i] }
+    for i in 0..8 { out[8 + i] = ((value >> (i * 8)) & 0xFF).to_u8() }
+    out
+}
+
+@overflow(wrap)
+priv fn midi_short_record(packet: [u8], start: u64, size: u64, tag: u64) -> [u8; 16] {
+    let bytes: [u8; 3] = [0u8; 3]
+    for i in 0..size { if i < 3 && start + i < packet.len { bytes[i] = packet[start + i] } }
+    midi_record(MIDI_KIND_SHORT, size.to_u8(), bytes, tag)
+}
+
+priv fn midi_event(record: [u8]) -> Option<MidiEvent> {
+    if record.len != MIDI_RECORD_BYTES { return .None }
+    let value: u64 = 0
+    for i in 0..8 { value |= record[8 + i].to_u64() << (i * 8) }
+    if record[0] == MIDI_KIND_CHANGED { return .Some(.Changed { object: (value & 0xFFFF_FFFF).to_u32() }) }
+    let count = record[1].to_u64()
+    if record[0] != MIDI_KIND_SHORT || count < 2 || count > 3 { return .None }
+    .Some(.Short { tag: value, count, first: record[2], second: record[3], third: record[4] })
+}
+
+/// A `MIDIPacketList` with one packet for "now", as little-endian words: the
+/// packet count, 8 bytes of time, a 16-bit length and the bytes.
+priv fn midi_packet_list(bytes: [u8]) -> Option<[u32; 68]> {
+    if bytes.is_empty() || bytes.len > MIDI_SEND_BYTES { return .None }
+    let words: [u32; 68] = [0u32; 68]
+    words[0] = 1
+    words[3] = bytes.len.to_u32()
+    for i in 0..bytes.len {
+        let at = 14 + i
+        words[at / 4] |= bytes[i].to_u32() << ((at % 4) * 8).to_u32()
+    }
+    .Some(words)
+}
+
+// ------------------------------------------------------------------- driver
+
+priv struct MidiSlot {
+    slot: u64
+    name: str
+    source: Option<u32> = .None
+    destination: Option<u32> = .None
+    /// The endpoints and their owners.
+    objects: Vec<u32> = []
+    generation: Option<u64> = .None
+    waiting: Vec<u8> = []
+}
+
+priv struct MidiDriver {
+    slots: Vec<MidiSlot> = []
+    open: bool = false
+    /// Generations are never used twice, also not by two devices.
+    last: u64 = 0
+    scanned_ns: Option<u64> = .None
+    lost: u64 = 0
+}
+
+/// The slot in the low byte, so input names both its device and its connection.
+priv fn midi_tag(slot: u64, generation: u64) -> u64 { (generation << 8) | (slot & 0xFF) }
+
+priv fn midi_end(mut s: MidiSlot) needs { MidiSystem } {
+    if s.generation.is_some() && s.source is .Some(source) { MidiSystem.disconnect(source) }
+    s.source = .None
+    s.destination = .None
+    s.objects.clear()
+    s.generation = .None
+    s.waiting.clear()
+}
+
+/// The present endpoint with exactly this name. False when several have it:
+/// the grant names one device, and guessing could move the wrong mixer.
+priv fn midi_named(endpoints: [MidiEndpoint], name: str, input: bool) -> (Option<u64>, bool) {
+    let found: Option<u64> = .None
+    for i in 0..endpoints.len() {
+        if endpoints[i].input != input || endpoints[i].name != name { continue }
+        if found.is_some() { return (.None, false) }
+        found = .Some(i)
+    }
+    (found, true)
+}
+
+priv fn midi_scan(mut d: MidiDriver) needs { MidiSystem } {
+    let all = MidiSystem.endpoints()
+    for i in 0..d.slots.len() {
+        let (input, one_input) = midi_named(all, d.slots[i].name, true)
+        let (output, one_output) = midi_named(all, d.slots[i].name, false)
+        let source: Option<u32> = .None
+        let destination: Option<u32> = .None
+        let objects: Vec<u32> = []
+        if one_input && one_output {
+            if input is .Some(at) {
+                source = .Some(all[at].id)
+                objects.push(all[at].id)
+                for owner in all[at].owners { objects.push(owner) }
+            }
+            if output is .Some(at) {
+                destination = .Some(all[at].id)
+                objects.push(all[at].id)
+                for owner in all[at].owners { objects.push(owner) }
+            }
+        }
+        if d.slots[i].generation.is_some() && d.slots[i].source == source && d.slots[i].destination == destination { continue }
+        midi_end(mut d.slots[i])
+        if source.is_none() && destination.is_none() { continue }
+        d.last += 1
+        if source is .Some(id) && !MidiSystem.connect(id, midi_tag(d.slots[i].slot, d.last)) { continue }
+        d.slots[i].source = source
+        d.slots[i].destination = destination
+        d.slots[i].objects = objects
+        d.slots[i].generation = .Some(d.last)
+    }
+}
+
+priv fn midi_accept(mut d: MidiDriver, event: MidiEvent) needs { MidiSystem } {
+    match event {
+        .Changed { object } => for i in 0..d.slots.len() {
+            if d.slots[i].objects.contains(object) { midi_end(mut d.slots[i]) }
+        }
+        .Short { tag, count, first, second, third } => for i in 0..d.slots.len() {
+            let .Some(generation) = d.slots[i].generation else { continue }
+            if midi_tag(d.slots[i].slot, generation) != tag { continue }
+            if d.slots[i].waiting.len() + count > MIDI_WAITING_BYTES {
+                midi_end(mut d.slots[i])
+                continue
+            }
+            d.slots[i].waiting.push(first)
+            d.slots[i].waiting.push(second)
+            if count == 3 { d.slots[i].waiting.push(third) }
+        }
+    }
+}
+
+priv fn midi_turn(mut d: MidiDriver, now_ns: u64) needs { MidiSystem } {
+    if !d.open { return }
+    let due = match d.scanned_ns { .Some(last) => now_ns.saturating_sub(last) >= MIDI_SCAN_NS, .None => true }
+    if due { MidiSystem.pump() }
+    for event in MidiSystem.take() { midi_accept(mut d, event) }
+    // What was dropped may have been the release of a fader, so everything
+    // that was believed about the devices is forgotten.
+    let lost = MidiSystem.lost()
+    if lost != d.lost {
+        d.lost = lost
+        for i in 0..d.slots.len() { midi_end(mut d.slots[i]) }
+    }
+    if due {
+        d.scanned_ns = .Some(now_ns)
+        midi_scan(mut d)
+    }
+}
+
+/// How many bytes of `waiting` are whole messages and fit in `max`.
+priv fn midi_whole(waiting: [u8], max: u64) -> u64 {
+    let end: u64 = 0
+    while end < waiting.len {
+        let next = end + midi_size(waiting[end])
+        if next > max || next > waiting.len { break () }
+        end = next
+    }
+    end
+}
+
+/// The granted devices of the layout over the system's MIDI. A device is the
+/// endpoint, or the pair of input and output, with exactly the granted name.
+pub layer SurfaceMidi.Live: SurfaceMidi needs { MidiSystem, std.sys.Clock } {
+    let state: std.sync.Mutex<MidiDriver> = std.sync.Mutex.new(MidiDriver {})
+
+    fn open(ports: [(u64, str)]) -> bool {
+        state.with { mut d =>
+            if d.open || ports.is_empty() || ports.len() > freemix.automation.SURFACE_MAX_DEVICES { return false }
+            if !MidiSystem.open() { return false }
+            let slots: Vec<MidiSlot> = []
+            for (slot, name) in ports { slots.push(MidiSlot { slot, name: name.clone() }) }
+            // Generations go on, so nothing from before a close can match.
+            d = MidiDriver { slots, open: true, last: d.last }
+            true
+        }
+    }
+
+    fn connection(slot: u64) -> Option<u64> {
+        let now = std.sys.Clock.now()
+        state.with { mut d =>
+            midi_turn(mut d, now)
+            for s in d.slots { if s.slot == slot { return s.generation } }
+            .None
+        }
+    }
+
+    fn read(slot: u64, generation: u64, max: u64) -> Vec<u8> {
+        state.with { mut d =>
+            for i in 0..d.slots.len() {
+                if d.slots[i].slot != slot || d.slots[i].generation != .Some(generation) { continue }
+                let count = midi_whole(d.slots[i].waiting.view_of(), max)
+                let out = d.slots[i].waiting.view_of()[0..count].to_vec()
+                d.slots[i].waiting.drop_front(count)
+                return out
+            }
+            []
+        }
+    }
+
+    fn send(slot: u64, generation: u64, bytes: [u8]) -> bool {
+        if bytes.is_empty() || bytes.len > MIDI_SEND_BYTES { return false }
+        state.with { d =>
+            for s in d.slots {
+                if s.slot != slot || s.generation != .Some(generation) { continue }
+                let .Some(destination) = s.destination else { return false }
+                return MidiSystem.send(destination, bytes)
+            }
+            false
+        }
+    }
+
+    fn close() {
+        state.with { mut d =>
+            if d.open {
+                for i in 0..d.slots.len() { midi_end(mut d.slots[i]) }
+                MidiSystem.close()
+                d.open = false
+            }
+        }
+    }
+}

@@ -80,6 +80,8 @@ pub struct ServerSession {
     pub outbound: OutboundQueue,
     pub command_limiter: ratelimit.Limiter,
     pub picture_limiter: ratelimit.Limiter,
+    /// Talkback sound only, so that it never uses up the command budget.
+    pub talk_limiter: ratelimit.Limiter,
     /// Admitted through the browser gateway, which some requests refuse.
     pub web: bool = false,
 }

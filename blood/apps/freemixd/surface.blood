@@ -1,0 +1,266 @@
+namespace freemixd_main
+
+// Opt-in control surfaces. MIDI input becomes ordinary mixer and shortcut
+// commands, and motors, lamps and local OSC displays follow the realized show.
+// Everything runs in the reactor, does a bounded amount of work and never
+// waits. Reports hold only counts.
+
+/// Its own principal, beside 1 to 6 of the daemon's other callers.
+pub const SURFACE_PRINCIPAL_ID: u64 = 7
+/// After a pause this long, a press that waited is too old to act on.
+priv const SURFACE_STALL_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum SurfaceOpenError { Run, Layout, Midi, Socket }
+
+pub fn SurfaceOpenError.message(e: SurfaceOpenError) -> str {
+    match e {
+        .Run => "the control surface has no run number"
+        .Layout => "the control surface layout could not be used"
+        .Midi => "this daemon has no MIDI support for the control surface file"
+        .Socket => "could not open a local UDP socket for control surface feedback"
+    }
+}
+
+/// The system's MIDI ports. A slot is a device's index in the layout. Every
+/// connection of a slot has its own generation, also after a short unplug, and
+/// calls with an older one do nothing. No call waits.
+pub service SurfaceMidi default SurfaceMidi.Off {
+    /// False when MIDI is not available. A device that is absent is no error.
+    fn open(ports: [(u64, str)]) -> bool
+    fn connection(slot: u64) -> Option<u64>
+    /// Up to `max` waiting bytes.
+    fn read(slot: u64, generation: u64, max: u64) -> Vec<u8>
+    /// False when the message was not taken as a whole.
+    fn send(slot: u64, generation: u64, bytes: [u8]) -> bool
+    fn close()
+}
+
+pub layer SurfaceMidi.Off: SurfaceMidi {
+    fn open(ports: [(u64, str)]) -> bool { false }
+    fn connection(slot: u64) -> Option<u64> { .None }
+    fn read(slot: u64, generation: u64, max: u64) -> Vec<u8> { [] }
+    fn send(slot: u64, generation: u64, bytes: [u8]) -> bool { false }
+    fn close() { () }
+}
+
+/// The show at one revision, read under the authority lock by the layer that
+/// owns it: `surface_view(core, media, targets)`.
+pub service SurfaceShow {
+    fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
+}
+
+/// `None` leaves surfaces off. `run` must differ between daemon runs, because
+/// the project keeps the receipts of earlier requests.
+pub struct SurfaceConfig { layout: Option<freemix.automation.SurfaceLayout>, run: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceReport {
+    pub devices: u64 = 0
+    pub connected: u64 = 0
+    pub accepted: u64 = 0
+    pub sent: u64 = 0
+    pub unsent: u64 = 0
+    pub input: freemix.automation.SurfaceStats = freemix.automation.SurfaceStats {}
+}
+
+priv struct SurfaceState {
+    desk: Option<freemix.automation.SurfaceDesk> = .None
+    targets: Vec<freemix.automation.SurfaceFader> = []
+    /// Sends OSC and is never read, so nothing can be answered or reflected.
+    socket: Option<i32> = .None
+    report: SurfaceReport = SurfaceReport {}
+    frame: Option<u64> = .None
+    polled_ms: Option<u64> = .None
+    late: bool = false
+    next_request: u64 = 0
+}
+
+pub service ControlSurface {
+    /// Returns the number of devices, or 0 when surfaces are off.
+    fn open() -> u64 fails { SurfaceOpenError }
+    fn poll_once(now_ms: u64)
+    fn report() -> SurfaceReport
+    fn close()
+}
+
+priv fn surface_socket() -> i32 needs { std.sys.Net } fails { SurfaceOpenError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { _ => fail SurfaceOpenError.Socket }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail SurfaceOpenError.Socket
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn surface_open(mut s: SurfaceState, layout: freemix.automation.SurfaceLayout)
+    needs { std.sys.Net, SurfaceMidi } fails { SurfaceOpenError } {
+    let desk = freemix.automation.SurfaceDesk.new(layout) catch { _ => fail SurfaceOpenError.Layout }
+    let ports: Vec<(u64, str)> = []
+    let osc = false
+    for i in 0..layout.devices.len() {
+        match layout.devices[i].link {
+            .Midi { name } => ports.push((i, name.clone()))
+            .Osc { .. } => osc = true
+        }
+    }
+    if !ports.is_empty() && !SurfaceMidi.open(ports) { fail SurfaceOpenError.Midi }
+    if osc {
+        match (try surface_socket()) {
+            .Ok(raw) => s.socket = .Some(raw)
+            .Err(why) => {
+                SurfaceMidi.close()
+                fail why
+            }
+        }
+    }
+    s.targets = desk.targets()
+    s.report.devices = layout.devices.len()
+    s.desk = .Some(move desk)
+}
+
+priv fn surface_payload(command: freemix.automation.SurfaceCommand) -> freemix.protocol.CommandPayload {
+    match command {
+        .Shortcut { shortcut } => .Shortcut { operation: .Invoke { shortcut, selected: .None } }
+        .Gain { target, gain_millidb } => .Mixer { operation: match target {
+            .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Gain { gain_millidb } }
+            .Bus(bus) => .Bus { bus: freemix.protocol.WireBusId { value: bus.value }, change: .Gain { gain_millidb } }
+            .Master => .Master { change: .Gain { gain_millidb } }
+            .Aux(aux) => .Aux { aux, change: .Gain { gain_millidb } }
+        } }
+        .Mute { target, muted } => .Mixer { operation: match target {
+            .Strip(input) => .Strip { input: freemix.protocol.WireInputId { value: input.value }, change: .Mute { muted } }
+            .Bus(bus) => .Bus { bus: freemix.protocol.WireBusId { value: bus.value }, change: .Mute { muted } }
+            .Master => .Master { change: .Mute { muted } }
+            .Aux(aux) => .Aux { aux, change: .Mute { muted } }
+        } }
+    }
+}
+
+/// Returns the new revision when the authority accepted the order. It checks
+/// the role again, for a shortcut against every action in it.
+priv fn surface_submit(order: freemix.automation.SurfaceOrder, id: str, expected: Option<u64>) -> Option<u64>
+    needs { freemix.ingress.Authority } {
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        expected_revision: expected, deadline_ms: .None, payload: surface_payload(order.command),
+    }
+    let caller = freemix.ingress.CallerContext {
+        principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: if order.operator { .Operator } else { .Audio },
+    }
+    match (try freemix.ingress.Authority.submit(caller, command)) {
+        .Ok(.Accepted { revision, .. }) => .Some(revision)
+        _ => .None
+    }
+}
+
+priv fn surface_send(socket: Option<i32>, link: freemix.automation.SurfaceLink, message: freemix.automation.SurfaceMessage) -> bool
+    needs { std.sys.Net, SurfaceMidi } {
+    match link {
+        .Midi { .. } => SurfaceMidi.send(message.device, message.generation, message.bytes.view_of())
+        .Osc { port } => {
+            let .Some(raw) = socket else { return false }
+            let fd = std.os.from_raw(raw)
+            let sent = try std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(port), message.bytes.view_of())
+            let _ = std.os.into_raw(move fd)
+            sent is .Ok(count) && count == message.bytes.len()
+        }
+    }
+}
+
+priv fn surface_poll(mut s: SurfaceState, mut desk: freemix.automation.SurfaceDesk, run: u64, now_ms: u64)
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, freemix.ingress.Authority } {
+    if s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > SURFACE_STALL_MS { s.late = true }
+    s.polled_ms = .Some(now_ms)
+    let waiting = false
+    let connected: u64 = 0
+    for i in 0..desk.layout.devices.len() {
+        let midi = desk.layout.devices[i].link is .Midi { .. }
+        let generation: Option<u64> = if midi { SurfaceMidi.connection(i) } else { .Some(1) }
+        desk.connection(i, generation, now_ms)
+        let .Some(current) = generation else { continue }
+        connected += 1
+        if !midi { continue }
+        let bytes = SurfaceMidi.read(i, current, freemix.automation.SURFACE_READ_BYTES)
+        if bytes.is_empty() { continue }
+        waiting = true
+        desk.receive(i, current, bytes.view_of(), now_ms)
+    }
+    s.report.connected = connected
+
+    let view = SurfaceShow.read_surface(s.targets)
+    // The reactor turns several times in a frame. Input waits and merges.
+    if s.frame == .Some(view.frame) { return }
+    s.frame = .Some(view.frame)
+    let expected = view.revision
+    let changed = false
+    for order in desk.orders(view, now_ms, s.late) {
+        s.next_request += 1
+        let bound: Option<u64> = if order.command is .Shortcut { .. } { .Some(expected) } else { .None }
+        let result = surface_submit(order, "surface:${run}:${s.next_request}", bound)
+        if result is .Some(revision) {
+            s.report.accepted += 1
+            changed = true
+            // Only this desk's own commands may move the revision a press is
+            // bound to. After anyone else's, the authority refuses it.
+            if revision == expected + 1 { expected = revision }
+        }
+        desk.answered(order, result.is_some())
+    }
+    if !waiting { s.late = false }
+    if changed { view = SurfaceShow.read_surface(s.targets) }
+    let failed: Vec<u64> = []
+    for message in desk.feedback(view, now_ms) {
+        if failed.contains(message.device) { continue }
+        if surface_send(s.socket, desk.layout.devices[message.device].link, message) {
+            s.report.sent += 1
+        } else {
+            s.report.unsent += 1
+            failed.push(message.device)
+        }
+    }
+    for device in failed { desk.unsent(device) }
+    s.report.input = desk.stats()
+}
+
+pub layer ControlSurface.Live(config: SurfaceConfig): ControlSurface
+    needs { std.sys.Net, SurfaceMidi, SurfaceShow, freemix.ingress.Authority } {
+    let state: std.sync.Mutex<SurfaceState> = std.sync.Mutex.new(SurfaceState {})
+
+    fn open() -> u64 fails { SurfaceOpenError } {
+        let .Some(layout) = config.layout else { return 0 }
+        if config.run == 0 { fail SurfaceOpenError.Run }
+        state.with_try { mut s =>
+            if s.desk.is_none() { surface_open(mut s, layout)? }
+            s.report.devices
+        }
+    }
+
+    fn poll_once(now_ms: u64) {
+        state.with { mut s =>
+            if s.desk.take() is .Some(desk) {
+                surface_poll(mut s, mut desk, config.run, now_ms)
+                s.desk = .Some(move desk)
+            }
+        }
+    }
+
+    fn report() -> SurfaceReport { state.with { s => s.report } }
+
+    fn close() {
+        state.with { mut s =>
+            if s.desk.take() is .Some(_) { SurfaceMidi.close() }
+            if s.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+            s.report.connected = 0
+        }
+    }
+}
+
+/// Serves surfaces from the reactor, and only while the server is not stopping.
+priv layer SurfaceTicker: http.Ticker needs { http.Ticker, ControlSurface } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue { ControlSurface.poll_once(now_ms) }
+        action
+    }
+}

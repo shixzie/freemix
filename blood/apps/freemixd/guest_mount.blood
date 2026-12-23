@@ -1,0 +1,253 @@
+namespace freemixd_main
+
+// Remote guests in the running show: the lobby, their media and the
+// producer's talkback, behind one optional state and one service.
+//
+//   catalogue --> retire_guests
+//   sources ----> GuestStudio.hear --> guest_render --> GuestStudio.send
+//   sessions ---> GuestStudio.lobby, talk, leave
+//   shutdown ---> GuestStudio.close
+//
+// Only `hear` takes sound from the guests, once in a tick. `guest_render` may
+// be called again with a rebuilt mixer: it uses what `hear` took. Everything
+// here runs under the media lock.
+
+/// An input approved at launch to carry a guest. The approval is for the
+/// source it had then. Once that is closed or replaced it never comes back.
+priv struct GuestVoiceInput {
+    ticket: InputTicket
+    retired: bool = false
+}
+
+priv struct GuestMount {
+    inputs: Vec<GuestVoiceInput>
+    talk: Talkback
+    desk: TalkDesk
+    pictures: GuestPictures
+    /// The server's state epoch.
+    authority: u64
+    /// This tick got as far as the returns.
+    rendered: bool = false
+}
+
+/// A provider's picture would be fought over, and a tone would be mixed out.
+priv fn guest_input_fits(kind: freemix.model.InputKind) -> bool {
+    match kind { .Color | .Simulated { audio: .Silence, .. } => true, _ => false }
+}
+
+/// None without a grant. `run` is fresh and not 0, `authority` is the
+/// server's state epoch. It opens nothing.
+priv fn prepare_guests(launch: GuestLaunch, show: freemix.engine.ShowState, project: freemix.model.Project, authority: u64, run: u64)
+    -> Option<GuestMount> fails { MediaError } {
+    if launch.inputs.is_empty() { return .None }
+    let inputs: Vec<GuestVoiceInput> = []
+    let roster: Vec<freemix.protocol.TalkInput> = []
+    for number in launch.inputs {
+        let id = freemix.types.InputId { value: number }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown guest voice input") }
+        let .Some(row) = project.input(id) else { fail input_error(id, "unknown guest voice input") }
+        if show.inputs[i].lifecycle.closed || !guest_input_fits(row.kind) {
+            fail input_error(id, "a guest voice needs an open colour or silent test pattern input")
+        }
+        let ticket = input_ticket(show.inputs[i])
+        inputs.push(GuestVoiceInput { ticket })
+        roster.push(guest_talk_input(ticket))
+    }
+    let desk = new_talk_desk(run, authority, launch.inputs, roster) catch { e => fail MediaError { message: e.message.clone() } }
+    let talk = new_talkback(show.frame_rate)?
+    .Some(GuestMount { inputs: move inputs, talk: move talk, desk: move desk, pictures: new_guest_pictures(), authority })
+}
+
+priv fn guest_talk_input(ticket: InputTicket) -> freemix.protocol.TalkInput {
+    freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: ticket.input.value }, generation: ticket.generation }
+}
+
+// ---- Which inputs are still ours -----------------------------------------
+
+/// Ends the approval of every input that is not the one approved, with its
+/// binding and picture. The desk then knows only the inputs that are left.
+priv fn confirm_guest_inputs(mut g: GuestMount, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) {
+    let open: Vec<freemix.protocol.TalkInput> = []
+    let gone: Vec<u64> = []
+    for row in mut g.inputs {
+        if row.retired { continue }
+        if owns_input(show, row.ticket) {
+            open.push(guest_talk_input(row.ticket))
+            continue
+        }
+        row.retired = true
+        gone.push(row.ticket.input.value)
+    }
+    for id in gone { drop_guest_input(mut g, id, mut frames) }
+    g.desk.roster = move open
+}
+
+/// A slot is only cleared if a guest's picture is in it.
+priv fn drop_guest_input(mut g: GuestMount, id: u64, mut frames: Vec<freemix.render.SourceFrame>) {
+    let i = 0u64
+    while i < g.desk.bindings.len() {
+        if g.desk.bindings[i].input.input.value == id { talk_unbind(mut g.desk, mut g.talk, i) } else { i += 1 }
+    }
+    let k = 0u64
+    while k < g.pictures.places.len() {
+        if g.pictures.places[k].input != id { k += 1; continue }
+        let _ = g.pictures.places.try_remove(k)
+        clear_picture(mut frames, id)
+    }
+}
+
+/// Call for every change to the show's inputs, before `reconcile_inputs`. A
+/// later call could take away the picture of the source that came instead.
+priv fn retire_guests(mut live: MediaState, show: freemix.engine.ShowState) {
+    let .Some(g) = live.guests.take() else { return }
+    confirm_guest_inputs(mut g, show, mut live.frames)
+    live.guests = .Some(move g)
+}
+
+// ---- Every tick ----------------------------------------------------------
+
+priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64, samples: u64,
+    mut blocks: Vec<freemix.live_audio.SourceBlock>)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, GuestPictureQueue } {
+    let .Some(g) = live.guests.take() else { return }
+    // Lost guests give up their slots also while nobody asks for anything.
+    freemix.guest.GuestLobby.tick()
+    confirm_guest_inputs(mut g, show, mut live.frames)
+    g.rendered = false
+    pull_guest_sound(mut g.talk, samples)
+    let roster = g.desk.roster.clone()
+    talk_desk_tick(mut g.desk, mut g.talk, roster, g.authority, now_ms)
+    let voices = begin_talkback(mut g.talk, project, show.frame_rate, samples)
+    if live.audio is .Some(mixer) { add_guest_voices(mixer, mut blocks, move voices) }
+    guest_pictures_in(mut g.pictures, g.talk, show, project.settings.video, mut live.frames, now_ms)
+    live.guests = .Some(move g)
+}
+
+/// In place of `render_with_headphones`, also for the second attempt after
+/// `Topology`. It takes nothing from the guests, so no sound is lost or used
+/// twice. Without guests it is `render_with_headphones`.
+priv fn guest_render(mut live: MediaState, mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState,
+    project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
+    fails { freemix.live_audio.RenderError } {
+    let .Some(g) = live.guests.take() else {
+        return mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
+    }
+    let result = try render_talkback(mut mixer, project, show, sources, live.stingers.tracks, mut live.listeners, mut g.talk)
+    g.rendered = result.is_ok()
+    live.guests = .Some(move g)
+    result?
+}
+
+priv fn send_guests(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
+    needs { freemix.guest.MediaLinks, GuestPictureQueue } {
+    let .Some(g) = live.guests.take() else { return }
+    // The mixer may refuse a tick before it gets to the returns. Their last
+    // block is still there then, and must not be heard a second time.
+    if !g.rendered { g.talk.lines.clear() }
+    g.rendered = false
+    finish_talkback(mut g.talk)
+    push_guest_sound(mut g.talk)
+    guest_pictures_out(mut g.pictures, mut live.video, show, project, live.frames, now_ms)
+    live.guests = .Some(move g)
+}
+
+// ---- Sessions ------------------------------------------------------------
+
+/// None without guests. The answer may hold an invitation secret.
+priv fn answer_guest_lobby(live: MediaState, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+    -> Option<freemix.protocol.GuestLobbyMessage> needs { GuestDesk, freemix.auth.AuthGate } {
+    if live.guests.is_none() { return .None }
+    if caller.web || ptz_denied(caller, request.request_id, true, 0).is_some() {
+        return .Some(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Refused { refusal: .PermissionDenied } })
+    }
+    // `check_guest_launch` lets no guest in without TLS.
+    .Some(manage_guests(caller.role, true, request))
+}
+
+/// None without guests. An input that was closed or replaced since the last
+/// tick is given up first, so nobody can be bound to it.
+priv fn answer_guest_talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+    -> Option<freemix.protocol.TalkbackMessage> needs { freemix.auth.AuthGate, freemix.guest.GuestLobby } {
+    let .Some(g) = live.guests.take() else { return .None }
+    confirm_guest_inputs(mut g, show, mut live.frames)
+    g.authority = server.state_epoch
+    let answer = talk_desk_request(mut g.desk, mut g.talk, caller, server, request, now_ms)
+    live.guests = .Some(move g)
+    .Some(move answer)
+}
+
+priv fn leave_guest_talk(mut live: MediaState, session: u64) needs { freemix.guest.GuestLobby } {
+    let .Some(g) = live.guests.take() else { return }
+    talk_desk_disconnect(mut g.desk, mut g.talk, session)
+    live.guests = .Some(move g)
+}
+
+/// Ends the lease, every binding, line and picture, and then the lobby with
+/// all its seats and invitations. Repeating it changes nothing.
+priv fn close_guests(mut live: MediaState) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    let .Some(g) = live.guests.take() else { return }
+    close_talk_desk(mut g.desk, mut g.talk)
+    close_talkback(mut g.talk)
+    close_guest_pictures(mut g.pictures, mut live.frames)
+    let grants = freemix.guest.lobby_admin_grants()
+    if (try freemix.guest.GuestLobby.desk(grants, 0)) is .Ok(desk) { let _ = try freemix.guest.GuestLobby.close(grants, desk.lobby) }
+}
+
+// ---- Service -------------------------------------------------------------
+
+/// All that the driver and the control layer need for guests, so that a
+/// simulation provides one `Off` and has no lobby, link or permission check.
+/// `retire_guests` and `guest_render` need nothing and are plain functions.
+pub service GuestStudio default GuestStudio.Off {
+    /// Once in a tick, after the sources and before anything uses `blocks`.
+    fn hear(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64, samples: u64,
+        mut blocks: Vec<freemix.live_audio.SourceBlock>)
+    /// Once in a tick, after the mix, also when the mix failed.
+    fn send(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
+    fn lobby(live: MediaState, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage>
+    fn talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+        server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage>
+    /// The session ended, whatever the reason.
+    fn leave(mut live: MediaState, session: u64)
+    fn close(mut live: MediaState)
+}
+
+pub layer GuestStudio.Off: GuestStudio {
+    fn hear(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64, samples: u64,
+        mut blocks: Vec<freemix.live_audio.SourceBlock>) {}
+    fn send(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) {}
+    fn lobby(live: MediaState, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage> { .None }
+    fn talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+        server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> { .None }
+    fn leave(mut live: MediaState, session: u64) {}
+    fn close(mut live: MediaState) {}
+}
+
+/// Does nothing either while `MediaState.guests` is None.
+pub layer GuestStudio.Live: GuestStudio needs {
+    freemix.guest.GuestLobby, freemix.guest.MediaLinks, GuestPictureQueue, GuestDesk, freemix.auth.AuthGate,
+} {
+    fn hear(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64, samples: u64,
+        mut blocks: Vec<freemix.live_audio.SourceBlock>) {
+        hear_guests(mut live, show, project, now_ms, samples, mut blocks)
+    }
+    fn send(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64) {
+        send_guests(mut live, show, project, now_ms)
+    }
+    fn lobby(live: MediaState, caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest)
+        -> Option<freemix.protocol.GuestLobbyMessage> {
+        answer_guest_lobby(live, caller, request)
+    }
+    fn talk(mut live: MediaState, show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+        server: freemix.protocol.ServerIdentity, request: freemix.protocol.TalkbackRequest, now_ms: u64)
+        -> Option<freemix.protocol.TalkbackMessage> {
+        answer_guest_talk(mut live, show, caller, server, request, now_ms)
+    }
+    fn leave(mut live: MediaState, session: u64) { leave_guest_talk(mut live, session) }
+    fn close(mut live: MediaState) { close_guests(mut live) }
+}

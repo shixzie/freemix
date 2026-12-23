@@ -1,0 +1,53 @@
+namespace freemixd_main
+
+// The mixer owns the built-in chains except on strips routed through an
+// isolated processor. Rebuilds preserve the sample clock and unaffected DSP.
+priv fn new_mixer(desk: PluginDesk, project: freemix.model.Project, show: freemix.engine.ShowState,
+    patches: [freemix.live_audio.ChannelPatch]) -> freemix.live_audio.LiveAudio fails { freemix.live_audio.RenderError } {
+    if plugin_mixer_project(desk, show, project) is .Some(routed) {
+        return freemix.live_audio.LiveAudio.new_patched(routed, show, patches)?
+    }
+    freemix.live_audio.LiveAudio.new_patched(project, show, patches)?
+}
+
+priv fn rebuild_mixer(desk: PluginDesk, mixer: freemix.live_audio.LiveAudio, project: freemix.model.Project,
+    show: freemix.engine.ShowState, patches: [freemix.live_audio.ChannelPatch])
+    -> freemix.live_audio.LiveAudio fails { freemix.live_audio.RenderError } {
+    if plugin_mixer_project(desk, show, project) is .Some(routed) {
+        return mixer.rebuild_patched(routed, show, patches)?
+    }
+    mixer.rebuild_patched(project, show, patches)?
+}
+
+/// Called with the writer held. Consult receipts first: a lost reply must
+/// remain recoverable after a process has gone away or the chain has moved.
+priv fn check_processor_edit(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    let .Plugins { operation } = cmd.payload else { return .None }
+    if freemix.control.read_peer_receipt(core, caller, cmd) is .Some(answer) { return .Some(answer) }
+    if (try cmd.validate()).is_err() || !freemix.control.plugin_desk_allowed(caller) ||
+        cmd.deadline_exceeded(core.now_ms) || cmd.expected_revision != .Some(core.revision()) { return .None }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let problem = media.with { live => plugin_edit_refusal(live.plugins, show, caller, operation) }
+    if problem is .Some(why) { return .Some(freemix.control.refused_result(cmd.id, why, core.revision())) }
+    .None
+}
+
+priv fn restart_processor_show(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore,
+    caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest)
+    -> freemix.protocol.CommandResult needs { MediaDriver, freemix.auth.AuthGate } {
+    let revision = core.revision()
+    if !freemix.control.allows_media_transport(caller) {
+        return import_refusal(request.request_id, revision, .PermissionDenied, "restarting an audio plugin needs an operator")
+    }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let target = match freemix.control.plugin_restart_target(show, caller, request) {
+        .Ok(value) => move value,
+        .Err(why) => return freemix.control.refused_result(request.request_id, why, revision),
+    }
+    if !(media.with { mut live => MediaDriver.restart_processor(mut live, show, target) }) {
+        return import_refusal(request.request_id, revision, .Unavailable, "this processor cannot be restarted")
+    }
+    .Accepted { id: request.request_id.clone(), revision, scheduled_frame: .None }
+}

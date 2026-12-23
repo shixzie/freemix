@@ -1,0 +1,136 @@
+namespace freemixd_main
+
+/// Accepts a guest's ticket for the studio's media. The host redeems it with
+/// `GuestLobby.redeem`, then answers through the lobby's signals.
+pub service GuestMedia default GuestMedia.Off {
+    /// For the page's built-in WebRTC. Not called when there is a `script`.
+    fn open(ticket: str) fails { freemix.protocol.GuestRefusal }
+    /// The host's own browser script, or "" for none. The page runs it inline
+    /// before its own, allowed by hash. It must be fixed text without `</` or
+    /// `<!--`, and set only
+    /// `globalThis.FreeMixGuestMedia = {start(host) -> session}` (or a promise).
+    ///
+    /// `start` runs only after an admitted guest presses connect. `host` has:
+    /// - `ticket`, `generation`: one unused media ticket for this connection
+    /// - `fetch(path, init)`: only `/v1/guest/media` and below; adds the seat token
+    /// - `tracks`: `{audio, video}`, each a track or null, already limited to
+    ///   what the guest shares and the producer allows
+    /// - `view`: the video element for the studio's return; unhide it to show it
+    /// - `signal`: aborted when the connection must stop
+    /// - `language`, `note(text)`, `ended(text)`
+    ///
+    /// `session` has `update(tracks)`, `close()` and optionally `stats()` with
+    /// `round_trip_ms`, `jitter_ms`, `loss_permille` and `send_kbps`. It must
+    /// not open devices, stop the tracks, or log or store the ticket.
+    fn script() -> str
+}
+
+/// No media host. The page says so and opens no connection.
+pub layer GuestMedia.Off: GuestMedia {
+    fn open(_ticket: str) fails { freemix.protocol.GuestRefusal } { fail freemix.protocol.GuestRefusal.Unavailable }
+    fn script() -> str { "" }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuestMediaRequest { ticket: str }
+
+priv const GUEST_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{max-width:64rem;margin:auto;padding:clamp(.75rem,3vw,2rem);overflow-wrap:anywhere}header,.row,form{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem}header{border-bottom:1px solid #39465d;padding-bottom:1rem}header strong{font-size:1.5rem;color:#85dfff;margin-right:auto}h2{font-size:1.2rem;margin:.2rem 0 .6rem}p,small{color:#c7d4e8}a{color:#9fddff}button,input,select{font:inherit;min-height:2.8rem;max-width:100%;border-radius:.55rem;padding:.6rem .8rem;border:1px solid #6c86a4;background:#0a111d;color:inherit}button{background:#273b54;font-weight:650;cursor:pointer}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#853349}#join,#connect{background:#8ee4ff;color:#061625}#status{border-left:.35rem solid #85dfff;padding:.4rem .8rem;background:#151f2e}.grid{display:grid;gap:.85rem;margin:1rem 0;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr))}section{background:#151f2e;border:1px solid #354760;border-radius:.9rem;padding:1rem;min-width:0}video{display:block;width:100%;background:#05070b;border-radius:.5rem}meter{width:100%;height:1.2rem}#log{list-style:none;margin:0 0 .6rem;padding:0;max-height:18rem;overflow:auto}#log span{white-space:pre-wrap}#text{flex:1 1 12rem}:focus-visible{outline:3px solid #ffdf7e;outline-offset:3px}[hidden]{display:none!important}"
+
+priv fn guest_tr(es: bool, english: str, spanish: str) -> str { if es { spanish.clone() } else { english.clone() } }
+
+priv fn guest_page(es: bool, media: str) -> str {
+    let s = "<!doctype html><html lang='${guest_tr(es, "en", "es")}'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>${guest_tr(es, "Guest", "Invitado")} · FreeMix</title><style>"
+    s.push(GUEST_STYLE)
+    // No link to the other language: following it would lose the invitation.
+    s.push("</style></head><body><header><strong>FreeMix</strong></header><main><h1>${guest_tr(es, "Join as a guest", "Entrar como invitado")}</h1><p id='status' role='status'></p>")
+    s.push("<noscript><p>${guest_tr(es, "Turn on JavaScript to join.", "Activa JavaScript para entrar.")}</p></noscript>")
+    s.push("<form id='joining' hidden><label>${guest_tr(es, "Your name", "Tu nombre")} <input id='name' maxlength='40' required autocomplete='name'></label>")
+    s.push("<label id='pinrow' hidden>PIN <input id='pin' inputmode='numeric' pattern='[0-9]{6}' maxlength='6' autocomplete='one-time-code'></label>")
+    s.push("<button id='join'>${guest_tr(es, "Ask to join", "Pedir entrar")}</button></form>")
+    s.push("<p id='elsewhere' hidden><button id='here' type='button'>${guest_tr(es, "Use this tab", "Usar esta pestaña")}</button></p><div id='room' hidden>")
+    s.push("<p id='hint'>${guest_tr(es, "To be admitted, turn on your microphone and check your speaker. The camera is optional.", "Para que te admitan, enciende el micrófono y prueba el altavoz. La cámara es opcional.")}</p>")
+    s.push("<p>${guest_tr(es, "Previews stay on this device. Nothing is sent until you turn sharing on, the producer allows it, and you connect.", "Las vistas previas no salen de este dispositivo. No se envía nada hasta que actives compartir, el productor lo permita y te conectes.")}</p><div class='grid'>")
+    for (id, name, on) in [
+        ("mic", guest_tr(es, "Microphone", "Micrófono"), guest_tr(es, "Turn on microphone", "Encender micrófono")),
+        ("cam", guest_tr(es, "Camera", "Cámara"), guest_tr(es, "Turn on camera", "Encender cámara")),
+    ] {
+        s.push("<section><h2>${name}</h2><p id='${id}state' role='status'></p>")
+        if id == "mic" { s.push("<meter id='level' max='1' aria-label='${guest_tr(es, "Microphone level", "Nivel del micrófono")}' hidden></meter>") }
+        else { s.push("<video id='view' autoplay muted playsinline aria-label='${guest_tr(es, "Your camera preview", "Vista previa de tu cámara")}' hidden></video>") }
+        s.push("<div class='row'><button id='${id}on' type='button'>${on}</button><button id='${id}off' type='button' hidden>${guest_tr(es, "Turn off", "Apagar")}</button><button id='${id}share' type='button' aria-pressed='false' disabled></button><select id='${id}pick' aria-label='${name}' hidden></select></div></section>")
+    }
+    s.push("<section><h2>${guest_tr(es, "Speaker", "Altavoz")}</h2><p id='speakerstate' role='status'>${guest_tr(es, "Use headphones if you can.", "Usa auriculares si puedes.")}</p><div class='row'><button id='tone' type='button'>${guest_tr(es, "Play a test sound", "Reproducir un sonido")}</button><button id='heard' type='button' hidden>${guest_tr(es, "I heard it", "Lo escuché")}</button></div></section>")
+    s.push("<section><h2>${guest_tr(es, "Studio", "Estudio")}</h2><p id='grant'></p><p id='talk' hidden>${guest_tr(es, "The producer is talking to you.", "El productor te está hablando.")}</p><p id='media' role='status'></p><video id='return' autoplay playsinline controls aria-label='${guest_tr(es, "Studio picture", "Imagen del estudio")}' hidden></video><button id='connect' type='button' disabled>${guest_tr(es, "Connect to the studio", "Conectar con el estudio")}</button></section></div>")
+    s.push("<section><h2>Chat</h2><p>${guest_tr(es, "The producer can read every group and private message.", "El productor puede leer todos los mensajes privados y de grupo.")}</p><ul id='log' role='log' aria-live='polite'></ul><p id='chaterror' role='alert'></p><form id='chat'><select id='to' aria-label='${guest_tr(es, "Send to", "Enviar a")}'></select><input id='text' maxlength='500' autocomplete='off' aria-label='${guest_tr(es, "Message", "Mensaje")}'><button id='send'>${guest_tr(es, "Send", "Enviar")}</button></form></section>")
+    s.push("<p><button id='leave' type='button'>${guest_tr(es, "Leave", "Salir")}</button></p></div></main>")
+    if media != "" {
+        s.push("<script>")
+        s.push(media)
+        s.push("</script>")
+    }
+    s.push("<script>")
+    s.push(GUEST_SCRIPT)
+    s.push("</script></body></html>")
+    s
+}
+
+/// Allows exactly the page's own script and style, by hash, requests to this
+/// origin only, and camera and microphone for this page but no frame.
+priv fn guest_page_response(es: bool) -> http.Response needs { GuestMedia } {
+    let media = GuestMedia.script()
+    // Text that could end its own element is left out, not repaired.
+    if media.contains("</") || media.contains("<!--") { media = "" }
+    // `blob:` is for a return picture the host's script assembles itself.
+    let extra = ""
+    let player = ""
+    if media != "" {
+        extra = " 'sha256-${std.enc.base64_str(std.crypto.sha256(media), .Standard)}'"
+        player = " media-src blob:;"
+    }
+    let js = std.enc.base64_str(std.crypto.sha256(GUEST_SCRIPT), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(GUEST_STYLE), .Standard)
+    http.Response.text(200, guest_page(es, media)).with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'${extra};${player} style-src 'sha256-${css}'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Permissions-Policy", "camera=(self), microphone=(self), geolocation=(), display-capture=()")
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// The ticket names the guest; the seat token must be formed but is not
+/// looked up again.
+priv fn open_guest_media(req: http.Request) -> str needs { GuestMedia } fails { freemix.protocol.GuestRefusal } {
+    let _ = guest_token(req)?
+    let asked = guest_read<GuestMediaRequest>(req)?
+    if !freemix.protocol.valid_guest_secret(asked.ticket, "fmt1_") { fail freemix.protocol.GuestRefusal.Malformed }
+    GuestMedia.open(asked.ticket)?
+    "\"Done\""
+}
+
+/// Serves the page at `/guest` and takes media tickets. Mount it with
+/// `GuestRoutes`, in the same place. Without TLS there is no page: browsers
+/// would refuse the camera, and the seat token would travel in the clear.
+priv layer GuestPage(tls: bool): http.App needs { http.App, GuestMedia } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/guest", b.len().to_u32())?
+        b.add(.Post, "/v1/guest/media", b.len().to_u32())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path != "/guest" && path != "/v1/guest/media" { return http.App.handle(mut req) }
+        if !tls { return guest_refusal(.Unavailable) }
+        if path == "/guest" {
+            if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
+            let query = std.bytes.to_str(req.query()) ?? ""
+            return guest_page_response(freemix.api.form_field(query, "lang") == .Some("es"))
+        }
+        if guest_blocked(req) is .Some(answer) { return answer }
+        match (try open_guest_media(req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
+    }
+}

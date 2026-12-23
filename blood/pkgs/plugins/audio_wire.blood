@@ -1,0 +1,123 @@
+namespace freemix.plugins
+
+// Live audio over the FMPI frames. One child runs one plugin of one strip:
+//
+//   hello            -> ready
+//   setup (tag 6)    -> reply (18) for tag 6: ok with the text `latency N`, or a refusal
+//   block (tag 7)    -> rack samples (19), with the block's message ID and length
+//
+// Sound is interleaved 48 kHz stereo f32. Requests are answered in order. A
+// child that refuses a later setup keeps the one it had.
+
+pub const HOST_MSG_AUDIO_SETUP: u8 = 6
+pub const HOST_MSG_AUDIO_BLOCK: u8 = 7
+/// The host API live audio plugins must accept in the hello.
+pub const AUDIO_API_MAJOR: u16 = 1
+pub const AUDIO_API_MINOR: u16 = 2
+pub const AUDIO_PLUGIN_RATE: u32 = 48_000
+pub const AUDIO_PLUGIN_MAX_FRAMES: u64 = 4096
+pub const AUDIO_PLUGIN_MAX_STATE: u64 = 65_535
+
+/// Large enough for a full state with every parameter, or the longest block.
+pub fn audio_ipc_limits() -> IpcLimits { IpcLimits.new(16, 96 * 1024) }
+
+@derive(Eq, Show)
+pub struct AudioPluginSetup {
+    pub plugin: str
+    pub state_version: u32 = 1
+    pub state: Vec<u8> = []
+    pub parameters: Vec<freemix.plugin_api.PluginParameter> = []
+    /// A child reporting more latency than this is refused.
+    pub latency_limit: u32 = 0
+}
+
+pub fn encode_audio_setup(setup: AudioPluginSetup) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(HOST_MSG_AUDIO_SETUP)
+    out.push_u32_le(AUDIO_PLUGIN_RATE)
+    out.push_u32_le(AUDIO_PLUGIN_MAX_FRAMES.to_u32())
+    out.push_u32_le(setup.latency_limit)
+    out.push_u32_le(setup.state_version)
+    out.push_u16_le(setup.plugin.len().to_u16())
+    out.push_str(setup.plugin)
+    out.push_u32_le(setup.state.len().to_u32())
+    out.push_bytes(setup.state.view_of())
+    out.push_u16_le(setup.parameters.len().to_u16())
+    for p in setup.parameters {
+        out.push_u16_le(p.name.len().to_u16())
+        out.push_str(p.name)
+        out.push_u32_le(p.bits)
+    }
+    move out
+}
+
+priv fn wire_name(mut r: std.bytes.Reader, longest: u64) -> Option<str> {
+    let .Some(n) = r.u16_le() else { return .None }
+    if n == 0 || n.to_u64() > longest { return .None }
+    let .Some(bytes) = r.take(n.to_u64()) else { return .None }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    if text is .Ok(name) { .Some(name.clone()) } else { .None }
+}
+
+/// The body after the tag. None for anything `encode_audio_setup` cannot make.
+priv fn decode_audio_setup(body: [u8]) -> Option<AudioPluginSetup> {
+    let r = std.bytes.Reader.new(body)
+    if r.u32_le() != .Some(AUDIO_PLUGIN_RATE) || r.u32_le() != .Some(AUDIO_PLUGIN_MAX_FRAMES.to_u32()) { return .None }
+    let .Some(latency_limit) = r.u32_le() else { return .None }
+    let .Some(state_version) = r.u32_le() else { return .None }
+    let .Some(plugin) = wire_name(mut r, 128) else { return .None }
+    let .Some(length) = r.u32_le() else { return .None }
+    if length.to_u64() > AUDIO_PLUGIN_MAX_STATE { return .None }
+    let .Some(state) = r.take(length.to_u64()) else { return .None }
+    let setup = AudioPluginSetup { plugin, state_version, state: state.to_vec(), latency_limit }
+    let .Some(count) = r.u16_le() else { return .None }
+    if count.to_u64() > freemix.plugin_api.MAX_PLUGIN_PARAMETERS { return .None }
+    for _ in 0..count.to_u64() {
+        let .Some(name) = wire_name(mut r, freemix.plugin_api.MAX_PLUGIN_PARAMETER_NAME_BYTES) else { return .None }
+        let .Some(bits) = r.u32_le() else { return .None }
+        if !std.f32.is_finite(std.f32.from_bits(bits)) { return .None }
+        setup.parameters.push(freemix.plugin_api.PluginParameter { name, bits })
+    }
+    if !r.is_empty() { return .None }
+    .Some(setup)
+}
+
+pub fn encode_audio_block(samples: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(1 + samples.len() * 4)
+    out.push_byte(HOST_MSG_AUDIO_BLOCK)
+    for i in 0..samples.len() { out.push_u32_le(std.f32.to_bits(samples[i])) }
+    move out
+}
+
+priv fn decode_audio_block(body: [u8]) -> Option<Vec<f32>> {
+    if body.is_empty() || body.len() % 8 != 0 || body.len() / 8 > AUDIO_PLUGIN_MAX_FRAMES { return .None }
+    let out: Vec<f32> = Vec.with_capacity(body.len() / 4)
+    for i in 0..body.len() / 4 { out.push(std.f32.from_bits(read_u32_le_bytes(body, i * 4))) }
+    .Some(move out)
+}
+
+/// The text of an accepted setup.
+pub fn audio_latency_text(frames: u32) -> str { "latency ${frames}" }
+
+pub fn parse_audio_latency(text: str) -> Option<u32> {
+    if !text.starts_with("latency ") { return .None }
+    let digits: str = text[8..].clone()
+    if digits.len() > 6 { return .None }
+    let parsed = std.num.parse_u64(digits) catch { _ => return .None }
+    if parsed > freemix.plugin_api.MAX_PLUGIN_LATENCY_FRAMES.to_u64() { return .None }
+    .Some(parsed.to_u32())
+}
+
+/// What the in-tree child can run: the reference processors, without latency.
+priv fn child_audio_stage(setup: AudioPluginSetup) -> Option<freemix.plugin_api.ReferenceStage> {
+    let id = freemix.plugin_api.PluginId.new(setup.plugin)
+    let slot = freemix.plugin_api.PluginSlot.new(id)
+    if !setup.state.is_empty() {
+        slot.snapshot = .Some(freemix.plugin_api.StateSnapshot {
+            plugin_id: id.clone(), version: freemix.plugin_api.StateVersion.new(setup.state_version), data: setup.state.clone(),
+        })
+    }
+    slot.parameters = setup.parameters.clone()
+    let processor = freemix.plugin_api.resolve_slot(slot) catch { _ => return .None }
+    .Some(freemix.plugin_api.ReferenceStage { plugin: id, processor, bypassed: false })
+}

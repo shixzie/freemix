@@ -1,0 +1,174 @@
+namespace freemix.playback
+
+// Subpictures: subtitles and the shapes of menu buttons. Two bits a pixel, run-length coded by
+// field, with four colours and contrasts that may change over time.
+
+@derive(Copy, Eq, Show)
+pub struct DiscLook {
+    /// Ticks after the unit's own time.
+    pub after: u64
+    pub visible: bool
+    /// Background, pattern and two emphases from the low nibble up: palette rows.
+    pub colours: u32
+    /// The same order: 0 is clear and 15 solid.
+    pub contrast: u32
+}
+
+@derive(Eq, Show)
+pub struct DiscPicture {
+    pub left: u64
+    pub top: u64
+    pub width: u64
+    pub height: u64
+    /// One value of 0 to 3 a pixel.
+    pub pixels: Vec<u8>
+    pub looks: Vec<DiscLook>
+}
+
+priv fn disc_byte(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    if at >= b.len() { fail DiscFault.Pack }
+    b[at].to_u64()
+}
+
+priv fn disc_nibble(b: [u8], mut at: u64) -> u64 fails { DiscFault } {
+    let v = disc_byte(b, at / 2)?
+    at += 1
+    if at % 2 == 1 { v >> 4 } else { v & 15 }
+}
+
+/// One field: every second line from `line`. `at` counts nibbles.
+priv fn disc_field(b: [u8], from: u64, line: u64, width: u64, height: u64, mut pixels: Vec<u8>) fails { DiscFault } {
+    let at = from * 2
+    let y = line
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let code = disc_nibble(b, mut at)?
+            for floor in [4u64, 16, 64] { if code < floor { code = code << 4 | disc_nibble(b, mut at)? } else { break } }
+            let count = code >> 2
+            // A zero count fills the line.
+            if count == 0 || count > width - x { count = width - x }
+            let value = (code & 3).to_u8()
+            if value != 0 { for k in 0..count { pixels[y * width + x + k] = value } }
+            x += count
+        }
+        at = (at + 1) / 2 * 2
+        y += 2
+    }
+}
+
+/// Decodes one unit as `DiscNews.Text` delivers it.
+pub fn disc_picture(b: [u8]) -> DiscPicture fails { DiscFault } {
+    let control = disc_clip(b, 2, 2)?
+    let out = DiscPicture { left: 0, top: 0, width: 0, height: 0, pixels: [], looks: [] }
+    let fields = (0u64, 0u64)
+    let look = DiscLook { after: 0, visible: false, colours: 0x3210, contrast: 0 }
+    let at = control
+    for _ in 0..64 {
+        look.after = disc_clip(b, at, 2)? * 1024
+        let next = disc_clip(b, at + 2, 2)?
+        let pos = at + 4
+        while true {
+            let op = disc_byte(b, pos)?
+            pos += 1
+            match op {
+                0 | 1 => look.visible = true,
+                2 => look.visible = false,
+                3 => { look.colours = disc_clip(b, pos, 2)?.to_u32(); pos += 2 }
+                4 => { look.contrast = disc_clip(b, pos, 2)?.to_u32(); pos += 2 }
+                5 => {
+                    let across = disc_clip(b, pos, 4)? >> 8
+                    let down = disc_clip(b, pos + 2, 4)? & 0xFF_FFFF
+                    let (x0, x1, y0, y1) = (across >> 12, across & 4095, down >> 12, down & 4095)
+                    if x1 < x0 || y1 < y0 || x1 >= 720 || y1 >= 576 { fail DiscFault.Pack }
+                    out.left = x0
+                    out.top = y0
+                    out.width = x1 - x0 + 1
+                    out.height = y1 - y0 + 1
+                    pos += 6
+                }
+                6 => { fields = (disc_clip(b, pos, 2)?, disc_clip(b, pos + 2, 2)?); pos += 4 }
+                // Colours by region are not drawn; the unit keeps its plain ones.
+                7 => {
+                    let size = disc_clip(b, pos, 2)?
+                    if size < 2 { fail DiscFault.Pack }
+                    pos += size
+                }
+                255 => break,
+                _ => fail DiscFault.Pack,
+            }
+        }
+        out.looks.push(look)
+        if next == at { break }
+        if next < pos { fail DiscFault.Pack }
+        at = next
+    }
+    if out.width == 0 || fields.0 < 4 || fields.1 < 4 { fail DiscFault.Pack }
+    out.pixels = Vec.zeroed_u8(out.width * out.height)
+    disc_field(b, fields.0, 0, out.width, out.height, mut out.pixels)?
+    disc_field(b, fields.1, 1, out.width, out.height, mut out.pixels)?
+    out
+}
+
+/// How the picture looks `ticks` after its unit's time; None while hidden.
+pub fn DiscPicture.look(p: DiscPicture, ticks: u64) -> Option<DiscLook> {
+    let found: Option<DiscLook> = .None
+    for l in p.looks { if l.after <= ticks { found = .Some(l) } }
+    if found is .Some(l) && l.visible { found } else { .None }
+}
+
+/// BT.601 limited range to full-range RGB.
+priv fn disc_rgb(entry: u32) -> [u8; 3] {
+    let y = ((entry >> 16 & 255).to_i64() - 16) * 298
+    let cr = (entry >> 8 & 255).to_i64() - 128
+    let cb = (entry & 255).to_i64() - 128
+    let out: [u8; 3] = [0u8; 3]
+    let sums = [y + 409 * cr, y - 100 * cb - 208 * cr, y + 516 * cb]
+    for i in 0..3 { out[i] = std.num.min<i64>(std.num.max<i64>((sums[i] + 128) / 256, 0), 255).to_u8() }
+    out
+}
+
+/// A button drawn in its own look: the button and one of `DiscButtons.looks`.
+@derive(Copy, Eq, Show)
+pub struct DiscGlow { pub button: DiscButton, pub look: u32 }
+
+/// Draws the subpicture onto a straight RGBA canvas. `lines` is 480 or 576, the height its
+/// coordinates count in. Only the lit button is drawn when `look` is None.
+pub fn DiscPicture.draw(p: DiscPicture, look: Option<DiscLook>, glow: Option<DiscGlow>, palette: Vec<u32>,
+    lines: u64, fit: DiscFit, canvas_width: u64, mut rgba: Vec<u8>) {
+    if palette.len() != 16 || fit.x + fit.width > canvas_width || (fit.y + fit.height) * canvas_width * 4 > rgba.len() ||
+        p.top + p.height > lines { return }
+    // Colour and contrast for the four values, plainly and inside the lit button.
+    let inks: Vec<[u8; 3]> = []
+    let covers: Vec<u64> = []
+    for set in 0..2u64 {
+        let colours: u32 = 0
+        let contrast: u32 = 0
+        if look is .Some(l) { colours = l.colours; contrast = l.contrast }
+        if set == 1 && glow is .Some(g) { colours = g.look >> 16; contrast = g.look & 0xFFFF }
+        for k in 0..4u64 {
+            inks.push(disc_rgb(palette[(colours >> (k * 4).to_u32() & 15).to_u64()]))
+            covers.push((contrast >> (k * 4).to_u32() & 15).to_u64())
+        }
+    }
+    let x0 = p.left * fit.width / 720
+    let x1 = ((p.left + p.width) * fit.width + 719) / 720
+    let y0 = p.top * fit.height / lines
+    let y1 = ((p.top + p.height) * fit.height + lines - 1) / lines
+    for y in y0..std.num.min<u64>(y1, fit.height) {
+        let sy = (y * 2 + 1) * lines / (fit.height * 2)
+        if sy < p.top || sy >= p.top + p.height { continue }
+        let row = (sy - p.top) * p.width
+        for x in x0..std.num.min<u64>(x1, fit.width) {
+            let sx = (x * 2 + 1) * 720 / (fit.width * 2)
+            if sx < p.left || sx >= p.left + p.width { continue }
+            let lit = glow is .Some(g) && sx >= g.button.left && sx <= g.button.right && sy >= g.button.top && sy <= g.button.bottom
+            let ink = p.pixels[row + sx - p.left].to_u64() + (if lit { 4 } else { 0 })
+            let cover = covers[ink]
+            if cover == 0 { continue }
+            let at = ((fit.y + y) * canvas_width + fit.x + x) * 4
+            for c in 0..3 { rgba[at + c] = ((rgba[at + c].to_u64() * (15 - cover) + inks[ink][c].to_u64() * cover + 7) / 15).to_u8() }
+            rgba[at + 3] = 255
+        }
+    }
+}

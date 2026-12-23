@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+// `--guest-voice` switches guests on for one launch and names the inputs that
+// may carry them. Without it there is no lobby, page or talkback.
+
+priv const GUEST_VOICE_HELP: str = "  --guest-voice ID[,ID...]       admit remote guests at /guest and let a producer put them on these\n                                open colour or silent test pattern inputs (up to 8). Requires\n                                --native-media, --web-listen with TLS and an Admin token; an\n                                administrator opens the lobby and invites\n"
+
+@derive(Eq)
+priv struct GuestLaunch { inputs: Vec<u64> = [] }
+
+priv fn guest_enabled(launch: GuestLaunch) -> bool { !launch.inputs.is_empty() }
+
+/// Takes the option out of `args`.
+priv fn take_guest_options(args: Vec<str>) -> (Vec<str>, GuestLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let launch = GuestLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if name != TALK_VOICE_OPTION {
+            rest.push(raw.clone())
+            continue
+        }
+        if guest_enabled(launch) { fail talk_option_error("duplicate option `${TALK_VOICE_OPTION}`") }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail talk_option_error("missing value for ${TALK_VOICE_OPTION}") }
+        launch.inputs = parse_talk_grants(value)?
+    }
+    (rest, launch)
+}
+
+/// After every option is known. Only an administrator can open the lobby, so
+/// guests without one could never be let in.
+priv fn check_guest_launch(launch: GuestLaunch, native: bool, tls: bool, admin: bool) fails { freemix.daemon_arguments.ArgError } {
+    if !guest_enabled(launch) { return }
+    if !native { fail talk_option_error("${TALK_VOICE_OPTION} requires --native-media") }
+    if !tls { fail talk_option_error("${TALK_VOICE_OPTION} requires --web-listen with TLS") }
+    if !admin { fail talk_option_error("${TALK_VOICE_OPTION} requires --control-listen and an Admin token") }
+}

@@ -1,0 +1,259 @@
+namespace freemix.automation
+
+/// A motor fader with a touch sensor, one without, a plain fader, and lamps.
+priv const SF_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"},{\"id\":\"wall\",\"osc\":\"127.0.0.1:9001\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"cc14.1.7\",\"touch\":\"note.1.104\",\"target\":\"strip.1\",\"motor\":true},{\"device\":\"desk\",\"control\":\"bend.2\",\"target\":\"master\",\"motor\":true},{\"device\":\"desk\",\"control\":\"cc.1.20\",\"target\":\"strip.2\"}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.60\",\"action\":\"mute.strip.1\"},{\"device\":\"desk\",\"control\":\"cc.1.64\",\"action\":\"shortcut.5\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"note.1.60\",\"shows\":\"mute.strip.1\"},{\"device\":\"wall\",\"output\":\"/tally/1\",\"shows\":\"on-air.1\"},{\"device\":\"wall\",\"output\":\"/audio/1\",\"shows\":\"audio.1\"},{\"device\":\"wall\",\"output\":\"/rec\",\"shows\":\"recording\"}]}"
+
+priv fn sf_input(value: u64) -> freemix.types.InputId { freemix.types.InputId { value } }
+
+priv fn sf_desk() -> SurfaceDesk fails { SurfaceConfigError, CoalesceError, FeedbackError } { SurfaceDesk.new(parse_surface(SF_FILE)?)? }
+
+priv fn sf_view(frame: u64) -> SurfaceView {
+    SurfaceView {
+        show: "a", revision: 1, frame,
+        levels: [
+            SurfaceLevel { target: .Strip(sf_input(1)), gain_millidb: 0, muted: false },
+            SurfaceLevel { target: .Master, gain_millidb: 0, muted: false },
+            SurfaceLevel { target: .Strip(sf_input(2)), gain_millidb: 0, muted: false },
+        ].to_vec(),
+    }
+}
+
+/// What the authority would do with an accepted order.
+priv fn sf_apply(mut view: SurfaceView, orders: [SurfaceOrder]) {
+    for order in orders {
+        for row in mut view.levels {
+            match order.command {
+                .Gain { target, gain_millidb } => if row.target == target { row.gain_millidb = gain_millidb }
+                .Mute { target, muted } => if row.target == target { row.muted = muted }
+                .Shortcut { .. } => {}
+            }
+        }
+    }
+    view.revision += orders.len()
+}
+
+/// Connects both devices and brings motors and lamps to the show's state.
+priv fn sf_ready(mut d: SurfaceDesk, view: SurfaceView) -> Vec<SurfaceMessage> {
+    d.connection(0, .Some(1), 0)
+    d.connection(1, .Some(1), 0)
+    let _ = d.orders(view, 0, false)
+    d.feedback(view, 0)
+}
+
+priv fn sf_cc14(raw: u16) -> Vec<u8> { [0xB0u8, 7, (raw >> 7).to_u8(), 0xB0, 39, (raw & 0x7F).to_u8()].to_vec() }
+
+priv fn sf_bend(raw: u16) -> Vec<u8> { [0xE1u8, (raw & 0x7F).to_u8(), (raw >> 7).to_u8()].to_vec() }
+
+priv fn sf_problem(text: str) -> Option<SurfaceConfigError> {
+    match (try parse_surface(text)) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn sf_edit(from: str, to: str) -> Option<SurfaceConfigError> { sf_problem(std.text.replace(SF_FILE, from, to)) }
+
+test "control surface: positions and levels agree in both directions" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let top: u16 = if t.bool() { 127 } else { MIDI_14BIT_MAX }
+        let low = t.int_span(-96_000, -12_000).to_i32()
+        let high = t.int_span(low.to_i64() + 24_000, 12_000).to_i32()
+        let raw = t.uint_span(0, top.to_u64()).to_u16()
+        let gain = surface_gain(raw, top, low, high)
+        assert gain >= SURFACE_OFF_MILLIDB && gain <= high
+        assert surface_position(gain, top, low, high) == raw
+        if raw < top { assert surface_gain(raw + 1, top, low, high) > gain }
+    }
+}
+
+test "control surface: the file is bounded, exact and grants only what it names" {
+    let layout = parse_surface(SF_FILE)?
+    assert layout.devices.len() == 2 && layout.faders.len() == 3 && layout.buttons.len() == 2 && layout.lamps.len() == 4
+    assert layout.devices[0].operator && !layout.devices[1].operator
+    assert layout.devices[1].link is .Osc { port: 9_001 }
+
+    for bad in ["0.0.0.0:9001", "localhost:9001", "192.0.2.7:9001", "127.0.0.1:0", "127.0.0.1:09001", "127.0.0.1:65536", "127.0.0.1"] {
+        assert sf_edit("127.0.0.1:9001", bad) == .Some(.Device { row: 2, problem: .Link })
+    }
+    assert sf_edit("\"version\":1", "\"version\":2") == .Some(.Version)
+    assert sf_edit("\"version\":1", "\"version\":1,\"version\":1") == .Some(.Invalid)
+    assert sf_edit("\"version\":1", "\"version\":1,\"token\":\"x\"") == .Some(.Invalid)
+    assert sf_edit("\"role\":\"operator\"", "\"role\":\"admin\"") == .Some(.Device { row: 1, problem: .Role })
+    assert sf_edit("\"role\":\"operator\"", "\"role\":\"audio\"") == .Some(.Button { row: 2, problem: .Permission })
+    assert sf_edit("cc.1.20", "cc.1.39") == .Some(.Fader { row: 3, problem: .Taken })
+    assert sf_edit("cc.1.20", "cc.0.20") == .Some(.Fader { row: 3, problem: .Control })
+    assert sf_edit("cc.1.20", "note.1.20") == .Some(.Fader { row: 3, problem: .Control })
+    assert sf_edit("\"target\":\"strip.2\"", "\"target\":\"strip.2\",\"low_millidb\":0") == .Some(.Fader { row: 3, problem: .Range })
+    assert sf_edit("\"target\":\"strip.2\"", "\"target\":\"aux.8\"") == .Some(.Fader { row: 3, problem: .Target })
+    assert sf_edit("\"output\":\"note.1.60\"", "\"output\":\"note.1.104\"") == .Some(.Lamp { row: 1, problem: .Taken })
+    assert sf_edit("/audio/1", "/tally/1") == .Some(.Lamp { row: 3, problem: .Taken })
+    assert sf_edit("/audio/1", "/audio/*") == .Some(.Lamp { row: 3, problem: .Output })
+    assert sf_problem(std.text.repeat(" ", 65_537)) == .Some(.TooLarge)
+    assert sf_problem("{\"version\":1,\"devices\":[]}") == .Some(.Empty)
+}
+
+/// Random rides of Master, checked against the last position of each frame.
+priv fn sf_ride(mut t: std.Tape) -> bool fails { SurfaceConfigError, CoalesceError, FeedbackError } {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    let now: u64 = 1_000
+    for _ in 0..12 {
+        now += 33
+        let last: u16 = 0
+        for _ in 0..t.uint_span(1, 40) {
+            last = t.uint_span(0, 16_383).to_u16()
+            if !d.receive(0, 1, sf_bend(last).view_of(), now) { return false }
+        }
+        let orders = d.orders(view, now, false)
+        if orders.len() > 1 { return false }
+        sf_apply(mut view, orders.view_of())
+        let .Some(level) = view.level(.Master) else { return false }
+        if level.gain_millidb != surface_gain(last, 16_383, -60_000, 12_000) { return false }
+        // The motor rests while the fader is in use.
+        for message in d.feedback(view, now) { if message.bytes[0] == 0xE1 { return false } }
+    }
+    true
+}
+
+test "control surface: many moves in a frame become one level for each fader" {
+    verify.property(.{ seed: 906, trials: 32 }) { mut t => sf_ride(mut t) ?? false }
+}
+
+test "control surface: a motor never commands the show, and a refusal moves it back" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    d.connection(0, .Some(1), 0)
+    // Before the show's level was sent, a position means nothing.
+    d.receive(0, 1, sf_bend(0).view_of(), 0)
+    assert d.orders(view, 0, false).is_empty()
+    assert d.feedback(view, 0).len() == 3
+
+    // Another operator moves Master. The motor reports its whole way there.
+    view.levels[1].gain_millidb = -30_000
+    let sent = d.feedback(view, 1_000)
+    let to = surface_position(-30_000, 16_383, -60_000, 12_000)
+    assert sent.len() == 1 && sent[0].bytes == sf_bend(to)
+    let from = surface_position(0, 16_383, -60_000, 12_000)
+    for step in 0..=10 {
+        let raw = from - ((from - to).to_u64() * step / 10).to_u16()
+        d.receive(0, 1, sf_bend(raw).view_of(), 1_000 + step * 20)
+    }
+    assert d.orders(view, 1_210, false).is_empty() && d.feedback(view, 1_210).is_empty()
+    assert d.stats().suppressed == 12
+
+    // A hand is believed later, and a refusal sends the motor back.
+    d.receive(0, 1, sf_bend(16_383).view_of(), 2_000)
+    let orders = d.orders(view, 2_000, false)
+    assert orders.len() == 1 && orders[0].command == .Gain { target: .Master, gain_millidb: 12_000 }
+    d.answered(orders[0], false)
+    let back = d.feedback(view, 2_000)
+    assert back.len() == 1 && back[0].bytes == sf_bend(to) && d.stats().refused == 1
+}
+
+test "control surface: a touch sensor decides whose move it is" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    d.receive(0, 1, sf_cc14(9_000).view_of(), 1_000)
+    assert d.orders(view, 1_000, false).is_empty()
+    d.receive(0, 1, b"\x90\x68\x7F", 1_010)
+    d.receive(0, 1, sf_cc14(9_000).view_of(), 1_020)
+    d.receive(0, 1, b"\x80\x68\x00", 1_030)
+    // The motor's report after the release does not replace the operator's.
+    d.receive(0, 1, sf_cc14(100).view_of(), 1_031)
+    let orders = d.orders(view, 1_033, false)
+    assert orders.len() == 1 && orders[0].command == .Gain { target: .Strip(sf_input(1)), gain_millidb: surface_gain(9_000, 16_383, -60_000, 12_000) }
+    sf_apply(mut view, orders.view_of())
+    assert d.feedback(view, 1_033).is_empty()
+    let settled = d.feedback(view, 1_300)
+    assert settled.len() == 1 && settled[0].bytes == sf_cc14(9_000)
+}
+
+test "control surface: a fader without a motor takes over only at the show's level" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    let at = surface_position(0, 127, -60_000, 12_000).to_u8()
+    d.receive(0, 1, [0xB0u8, 20, 10], 100)
+    assert d.orders(view, 100, false).is_empty()
+    d.receive(0, 1, [0xB0u8, 20, at + 5], 133)
+    let orders = d.orders(view, 133, false)
+    assert orders.len() == 1
+    sf_apply(mut view, orders.view_of())
+    let _ = d.feedback(view, 133)
+    // Someone else moves the level away, so it has to be met again.
+    view.levels[2].gain_millidb = -50_000
+    let _ = d.feedback(view, 1_000)
+    d.receive(0, 1, [0xB0u8, 20, at + 6], 1_033)
+    assert d.orders(view, 1_033, false).is_empty()
+}
+
+test "control surface: presses fire on the edge, are limited, and ignore a lamp's echo" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    d.receive(0, 1, b"\x90\x3C\x7F\x90\x3C\x7F", 1_000)
+    let orders = d.orders(view, 1_000, false)
+    assert orders == [SurfaceOrder { device: 0, operator: true, command: .Mute { target: .Strip(sf_input(1)), muted: true } }].to_vec()
+    sf_apply(mut view, orders.view_of())
+    let lamp = d.feedback(view, 1_000)
+    assert lamp.len() == 1 && lamp[0].bytes == b"\x90\x3C\x7F".to_vec()
+    d.receive(0, 1, b"\x80\x3C\x00", 1_010)
+    d.receive(0, 1, b"\x90\x3C\x7F", 1_020)
+    assert d.orders(view, 1_033, false).is_empty() && d.stats().suppressed == 1
+
+    let fired: u64 = 0
+    for i in 0..60 {
+        d.receive(0, 1, b"\xB0\x40\x7F\xB0\x40\x00", 3_000 + i)
+        fired += d.orders(view, 3_000 + i, false).len()
+    }
+    assert fired == SURFACE_PRESSES_PER_SECOND
+    d.receive(0, 1, b"\xB0\x40\x7F", 9_000)
+    assert d.orders(view, 9_000, true).is_empty()
+}
+
+test "control surface: a new connection or show drops old input and sends everything again" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    assert sf_ready(mut d, view).len() == 6
+    d.receive(0, 1, sf_bend(16_000).view_of(), 1_000)
+    d.connection(0, .Some(2), 1_001)
+    assert !d.receive(0, 1, sf_bend(16_000).view_of(), 1_002) && d.stats().stale == 3
+    assert d.orders(view, 1_003, false).is_empty()
+    let again = d.feedback(view, 1_003)
+    assert again.len() == 3
+    for message in again { assert message.device == 0 && message.generation == 2 }
+    d.connection(0, .None, 1_100)
+    view.levels[1].gain_millidb = -10_000
+    assert d.feedback(view, 1_100).is_empty()
+    d.connection(0, .Some(3), 1_200)
+    assert d.feedback(view, 1_200).len() == 3
+
+    d.receive(0, 3, sf_bend(16_000).view_of(), 3_000)
+    view.show = "b"
+    assert d.orders(view, 3_000, false).is_empty()
+}
+
+test "control surface: lamps follow the realized show and OSC state is repeated" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    view.on_air = [sf_input(1)].to_vec()
+    view.recording = true
+    view.peaks = [SurfacePeak { input: sf_input(1), peak_dbfs: -55.0 }].to_vec()
+    let sent = d.feedback(view, 1_000)
+    assert sent.len() == 2
+    for message in sent {
+        let .Message(osc) = decode_osc_packet(message.bytes.view_of(), OscLimits.standard())? else { assert false; return }
+        assert message.device == 1 && (osc.address == "/tally/1" || osc.address == "/rec") && osc.args == [OscArg.Float(1.0)].to_vec()
+    }
+    view.peaks[0].peak_dbfs = -40.0
+    assert d.feedback(view, 1_100).len() == 1
+    // Between the two limits, and in a short pause, it stays lit.
+    view.peaks[0].peak_dbfs = -55.0
+    assert d.feedback(view, 1_350).is_empty()
+    view.peaks.clear()
+    assert d.feedback(view, 1_500).is_empty()
+    assert d.feedback(view, 1_700).len() == 1
+    assert d.feedback(view, 5_000).len() == 3 && d.feedback(view, 5_033).is_empty()
+    d.unsent(1)
+    assert d.feedback(view, 5_066).len() == 3
+}

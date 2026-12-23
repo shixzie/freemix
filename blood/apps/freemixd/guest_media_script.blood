@@ -1,0 +1,294 @@
+namespace freemixd_main
+
+// The browser side of the media link, as `GuestMedia.script` describes it. The
+// page keeps the devices, the seat token and the rules: this gets a track only
+// while the guest shares it and the producer allows it. It then also waits for
+// the studio's own word, and looks again for every piece of sound and picture.
+//
+// Sound and pictures travel in separate requests, one of each at a time, so a
+// large picture does not hold up sound. What could not be sent is dropped.
+priv const GUEST_MEDIA_SCRIPT: str = r##"
+(()=>{
+'use strict';
+const PATH='/v1/guest/media/',KEY='X-FreeMix-Media',HEARS=1,SEES=2,PICTURE=8;
+const pause=ms=>new Promise(done=>setTimeout(done,ms));
+
+async function start(host){
+  const t=(en,sp)=>host.language==='es'?sp:en;
+  const began=performance.now();
+  let key='',flags=0,over=false,tracks=host.tracks,good=began,trip=null,sent=0,counted=began,rate=null;
+  let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6;
+  const audio=new AudioContext();
+  // Never shown: the camera as it is, and the small copy that is sent.
+  const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
+  camera.muted=true;camera.playsInline=true;
+  const button=document.createElement('button');
+  button.type='button';
+  button.textContent=t('Disconnect from the studio','Desconectar del estudio');
+  button.onclick=()=>host.ended(t('Disconnected. Nothing is sent.','Desconectado. No se envía nada.'));
+
+  const sendsSound=()=>!over&&!!tracks.audio&&tracks.audio.readyState==='live'&&(flags&HEARS)!==0;
+  const sendsPicture=()=>!over&&!!tracks.video&&tracks.video.readyState==='live'&&(flags&SEES)!==0;
+
+  function stopSound(){
+    if(source)source.disconnect();
+    if(mic){mic.port.onmessage=null;mic.disconnect();}
+    source=mic=heard=null;
+    pcm=[];
+  }
+
+  /// Follows the tracks and the studio's word.
+  function apply(){
+    if(source&&(!sendsSound()||heard!==tracks.audio))stopSound();
+    if(sendsSound()&&!source){
+      try{
+        heard=tracks.audio;
+        mic=new AudioWorkletNode(audio,'freemix-mic',{numberOfInputs:1,numberOfOutputs:1});
+        mic.port.onmessage=e=>{
+          if(!sendsSound()){pcm=[];return;}
+          pcm.push(e.data);
+          // 400 ms, which is what one request may carry.
+          while(pcm.length>20)pcm.shift();
+        };
+        source=audio.createMediaStreamSource(new MediaStream([heard]));
+        source.connect(mic);
+        // Its output is silent. Without a listener a browser may not run it.
+        mic.connect(audio.destination);
+      }catch(e){stopSound();}
+    }
+    const wanted=sendsPicture()?tracks.video:null;
+    if(seen!==wanted){
+      seen=wanted;
+      camera.srcObject=seen?new MediaStream([seen]):null;
+      if(seen)camera.play().catch(()=>{});
+    }
+  }
+
+  function close(){
+    if(over)return;
+    over=true;
+    stopSound();
+    seen=null;camera.srcObject=null;
+    audio.close().catch(()=>{});
+    if(screen)for(const x of screen.getTracks())x.stop();
+    button.remove();
+    // The page's own `fetch` is over by now. This one names only this link.
+    if(key)fetch(PATH+'close',{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:'{}',keepalive:true,cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'}).catch(()=>{});
+    key='';
+  }
+
+  /// One request. Gives the answer, or null when the next one should be tried.
+  async function exchange(what,seq,parts){
+    const head=new DataView(new ArrayBuffer(8)),from=performance.now();
+    head.setUint8(0,1);
+    head.setUint32(4,seq,true);
+    const body=new Blob([head.buffer,...parts]);
+    const cut=new AbortController(),stop=()=>cut.abort(),timer=setTimeout(stop,8000);
+    host.signal.addEventListener('abort',stop);
+    let refusal='Network',data=null;
+    try{
+      const r=await host.fetch(PATH+what,{method:'POST',headers:{'Content-Type':'application/octet-stream',[KEY]:key},body,signal:cut.signal});
+      if(r.ok)data=new DataView(await r.arrayBuffer());
+      else refusal=(await r.json()).refusal||'Network';
+    }catch(e){}
+    clearTimeout(timer);
+    host.signal.removeEventListener('abort',stop);
+    if(over)return null;
+    const now=performance.now();
+    if(data&&data.byteLength>=16&&data.getUint8(0)===1){
+      good=now;
+      sent+=body.size;
+      if(what==='sound')trip=trip===null?now-from:trip*.8+(now-from)*.2;
+      flags=data.getUint8(1);
+      apply();
+      return data;
+    }
+    if(refusal==='RateLimited'){await pause(250);return null;}
+    if(refusal==='Network'&&now-good<10000){await pause(500);return null;}
+    host.ended(refusal==='Network'?t('The connection failed. Try again.','Falló la conexión. Inténtalo de nuevo.'):t('The studio connection ended. You can connect again.','Terminó la conexión con el estudio. Puedes conectarte de nuevo.'));
+    return null;
+  }
+
+  /// Says what really leaves this device now.
+  let told='';
+  function tell(){
+    const list=[];
+    if(sendsSound())list.push(t('microphone','micrófono'));
+    if(sendsPicture())list.push(t('camera','cámara'));
+    const text=t('Connected to the studio. Sending: ','Conectado con el estudio. Enviando: ')+(list.join(', ')||t('nothing','nada'))+'.';
+    if(text!==told)host.note(told=text);
+  }
+
+  async function soundLoop(out){
+    for(let seq=1;!over;seq++){
+      const from=performance.now();
+      const back=await exchange('sound',seq,sendsSound()?pcm.splice(0):[]);
+      if(back){
+        const n=back.getUint32(4,true)*4;
+        if(n&&back.byteLength===16+n){const piece=back.buffer.slice(16);out.port.postMessage(piece,[piece]);}
+        tell();
+      }
+      await pause(Math.max(10,60-(performance.now()-from)));
+    }
+  }
+
+  function snap(){
+    const w=camera.videoWidth,h=camera.videoHeight;
+    if(!w||!h)return Promise.resolve(null);
+    const scale=Math.min(1,640/Math.max(w,h));
+    small.width=Math.max(1,Math.round(w*scale));
+    small.height=Math.max(1,Math.round(h*scale));
+    small.getContext('2d').drawImage(camera,0,0,small.width,small.height);
+    return new Promise(done=>small.toBlob(done,'image/jpeg',quality));
+  }
+
+  async function pictureLoop(){
+    for(let seq=1;!over;seq++){
+      const from=performance.now(),of=tracks.video;
+      let photo=sendsPicture()?await snap():null;
+      // Sharing may have stopped while the picture was made.
+      if(!sendsPicture()||of!==tracks.video)photo=null;
+      if(photo&&photo.size>131072){quality=Math.max(.2,quality-.1);photo=null;}
+      if(over)return;
+      const back=await exchange('picture',seq,photo?[photo]:[]);
+      if(back)await draw(back);
+      await pause(Math.max(20,125-(performance.now()-from)));
+    }
+  }
+
+  async function draw(back){
+    if(!(flags&PICTURE)){host.view.hidden=true;return;}
+    const n=back.getUint32(4,true);
+    if(!n||back.byteLength!==16+n)return;
+    let shot;
+    try{shot=await createImageBitmap(new Blob([back.buffer.slice(16)],{type:'image/jpeg'}));}catch(e){return;}
+    if(!over){
+      if(big.width!==shot.width||big.height!==shot.height){big.width=shot.width;big.height=shot.height;}
+      big.getContext('2d').drawImage(shot,0,0);
+      if(!screen){
+        screen=big.captureStream();
+        host.view.srcObject=screen;
+        host.view.play().catch(()=>{});
+      }
+      host.view.hidden=false;
+    }
+    shot.close();
+  }
+
+  host.signal.addEventListener('abort',close);
+  try{
+    host.note(t('Connecting to the studio…','Conectando con el estudio…'));
+    audio.resume().catch(()=>{});
+    await audio.audioWorklet.addModule('/guest/audio.js',{credentials:'omit'});
+    const out=new AudioWorkletNode(audio,'freemix-return',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2]});
+    out.connect(audio.destination);
+    if(over)return {update(){},close};
+    const r=await host.fetch(PATH+'open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:host.ticket})});
+    const opened=await r.json();
+    if(!opened.token)throw new Error('refused');
+    key=opened.token;
+    if(over){
+      // Too late: give back what was opened for nobody.
+      over=false;close();
+      return {update(){},close};
+    }
+    good=performance.now();
+    host.view.after(button);
+    soundLoop(out);
+    pictureLoop();
+  }catch(e){close();throw e;}
+  return {
+    update(next){tracks=next;apply();},
+    close,
+    /// Jitter and loss are not known here, and not guessed.
+    stats(){
+      const now=performance.now(),ms=now-counted;
+      if(ms>=1000){rate=sent*8/ms;sent=0;counted=now;}
+      const out={};
+      if(trip!==null)out.round_trip_ms=trip;
+      if(rate!==null)out.send_kbps=rate;
+      return out;
+    }
+  };
+}
+
+globalThis.FreeMixGuestMedia=Object.freeze({start});
+})();
+"##
+
+/// Runs the script above on the page. The page's own WebRTC is not used.
+priv layer GuestMediaHost: GuestMedia {
+    fn open(_ticket: str) fails { freemix.protocol.GuestRefusal } { fail freemix.protocol.GuestRefusal.Unavailable }
+    fn script() -> str { GUEST_MEDIA_SCRIPT.clone() }
+}
+
+/// The audio worklets: they run beside the page, on the browser's audio
+/// thread. The studio works at 48 kHz, the device at whatever it has.
+priv const GUEST_AUDIO_SCRIPT: str = r##"'use strict';
+/// Microphone to 20 ms pieces of 48 kHz mono.
+class Mic extends AudioWorkletProcessor{
+  constructor(){
+    super();
+    this.step=sampleRate/48000;
+    this.at=0;this.last=0;this.n=0;
+    this.piece=new Int16Array(960);
+  }
+  process(inputs){
+    const input=inputs[0];
+    if(!input||!input.length)return true;
+    const size=input[0].length,mono=new Float32Array(size);
+    for(const channel of input)for(let i=0;i<size;i++)mono[i]+=channel[i]/input.length;
+    // Position -1 is the last sample of the block before.
+    while(this.at<size-1){
+      const i=Math.floor(this.at),part=this.at-i,a=i<0?this.last:mono[i];
+      const v=Math.max(-1,Math.min(1,a+(mono[i+1]-a)*part));
+      this.piece[this.n++]=Math.round(v*32767);
+      this.at+=this.step;
+      if(this.n===960){
+        this.port.postMessage(this.piece.buffer,[this.piece.buffer]);
+        this.piece=new Int16Array(960);
+        this.n=0;
+      }
+    }
+    this.at-=size;
+    this.last=mono[size-1];
+    return true;
+  }
+}
+/// The studio's 48 kHz stereo to the device. Waits for 150 ms, and drops down
+/// to that again when more than 600 ms wait.
+class Return extends AudioWorkletProcessor{
+  constructor(){
+    super();
+    this.size=48000;
+    this.ring=new Float32Array(this.size*2);
+    this.write=0;this.read=0;this.playing=false;
+    this.step=48000/sampleRate;
+    this.port.onmessage=e=>{
+      const pcm=new Int16Array(e.data);
+      for(let i=0;i+1<pcm.length;i+=2){
+        const at=(this.write%this.size)*2;
+        this.ring[at]=pcm[i]/32768;
+        this.ring[at+1]=pcm[i+1]/32768;
+        this.write++;
+      }
+      if(this.write-this.read>28800)this.read=this.write-7200;
+    };
+  }
+  process(inputs,outputs){
+    const [left,right]=outputs[0];
+    if(!this.playing&&this.write-this.read>=7200)this.playing=true;
+    if(!this.playing)return true;
+    for(let i=0;i<left.length;i++){
+      if(this.read+1>=this.write){this.playing=false;break;}
+      const whole=Math.floor(this.read),part=this.read-whole,a=(whole%this.size)*2,b=((whole+1)%this.size)*2;
+      left[i]=this.ring[a]+(this.ring[b]-this.ring[a])*part;
+      if(right)right[i]=this.ring[a+1]+(this.ring[b+1]-this.ring[a+1])*part;
+      this.read+=this.step;
+    }
+    return true;
+  }
+}
+registerProcessor('freemix-mic',Mic);
+registerProcessor('freemix-return',Return);
+"##

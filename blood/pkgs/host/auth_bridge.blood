@@ -113,6 +113,11 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
     match payload {
         .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
         .Scene { .. } => .EditProject,
+        .Animation { change } => match change.owner {
+            .Scene { .. } => .EditProject,
+            .Title { .. } => .SetTitleAnimation,
+        },
+        .Plugins { .. } => .AudioMixer,
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,
@@ -147,7 +152,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .RecordStop { .. } => .Record,
         .StreamStart { .. } => .Stream,
         .StreamStop { .. } => .Stream,
-        .PageNavigate { .. } | .Media { .. } => .MediaTransport,
+        .Disc { .. } | .PageNavigate { .. } | .Media { .. } => .MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => .EditProject,

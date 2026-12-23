@@ -1,0 +1,505 @@
+namespace freemixd_main
+
+// The guest page's script. The page's policy names its hash, so it is served
+// exactly as written here, and it loads nothing else.
+//
+// - The invitation comes in the address behind `#`, which browsers never send,
+//   and leaves the address before anything else happens.
+// - The seat token stays in this tab's sessionStorage, for a reload. Codes,
+//   PINs, tokens and tickets are never shown or logged.
+// - Camera and microphone each open only from their own button, for a preview
+//   on this page. Sending takes the share button as well, the producer's
+//   permission, and a media host that accepted a ticket.
+// - What other people wrote reaches the page only as text nodes.
+priv const GUEST_SCRIPT: str = r##"
+(()=>{
+'use strict';
+const es=document.documentElement.lang==='es';
+const t=(en,sp)=>es?sp:en;
+const $=id=>document.getElementById(id);
+const words={
+  Unavailable:t('Guests are not available here.','Aquí no se admiten invitados.'),
+  Closed:t('The guest lobby is closed.','La sala de invitados está cerrada.'),
+  BadInvite:t('This link is not valid or was already used. Ask for a new one.','El enlace no es válido o ya se usó. Pide uno nuevo.'),
+  BadPin:t('Enter the PIN the producer gave you.','Escribe el PIN que te dio el productor.'),
+  BadSeat:t('Your session is over. Ask for a new link.','Tu sesión terminó. Pide un enlace nuevo.'),
+  Malformed:t('That was not accepted. Check what you entered.','No se aceptó. Revisa lo que escribiste.'),
+  RateLimited:t('Too many requests. Wait a moment.','Demasiadas solicitudes. Espera un momento.'),
+  Full:t('There is no free place. Try again soon.','No hay lugar libre. Inténtalo pronto.'),
+  NotAllowed:t('The producer has not allowed this.','El productor no lo ha permitido.'),
+  Declined:t('The producer declined your request.','El productor rechazó tu solicitud.'),
+  Removed:t('The producer ended your session.','El productor terminó tu sesión.'),
+  Left:t('You left. You can close this page.','Saliste. Puedes cerrar esta página.'),
+  TimedOut:t('You were away too long. Ask for a new link.','Estuviste ausente demasiado tiempo. Pide un enlace nuevo.'),
+  Expired:t('The session reached its time limit.','La sesión llegó a su límite de tiempo.'),
+  LobbyClosed:t('The guest lobby is closed.','La sala de invitados está cerrada.')
+};
+const over=['BadSeat','Declined','Removed','Left','TimedOut','Expired','LobbyClosed','Closed'];
+const word=e=>words[e]||t('Something went wrong. Try again.','Algo salió mal. Inténtalo de nuevo.');
+const say=text=>{if($('status').textContent!==text)$('status').textContent=text;};
+
+const SEAT='freemix-guest-seat';
+const store={
+  get(){try{return sessionStorage.getItem(SEAT)||'';}catch(e){return '';}},
+  set(v){try{if(v)sessionStorage.setItem(SEAT,v);else sessionStorage.removeItem(SEAT);}catch(e){}}
+};
+let code=new URLSearchParams(location.hash.slice(1)).get('invite')||'';
+if(location.hash)history.replaceState(null,'',location.pathname+location.search);
+
+let token=store.get(),epoch=0,run=0,cursor=0,acked=0,lastOk=0,state=null,claimKey='';
+const mic={track:null,share:false,health:'Disabled'};
+const cam={track:null,share:false,health:'Disabled'};
+let heard=false,tone=null,meter=null,stops=0;
+
+// ---- Requests ----
+
+async function post(path,body,auth){
+  const headers={'Content-Type':'application/json'};
+  if(auth)headers.Authorization='Bearer '+auth;
+  let r;
+  try{
+    r=await fetch(path,{method:'POST',headers,body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(10000)});
+  }catch(e){return {refusal:'Network'};}
+  try{return await r.json();}catch(e){return {refusal:'Network'};}
+}
+const act=what=>post('/v1/guest/act',{epoch,act:what},token);
+
+async function claim(){
+  if(!claimKey){
+    const raw=crypto.getRandomValues(new Uint8Array(32));
+    claimKey=Array.from(raw,b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  const body={code,name:$('name').value.trim(),key:claimKey};
+  const pin=$('pin').value.trim();
+  if(pin)body.pin=pin;
+  $('join').disabled=true;
+  const r=await post('/v1/guest/claim',body);
+  $('join').disabled=false;
+  $('pin').value='';
+  if(r.refusal){
+    if(r.refusal==='BadPin'){$('pinrow').hidden=false;$('pin').focus();}
+    say(word(r.refusal));
+    return;
+  }
+  token=r.token;code='';claimKey='';
+  store.set(token);
+  link();
+}
+
+async function link(){
+  const mine=++run;
+  closeMedia();
+  $('joining').hidden=true;$('elsewhere').hidden=true;
+  say(t('Connecting…','Conectando…'));
+  const r=await post('/v1/guest/link',{},token);
+  if(mine!==run)return;
+  if(r.refusal){
+    if(over.includes(r.refusal))return end(r.refusal);
+    say(t('No connection. Trying again…','Sin conexión. Reintentando…'));
+    setTimeout(()=>{if(mine===run)link();},3000);
+    return;
+  }
+  epoch=r.epoch;cursor=0;acked=0;lastOk=Date.now();
+  $('room').hidden=false;
+  report();
+  poll(mine);
+}
+
+async function poll(mine){
+  const r=await post('/v1/guest/poll',{epoch,after:cursor,signals_after:acked},token);
+  if(mine!==run)return;
+  let wait=1000;
+  if(!r.refusal){
+    lastOk=Date.now();
+    act({Pong:{probe:r.probe}});
+    show(r);
+    if(r.chat.more)wait=50;
+  }else if(over.includes(r.refusal))return end(r.refusal);
+  else if(r.refusal==='StaleLink'){
+    // After a pause this connection simply ran out. Otherwise another tab
+    // has the seat, and taking it back unasked would start a fight.
+    if(Date.now()-lastOk>10000)return link();
+    run++;
+    stopAll();
+    $('room').hidden=true;$('elsewhere').hidden=false;
+    return say(t('Your session is open in another tab.','Tu sesión está abierta en otra pestaña.'));
+  }else{
+    wait=3000;
+    say(t('No connection. Trying again…','Sin conexión. Reintentando…'));
+  }
+  setTimeout(()=>{if(mine===run)poll(mine);},wait);
+}
+
+function end(why){
+  run++;
+  token='';state=null;
+  store.set('');
+  stopAll();
+  $('room').hidden=true;$('joining').hidden=true;$('elsewhere').hidden=true;
+  say(word(why));
+}
+
+// ---- What the lobby says ----
+
+function show(r){
+  state=r;
+  cursor=r.chat.cursor;
+  const live=r.slot!==null&&r.slot!==undefined;
+  say(live?t('You are admitted, place ','Estás admitido, lugar ')+r.slot+'.':t('Waiting for the producer to admit you.','Esperando a que el productor te admita.'));
+  $('hint').hidden=live||(mic.health==='Ready'&&heard);
+  $('talk').hidden=!r.talkback;
+  $('connect').disabled=!live;
+  const allowed=[];
+  if(r.grant.audio)allowed.push(t('microphone','micrófono'));
+  if(r.grant.video)allowed.push(t('camera','cámara'));
+  $('grant').textContent=t('The producer allows: ','El productor permite: ')+(allowed.join(', ')||t('nothing yet','nada todavía'))+'.';
+  targets(r.groups);
+  $('text').disabled=$('send').disabled=!r.grant.chat;
+  for(const row of r.chat.rows)message(row,r.guest);
+  for(const s of r.signals){acked=Math.max(acked,s.seq);signal(s);}
+  applyTracks();
+}
+
+function targets(groups){
+  const list=['1:p',...groups.map(g=>g+':g')];
+  const box=$('to');
+  if(box.dataset.list===list.join())return;
+  const old=box.value;
+  box.dataset.list=list.join();
+  box.replaceChildren(...list.map(v=>{
+    const o=document.createElement('option');
+    o.value=v;
+    o.textContent=v==='1:p'?t('Producer only','Solo el productor'):v==='1:g'?t('Everyone','Todos'):t('Group ','Grupo ')+v.slice(0,-2);
+    return o;
+  }));
+  if(list.includes(old))box.value=old;
+}
+
+function message(row,me){
+  const log=$('log'),id='m'+row.id;
+  let item=$(id);
+  if(!item){
+    item=document.createElement('li');
+    item.id=id;
+    log.append(item);
+    while(log.children.length>200)log.firstChild.remove();
+  }
+  const who=document.createElement('b');
+  who.textContent=row.sender===me?t('You','Tú'):row.sender_name;
+  const kind=document.createElement('small');
+  kind.textContent=row.to.Guest?t(' private ',' privado '):' ';
+  const body=document.createElement('span');
+  body.textContent=row.body===null||row.body===undefined?t('(withdrawn)','(retirado)'):row.body;
+  item.replaceChildren(who,kind,body);
+  log.scrollTop=log.scrollHeight;
+}
+
+async function sendText(){
+  const body=$('text').value;
+  if(!body.trim())return;
+  const [id,kind]=$('to').value.split(':');
+  const to=kind==='g'?{Group:{group:Number(id)}}:{Guest:{guest:Number(id)}};
+  const r=await act({Say:{to,body}});
+  $('chaterror').textContent=r.refusal?word(r.refusal):'';
+  if(!r.refusal)$('text').value='';
+}
+
+// ---- Camera and microphone ----
+
+function failure(e){
+  return e&&(e.name==='NotAllowedError'||e.name==='SecurityError')?'PermissionDenied':'Unavailable';
+}
+
+function drop(device){
+  if(device.track){device.track.onended=null;device.track.stop();}
+  device.track=null;device.share=false;
+}
+
+async function open(device,kind,picker){
+  if(device.busy)return;
+  device.busy=true;
+  drop(device);
+  const stop=stops;
+  const wanted=picker.value?{deviceId:{exact:picker.value}}:{};
+  const rules=kind==='audio'?{audio:{...wanted,echoCancellation:true,noiseSuppression:true}}:{video:{...wanted,width:{ideal:1280},height:{ideal:720}}};
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia(rules);
+    // The session may have ended while the browser was asking.
+    if(stop!==stops){for(const x of stream.getTracks())x.stop();return;}
+    device.track=stream.getTracks()[0];
+    device.health='Ready';
+    const mine=device.track;
+    mine.onended=()=>{if(device.track!==mine)return;drop(device);device.health='Unavailable';refresh();};
+    list(picker,kind,mine).catch(()=>{});
+  }catch(e){if(stop===stops)device.health=failure(e);}
+  finally{device.busy=false;}
+  refresh();
+}
+
+async function list(picker,kind,track){
+  const all=await navigator.mediaDevices.enumerateDevices();
+  const now=track.getSettings().deviceId||'';
+  picker.replaceChildren(...all.filter(d=>d.kind===kind+'input').map((d,i)=>{
+    const o=document.createElement('option');
+    o.value=d.deviceId;
+    o.textContent=d.label||t('Device ','Dispositivo ')+(i+1);
+    return o;
+  }));
+  picker.value=now;
+  picker.hidden=picker.options.length<2;
+}
+
+function shut(device){drop(device);device.health='Disabled';refresh();}
+
+const healthText=h=>({
+  Ready:t('Ready. Only you see or hear this preview.','Listo. Solo tú ves u oyes esta vista previa.'),
+  Disabled:t('Off.','Apagado.'),
+  PermissionDenied:t('Blocked. Allow it in the browser’s site settings.','Bloqueado. Permítelo en los ajustes del sitio en el navegador.'),
+  Unavailable:t('Not found, or in use by another app.','No se encontró o lo usa otra aplicación.')
+})[h];
+
+function refresh(){
+  for(const [name,d] of [['mic',mic],['cam',cam]]){
+    $(name+'on').hidden=!!d.track;$(name+'off').hidden=!d.track;
+    $(name+'state').textContent=healthText(d.health);
+    $(name+'share').disabled=!d.track;
+    $(name+'share').setAttribute('aria-pressed',String(d.share));
+    $(name+'share').textContent=d.share?t('Sharing: on','Compartir: sí'):t('Sharing: off','Compartir: no');
+  }
+  const view=$('view');
+  view.hidden=!cam.track;
+  view.srcObject=cam.track?new MediaStream([cam.track]):null;
+  level();
+  applyTracks();
+  report();
+}
+
+function level(){
+  if(meter){clearInterval(meter.timer);meter.context.close();meter=null;}
+  $('level').hidden=!mic.track;
+  if(!mic.track)return;
+  const context=new AudioContext(),probe=context.createAnalyser();
+  // Not connected to the output: nobody hears themselves here.
+  context.createMediaStreamSource(new MediaStream([mic.track])).connect(probe);
+  const data=new Uint8Array(probe.fftSize);
+  const timer=setInterval(()=>{
+    probe.getByteTimeDomainData(data);
+    let peak=0;
+    for(const v of data)peak=Math.max(peak,Math.abs(v-128)/128);
+    $('level').value=peak;
+  },100);
+  meter={context,timer};
+}
+
+function test(){
+  if(tone)return;
+  const context=new AudioContext(),wave=context.createOscillator(),gain=context.createGain();
+  tone=context;
+  gain.gain.value=0.1;
+  wave.frequency.value=440;
+  wave.connect(gain).connect(context.destination);
+  wave.onended=()=>{context.close();tone=null;$('heard').hidden=false;};
+  wave.start();
+  wave.stop(context.currentTime+0.8);
+}
+
+function stopAll(){
+  stops++;
+  closeMedia();
+  for(const d of [mic,cam]){drop(d);d.health='Disabled';}
+  if(meter){clearInterval(meter.timer);meter.context.close();meter=null;}
+  $('view').srcObject=null;
+}
+
+// ---- Reports ----
+
+async function measure(){
+  const out={};
+  if(remote&&remote.session&&remote.session.stats){
+    try{
+      const got=await remote.session.stats();
+      for(const [key,top] of [['round_trip_ms',600000],['jitter_ms',600000],['loss_permille',1000],['send_kbps',10000000]]){
+        if(Number.isFinite(got[key]))out[key]=Math.min(top,Math.max(0,Math.round(got[key])));
+      }
+    }catch(e){}
+    return out;
+  }
+  if(!pc)return out;
+  try{
+    for(const s of (await pc.getStats()).values()){
+      if(s.type==='candidate-pair'&&s.nominated&&s.currentRoundTripTime!==undefined)out.round_trip_ms=Math.min(600000,Math.round(s.currentRoundTripTime*1000));
+      if(s.type==='candidate-pair'&&s.nominated&&s.availableOutgoingBitrate!==undefined)out.send_kbps=Math.min(10000000,Math.round(s.availableOutgoingBitrate/1000));
+      if(s.type==='inbound-rtp'&&s.kind==='audio'){
+        if(s.jitter!==undefined)out.jitter_ms=Math.min(600000,Math.round(s.jitter*1000));
+        const all=(s.packetsReceived||0)+Math.max(0,s.packetsLost||0);
+        if(all>0)out.loss_permille=Math.round(1000*Math.max(0,s.packetsLost||0)/all);
+      }
+    }
+  }catch(e){}
+  return out;
+}
+
+async function report(){
+  if(!token||!epoch)return;
+  const more=await measure();
+  act({Report:{report:{camera:cam.health,microphone:mic.health,speaker:heard?'Ready':'Unknown',audio_on:mic.share,video_on:cam.share,...more}}});
+}
+
+// ---- Media ----
+
+let pc=null,generation=0,senders={},held=[],tries=0,remote=null;
+// Set by the media host's own script, which the page runs first. See
+// `GuestMedia.script` for what it is given and what it answers.
+const plugin=globalThis.FreeMixGuestMedia;
+
+function closeMedia(){
+  tries++;
+  if(remote){
+    const old=remote;
+    remote=null;
+    old.stop.abort();
+    try{if(old.session)old.session.close();}catch(e){}
+  }
+  if(pc){pc.onicecandidate=pc.ontrack=pc.onconnectionstatechange=null;pc.close();}
+  pc=null;senders={};held=[];generation=0;
+  $('return').srcObject=null;$('return').removeAttribute('src');$('return').hidden=true;
+}
+
+function shared(){
+  return {audio:mic.share&&state&&state.grant.audio?mic.track:null,video:cam.share&&state&&state.grant.video?cam.track:null};
+}
+
+/// Hands one ticket to the media host's script. It never gets the seat token,
+/// only requests that carry it to the media host's own paths.
+async function startPlugin(ticket,note){
+  const mine={stop:new AbortController(),session:null,sent:null};
+  remote=mine;
+  const live=()=>remote===mine;
+  const tracks=mine.sent=shared();
+  const host=Object.freeze({
+    ticket:ticket.token,generation:ticket.generation,language:es?'es':'en',signal:mine.stop.signal,tracks,view:$('return'),
+    fetch(path,init={}){
+      const url=new URL(path,location.origin);
+      if(!live()||url.origin!==location.origin||!(url.pathname==='/v1/guest/media'||url.pathname.startsWith('/v1/guest/media/')))return Promise.reject(new TypeError('path'));
+      const headers=new Headers(init.headers);
+      headers.set('Authorization','Bearer '+token);
+      return fetch(url,{...init,headers,cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
+    },
+    note(text){if(live())note(String(text));},
+    ended(text){if(live()){closeMedia();note(String(text||t('The studio connection ended.','Terminó la conexión con el estudio.')));}}
+  });
+  try{
+    const session=await plugin.start(host);
+    if(!live()){session.close();return;}
+    mine.session=session;
+    applyTracks();
+  }catch(e){if(live()){closeMedia();note(word(''));}}
+}
+
+/// A track is attached only while the guest shares it and the producer
+/// allows it.
+function applyTracks(){
+  const wanted=shared();
+  if(remote&&remote.session&&(remote.sent.audio!==wanted.audio||remote.sent.video!==wanted.video)){
+    remote.sent=wanted;
+    try{remote.session.update(wanted);}catch(e){closeMedia();$('media').textContent=word('');}
+  }
+  if(!pc||!state)return;
+  for(const kind of ['audio','video']){
+    const s=senders[kind];
+    if(s&&s.track!==wanted[kind])s.replaceTrack(wanted[kind]).catch(()=>{});
+  }
+}
+
+async function connect(){
+  const note=text=>{$('media').textContent=text;};
+  closeMedia();
+  const mine=tries;
+  $('connect').disabled=true;
+  const got=await act('Ticket');
+  if(mine!==tries)return;
+  if(got.refusal)return note(word(got.refusal));
+  if(plugin)return startPlugin(got.Ticket.ticket,note);
+  const g=got.Ticket.ticket.generation;
+  const opened=await post('/v1/guest/media',{ticket:got.Ticket.ticket.token},token);
+  if(mine!==tries)return;
+  if(opened.refusal)return note(opened.refusal==='Unavailable'?t('Studio sound and picture are not available yet.','El sonido y la imagen del estudio aún no están disponibles.'):word(opened.refusal));
+  // Created only now, so no network address is gathered before a studio
+  // agreed to connect.
+  const peer=new RTCPeerConnection();
+  pc=peer;generation=g;
+  const stream=new MediaStream();
+  // One at a time, so that the studio gets them in this order.
+  let line=Promise.resolve();
+  const queue=(kind,body)=>line=line.then(()=>act({Signal:{generation:g,kind,body}}));
+  peer.onicecandidate=e=>{
+    if(pc!==peer)return;
+    if(e.candidate&&e.candidate.candidate)queue('Candidate',JSON.stringify(e.candidate));
+    else if(!e.candidate)queue('CandidatesDone','');
+  };
+  peer.ontrack=e=>{
+    stream.addTrack(e.track);
+    $('return').hidden=false;
+    $('return').srcObject=stream;
+    $('return').play().catch(()=>{});
+  };
+  peer.onconnectionstatechange=()=>{
+    if(pc!==peer)return;
+    if(peer.connectionState==='connected')note(t('Connected to the studio.','Conectado con el estudio.'));
+    if(peer.connectionState==='failed'){closeMedia();note(t('The connection failed. Try again.','Falló la conexión. Inténtalo de nuevo.'));}
+  };
+  senders={audio:peer.addTransceiver('audio',{direction:'sendrecv'}).sender,video:peer.addTransceiver('video',{direction:'sendrecv'}).sender};
+  applyTracks();
+  note(t('Connecting to the studio…','Conectando con el estudio…'));
+  try{
+    const offer=await peer.createOffer();
+    if(pc!==peer)return;
+    // Queued before the first candidate, which the next step brings.
+    const answer=queue('Offer',offer.sdp);
+    await peer.setLocalDescription(offer);
+    const sent=await answer;
+    if(pc!==peer)return;
+    if(sent.refusal){closeMedia();return note(word(sent.refusal));}
+  }catch(e){if(pc===peer){closeMedia();note(word(''));}}
+}
+
+async function signal(s){
+  const peer=pc;
+  if(!peer||s.generation!==generation)return;
+  try{
+    if(s.kind==='Answer'){
+      await peer.setRemoteDescription({type:'answer',sdp:s.body});
+      for(const c of held.splice(0))await peer.addIceCandidate(c);
+    }else if(s.kind==='Candidate'){
+      const c=JSON.parse(s.body);
+      if(peer.remoteDescription)await peer.addIceCandidate(c);else if(held.length<32)held.push(c);
+    }
+  }catch(e){if(pc===peer){closeMedia();$('media').textContent=word('');}}
+}
+
+// ---- Buttons ----
+
+$('joining').onsubmit=e=>{e.preventDefault();claim();};
+$('micon').onclick=()=>open(mic,'audio',$('micpick'));
+$('camon').onclick=()=>open(cam,'video',$('campick'));
+$('micoff').onclick=()=>shut(mic);
+$('camoff').onclick=()=>shut(cam);
+$('micpick').onchange=()=>open(mic,'audio',$('micpick'));
+$('campick').onchange=()=>open(cam,'video',$('campick'));
+$('micshare').onclick=()=>{mic.share=!!mic.track&&!mic.share;refresh();};
+$('camshare').onclick=()=>{cam.share=!!cam.track&&!cam.share;refresh();};
+$('tone').onclick=test;
+$('heard').onclick=()=>{heard=true;$('heard').hidden=true;$('speakerstate').textContent=t('Speaker checked.','Altavoz comprobado.');report();};
+$('connect').onclick=connect;
+$('chat').onsubmit=e=>{e.preventDefault();sendText();};
+$('here').onclick=link;
+$('leave').onclick=async()=>{await act('Leave');end('Left');};
+setInterval(()=>{if(state&&!$('room').hidden)report();},5000);
+
+refresh();
+if(!window.isSecureContext||!navigator.mediaDevices)say(t('Open this page over HTTPS in a current browser.','Abre esta página por HTTPS en un navegador actual.'));
+else if(code){token='';store.set('');$('joining').hidden=false;say(t('Enter your name to ask to join.','Escribe tu nombre para pedir entrar.'));}
+else if(token)link();
+else say(t('Open the link the producer sent you.','Abre el enlace que te envió el productor.'));
+})();
+"##

@@ -38,6 +38,10 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
         .ScriptDesk(page) => if !page.safe_for(role, web) { fail denied },
         .FeedDesk(page) => if !page.safe_for(role, web) { fail denied },
         .MicDesk(_) => if !role.allows_audio() { fail denied },
+        .GuestLobby(answer) => if web || !guest_answer_allowed(answer.reply, role) { fail denied },
+        .Talkback(_) => if web || !role.allows_transition() { fail denied },
+        .Animation(_) => if web || !role.allows_edit() { fail denied },
+        .PluginDesk(_) => if web || !role.allows_audio() { fail denied },
         .AudioMeters(sample) if web || !role.allows_audio() => {
             // Master is part of the public Program monitor. Local cueing
             // belongs to the native mixer; off-air strips need audio access.

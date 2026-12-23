@@ -1,0 +1,171 @@
+namespace freemixd_main
+
+// The guest page's media (RC-002, IN-029), over the same HTTPS listener.
+// `freemix.guest.MediaLinks` owns the connections and asks the lobby each
+// time; this serves its requests, and joins it to the mixer's talkback.
+//
+//   page --sound, pictures--> GuestMediaRoutes --> MediaLinks --> Talkback, GuestPictures
+//   page <--return, picture-- GuestMediaRoutes <-- MediaLinks <-- Talkback, GuestPictures
+//
+// The routes run on the server's own thread, as everything here does. They
+// copy bounded buffers and never decode or encode a picture.
+
+priv const GUEST_MEDIA_PATHS: [str; 4] = ["/v1/guest/media/open", "/v1/guest/media/sound", "/v1/guest/media/picture", "/v1/guest/media/close"]
+priv const GUEST_MEDIA_KEY: str = "X-FreeMix-Media"
+priv const GUEST_AUDIO_PATH: str = "/guest/audio.js"
+
+@derive(std.Json)
+priv struct GuestMediaKey { token: str, generation: u64 }
+
+/// The answer to a media request that did not come from our own page.
+priv fn guest_media_blocked(req: http.Request, most: u64) -> Option<http.Response> {
+    if req.method() != .Post { return .Some(http.Response.wrong_method("POST")) }
+    if !freemix.server.web_same_origin(req.header("Host"), req.header("Origin"), true, true)
+        || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin" { return .Some(guest_refusal(.PermissionDenied)) }
+    // Another site cannot send this type without asking first.
+    if std.text.ascii_lower_str(std.text.trim(req.header("Content-Type") ?? "")) != "application/octet-stream" {
+        return .Some(guest_json(415, "{\"refusal\":\"Malformed\"}"))
+    }
+    if req.body_bytes().len() > freemix.guest.MEDIA_REQUEST_HEAD + most { return .Some(guest_json(413, "{\"refusal\":\"Malformed\"}")) }
+    .None
+}
+
+priv fn guest_media_bytes(move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(200, move bytes)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+priv fn open_guest_link(req: http.Request) -> str needs { freemix.guest.MediaLinks } fails { freemix.protocol.GuestRefusal } {
+    let seat = guest_token(req)?
+    let asked = guest_read<GuestMediaRequest>(req)?
+    if !freemix.protocol.valid_guest_secret(asked.ticket, "fmt1_") { fail freemix.protocol.GuestRefusal.Malformed }
+    let key = freemix.guest.MediaLinks.open(seat, asked.ticket) catch { e => fail wire_guest_refusal(e) }
+    std.json.encode(GuestMediaKey { token: key.token.clone(), generation: key.media.generation })
+}
+
+/// The connection's key. It has a header of its own, since the page adds the
+/// seat token to `Authorization`. Another site cannot send either.
+priv fn guest_media_token(req: http.Request) -> str fails { freemix.protocol.GuestRefusal } {
+    let token = req.header(GUEST_MEDIA_KEY) ?? ""
+    if !freemix.protocol.valid_guest_secret(token, freemix.guest.MEDIA_KEY_PREFIX) { fail freemix.protocol.GuestRefusal.StaleMedia }
+    token
+}
+
+priv fn guest_media_exchange(req: http.Request, sound: bool) -> Vec<u8>
+    needs { freemix.guest.MediaLinks } fails { freemix.protocol.GuestRefusal } {
+    let token = guest_media_token(req)?
+    let body = req.body_bytes()
+    let .Some(seq) = freemix.guest.media_request(body) else { fail freemix.protocol.GuestRefusal.Malformed }
+    let load = body[freemix.guest.MEDIA_REQUEST_HEAD..body.len()]
+    if sound {
+        let .Some(samples) = freemix.guest.media_samples(load) else { fail freemix.protocol.GuestRefusal.Malformed }
+        let back = freemix.guest.MediaLinks.sound(token, seq, samples) catch { e => fail wire_guest_refusal(e) }
+        return freemix.guest.media_sound_answer(back)
+    }
+    let back = freemix.guest.MediaLinks.picture(token, seq, load.to_vec()) catch { e => fail wire_guest_refusal(e) }
+    freemix.guest.media_picture_answer(back)
+}
+
+priv fn guest_media_route(path: str, req: http.Request) -> http.Response needs { freemix.guest.MediaLinks } {
+    if path == "/v1/guest/media/open" || path == "/v1/guest/media/close" {
+        if guest_blocked(req) is .Some(answer) { return answer }
+        if path == "/v1/guest/media/close" {
+            if (try guest_media_token(req)) is .Ok(token) { freemix.guest.MediaLinks.close(token) }
+            return guest_json(200, "\"Done\"")
+        }
+        return match (try open_guest_link(req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
+    }
+    let sound = path == "/v1/guest/media/sound"
+    let most = if sound { freemix.guest.MAX_MEDIA_SAMPLES * 2 } else { freemix.guest.MAX_MEDIA_JPEG }
+    if guest_media_blocked(req, most) is .Some(answer) { return answer }
+    match (try guest_media_exchange(req, sound)) { .Ok(bytes) => guest_media_bytes(move bytes), .Err(refusal) => guest_refusal(refusal) }
+}
+
+/// Lets the page load the one file its audio worklets come from. A policy
+/// cannot name an IPv6 address.
+priv fn guest_media_policy(policy: str, host: str) -> str {
+    let file = if host.contains("[") { "'self'" } else { "https://${host}${GUEST_AUDIO_PATH}" }
+    let parts = std.text.split(policy, "script-src ")
+    if parts.len() != 2 { return policy.clone() }
+    "${parts[0]}script-src ${file} ${parts[1]}"
+}
+
+priv fn guest_audio_file(req: http.Request) -> http.Response {
+    if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
+    http.Response.text(200, GUEST_AUDIO_SCRIPT.clone()).with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+/// Serves the media. Mount it outside `GuestPage(tls)`, which needs
+/// `GuestMediaHost`, and directly inside `WebBoundary`. Without TLS it answers
+/// 503 and reads nothing.
+priv layer GuestMediaRoutes(tls: bool): http.App needs { http.App, freemix.guest.MediaLinks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, GUEST_AUDIO_PATH, b.len().to_u32())?
+        for path in GUEST_MEDIA_PATHS { b.add(.Post, path, b.len().to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path == "/guest" && tls {
+            let host = freemix.api.sanitized_host(req.header("Host") ?? "")
+            let page = http.App.handle(mut req)
+            if host is .Some(name) && page.header("Content-Security-Policy") is .Some(policy) {
+                return page.with_header("Content-Security-Policy", guest_media_policy(policy, name))
+            }
+            return page
+        }
+        if path == GUEST_AUDIO_PATH { return if tls { guest_audio_file(req) } else { guest_refusal(.Unavailable) } }
+        for known in GUEST_MEDIA_PATHS {
+            if path != known { continue }
+            if !tls { return guest_refusal(.Unavailable) }
+            return guest_media_route(path, req)
+        }
+        http.App.handle(mut req)
+    }
+}
+
+// ---- Sound ---------------------------------------------------------------
+
+/// Gives a connection its queues in talkback. Its ticket is already used, so
+/// this takes the place of `open_talk_path`. Repeating it changes nothing.
+priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> bool needs { freemix.guest.GuestLobby } {
+    let guest = media.guest.value
+    if !freemix.guest.adopt_guest_return(mut t.desk, media.guest, media.generation) { return false }
+    if talk_path(t, guest, media.generation).is_some() { return true }
+    let .Ok(voice) = (try output_side(t.config)) else { return false }
+    t.paths.retain { p => p.guest != guest }
+    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, voice: move voice })
+    true
+}
+
+/// Before `begin_talkback`, with the same `frames`. Takes one tick of every
+/// allowed microphone.
+priv fn pull_guest_sound(mut t: Talkback, frames: u64) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    for media in freemix.guest.MediaLinks.lines() {
+        if !adopt_talk_path(mut t, media) { continue }
+        let voice = freemix.guest.MediaLinks.take_voice(media.guest, media.generation, frames)
+        let at = 0u64
+        while at < voice.len() {
+            let end = std.num.min(at + TALK_MOST, voice.len())
+            let _ = push_guest_voice(mut t, media.guest.value, media.generation, voice[at..end])
+            at = end
+        }
+    }
+}
+
+/// After `finish_talkback`. Hands every guest their own mix, which is without
+/// their voice. A connection that ended gets nothing.
+priv fn push_guest_sound(mut t: Talkback) needs { freemix.guest.MediaLinks } {
+    for line in t.desk.lines() {
+        while take_guest_return(mut t, line.guest.value, line.generation) is .Some(packet) {
+            let _ = freemix.guest.MediaLinks.give_sound(line.guest, line.generation, packet.samples)
+        }
+    }
+}

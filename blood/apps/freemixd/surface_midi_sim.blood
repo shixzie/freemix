@@ -1,0 +1,90 @@
+namespace freemixd_main
+
+// A MIDI system in memory for tests. Its packets take the same path through
+// `midi_next` and the 16-byte records as those of CoreMIDI.
+
+/// Events the simulated queue holds, like the pipe of the real one.
+priv const MIDI_SIM_QUEUE: u64 = 1_024
+
+priv struct MidiSimState {
+    open: bool = false
+    endpoints: Vec<MidiEndpoint> = []
+    links: Vec<(u32, u64)> = []
+    queue: Vec<[u8; 16]> = []
+    lost: u64 = 0
+    sent: Vec<(u32, Vec<u8>)> = []
+    jammed: bool = false
+}
+
+pub service MidiSim {
+    /// Replaces what is plugged in, without telling anyone.
+    fn plug(endpoints: Vec<MidiEndpoint>)
+    fn changed(object: u32)
+    /// One packet from a source, as the system's thread delivers it.
+    fn play(source: u32, packet: [u8])
+    /// One packet that was on its way with an earlier tag.
+    fn late(tag: u64, packet: [u8])
+    fn jam(on: bool)
+    fn sent() -> Vec<(u32, Vec<u8>)>
+    fn links() -> Vec<(u32, u64)>
+    fn is_open() -> bool
+}
+
+priv fn midi_sim_put(mut s: MidiSimState, record: [u8; 16]) {
+    if s.queue.len() < MIDI_SIM_QUEUE { s.queue.push(record) } else { s.lost += 1 }
+}
+
+priv fn midi_sim_packet(mut s: MidiSimState, tag: u64, packet: [u8]) {
+    let at: u64 = 0
+    while midi_next(packet, at) is .Some((start, size)) {
+        midi_sim_put(mut s, midi_short_record(packet, start, size, tag))
+        at = start + size
+    }
+}
+
+pub layer MidiSystem.Sim: MidiSystem, MidiSim {
+    let state: std.sync.Mutex<MidiSimState> = std.sync.Mutex.new(MidiSimState {})
+    fn open() -> bool { state.with { mut s => { s.open = true; true } } }
+    fn pump() { () }
+    fn endpoints() -> Vec<MidiEndpoint> { state.with { s => s.endpoints.clone() } }
+    fn connect(source: u32, tag: u64) -> bool { state.with { mut s => { s.links.push((source, tag)); true } } }
+    fn disconnect(source: u32) {
+        state.with { mut s =>
+            let kept: Vec<(u32, u64)> = []
+            for link in s.links { if link.0 != source { kept.push(link) } }
+            s.links = kept
+        }
+    }
+    fn take() -> Vec<MidiEvent> {
+        state.with { mut s =>
+            let count = std.num.min(s.queue.len(), MIDI_TAKE_EVENTS)
+            let out: Vec<MidiEvent> = []
+            for i in 0..count { if midi_event(s.queue[i]) is .Some(event) { out.push(event) } }
+            s.queue.drop_front(count)
+            out
+        }
+    }
+    fn lost() -> u64 { state.with { s => s.lost } }
+    fn send(destination: u32, bytes: [u8]) -> bool {
+        state.with { mut s =>
+            if s.jammed || midi_packet_list(bytes).is_none() { return false }
+            s.sent.push((destination, bytes.to_vec()))
+            true
+        }
+    }
+    fn close() { state.with { mut s => s.open = false } }
+    fn plug(endpoints: Vec<MidiEndpoint>) { state.with { mut s => s.endpoints = endpoints.clone() } }
+    fn changed(object: u32) { state.with { mut s => midi_sim_put(mut s, midi_record(MIDI_KIND_CHANGED, 0, [0u8; 3], object.to_u64())) } }
+    fn play(source: u32, packet: [u8]) {
+        state.with { mut s =>
+            let tags: Vec<u64> = []
+            for link in s.links { if link.0 == source { tags.push(link.1) } }
+            for tag in tags { midi_sim_packet(mut s, tag, packet) }
+        }
+    }
+    fn late(tag: u64, packet: [u8]) { state.with { mut s => midi_sim_packet(mut s, tag, packet) } }
+    fn jam(on: bool) { state.with { mut s => s.jammed = on } }
+    fn sent() -> Vec<(u32, Vec<u8>)> { state.with { mut s => std.mem.replace<Vec<(u32, Vec<u8>)>>(mut s.sent, []) } }
+    fn links() -> Vec<(u32, u64)> { state.with { s => s.links.clone() } }
+    fn is_open() -> bool { state.with { s => s.open } }
+}

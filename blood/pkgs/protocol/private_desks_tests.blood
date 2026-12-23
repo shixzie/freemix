@@ -1,0 +1,103 @@
+namespace freemix.protocol
+
+priv const PD_CODE: str = "fmg1_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn pd_command(payload: CommandPayload, expected: Option<u64>) -> CommandMessage {
+    CommandMessage { protocol: CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: expected, deadline_ms: .None, payload: payload.clone() }
+}
+
+priv fn pd_payloads() -> Vec<CommandPayload> {
+    let track = AnimationTrack { target: 3, property: "x", keys: "0,0,0;5,-9,0" }
+    let state = PluginStateCode { code: "c2VjcmV0" }
+    [
+        .Animation { change: AnimationChange { owner: .Scene { scene: 7 }, tracks: [track] } },
+        .Plugins { operation: PluginDeskCommand { input: id2(), generation: 1, fingerprint: 9, slot: 0, operation: .SetState { state } } },
+    ]
+}
+
+priv fn pd_plugin_event(input: u64) -> EventPayload {
+    .PluginDeskChanged { change: PluginDeskChange { input: WireInputId { value: input } }, history: EditHistoryStatus.empty() }
+}
+
+test "private desks: every request and answer keeps one flat tag on the wire" {
+    let asks: Vec<ClientMessage> = [
+        .GuestLobby(GuestLobbyRequest { request_id: "r", action: .Status { after: 0 } }),
+        .Talkback(TalkbackRequest { request_id: "r", action: .Status }),
+        .AnimationRequest(AnimationRequest { request_id: "r", query: AnimationQuery { owner: .Title { input: 2 }, part: .Tracks, offset: 0 } }),
+        .PluginDeskRequest(PluginDeskRequest { request_id: "r", query: .Chains { offset: 0 } }),
+        .PluginRestartRequest(PluginRestartRequest { request_id: "r", input: id2(), generation: 1, fingerprint: 9, slot: 0 }),
+    ]
+    let tags: Vec<str> = ["GuestLobby", "Talkback", "AnimationRequest", "PluginDeskRequest", "PluginRestartRequest"]
+    for i in 0..asks.len() {
+        let line = encode_client_line(asks[i])?
+        assert line.starts_with("{\"Client\":{\"0\":{\"${tags[i]}\":{\"0\":{\"request_id\":\"r\"") && decode_client_line(line)? == asks[i]
+        assert (try decode_client_line(line.replace("\"request_id\":\"r\"", "\"request_id\":\"\""))).is_err()
+    }
+    let answers: Vec<ServerMessage> = [
+        .GuestLobby(GuestLobbyMessage { request_id: "r", reply: .Done }),
+        .Talkback(TalkbackMessage { request_id: "r", server: test_server(), answer: .Refused(.Busy) }),
+        .Animation(AnimationMessage { request_id: "r", server: test_server(), owner: .Title { input: 2 }, revision: 4, reply: .Unsupported }),
+        .PluginDesk(PluginDeskMessage { request_id: "r", server: test_server(), revision: 4, reply: .Chains { offset: 0, total: 0, chains: [] } }),
+    ]
+    let names: Vec<str> = ["GuestLobby", "Talkback", "Animation", "PluginDesk"]
+    for i in 0..answers.len() {
+        let line = encode_server_line(answers[i])?
+        assert line.starts_with("{\"Server\":{\"0\":{\"${names[i]}\":{\"0\":{\"request_id\":\"r\"") && decode_server_line(line)? == answers[i]
+        assert (try decode_server_line(line.replace("\"request_id\":\"r\"", "\"request_id\":\"\""))).is_err()
+    }
+}
+
+test "private desks: invitation secrets reach the wire but never a log" {
+    let secret = GuestInviteSecret { invite: 2, code: PD_CODE, pin: .Some("739154"), expires_in_ms: 60_000 }
+    let message = ServerMessage.GuestLobby(GuestLobbyMessage { request_id: "r", reply: .Invited { secret } })
+    let line = encode_server_line(message)?
+    assert line.contains(PD_CODE) && line.contains("739154") && decode_server_line(line)? == message
+    for shown in ["${message}", "${WireMessage.Server(message)}"] {
+        assert shown.contains("[redacted]") && !shown.contains("fmg1_") && !shown.contains("739154")
+    }
+}
+
+test "private desks: animation and plugin commands need a revision" {
+    for payload in pd_payloads() {
+        let command = pd_command(payload, .Some(4))
+        let line = encode_client_line(.Command(command.clone()))?
+        assert decode_client_line(line)? == .Command(command.clone())
+        assert std.json.decode<CommandPayload>(std.json.encode(payload))? == payload && !"${command}".contains("c2VjcmV0")
+        assert (try pd_command(payload, .None).validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    }
+    let rows = pd_payloads()
+    assert rows[0].token() == "animation_edit" && rows[1].token() == "plugin_set_state"
+    let empty: CommandPayload = .Animation { change: AnimationChange { owner: .Scene { scene: 7 }, tracks: [] } }
+    assert (try pd_command(empty, .Some(4)).validate()).is_err()
+}
+
+test "private desks: the plugin event names only an input and is checked in a batch" {
+    let event = pd_plugin_event(2)
+    let raw = std.json.encode(event)
+    assert raw.starts_with("{\"PluginDeskChanged\":{\"change\":{\"input\":2},\"history\":") && std.json.decode<EventPayload>(raw)? == event
+    assert event.kind() == "plugin_desk_changed" && event.history() == .Some(EditHistoryStatus.empty())
+    let row = DurableEvent { sequence: 0, event_type: "plugin_desk_changed", payload: raw }
+    let batch = DurableEventBatch { cursor: ResumeCursor { server: test_server(), revision: 5 }, events: [row] }
+    batch.validate()?
+    for bad in [std.json.encode(pd_plugin_event(0)), std.json.encode(EventPayload.InputRemoved { input: id2() }), "{}"] {
+        batch.events[0].payload = bad.clone()
+        assert (try batch.validate()).is_err()
+    }
+}
+
+test "private desks: the keyframe event names only its scene or title" {
+    let history = EditHistoryStatus.empty()
+    let owners: Vec<AnimationOwner> = [.Scene { scene: 7 }, .Title { input: 2 }]
+    let parts: Vec<str> = ["{\"Scene\":{\"scene\":7}}", "{\"Title\":{\"input\":2}}"]
+    for i in 0..owners.len() {
+        let event: EventPayload = .AnimationChanged { owner: owners[i], history }
+        let raw = std.json.encode(event)
+        assert raw.starts_with("{\"AnimationChanged\":{\"owner\":${parts[i]},\"history\":") && std.json.decode<EventPayload>(raw)? == event
+        assert event.kind() == "animation_changed" && event.history() == .Some(history)
+        let row = DurableEvent { sequence: 0, event_type: "animation_changed", payload: raw }
+        let batch = DurableEventBatch { cursor: ResumeCursor { server: test_server(), revision: 5 }, events: [row] }
+        batch.validate()?
+        batch.events[0].payload = std.json.encode(EventPayload.AnimationChanged { owner: .Scene { scene: 0 }, history })
+        assert (try batch.validate()).is_err()
+    }
+}

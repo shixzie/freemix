@@ -1,0 +1,393 @@
+namespace freemixd_main
+
+// Guest returns and producer talkback in the daemon (RC-002, AU-008).
+//
+//   guest transport --> voice queue --+--> SourceBlock of the bound input
+//                                     +--> producer's line, if they listen
+//   producer's mic ---> talk queue ------> chosen guests' lines
+//   mixer tick -------> Returns ---------> 20 ms packets per connection
+//
+// `freemix.guest` decides who, `freemix.live_audio` mixes; this moves bounded
+// sound between them. It has no device, socket or thread. Transports call in
+// under the media lock. Every queue belongs to one generation of a guest's
+// connection, or to one talk seat, and goes away with it.
+
+/// The producer's key. Guests are numbered from 2.
+priv const TALK_PRODUCER: u64 = 1
+/// Frames in one packet: 20 ms, as Opus takes them.
+priv const TALK_PACKET: u64 = 960
+/// Sound waiting for a transport: 200 ms. Older sound is dropped.
+priv const TALK_QUEUE: u64 = 9600
+/// Mono samples accepted in one call.
+priv const TALK_MOST: u64 = 4096
+
+/// 20 ms of interleaved stereo at 48 kHz.
+priv struct TalkPacket {
+    /// Position in this connection's stream. It jumps where sound was dropped.
+    first_frame: u64
+    samples: Vec<f32>
+}
+
+priv struct TalkOut {
+    samples: Vec<f32> = []
+    first_frame: u64 = 0
+    dropped: u64 = 0
+}
+
+priv struct TalkPath {
+    guest: u64
+    generation: u64
+    audio_in: bool
+    voice: freemix.audio.SourceSyncState
+    out: TalkOut = TalkOut {}
+}
+
+/// The one producer who may talk and listen now.
+priv struct TalkSeat {
+    session: u64
+    epoch: u64
+    mic: freemix.audio.SourceSyncState
+    out: TalkOut = TalkOut {}
+}
+
+priv struct Talkback {
+    rate: freemix.types.FrameRate
+    config: freemix.audio.SourceSyncConfig
+    desk: freemix.guest.GuestReturns = freemix.guest.GuestReturns.new()
+    lines: freemix.live_audio.Returns = freemix.live_audio.Returns.new()
+    paths: Vec<TalkPath> = []
+    seat: Option<TalkSeat> = .None
+    seats: u64 = 0
+    /// This tick's talkers and length.
+    talk: Vec<freemix.live_audio.TalkBlock> = []
+    frames: u64 = 0
+}
+
+priv fn new_talkback(rate: freemix.types.FrameRate) -> Talkback fails { MediaError } {
+    Talkback { rate, config: output_queue(rate)? }
+}
+
+priv fn push_talk_out(mut q: TalkOut, block: [f32]) {
+    for v in block { q.samples.push(v) }
+    let frames = q.samples.len() / 2
+    if frames <= TALK_QUEUE { return }
+    let late = frames - TALK_QUEUE
+    q.samples.drop_front(late * 2)
+    q.first_frame += late
+    q.dropped += late
+}
+
+priv fn take_talk_out(mut q: TalkOut) -> Option<TalkPacket> {
+    if q.samples.len() < TALK_PACKET * 2 { return .None }
+    let packet = TalkPacket { first_frame: q.first_frame, samples: q.samples[0..TALK_PACKET * 2].to_vec() }
+    q.samples.drop_front(TALK_PACKET * 2)
+    q.first_frame += TALK_PACKET
+    .Some(move packet)
+}
+
+/// Refuses an oversized block. Samples are held to full scale, since one bad
+/// sample in a source block would cost the whole show its tick.
+priv fn push_talk_in(mut queue: freemix.audio.SourceSyncState, samples: [f32]) -> bool {
+    if samples.is_empty() || samples.len() > TALK_MOST { return false }
+    let clean: Vec<f32> = Vec.with_capacity(samples.len())
+    for v in samples { clean.push(ear_sample(v)) }
+    let _ = queue.push_block(clean)
+    true
+}
+
+priv fn pull_talk_in(mut queue: freemix.audio.SourceSyncState, frames: u64) -> Vec<f32> {
+    let block = Vec.filled(frames, 0.0f32)
+    let _ = queue.pull_block(mut block[0..frames])
+    move block
+}
+
+priv fn talk_grants(role: freemix.protocol.Role) -> Vec<freemix.guest.GuestManagerPermission> {
+    match role {
+        .Admin => freemix.guest.lobby_admin_grants(),
+        .Operator => freemix.guest.lobby_operator_grants(),
+        _ => [],
+    }
+}
+
+// ---- Guest transport -----------------------------------------------------
+
+/// Redeem a guest's ticket for one transport. Its guest and generation go
+/// with every later call; a reconnect or a new ticket makes them stale.
+priv fn open_talk_path(mut t: Talkback, token: str) -> freemix.guest.LobbyMedia
+    needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    let voice = output_side(t.config) catch { _ => fail freemix.guest.LobbyRefusal.Unavailable }
+    let media = freemix.guest.open_guest_return(mut t.desk, token)?
+    let guest = media.guest.value
+    t.paths.retain { p => p.guest != guest }
+    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, voice: move voice })
+    media
+}
+
+priv fn close_talk_path(mut t: Talkback, guest: u64, generation: u64) {
+    freemix.guest.close_guest_return(mut t.desk, freemix.guest.GuestId { value: guest }, generation)
+    t.paths.retain { p => p.guest != guest || p.generation != generation }
+}
+
+priv fn talk_path(t: Talkback, guest: u64, generation: u64) -> Option<u64> {
+    for i in 0..t.paths.len() { if t.paths[i].guest == guest && t.paths[i].generation == generation { return .Some(i) } }
+    .None
+}
+
+/// Mono at 48 kHz from the guest. False for a stale connection, and while
+/// the producer or the guest has the microphone off.
+priv fn push_guest_voice(mut t: Talkback, guest: u64, generation: u64, samples: [f32]) -> bool {
+    let .Some(i) = talk_path(t, guest, generation) else { return false }
+    if !t.paths[i].audio_in { return false }
+    push_talk_in(mut t.paths[i].voice, samples)
+}
+
+priv fn take_guest_return(mut t: Talkback, guest: u64, generation: u64) -> Option<TalkPacket> {
+    let .Some(i) = talk_path(t, guest, generation) else { return .None }
+    take_talk_out(mut t.paths[i].out)
+}
+
+// ---- Producer ------------------------------------------------------------
+
+/// Take the talk seat for a control session. One session has it at a time.
+priv fn claim_talk(mut t: Talkback, session: u64, role: freemix.protocol.Role) fails { freemix.guest.LobbyRefusal } {
+    let need = freemix.guest.GuestManagerPermission.UseTalkback { scope: .All }
+    if !(talk_grants(role).any { g => g.allows(need) }) {
+        fail freemix.guest.LobbyRefusal.Domain(.PermissionDenied { permission: need })
+    }
+    if t.seat is .Some(seat) {
+        if seat.session != session { fail freemix.guest.LobbyRefusal.Full }
+        return
+    }
+    let mic = output_side(t.config) catch { _ => fail freemix.guest.LobbyRefusal.Unavailable }
+    t.seats += 1
+    t.seat = .Some(TalkSeat { session, epoch: t.seats, mic: move mic })
+}
+
+/// Call when the session ends or loses its role. All its keys go up.
+priv fn release_talk(mut t: Talkback, session: u64) {
+    if t.seat is .Some(seat) && seat.session != session { return }
+    t.seat = .None
+    freemix.guest.release_guest_talk(mut t.desk)
+}
+
+/// Mono at 48 kHz from the producer's microphone. It goes to open talk lines
+/// and nowhere else.
+priv fn push_talk(mut t: Talkback, session: u64, samples: [f32]) -> bool {
+    if t.seat.take() is .Some(seat) {
+        let ok = seat.session == session && push_talk_in(mut seat.mic, samples)
+        t.seat = .Some(move seat)
+        return ok
+    }
+    false
+}
+
+/// The guests the producer listens to, for that session only.
+priv fn take_talk_monitor(mut t: Talkback, session: u64) -> Option<TalkPacket> {
+    if t.seat.take() is .Some(seat) {
+        let packet: Option<TalkPacket> = if seat.session == session { take_talk_out(mut seat.out) } else { .None }
+        t.seat = .Some(move seat)
+        return move packet
+    }
+    .None
+}
+
+/// Talking and listening take the seat; the rest takes only the role.
+priv fn run_talkback(mut t: Talkback, session: u64, role: freemix.protocol.Role, command: freemix.guest.GuestReturnCommand)
+    -> Option<u64> fails { freemix.guest.LobbyRefusal } {
+    if command is .Talk { .. } || command is .Listen { .. } {
+        if !(t.seat is .Some(seat) && seat.session == session) { fail freemix.guest.LobbyRefusal.NotAllowed }
+    }
+    freemix.guest.run_guest_return(mut t.desk, talk_grants(role), command)?
+}
+
+// ---- Every tick ----------------------------------------------------------
+
+priv fn talk_source(source: freemix.guest.ReturnAudioSource) -> freemix.live_audio.ReturnSource {
+    match source {
+        .Master => .Master,
+        .Headphones => .Headphones,
+        .Output { output } => .Output { output: freemix.types.OutputId { value: output.number.to_u64() } },
+        .Aux { bus } => .Aux { bus: (bus.letter - 'A').to_u64() + 1 },
+    }
+}
+
+/// A guest names Output 1 to 4 by its slot, whatever the output's ID is.
+priv fn slot_output(project: freemix.model.Project, number: u64) -> freemix.types.OutputId {
+    for row in project.logical_outputs {
+        let slot: u64 = row.slot
+        if slot == number { return row.output }
+    }
+    // Not configured: the line reports it as missing.
+    freemix.types.OutputId { value: 0 }
+}
+
+/// Step 1, before the mixer. `frames` is the mixer's `next_frames`. Asks the
+/// lobby about every guest, ends the queues of those who left, and returns
+/// the voices of guests bound to an input.
+priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: freemix.types.FrameRate, frames: u64)
+    -> Vec<freemix.live_audio.SourceBlock> needs { freemix.guest.GuestLobby } {
+    t.talk.clear()
+    t.frames = frames
+    if rate != t.rate && (try retime_talkback(mut t, rate)).is_err() {
+        t.lines.clear()
+        return []
+    }
+    freemix.guest.refresh_guest_returns(mut t.desk)
+    let lines = t.desk.lines()
+    t.paths.retain { p => lines.any { l => l.guest.value == p.guest && l.generation == p.generation } }
+
+    let sources: Vec<freemix.live_audio.SourceBlock> = []
+    let plans: Vec<freemix.live_audio.ReturnPlan> = []
+    let routes: Vec<freemix.live_audio.TalkRoute> = []
+    for line in lines {
+        let guest = line.guest.value
+        let .Some(i) = talk_path(t, guest, line.generation) else { continue }
+        t.paths[i].audio_in = line.audio_in
+        // Also while off, so that nothing old is heard later.
+        let voice = pull_talk_in(mut t.paths[i].voice, frames)
+        if line.audio_in {
+            if line.input is .Some(input) {
+                sources.push(freemix.live_audio.SourceBlock { input, samples: voice.clone(), channels: 1, layout: .Some(.Mono) })
+            }
+            t.talk.push(freemix.live_audio.TalkBlock { key: guest, samples: move voice })
+        }
+        let source = talk_source(line.source)
+        if source is .Output { output } { source = .Output { output: slot_output(project, output.value) } }
+        plans.push(freemix.live_audio.ReturnPlan {
+            key: guest, epoch: line.generation, voice: line.input, source, gain_millidb: line.levels.gain_millidb,
+            muted: line.levels.muted, talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim,
+        })
+        if t.seat.is_none() { continue }
+        if line.talk { routes.push(freemix.live_audio.TalkRoute { talker: TALK_PRODUCER, line: guest }) }
+        if line.listen { routes.push(freemix.live_audio.TalkRoute { talker: guest, line: TALK_PRODUCER }) }
+    }
+    if t.seat.take() is .Some(seat) {
+        t.talk.push(freemix.live_audio.TalkBlock { key: TALK_PRODUCER, samples: pull_talk_in(mut seat.mic, frames) })
+        plans.push(freemix.live_audio.ReturnPlan { key: TALK_PRODUCER, epoch: seat.epoch, source: .Silent, dim: false })
+        t.seat = .Some(move seat)
+    }
+    // Never leave an old plan running.
+    if (try t.lines.set(plans, routes)).is_err() { t.lines.clear() }
+    move sources
+}
+
+/// Queues are sized for one video frame. Waiting sound is dropped.
+priv fn retime_talkback(mut t: Talkback, rate: freemix.types.FrameRate) fails { MediaError } {
+    let config = output_queue(rate)?
+    for path in mut t.paths { path.voice = output_side(config)? }
+    if t.seat.take() is .Some(seat) {
+        t.seat = .Some(TalkSeat { session: seat.session, epoch: seat.epoch, mic: output_side(config)? })
+    }
+    t.config = config
+    t.rate = rate
+}
+
+/// Step 2. Add the guests' voices to the tick's blocks. An input that already
+/// has a block keeps it: its own provider delivers that guest's voice, and
+/// the return leaves it out all the same. A block the mixer would refuse is
+/// left out, because it would cost the whole show its tick.
+priv fn add_guest_voices(mixer: freemix.live_audio.LiveAudio, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+    move voices: Vec<freemix.live_audio.SourceBlock>) {
+    while voices.try_remove(0) is .Some(voice) {
+        let input = voice.input
+        if blocks.len() >= 64 || (blocks.any { b => b.input == input }) || (try mixer.check_block(voice)).is_err() { continue }
+        blocks.push(move voice)
+    }
+}
+
+/// Step 3, in place of `render_with_headphones`. After `Topology`, rebuild
+/// the mixer and call this again; steps 1 and 2 are not repeated.
+priv fn render_talkback(mut mixer: freemix.live_audio.LiveAudio, project: freemix.model.Project, show: freemix.engine.ShowState,
+    sources: [freemix.live_audio.SourceBlock], tracks: [freemix.live_audio.StingerSound],
+    mut phones: Vec<freemix.live_audio.Headphones>, mut t: Talkback) -> freemix.live_audio.RenderReport
+    fails { freemix.live_audio.RenderError } {
+    mixer.render_with_returns(project, show, sources, tracks, mut phones, mut t.lines, t.talk)?
+}
+
+/// Step 4, also after a tick that failed. Silence then keeps every stream's
+/// clock running.
+priv fn finish_talkback(mut t: Talkback) {
+    let silence = Vec.filled(t.frames * 2, 0.0f32)
+    for path in mut t.paths {
+        if t.lines.block(path.guest, path.generation) is .Some(block) { push_talk_out(mut path.out, block) }
+        else { push_talk_out(mut path.out, silence) }
+    }
+    if t.seat.take() is .Some(seat) {
+        if t.lines.block(TALK_PRODUCER, seat.epoch) is .Some(block) { push_talk_out(mut seat.out, block) }
+        else { push_talk_out(mut seat.out, silence) }
+        t.seat = .Some(move seat)
+    }
+    t.talk.clear()
+}
+
+/// Shutdown, or the lobby is switched off.
+priv fn close_talkback(mut t: Talkback) {
+    t.lines.clear()
+    t.paths.clear()
+    t.talk.clear()
+    t.seat = .None
+    t.desk = freemix.guest.GuestReturns.new()
+}
+
+// ---- Status --------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct TalkLineStatus {
+    guest: u64
+    input: Option<u64> = .None
+    gain_millidb: i64
+    muted: bool
+    /// The producer's voice reaches this guest now.
+    talking: bool
+    dimmed: bool
+    /// The producer listens to this guest.
+    listening: bool
+    /// missing, excluded or capacity: why the chosen source is silent.
+    fault: Option<str> = .None
+    peak_left_millionths: u32
+    peak_right_millionths: u32
+    queued_ms: u32
+    dropped_frames: u64
+    delay_ms: Option<u32> = .None
+    /// unknown, healthy, degraded or unhealthy.
+    delay: str
+    echo: str
+    stale: bool
+}
+
+priv fn talk_severity(s: freemix.guest.HealthSeverity) -> str {
+    match s { .Unknown => "unknown", .Healthy => "healthy", .Degraded => "degraded", .Unhealthy => "unhealthy" }
+}
+
+priv fn talk_level(v: f32) -> u32 {
+    if v >= 1.0 { 1_000_000 } else if v > 0.0 { (v * 1_000_000.0).to_u32() } else { 0 }
+}
+
+/// For a producer who may see the lobby; `people` is that caller's own desk,
+/// so a caller without the permission has nobody to pass.
+priv fn talkback_status(t: Talkback, people: [freemix.guest.LobbyPerson]) -> Vec<TalkLineStatus> {
+    let out: Vec<TalkLineStatus> = []
+    for line in t.desk.lines() {
+        for person in people {
+            if person.guest != line.guest { continue }
+            let .Some(i) = talk_path(t, line.guest.value, line.generation) else { continue }
+            let .Some(report) = t.lines.report(line.guest.value) else { continue }
+            let queued = (t.paths[i].out.samples.len() / 96).to_u32()
+            let health = freemix.guest.guest_return_health(person, queued)
+            let fault: Option<str> = match report.fault {
+                .None => .None,
+                .Some(.Missing) => .Some("missing"),
+                .Some(.Excluded) => .Some("excluded"),
+                .Some(.Capacity) => .Some("capacity"),
+            }
+            out.push(TalkLineStatus {
+                guest: line.guest.value, input: match line.input { .Some(id) => .Some(id.value), .None => .None },
+                gain_millidb: line.levels.gain_millidb, muted: line.levels.muted, talking: report.talking, dimmed: report.dimmed,
+                listening: line.listen && t.seat.is_some(), fault, peak_left_millionths: talk_level(report.peaks.left),
+                peak_right_millionths: talk_level(report.peaks.right), queued_ms: queued, dropped_frames: t.paths[i].out.dropped,
+                delay_ms: health.delay_ms, delay: talk_severity(health.delay), echo: talk_severity(health.echo), stale: health.stale,
+            })
+        }
+    }
+    out
+}

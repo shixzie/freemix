@@ -1,0 +1,115 @@
+namespace freemixd_main
+
+// Launch approvals for audio plugins that run in their own process. A project
+// may name a plugin and hold its settings, but only this private file can say
+// which program that is, for which input, and with how much delay.
+
+pub const PLUGIN_HELP: str = "  --audio-plugins FILE           run the audio plugins approved in this private JSON file\n                                (mode 0600, outside the project; needs --native-media)\n"
+
+priv const PLUGIN_FILE_BYTES: u64 = 65_536
+/// Child processes over all strips.
+priv const PLUGIN_MAX_WORKERS: u64 = 16
+/// The longest delay every input may be given to stay in step: half a second.
+priv const PLUGIN_MAX_DELAY: u64 = 24_000
+
+/// Has no Show: it holds a path.
+@derive(Eq)
+pub struct PluginLaunch { pub file: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginEntry {
+    input: u64
+    /// The plugin's ID in that input's saved chain.
+    plugin: str
+    program: str
+    /// The most latency the plugin may report, in 48 kHz frames.
+    latency_frames: u64 = 0
+    state_version: u64 = 1
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PluginFile {
+    version: u64
+    plugins: Vec<PluginEntry>
+}
+
+/// Takes the option out of `args`. No error repeats its value.
+pub fn take_plugin_options(args: Vec<str>) -> (Vec<str>, PluginLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let name = "--audio-plugins"
+    let rest: Vec<str> = []
+    let launch = PluginLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        if raw != name && !raw.starts_with("${name}=") {
+            rest.push(raw)
+            continue
+        }
+        let value: str = ""
+        if raw.len() > name.len() { value = raw[name.len() + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if launch.file.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `${name}`" } }
+        if !value.starts_with("/") { fail freemix.daemon_arguments.ArgError { message: "${name} needs an absolute file path" } }
+        launch.file = .Some(value)
+    }
+    (rest, launch)
+}
+
+/// Only the owner may read or replace the file, and it is not a link.
+priv fn read_plugin_file(path: str, project: str) -> PluginFile needs { std.sys.Fs } fails { MediaError } {
+    let good = try {
+        let before = std.sys.Fs.lstat(path)?
+        let real = std.sys.Fs.resolve(path)?
+        before.kind == .File && before.mode & 0o077 == 0 && before.len > 0 && before.len <= PLUGIN_FILE_BYTES &&
+            std.sys.Fs.stat(parent_folder(real))?.mode & 0o022 == 0 && !inside_project(real, std.sys.Fs.resolve(project)?)?
+    } catch { _ => false }
+    if !good { fail MediaError { message: "--audio-plugins needs a private regular file (mode 0600) outside the project" } }
+    let text = try {
+        let before = std.sys.Fs.lstat(path)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PLUGIN_FILE_BYTES)?
+        if std.sys.Fs.lstat(path)? != before { "" } else { bytes.to_str()? }
+    } catch { _ => "" }
+    let file = std.json.decode<PluginFile>(text) catch { _ => fail MediaError { message: "the audio plugin file is not valid" } }
+    if file.version != 1 { fail MediaError { message: "the audio plugin file has an unsupported version" } }
+    file
+}
+
+priv fn plugin_program(id: freemix.types.InputId, path: str, project: str) -> HelperProgram
+    needs { std.sys.Fs } fails { MediaError } {
+    let refused = input_error(id, "an audio plugin must be an absolute, executable, non-symlink file outside the project that only its owner can change")
+    let program = camera_program(path) catch { _ => fail refused }
+    let apart = try {
+        let real = std.sys.Fs.resolve(path)?
+        std.sys.Fs.stat(parent_folder(real))?.mode & 0o022 == 0 && !inside_project(real, std.sys.Fs.resolve(project)?)?
+    } catch { _ => false }
+    if !apart { fail refused }
+    program
+}
+
+/// The only permission a live audio plugin can ask for or be given.
+priv fn plugin_request(input: u64) -> freemix.plugin_api.CapabilityGrant {
+    freemix.plugin_api.CapabilityGrant {
+        capability: .Audio, permissions: freemix.plugin_api.AUDIO_PROCESS, resource: "input.${input}",
+    }
+}
+
+/// Default deny: exactly the inputs this plugin was approved for in the file.
+priv fn plugin_policy(file: PluginFile, plugin: str) -> freemix.plugin_api.PermissionPolicy fails { freemix.plugin_api.ApiStatus } {
+    let policy = freemix.plugin_api.PermissionPolicy.new()
+    for entry in file.plugins {
+        if entry.plugin != plugin { continue }
+        policy.add_rule(freemix.plugin_api.PolicyRule.new(.Audio, freemix.plugin_api.AUDIO_PROCESS, "input.${entry.input}", .Allow)?)?
+    }
+    policy
+}
+
+priv fn plugin_permitted(file: PluginFile, input: u64, plugin: str) -> bool {
+    let policy = plugin_policy(file, plugin) catch { _ => return false }
+    freemix.plugins.negotiate_capabilities([plugin_request(input)], policy).granted == [plugin_request(input)].to_vec()
+}

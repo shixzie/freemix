@@ -1,0 +1,256 @@
+namespace freemix.playback
+
+// The .IFO tables, big-endian. Every offset is checked against the file before use and
+// every count against a limit before anything is reserved for it.
+
+priv fn disc_u8(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    if at >= b.len() { fail DiscFault.Table }
+    b[at].to_u64()
+}
+
+priv fn disc_u16(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    if at + 2 > b.len() { fail DiscFault.Table }
+    std.bytes.load_u16_be(b, at).to_u64()
+}
+
+priv fn disc_u32(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    if at + 4 > b.len() { fail DiscFault.Table }
+    std.bytes.load_u32_be(b, at).to_u64()
+}
+
+/// The byte offset of a table given by sector, or None where the disc has none.
+priv fn disc_table(b: [u8], pointer: u64) -> Option<u64> fails { DiscFault } {
+    let at = disc_u32(b, pointer)? * DISC_SECTOR
+    if at == 0 { return .None }
+    if at + 8 > b.len() { fail DiscFault.Table }
+    .Some(at)
+}
+
+priv fn disc_magic(b: [u8], magic: str) fails { DiscFault } {
+    if b.len() < 1024 || b.len() > MAX_DISC_TABLE_BYTES || b.len() % DISC_SECTOR != 0 { fail DiscFault.Table }
+    for i in 0..magic.len() { if b[i] != magic.byte(i) { fail DiscFault.Table } }
+}
+
+/// Two letters, else nothing.
+priv fn disc_language(b: [u8], at: u64) -> str fails { DiscFault } {
+    let code = disc_u16(b, at)?
+    let out = std.bytes.Bytes.new()
+    for c in [code >> 8, code & 255] {
+        let low = c | 32
+        if low < 97 || low > 122 { return "" }
+        out.push_byte(low.to_u8())
+    }
+    out.to_str() ?? ""
+}
+
+/// Attributes at 0x100 for menus and 0x200 for titles.
+priv fn disc_streams(b: [u8], at: u64) -> DiscStreams fails { DiscFault } {
+    let picture = disc_u8(b, at)?
+    let standard = (picture >> 4) & 3
+    let ratio = (picture >> 2) & 3
+    if standard > 1 || (ratio != 0 && ratio != 3) { fail DiscFault.Table }
+    let out = DiscStreams { video: DiscVideo { wide: ratio == 3, pal: standard == 1 } }
+    let sounds = disc_u16(b, at + 2)?
+    let texts = disc_u16(b, at + 0x54)?
+    if sounds > 8 || texts > 32 { fail DiscFault.Table }
+    for i in 0..sounds {
+        let row = at + 4 + i * 8
+        let head = disc_u8(b, row)?
+        let sound: DiscSound = match head >> 5 {
+            0 => .Ac3, 2 | 3 => .Mpeg, 4 => .Lpcm, 6 => .Dts, _ => fail DiscFault.Table,
+        }
+        let language = if (head >> 2) & 3 == 1 { disc_language(b, row + 2)? } else { "" }
+        out.audio.push(DiscAudio { sound, channels: (disc_u8(b, row + 1)? & 7) + 1, language })
+    }
+    for i in 0..texts {
+        let row = at + 0x56 + i * 6
+        let language = if disc_u8(b, row)? & 3 == 1 { disc_language(b, row + 2)? } else { "" }
+        out.subtitles.push(DiscSubtitles { language })
+    }
+    out
+}
+
+priv fn disc_digits(byte: u64) -> u64 fails { DiscFault } {
+    if byte >> 4 > 9 || byte & 15 > 9 { fail DiscFault.Table }
+    (byte >> 4) * 10 + (byte & 15)
+}
+
+/// Hours, minutes, seconds and frames, all binary coded decimal.
+priv fn disc_ms(b: [u8], at: u64) -> u64 fails { DiscFault } {
+    let whole = (disc_digits(disc_u8(b, at)?)? * 60 + disc_digits(disc_u8(b, at + 1)?)?) * 60 + disc_digits(disc_u8(b, at + 2)?)?
+    let last = disc_u8(b, at + 3)?
+    let frames = disc_digits(last & 63)?
+    whole * 1000 + (if last >> 6 == 1 { frames * 40 } else { frames * 1001 / 30 })
+}
+
+priv fn disc_codes(b: [u8], at: u64, count: u64) -> Vec<DiscCode> fails { DiscFault } {
+    let out: Vec<DiscCode> = []
+    for i in 0..count {
+        if at + i * 8 + 8 > b.len() { fail DiscFault.Table }
+        out.push(DiscCode { word: std.bytes.load_u64_be(b, at + i * 8) })
+    }
+    out
+}
+
+/// `left` is how many more cells this file may hold.
+priv fn disc_chain(b: [u8], at: u64, mut left: u64) -> DiscChain fails { DiscFault } {
+    if at + 0xEC > b.len() { fail DiscFault.Table }
+    let programs = disc_u8(b, at + 2)?
+    let cells = disc_u8(b, at + 3)?
+    if cells > left || (programs == 0) != (cells == 0) || programs > cells || programs > 99 { fail DiscFault.Table }
+    left -= cells
+    let out = DiscChain {
+        prohibited: disc_u32(b, at + 8)?
+        next: disc_u16(b, at + 0x9C)?, previous: disc_u16(b, at + 0x9E)?, up: disc_u16(b, at + 0xA0)?
+        still: disc_u8(b, at + 0xA3)?
+    }
+    for i in 0..8 {
+        let v = disc_u8(b, at + 0x0C + i * 2)?
+        out.audio.push(if v & 128 != 0 { .Some(v & 7) } else { .None })
+    }
+    for i in 0..32 {
+        let row = at + 0x1C + i * 4
+        let v = disc_u8(b, row)?
+        out.subtitles.push(if v & 128 != 0 { .Some((v & 31, disc_u8(b, row + 1)? & 31)) } else { .None })
+    }
+    for i in 0..16 { out.palette.push(disc_u32(b, at + 0xA4 + i * 4)?.to_u32()) }
+    let codes = disc_u16(b, at + 0xE4)?
+    let map = disc_u16(b, at + 0xE6)?
+    let rows = disc_u16(b, at + 0xE8)?
+    if cells > 0 && (map < 0xEC || rows < 0xEC) { fail DiscFault.Table }
+    for i in 0..programs {
+        let cell = disc_u8(b, at + map + i)?
+        if cell == 0 || cell > cells || (i == 0 && cell != 1) || (i > 0 && cell <= out.programs[i - 1]) { fail DiscFault.Table }
+        out.programs.push(cell)
+    }
+    if codes != 0 {
+        let table = at + codes
+        let before = disc_u16(b, table)?
+        let after = disc_u16(b, table + 2)?
+        let cell_codes = disc_u16(b, table + 4)?
+        if codes < 0xEC || before + after + cell_codes > 128 { fail DiscFault.Table }
+        out.before = disc_codes(b, table + 8, before)?
+        out.after = disc_codes(b, table + 8 + before * 8, after)?
+        out.cell_codes = disc_codes(b, table + 8 + (before + after) * 8, cell_codes)?
+    }
+    for i in 0..cells {
+        let row = at + rows + i * 24
+        let kind = disc_u8(b, row)?
+        let cell = DiscCell {
+            first: disc_u32(b, row + 8)?, last: disc_u32(b, row + 20)?
+            still: disc_u8(b, row + 2)?, command: disc_u8(b, row + 3)?, ms: disc_ms(b, row + 4)?
+            interleaved: kind & 4 != 0, other_angle: kind >> 6 > 1
+        }
+        if cell.last < cell.first || cell.command > out.cell_codes.len() { fail DiscFault.Table }
+        out.cells.push(cell)
+    }
+    if cells > 0 && out.cells[0].other_angle { fail DiscFault.Table }
+    out
+}
+
+/// A list of chains whose rows start at `at + 8`, with their categories.
+priv fn disc_chains(b: [u8], at: u64, mut left: u64, mut kinds: Vec<u64>) -> Vec<DiscChain> fails { DiscFault } {
+    let count = disc_u16(b, at)?
+    if count > MAX_DISC_CHAINS { fail DiscFault.Table }
+    let out: Vec<DiscChain> = []
+    for i in 0..count {
+        let row = at + 8 + i * 8
+        kinds.push(disc_u8(b, row)?)
+        out.push(disc_chain(b, at + disc_u32(b, row + 4)?, mut left)?)
+    }
+    out
+}
+
+priv fn disc_menus(b: [u8], pointer: u64, mut left: u64) -> DiscMenus fails { DiscFault } {
+    let .Some(at) = disc_table(b, pointer)? else { return DiscMenus {} }
+    if disc_u16(b, at)? == 0 { return DiscMenus {} }
+    let kinds: Vec<u64> = []
+    let chains = disc_chains(b, at + disc_u32(b, at + 12)?, mut left, mut kinds)?
+    let out = DiscMenus { streams: disc_streams(b, 0x100)?, chains: move chains }
+    for i in 0..kinds.len() {
+        if kinds[i] & 128 == 0 { continue }
+        let menu: DiscMenu = match kinds[i] & 15 {
+            2 => .Title, 3 => .Root, 4 => .Subtitles, 5 => .Audio, 6 => .Angle, 7 => .Chapters, _ => continue,
+        }
+        out.entries.push(DiscMenuEntry { menu, chain: i + 1 })
+    }
+    out
+}
+
+/// VIDEO_TS.IFO or its .BUP copy.
+pub fn disc_read_index(b: [u8]) -> DiscIndex fails { DiscFault } {
+    disc_magic(b, "DVDVIDEO-VMG")?
+    // A set bit bars that region. Free discs bar none.
+    if disc_u8(b, 0x23)? != 0 { fail DiscFault.Protected(.Region) }
+    let out = DiscIndex { sets: disc_u16(b, 0x3E)? }
+    if out.sets == 0 || out.sets > MAX_DISC_SETS { fail DiscFault.Table }
+    let left = MAX_DISC_CELLS
+    let first = disc_u32(b, 0x84)?
+    if first != 0 { out.first = .Some(disc_chain(b, first, mut left)?) }
+    let .Some(at) = disc_table(b, 0xC4)? else { fail DiscFault.Table }
+    let count = disc_u16(b, at)?
+    if count == 0 || count > 99 { fail DiscFault.Table }
+    for i in 0..count {
+        let row = at + 8 + i * 12
+        let title = DiscTitle { set: disc_u8(b, row + 6)?, number: disc_u8(b, row + 7)?, chapters: disc_u16(b, row + 2)? }
+        if title.set == 0 || title.set > out.sets || title.number == 0 || title.chapters == 0 || title.chapters > 999 {
+            fail DiscFault.Table
+        }
+        out.titles.push(title)
+    }
+    out.menus = disc_menus(b, 0xC8, mut left)?
+    out
+}
+
+/// VTS_nn_0.IFO or its .BUP copy.
+pub fn disc_read_set(b: [u8]) -> DiscSet fails { DiscFault } {
+    disc_magic(b, "DVDVIDEO-VTS")?
+    let out = DiscSet { streams: disc_streams(b, 0x200)? }
+    let left = MAX_DISC_CELLS
+    let .Some(rows) = disc_table(b, 0xCC)? else { fail DiscFault.Table }
+    let kinds: Vec<u64> = []
+    out.chains = disc_chains(b, rows, mut left, mut kinds)?
+    let .Some(at) = disc_table(b, 0xC8)? else { fail DiscFault.Table }
+    let count = disc_u16(b, at)?
+    let end = disc_u32(b, at + 4)? + 1
+    if count == 0 || count > 99 || at + end > b.len() { fail DiscFault.Table }
+    for i in 0..count {
+        let from = disc_u32(b, at + 8 + i * 4)?
+        let to = if i + 1 < count { disc_u32(b, at + 12 + i * 4)? } else { end }
+        if from < 8 + count * 4 || to > end || to < from + 4 || (to - from) / 4 > 999 { fail DiscFault.Table }
+        let chapters: Vec<DiscChapter> = []
+        for k in 0..(to - from) / 4 {
+            let c = DiscChapter { chain: disc_u16(b, at + from + k * 4)?, program: disc_u16(b, at + from + k * 4 + 2)? }
+            if c.chain == 0 || c.chain > out.chains.len() || c.program == 0 ||
+                c.program > out.chains[c.chain - 1].programs.len() { fail DiscFault.Table }
+            chapters.push(c)
+        }
+        out.titles.push(move chapters)
+    }
+    out.menus = disc_menus(b, 0xD0, mut left)?
+    out
+}
+
+/// The sectors of each group of video files. `menus[0]` is VIDEO_TS.VOB.
+@derive(Eq, Show)
+pub struct DiscExtents { pub menus: Vec<u64>, pub titles: Vec<u64> }
+
+priv fn disc_inside(chains: Vec<DiscChain>, sectors: u64) -> bool {
+    for chain in chains { for cell in chain.cells { if cell.last >= sectors { return false } } }
+    true
+}
+
+/// Joins the tables. Every title must exist and every cell lie inside its files.
+pub fn disc_book(index: DiscIndex, sets: Vec<DiscSet>, extents: DiscExtents) -> DiscBook fails { DiscFault } {
+    if sets.len() != index.sets || extents.titles.len() != index.sets || extents.menus.len() != index.sets + 1 { fail DiscFault.Table }
+    for t in index.titles {
+        if t.number > sets[t.set - 1].titles.len() { fail DiscFault.Table }
+    }
+    if !disc_inside(index.menus.chains, extents.menus[0]) { fail DiscFault.Extent }
+    for i in 0..sets.len() {
+        if !disc_inside(sets[i].chains, extents.titles[i]) || !disc_inside(sets[i].menus.chains, extents.menus[i + 1]) {
+            fail DiscFault.Extent
+        }
+    }
+    DiscBook { index: index.clone(), sets: sets.clone() }
+}
