@@ -315,6 +315,26 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
 priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
+        std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+        freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
+        freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
+    } {
+    let root = options.bundle.clone()
+    provide { ProgressQueue.Live } {
+        scope {
+            let writer = fork { progress_worker(root) }
+            let result = serve_sessions(options, server, timebase, gateway, delivery, displays)
+            ProgressQueue.close()
+            let _ = std.tasks.Task.join(move writer)
+            result
+        }
+    }
+}
+
+priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
+    timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
+    -> Result<(), str> needs {
+        ProgressQueue,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,

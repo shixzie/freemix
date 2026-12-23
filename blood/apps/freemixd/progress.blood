@@ -1,0 +1,158 @@
+namespace freemixd_main
+
+/// The producer has no file effects. At most one pending sample is retained
+/// while the worker flushes an earlier one, including on a slow volume.
+pub enum ProgressWork {
+    Write { mark: freemix.persistence.JournalProgress, checkpoint: bool }
+    Invalid
+}
+
+pub enum CheckpointNotice {
+    Prepared(freemix.persistence.IdleCheckpoint)
+    Flushed(freemix.persistence.IdleCheckpoint)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckpointResult { Installed, Stale, Failed }
+
+/// The worker only sees the queue, filesystem and diagnostics. It can
+/// request a guarded rename without ever borrowing the foreground's
+/// AppKit, Metal, media sessions or control authority.
+pub shareable service ProgressQueue {
+    fn offer(work: ProgressWork)
+    fn next() -> Option<ProgressWork>
+    fn notice(move item: CheckpointNotice) -> bool
+    fn ready(wait: bool) -> Option<CheckpointNotice>
+    fn answer(result: CheckpointResult)
+    fn wait_for_answer() -> CheckpointResult
+    fn close()
+}
+
+priv fn progress_wake() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+priv fn release_progress_wake(move wake: std.sync.Channel<u8>) { std.sync.Channel.release(move wake) }
+priv fn progress_slot() -> std.sync.Mutex<Option<ProgressWork>> { std.sync.Mutex.new(Option<ProgressWork>.None) }
+priv fn notice_channel() -> std.sync.Channel<CheckpointNotice> { std.sync.Channel.new<CheckpointNotice>(2) }
+priv fn answer_channel() -> std.sync.Channel<CheckpointResult> { std.sync.Channel.new<CheckpointResult>(1) }
+priv fn release_notices(move ch: std.sync.Channel<CheckpointNotice>) { std.sync.Channel.release(move ch) }
+priv fn release_answers(move ch: std.sync.Channel<CheckpointResult>) { std.sync.Channel.release(move ch) }
+
+pub layer ProgressQueue.Live: ProgressQueue {
+    let pending: std.sync.Mutex<Option<ProgressWork>> = progress_slot()
+    let wake: std.sync.Channel<u8> = progress_wake()
+    let notices: std.sync.Channel<CheckpointNotice> = notice_channel()
+    let answers: std.sync.Channel<CheckpointResult> = answer_channel()
+    defer release_progress_wake(move wake)
+    defer release_notices(move notices)
+    defer release_answers(move answers)
+
+    fn offer(work: ProgressWork) {
+        pending.with { mut current => { current = .Some(work.clone()) } }
+        let _ = wake.try_send(1)
+    }
+
+    fn next() -> Option<ProgressWork> {
+        while (try wake.recv()).is_ok() {
+            let item = pending.with { mut current => current.take() }
+            if item.is_some() { return move item }
+        }
+        pending.with { mut current => current.take() }
+    }
+
+    fn notice(move item: CheckpointNotice) -> bool { notices.try_send(move item).is_ok() }
+    fn ready(wait: bool) -> Option<CheckpointNotice> {
+        if wait { (try notices.recv()).ok() } else { notices.try_recv().ok() }
+    }
+    fn answer(result: CheckpointResult) { let _ = answers.try_send(result) }
+    fn wait_for_answer() -> CheckpointResult { answers.recv() ?? .Stale }
+
+    fn close() {
+        std.sync.Channel.close(notices)
+        std.sync.Channel.close(answers)
+        std.sync.Channel.close(wake)
+    }
+}
+
+/// The single writer only checks the head and renames an already flushed
+/// file. The reactor never waits for the disk worker.
+priv fn publish_if_ready(wait: bool) needs { ProgressQueue, DaemonMaintenance } {
+    let .Some(notice) = ProgressQueue.ready(wait) else { return }
+    match notice {
+        .Prepared(stage) => {
+            let result: CheckpointResult = match (try DaemonMaintenance.publish_idle(stage)) {
+                .Ok(true) => .Installed,
+                .Ok(false) => .Stale,
+                .Err(_) => .Failed,
+            }
+            ProgressQueue.answer(result)
+        },
+        .Flushed(stage) => DaemonMaintenance.idle_flushed(stage),
+    }
+}
+
+/// Count integral seconds on the *realized* project timebase. At 30000/1001
+/// this samples frame 30, 60, ... 1019, 1049, without rounding-rate drift.
+priv struct ProgressCadence {
+    start: u64
+    sampled: u64 = 0
+}
+
+priv fn progress_cadence(core: freemix.control.ControlCore) -> std.sync.Mutex<ProgressCadence> {
+    std.sync.Mutex.new(ProgressCadence { start: core.now_frame })
+}
+
+priv fn capture_position(sampling: std.sync.Mutex<ProgressCadence>, core: freemix.control.ControlCore) -> Option<ProgressWork> {
+    sampling.with { mut cadence => sample_progress(mut cadence, core) }
+}
+
+priv fn sample_progress(mut cadence: ProgressCadence, core: freemix.control.ControlCore) -> Option<ProgressWork> {
+    let rate = core.project_template.settings.frame_rate
+    if core.bundle_root.is_none() || rate.num == 0 { return .None }
+    let elapsed = core.now_frame.saturating_sub(cadence.start)
+    let seconds = elapsed.saturating_mul(rate.den) / rate.num
+    if seconds <= cadence.sampled { return .None }
+    let position = core.idle_position() catch {
+        _ => {
+            cadence.sampled = seconds
+            return .Some(.Invalid)
+        }
+    }
+    // A held transition can end before the next second. Sample the first
+    // eligible frame instead of deferring a full second after it settles.
+    let .Some(mark) = position else { return .None }
+    cadence.sampled = seconds
+    let age = mark.frame.saturating_sub(core.project_template.playlist.observed_frame)
+    let checkpoint = age.saturating_mul(rate.den) >= 300 * rate.num
+    .Some(.Write { mark, checkpoint })
+}
+
+priv fn write_position(root: str, work: ProgressWork)
+    needs { std.sys.Fs, ProgressQueue } fails { freemix.persistence.PersistenceError } {
+    let .Write { mark, checkpoint } = work else {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "cannot sample journal position" }
+    }
+    freemix.persistence.write_journal_progress(root, mark)?
+    if !checkpoint { return }
+    let .Some(stage) = freemix.persistence.stage_idle_checkpoint(root, mark)? else { return }
+    defer freemix.persistence.discard_idle_checkpoint(stage)
+    let request = CheckpointNotice.Prepared(stage.clone())
+    if !ProgressQueue.notice(move request) { return }
+    match ProgressQueue.wait_for_answer() {
+        .Installed => {
+            freemix.persistence.sync_manifest_directory(root)?
+            let flushed = CheckpointNotice.Flushed(stage.clone())
+            let _ = ProgressQueue.notice(move flushed)
+        },
+        .Stale => (),
+        .Failed => fail freemix.persistence.PersistenceError.InvalidRecord { detail: "idle publication failed" },
+    }
+}
+
+priv fn progress_worker(root: str) needs { std.sys.Fs, std.sys.Stdio, ProgressQueue } {
+    let failed = false
+    while ProgressQueue.next() is .Some(work) {
+        let bad = (try write_position(root, work)).is_err()
+        if bad && !failed { std.sys.Stdio.eprintln("FREEMIXD_JOURNAL progress=failed") }
+        if !bad && failed { std.sys.Stdio.eprintln("FREEMIXD_JOURNAL progress=restored") }
+        failed = bad
+    }
+}

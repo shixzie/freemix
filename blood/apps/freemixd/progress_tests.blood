@@ -1,0 +1,111 @@
+namespace freemixd_main
+
+test "journal progress: rational cadence coalesces late frames and guards the five-minute manifest" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.tasks.PoolTasks, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let root = "progress.freemix"
+        let options = daemon_options(root)?
+        let p = default_demo_project()?
+        p.settings.frame_rate = freemix.types.FrameRate { num: 30_000, den: 1001 }
+        p.settings.video.rate = p.settings.frame_rate
+        p.playlist.observed_frame = 500
+        let cfg = control_config_for(options, p)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live } {
+            assert DaemonMaintenance.progress().is_none()
+            for frame in [529u64, 530, 559, 560, 1518, 1519, 1548, 1549] {
+                let _ = DaemonMaintenance.tick(frame, (frame - 500) * 33)
+                let captured = DaemonMaintenance.progress()
+                let expected = frame == 530 || frame == 560 || frame == 1518 || frame == 1519 || frame == 1549
+                assert captured.is_some() == expected
+                assert DaemonMaintenance.progress().is_none()
+                if captured is .Some(work) { ProgressQueue.offer(work) }
+            }
+            let .Some(sample) = ProgressQueue.next() else { assert false; return }
+            assert sample is .Write { mark, checkpoint: false } && mark.frame == 1549
+            write_position(root, sample)?
+            assert freemix.control.recover_control_core(cfg, root)?.now_frame == 1549
+            assert freemix.persistence.load_project_bundle(root)?.playlist.observed_frame == 500
+            let _ = DaemonMaintenance.tick(9491, 300_000)
+            assert DaemonMaintenance.progress() is .Some(.Write { checkpoint: false, .. })
+            let _ = DaemonMaintenance.tick(9492, 300_040)
+            let .Some(fold) = DaemonMaintenance.progress() else { assert false; return }
+            assert fold is .Write { checkpoint: true, .. }
+            let result = scope {
+                let worker = fork {
+                    // Release the receiver even when staging fails before
+                    // the first notice, or returns a stale sample.
+                    defer ProgressQueue.close()
+                    write_position(root, fold)?
+                }
+                publish_if_ready(true)
+                std.tasks.Task.join(move worker)
+            }
+            assert result.is_ok()
+            publish_if_ready(false)
+            let disk = freemix.persistence.recover_bundle(root)?
+            assert disk.progress.is_none() && disk.project.playlist.observed_frame == 9492
+            assert disk.head_sequence == 0 && disk.last_revision == 0 && DaemonMaintenance.revision() == 0
+            assert ProgressQueue.next().is_none()
+        }
+    }
+}
+
+test "journal progress: shutdown discards a staged manifest and keeps the last marker" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, freemix.persistence.ProjectPersistence.Disk } {
+        let root = "closing.freemix"
+        let p = default_demo_project()?
+        freemix.persistence.save_project_bundle(root, p)?
+        let mark = freemix.persistence.JournalProgress {
+            frame: 9000, revision: 0, sequence: 0, project_sha256: freemix.persistence.project_digest(p)?,
+        }
+        provide { ProgressQueue.Live } {
+            let result = scope {
+                let worker = fork {
+                    defer ProgressQueue.close()
+                    write_position(root, .Write { mark: mark.clone(), checkpoint: true })?
+                }
+                let prepared = ProgressQueue.ready(true)
+                ProgressQueue.close()
+                let joined = std.tasks.Task.join(move worker)
+                (prepared, joined)
+            }
+            assert result.1.is_ok()
+            let .Some(.Prepared(stage)) = result.0 else { assert false; return }
+            assert (try freemix.persistence.ProjectPersistence.publish_idle(stage)).is_err()
+            assert freemix.persistence.load_project_bundle(root)? == p
+            assert freemix.persistence.recover_bundle(root)?.progress == .Some(mark)
+        }
+    }
+}
+
+test "journal progress: a worker drains the last sample, emits one failure per outage and never stops the show" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let ready = ensure_daemon_bundle("worker.freemix")?
+        let cfg = control_config_for(daemon_options(ready.root)?, ready.project)
+        let core = freemix.control.recover_control_core(cfg, ready.root)?
+        provide { DaemonControlLayer(core, new_media()) } {
+            for failed in [true, false] {
+                provide { ProgressQueue.Live } {
+                    let frame = if failed { 90u64 } else { 120u64 }
+                    let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    let .Some(work) = DaemonMaintenance.progress() else { assert false; return }
+                    if failed {
+                        std.sys.Fs.make_dir_all(freemix.persistence.journal_progress_path(ready.root))?
+                    }
+                    ProgressQueue.offer(work)
+                    ProgressQueue.close()
+                    progress_worker(ready.root)
+                    if failed {
+                        assert freemix.ingress.Authority.snapshot()?.frame == 90
+                        assert std.sys.Stdio.Capture.stderr_text()? == "FREEMIXD_JOURNAL progress=failed\n"
+                        std.sys.Fs.remove_tree(freemix.persistence.journal_progress_path(ready.root))?
+                    }
+                }
+            }
+            assert freemix.control.recover_control_core(cfg, ready.root)?.now_frame == 120
+        }
+    }
+}

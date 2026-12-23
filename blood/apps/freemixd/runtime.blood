@@ -20,6 +20,9 @@ pub struct DaemonTickSummary {
 /// mutated state without a second in-memory copy.
 pub service DaemonMaintenance {
     fn revision() -> u64
+    fn progress() -> Option<ProgressWork>
+    fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError }
+    fn idle_flushed(stage: freemix.persistence.IdleCheckpoint)
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError }
     fn autosave() -> freemix.persistence.AutosaveWrite fails { freemix.ingress.AuthorityError }
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary
@@ -40,6 +43,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
+    let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
 
     fn handshake(
         caller: freemix.ingress.CallerContext,
@@ -108,6 +112,18 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
+    }
+
+    fn progress() -> Option<ProgressWork> {
+        state.with { core => capture_position(sampling, core) }
+    }
+
+    fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError } {
+        state.with_try { mut core => core.publish_idle(stage)? }
+    }
+
+    fn idle_flushed(stage: freemix.persistence.IdleCheckpoint) {
+        state.with { mut core => core.idle_flushed(stage) }
     }
 
     fn checkpoint() -> u64 fails { freemix.ingress.AuthorityError } {
@@ -362,11 +378,12 @@ pub fn DaemonCadence.advance(
 
 pub layer DaemonTicker(
     timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64, start_frame: u64,
-): http.Ticker needs { DaemonMaintenance } {
+): http.Ticker needs { DaemonMaintenance, ProgressQueue } {
     let cadence: std.sync.Mutex<DaemonCadence> = std.sync.Mutex.new(DaemonCadence {})
 
     fn on_tick(now_ms: u64) -> http.TickAction {
         let elapsed = now_ms.saturating_sub(started_ms)
+        publish_if_ready(false)
         let _ = DaemonMaintenance.service_media(false)
         let (first, last) = cadence.with { mut cursor => cursor.advance(timebase, elapsed) }
         if first != 0 {
@@ -374,6 +391,7 @@ pub layer DaemonTicker(
                 let deadline = started_ms.saturating_add(timebase.frame_to_ns(frame) / 1_000_000)
                 let _ = DaemonMaintenance.tick(start_frame.saturating_add(frame), deadline)
             }
+            if DaemonMaintenance.progress() is .Some(work) { ProgressQueue.offer(work) }
         }
         if tick_should_stop(elapsed, stop_after_ms) { .Stop } else { .Continue }
     }
