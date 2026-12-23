@@ -1,0 +1,286 @@
+namespace freemix_studio_main
+
+priv fn cbt_view() -> freemix.studio_admin.OutputView {
+    let view = input_check_view()
+    view.can_take_mix = true
+    view.mix_frame = 100
+    view
+}
+
+priv fn cbt_status(list: u64) -> freemix.protocol.CueDeskStatus {
+    freemix.protocol.CueDeskStatus { list, name: "List ${list}", cues: 3, unavailable: .None, standby: .Some(2), live: .Some(1), played: [1],
+        waiting: .None, armed: .None, targets: .None, armed_targets: .None, fault: .None, confirm: .None }
+}
+
+priv fn cbt_cues(count: u64) -> Vec<freemix.protocol.CueDeskCue> {
+    let out: Vec<freemix.protocol.CueDeskCue> = []
+    for i in 1..=count {
+        out.push(freemix.protocol.CueDeskCue { id: i, name: "Cue ${i}", auto_follow: false, enabled: true, steps: [.Take], needs: freemix.protocol.CueDeskNeeds {} })
+    }
+    out
+}
+
+priv fn cbt_message(project: str, revision: u64, reply: freemix.protocol.CueDeskReply) -> freemix.protocol.CueDeskMessage {
+    let server = freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: 1, log_id: "log" }
+    freemix.protocol.CueDeskMessage { request_id: "q1", server, revision, frame: 100, reply: reply.clone() }
+}
+
+priv fn cbt_list(mut s: CueBoardState, revision: u64, status: freemix.protocol.CueDeskStatus, cues: Vec<freemix.protocol.CueDeskCue>) -> bool {
+    cue_board_receive(mut s, cbt_message("42", revision, .List { status: status.clone(), cues: cues.clone() }))
+}
+
+/// Lists 1 and 2. List 1 is open: cue 1 is live and cue 2 on standby.
+priv fn cbt_open(view: freemix.studio_admin.OutputView) -> CueBoardState {
+    let s = CueBoardState {}
+    cue_board_sync(mut s, view, 1_000)
+    assert cue_board_receive(mut s, cbt_message("42", 9, .Index { lists: [cbt_status(1), cbt_status(2)] }))
+    assert s.list == 1 && cbt_list(mut s, 9, cbt_status(1), cbt_cues(3))
+    s
+}
+
+priv fn cbt_press(mut s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64) -> Option<freemix.protocol.CueDeskCommand> {
+    let seen = cue_board_seen(s)
+    match cue_board_press(mut s, view, tag, seen) { .Some(.Submit { command, .. }) => .Some(command), _ => .None }
+}
+
+priv fn cbt_why(s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64) -> str {
+    match cue_board_plan(s, view, tag) { .Ok(_) => "", .Err(why) => why }
+}
+
+test "cue board: queries go one at a time, repeat when lost and follow the show's revision" {
+    let view = cbt_view()
+    let s = CueBoardState {}
+    assert cue_board_next(mut s, view).is_none()
+    cue_board_sync(mut s, view, 1_000)
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .Index }) && cue_board_next(mut s, view).is_none()
+    cue_board_sync(mut s, view, 2_000)
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .Index })
+    assert cue_board_receive(mut s, cbt_message("42", 9, .Index { lists: [cbt_status(1), cbt_status(2)] }))
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .List { list: 1 } })
+    assert cbt_list(mut s, 9, cbt_status(1), cbt_cues(3)) && cue_board_next(mut s, view).is_none()
+    // A new revision asks for both again, but not in a rush.
+    view.revision = 10
+    assert cue_board_next(mut s, view).is_none()
+    cue_board_sync(mut s, view, 2_200)
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .List { list: 1 } })
+    assert cbt_list(mut s, 10, cbt_status(1), cbt_cues(3)) && !cbt_list(mut s, 9, cbt_status(1), cbt_cues(3))
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .Index })
+    // An overdue timer asks even without a new revision.
+    assert cue_board_receive(mut s, cbt_message("42", 10, .Index { lists: [cbt_status(1), cbt_status(2)] }))
+    let armed = cbt_status(1)
+    armed.armed = .Some(freemix.protocol.CueDeskTimer { cue: 2, step: 0, due: .Frame { frame: 130 } })
+    assert cbt_list(mut s, 10, armed, cbt_cues(3))
+    cue_board_sync(mut s, view, 3_000)
+    assert cue_board_next(mut s, view).is_none()
+    cue_board_sync(mut s, view, 3_400)
+    assert cue_board_next(mut s, view) == .Some(.Query { query: .List { list: 1 } })
+}
+
+test "cue board: GO names the cue shown, waits for its result and ignores a double click" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    let seen = cue_board_seen(s)
+    let sent = cue_board_press(mut s, view, CB_GO, seen)
+    assert sent == .Some(.Submit { token: 1, command: .Go { list: 1, cue: .Some(2), selected: .None }, revision: 9 })
+    assert cbt_press(mut s, view, CB_GO).is_none() && cbt_why(s, view, CB_STOP).contains("last change")
+    assert !cue_board_answer(mut s, .Accepted { token: 7, revision: 10 }) && cue_board_answer(mut s, .Accepted { token: 1, revision: 10 })
+    assert cue_board_hint(s, view).contains("last change") && cue_board_next(mut s, view) == .Some(.Query { query: .List { list: 1 } })
+    let next = cbt_status(1)
+    next.standby = .Some(3)
+    next.live = .Some(2)
+    assert cbt_list(mut s, 10, next, cbt_cues(3)) && cue_board_hint(s, view).contains("fired")
+    // Cue 3 is on standby now, but this is still the same double click.
+    assert cbt_press(mut s, view, CB_GO).is_none() && s.flight.is_none()
+    cue_board_sync(mut s, view, 1_400)
+    assert cbt_press(mut s, view, CB_GO) == .Some(.Go { list: 1, cue: .Some(3), selected: .None })
+    assert cue_board_answer(mut s, .Refused { token: 2, issue: "no_free_overlay" }) && cue_board_hint(s, view).contains("overlay")
+}
+
+test "cue board: a press on a picture that changed sends nothing" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    let seen = cue_board_seen(s)
+    let moved = cbt_status(1)
+    moved.standby = .Some(3)
+    assert cbt_list(mut s, 10, moved, cbt_cues(3))
+    assert cue_board_press(mut s, view, CB_GO, seen).is_none() && s.note.contains("changed")
+    // The same cue with other steps is another cue.
+    let edited = cbt_cues(3)
+    edited[1].steps = [.Cut]
+    assert cbt_list(mut s, 11, cbt_status(1), edited)
+    assert cue_board_press(mut s, view, CB_ARM, seen).is_none() && s.flight.is_none()
+    // Rows choose by ID, not by place.
+    let rest = [edited[0].clone(), edited[2].clone()].to_vec()
+    let short = cbt_status(1)
+    short.cues = 2
+    short.standby = .Some(3)
+    assert cbt_list(mut s, 12, short, rest)
+    assert cue_board_press(mut s, view, CB_ROW + 1, seen).is_none() && s.cue == 0
+    assert cue_board_press(mut s, view, CB_ROW + 2, seen).is_none() && s.cue == 3
+    cue_board_choose_list(mut s, 2)
+    assert s.cue == 0 && s.open.is_none()
+    assert cue_board_press(mut s, view, CB_STOP, seen).is_none() && s.again == 0
+}
+
+test "cue board: choosing a cue only selects it, and Standby then moves it" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    assert cbt_why(s, view, CB_STANDBY).contains("Choose")
+    assert cbt_press(mut s, view, CB_ROW + 2).is_none() && s.cue == 3 && cue_board_detail(s).contains("3 Cue 3")
+    assert cbt_press(mut s, view, CB_STANDBY) == .Some(.Standby { list: 1, cue: 3 })
+    let done = cbt_open(view)
+    done.cue = 2
+    assert cbt_why(done, view, CB_STANDBY).contains("already")
+    // Removing the chosen cue drops the choice.
+    done.cue = 3
+    let short = cbt_status(1)
+    short.cues = 2
+    assert cbt_list(mut done, 10, short, cbt_cues(2)) && done.cue == 0 && done.note.contains("removed")
+    assert cbt_press(mut done, view, CB_BACK) == .Some(.Back { list: 1 })
+    let other = cbt_open(view)
+    assert cbt_press(mut other, view, CB_SKIP) == .Some(.Skip { list: 1 })
+}
+
+test "cue board: the selected input is asked for, sent only when used and dropped when removed" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    cue_board_choose_input(mut s, view, 4)
+    assert cue_board_plan(s, view, CB_GO) == .Ok(.Go { list: 1, cue: .Some(2), selected: .None })
+    let cues = cbt_cues(3)
+    cues[1].needs.selection = true
+    assert cbt_list(mut s, 10, cbt_status(1), cues)
+    assert cue_board_plan(s, view, CB_GO) == .Ok(.Go { list: 1, cue: .Some(2), selected: .Some(input_wire(4)) })
+    s.wait = " 2.5 "
+    assert cue_board_plan(s, view, CB_ARM) == .Ok(.Arm { list: 1, cue: .Some(2), in_ms: 2_500, selected: .Some(input_wire(4)) })
+    for bad in ["", "0", "-1", "86401", "soon"] {
+        s.wait = bad.clone()
+        assert cbt_why(s, view, CB_ARM).contains("seconds") && cbt_why(s, view, CB_GO).is_empty()
+    }
+    view.catalogue = view.catalogue.filter { row => row.input.value != 4 }
+    cue_board_sync(mut s, view, 1_100)
+    assert s.input == 0 && s.note.contains("removed") && cbt_why(s, view, CB_GO).contains("Choose one")
+    assert cue_board_binding_hint(s).contains("NEEDED")
+    cue_board_choose_input(mut s, view, 99)
+    assert s.input == 0
+}
+
+test "cue board: Stop and Reset need a second press of the same button in time" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    assert cbt_press(mut s, view, CB_STOP).is_none() && s.again == CB_STOP && cue_board_hint(s, view).contains("again")
+    assert cbt_press(mut s, view, CB_RESET).is_none() && s.again == CB_RESET
+    // Anything else in between cancels it.
+    assert cbt_press(mut s, view, CB_ROW).is_none() && s.again == 0
+    assert cbt_press(mut s, view, CB_STOP).is_none()
+    cue_board_sync(mut s, view, 5_000)
+    assert s.again == 0 && cbt_press(mut s, view, CB_STOP).is_none()
+    cue_board_sync(mut s, view, 8_999)
+    assert cbt_press(mut s, view, CB_STOP) == .Some(.Stop { list: 1 }) && s.again == 0
+    let other = cbt_open(view)
+    let _ = cbt_press(mut other, view, CB_RESET)
+    cue_board_choose_list(mut other, 2)
+    assert other.again == 0
+}
+
+test "cue board: held timers wait for Confirm, and only as they were shown" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    assert cbt_why(s, view, CB_CONFIRM).contains("No timer")
+    let held = cbt_status(1)
+    held.waiting = .Some(freemix.protocol.CueDeskTimer { cue: 1, step: 2, due: .Held { frames_left: 61 } })
+    held.confirm = .Some(freemix.protocol.CueDeskNeeds { edit: true })
+    assert cbt_list(mut s, 10, held, cbt_cues(3))
+    let text = cue_board_timers(s, view)
+    assert text.contains("ON HOLD") && text.contains("Cue 1 step 2 continues in 0:03 once confirmed") && cue_board_header(s).contains("1 need attention")
+    let seen = cue_board_seen(s)
+    view.edit_refusal = .Some("needs the graphics or admin role")
+    assert cbt_why(s, view, CB_CONFIRM).contains("edits the show")
+    view.edit_refusal = .None
+    let more = held.clone()
+    more.armed = .Some(freemix.protocol.CueDeskTimer { cue: 3, step: 0, due: .Held { frames_left: 5 } })
+    assert cbt_list(mut s, 11, more, cbt_cues(3)) && cue_board_press(mut s, view, CB_CONFIRM, seen).is_none()
+    assert cbt_press(mut s, view, CB_CONFIRM) == .Some(.Confirm { list: 1 })
+}
+
+test "cue board: status words show the countdown, faults and bindings" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    assert cue_board_place(s) == "Standby: 2 Cue 2   ·   Live: 1 Cue 1" && cue_board_timers(s, view) == "No timers" && cue_board_fault(s).is_empty()
+    let busy = cbt_status(1)
+    busy.armed = .Some(freemix.protocol.CueDeskTimer { cue: 3, step: 0, due: .Frame { frame: 400 } })
+    busy.fault = .Some(freemix.protocol.CueDeskFault { cue: 1, step: 2, issue: .Some("no_free_overlay") })
+    busy.targets = .Some(freemix.protocol.CueDeskTargets { preview: .None, program: .Some(input_wire(1)), selected: .Some(input_wire(77)) })
+    assert cbt_list(mut s, 10, busy, cbt_cues(3))
+    assert cue_board_timers(s, view).contains("Cue 3 fires in 0:10")
+    // The clock runs on between reports.
+    cue_board_sync(mut s, view, 5_000)
+    assert cue_board_timers(s, view).contains("Cue 3 fires in 0:06")
+    assert cue_board_fault(s).contains("Cue 1 stopped at step 2") && cue_board_bindings(s, view) == "Bound at GO: Program Host, Selected input 77"
+    assert cue_board_mark(busy, cbt_cues(3)[0]) == "LIVE, FAULT" && cue_board_mark(busy, cbt_cues(3)[2]) == "armed"
+    assert cue_board_choices(s)[0].1.contains("FAULT") && cue_board_choices(s)[1].1 == "2   List 2"
+    let rate = freemix.types.FrameRate { num: 30_000, den: 1_001 }
+    assert cue_board_clock(30, rate) == "0:02" && cue_board_clock(0, rate) == "0:00" && cue_board_clock(108_000, freemix.types.FPS_30) == "1:00:00"
+}
+
+test "cue board: roles, unavailable lists and empty shows turn the buttons off" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    view.can_take_mix = false
+    for tag in [CB_GO, CB_ARM, CB_BACK, CB_STOP, CB_RESET, CB_CONFIRM] { assert cbt_why(s, view, tag).contains("operator") }
+    view.can_take_mix = true
+    let broken = cbt_status(1)
+    broken.cues = 0
+    broken.standby = .None
+    broken.live = .None
+    broken.played = []
+    broken.unavailable = .Some("invalid_cursor")
+    assert cbt_list(mut s, 10, broken, [])
+    assert cbt_why(s, view, CB_GO).contains("Reset") && cbt_why(s, view, CB_RESET).is_empty() && cue_board_fault(s).contains("Unavailable")
+    broken.unavailable = .Some("missing_input")
+    assert cbt_list(mut s, 11, broken, []) && !cbt_why(s, view, CB_RESET).is_empty()
+    assert cue_board_receive(mut s, cbt_message("42", 12, .Index { lists: [] })) && s.list == 0
+    assert cue_board_hint(s, view).contains("removed") && cue_board_header(s) == "This show has no cue lists"
+}
+
+test "cue board: a lost connection is reported, and another show keeps no choices" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    s.cue = 3
+    cue_board_choose_input(mut s, view, 4)
+    assert cbt_press(mut s, view, CB_GO).is_some()
+    view.online = false
+    cue_board_sync(mut s, view, 1_100)
+    assert s.flight.is_none() && s.note.contains("Connection lost") && !cbt_list(mut s, 20, cbt_status(1), cbt_cues(3))
+    // A restarted daemon counts revisions anew.
+    view.online = true
+    view.revision = 1
+    cue_board_sync(mut s, view, 1_200)
+    assert cue_board_receive(mut s, cbt_message("42", 1, .Index { lists: [cbt_status(1), cbt_status(2)] }))
+    assert cbt_list(mut s, 1, cbt_status(1), cbt_cues(3)) && s.cue == 3 && s.input == 4 && cbt_why(s, view, CB_GO).is_empty()
+    // The list is removed.
+    assert cue_board_receive(mut s, cbt_message("42", 2, .UnknownList { list: 1 })) && s.open.is_none()
+    assert cue_board_receive(mut s, cbt_message("42", 2, .Index { lists: [cbt_status(2)] })) && s.list == 2
+    s.input = 4
+    assert cue_board_receive(mut s, cbt_message("43", 1, .Index { lists: [cbt_status(2)] }))
+    assert s.list == 2 && s.input == 0 && s.cue == 0 && s.open.is_none()
+}
+
+test "cue board: long lists page, and tags stay in range" {
+    let view = cbt_view()
+    let s = cbt_open(view)
+    let long = cbt_status(1)
+    long.cues = 64
+    assert cbt_list(mut s, 10, long, cbt_cues(64)) && cue_board_rows(s).len() == 10
+    for _ in 0..9 { assert cbt_press(mut s, view, CB_NEXT).is_none() }
+    assert s.page == 6 && cue_board_rows(s) == [61u64, 62, 63, 64].to_vec()
+    assert cbt_press(mut s, view, CB_ROW + 3).is_none() && s.cue == 64
+    assert cbt_press(mut s, view, CB_ROW + 9).is_none() && s.cue == 64
+    assert cbt_list(mut s, 11, cbt_status(1), cbt_cues(3)) && s.page == 0
+    let tags: Vec<i64> = []
+    for row in cue_board_menu() {
+        assert row.tag >= CB_FIRST && row.tag <= CB_LAST && row.key.is_empty() && !tags.contains(row.tag)
+        tags.push(row.tag)
+    }
+    let last: i64 = CB_ROW + CB_ROWS.to_i64()
+    assert last <= CB_LAST && CB_NEXT < CB_ROW
+}

@@ -1,0 +1,116 @@
+namespace freemix.routing
+
+priv fn cb_parse(line: str) -> Option<CueBoardAction> {
+    match (try parse_cue_board(std.text.split_whitespace(line))) { .Ok(action) => .Some(action), .Err(_) => .None }
+}
+
+priv fn cb_status() -> freemix.protocol.CueDeskStatus {
+    freemix.protocol.CueDeskStatus { list: 1, name: "Open \"A\"", cues: 3, unavailable: .None, standby: .Some(2), live: .Some(1), played: [1],
+        waiting: .None, armed: .None, targets: .None, armed_targets: .None, fault: .None, confirm: .None }
+}
+
+priv fn cb_cue(id: u64) -> freemix.protocol.CueDeskCue {
+    freemix.protocol.CueDeskCue { id, name: "Cue ${id}", auto_follow: false, enabled: true, steps: [.Take, .Wait], needs: freemix.protocol.CueDeskNeeds {} }
+}
+
+test "cue board: the grammar covers every query and command with matching roles" {
+    let input = freemix.protocol.WireInputId { value: 7 }
+    let good: Vec<(str, CueBoardAction)> = [
+        ("cues", .Query(.Index)), ("cues list", .Query(.Index)), ("cues 3", .Query(.List { list: 3 })), ("cues help", .Help), ("cue help", .Help),
+        ("cue go 1", .Run(.Go { list: 1, cue: .None, selected: .None })),
+        ("cue go 1 4 selected:7", .Run(.Go { list: 1, cue: .Some(4), selected: .Some(input) })),
+        ("cue go 1 selected:7", .Run(.Go { list: 1, cue: .None, selected: .Some(input) })),
+        ("cue arm 1 in:2.5s", .Run(.Arm { list: 1, cue: .None, in_ms: 2_500, selected: .None })),
+        ("cue arm 1 4 selected:7 in:90s", .Run(.Arm { list: 1, cue: .Some(4), in_ms: 90_000, selected: .Some(input) })),
+        ("cue standby 1 18446744073709551615", .Run(.Standby { list: 1, cue: std.u64.MAX })),
+        ("cue back 1", .Run(.Back { list: 1 })), ("cue skip 1", .Run(.Skip { list: 1 })), ("cue stop 1", .Run(.Stop { list: 1 })),
+        ("cue reset 1", .Run(.Reset { list: 1 })), ("cue confirm 1", .Run(.Confirm { list: 1 })),
+    ]
+    for row in good {
+        assert cb_parse(row.0) == .Some(row.1)
+        if row.1 is .Run(cmd) { assert (try cmd.validate()).is_ok() && row.1.role() == .Operator } else { assert row.1.role() == .Viewer }
+    }
+}
+
+test "cue board: malformed lines are refused without repeating them" {
+    for bad in ["cue", "cues 0", "cues SECRET", "cues 1 2", "cue go", "cue go 0", "cue go 1 0", "cue go 1 2 3", "cue go 1 in:5s",
+        "cue go 1 selected:0", "cue go 1 selected:SECRET", "cue go 1 selected:2 selected:3", "cue go 1 selected:2 4", "cue arm 1", "cue arm 1 2",
+        "cue arm 1 in:SECRET", "cue arm 1 in:0s", "cue arm 1 in:5s in:6s", "cue standby 1", "cue standby 1 0", "cue stop", "cue stop 1 2",
+        "cue advance 1", "cue SECRET 1", "route list"] {
+        let .Err(e) = (try parse_cue_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+    assert !is_cue_board([]) && !is_cue_board(["cuesheet"]) && is_cue_board(["cues"])
+    assert cue_board_help().contains("cue arm LIST") && cue_board_help().contains("24 hours")
+}
+
+test "cue board: times are exact and bounded" {
+    let good: Vec<(str, u32)> = [("1ms", 1), ("1500ms", 1_500), ("1s", 1_000), ("0.5s", 500), ("0.05s", 50), ("0.005s", 5), ("86400s", 86_400_000)]
+    for row in good { assert cue_board_time(row.0) == .Some(row.1) }
+    for bad in ["", "s", "ms", "5", "0ms", "0.0s", ".5s", "5.s", "1.0001s", "1.2.3s", "-1s", "+1s", "86400.001s", "86400001ms", "99999999999999999999s", "1.5ms", "és"] {
+        assert cue_board_time(bad).is_none()
+    }
+}
+
+test "cue board: checks match the daemon's refusals and never hold back a stop" {
+    let status = cb_status()
+    let cues = [cb_cue(1), cb_cue(2), cb_cue(3)].to_vec()
+    let go: freemix.protocol.CueDeskCommand = .Go { list: 1, cue: .None, selected: .None }
+    let arm: freemix.protocol.CueDeskCommand = .Arm { list: 1, cue: .Some(3), in_ms: 5, selected: .None }
+    let stop: freemix.protocol.CueDeskCommand = .Stop { list: 1 }
+    let reset: freemix.protocol.CueDeskCommand = .Reset { list: 1 }
+    let confirm: freemix.protocol.CueDeskCommand = .Confirm { list: 1 }
+    for cmd in [go, arm, stop, reset] { assert cue_board_issue(status, cues, cmd).is_none() }
+    assert cue_board_target(status, go) == .Some(2) && cue_board_target(status, arm) == .Some(3) && cue_board_target(status, stop).is_none()
+    assert cue_board_issue(status, cues, confirm) == .Some("nothing_held")
+    assert cue_board_issue(status, cues, .Go { list: 2, cue: .None, selected: .None }) == .Some("unknown_cue_list")
+    assert cue_board_issue(status, cues, .Standby { list: 1, cue: 9 }) == .Some("unknown_cue")
+    assert cue_board_issue(status, cues, .Arm { list: 1, cue: .None, in_ms: 0, selected: .None }) == .Some("invalid_cue_command")
+    cues[1].needs.selection = true
+    cues[1].needs.edit = true
+    assert cue_board_issue(status, cues, go) == .Some("unbound") && cue_board_needs(status, cues, go).edit
+    assert cue_board_issue(status, cues, .Go { list: 1, cue: .None, selected: .Some(freemix.protocol.WireInputId { value: 4 }) }).is_none()
+    cues[1].needs.blocked = .Some("cue_loop")
+    assert cue_board_issue(status, cues, go) == .Some("cue_loop")
+    // Standby does not run the cue.
+    assert cue_board_issue(status, cues, .Standby { list: 1, cue: 2 }).is_none()
+    cues[1].enabled = false
+    assert cue_board_issue(status, cues, go) == .Some("cue_disabled") && cue_board_issue(status, cues, .Standby { list: 1, cue: 2 }) == .Some("cue_disabled")
+    status.standby = .None
+    assert cue_board_issue(status, cues, go) == .Some("no_cue_on_standby") && cue_board_issue(status, cues, .Skip { list: 1 }) == .Some("no_cue_on_standby")
+    status.confirm = .Some(freemix.protocol.CueDeskNeeds { audio: true })
+    assert cue_board_issue(status, cues, confirm).is_none() && cue_board_needs(status, cues, confirm).audio
+    status.unavailable = .Some("invalid_cursor")
+    assert cue_board_issue(status, cues, stop) == .Some("invalid_cursor") && cue_board_issue(status, cues, reset).is_none()
+    status.unavailable = .Some("missing_input")
+    assert cue_board_issue(status, cues, reset) == .Some("missing_input")
+}
+
+test "cue board: text shows state, timers, bindings, faults and needs" {
+    let status = cb_status()
+    assert cue_status_text(status, 10) == "list 1 name=\"Open \\\"A\\\"\" cues=3 standby=2 live=1"
+    status.waiting = .Some(freemix.protocol.CueDeskTimer { cue: 1, step: 2, due: .Frame { frame: 40 } })
+    status.armed = .Some(freemix.protocol.CueDeskTimer { cue: 3, step: 0, due: .Held { frames_left: 7 } })
+    status.targets = .Some(freemix.protocol.CueDeskTargets { preview: .None, program: .Some(freemix.protocol.WireInputId { value: 5 }), selected: .None })
+    status.fault = .Some(freemix.protocol.CueDeskFault { cue: 1, step: 0, issue: .None })
+    status.confirm = .Some(freemix.protocol.CueDeskNeeds { edit: true })
+    let line = cue_status_text(status, 10)
+    for part in ["waiting=cue:1,step:2,frames:30", "armed=cue:3,held:7", "bound=program:5", "fault=cue:1,step:0,unknown", "confirm=waiting confirm_needs=edit"] {
+        assert line.contains(part)
+    }
+    // An overdue timer reads zero.
+    assert cue_status_text(status, 99).contains("frames:0")
+    let cue = cb_cue(2)
+    cue.auto_follow = true
+    cue.enabled = false
+    cue.needs = freemix.protocol.CueDeskNeeds { blocked: .Some("cue_loop"), selection: true, audio: true }
+    assert cue_row_text(status, cue) == "  cue 2 name=\"Cue 2\" standby,off steps=take,wait follow needs=selection,audio blocked=cue_loop"
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let msg = freemix.protocol.CueDeskMessage { request_id: "q1", server, revision: 4, frame: 10, reply: .Index { lists: [] } }
+    assert cue_board_text(msg) == "Revision 4 frame 10\nNo cue lists\n"
+    msg.reply = .UnknownList { list: 9 }
+    assert cue_board_text(msg).contains("Cue list 9 does not exist")
+    msg.reply = .List { status, cues: [cb_cue(1), cb_cue(2), cb_cue(3)] }
+    assert cue_board_text(msg).contains("\n  cue 1 name=\"Cue 1\" live,played steps=take,wait\n")
+    assert cue_board_words("cue_loop").0 != cue_board_words("").0 && !cue_board_words("/secret").0.contains("secret")
+}

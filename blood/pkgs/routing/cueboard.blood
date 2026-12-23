@@ -1,0 +1,276 @@
+namespace freemix.routing
+
+// Cue list control shared by the CLI, the Studio console and the Studio Cue
+// page (RC-017): the grammar, the checks to make before sending, and the text.
+
+pub const CUE_BOARD_USAGE: str = "cues | cues LIST | cue go LIST [CUE] [selected:INPUT] | cue arm LIST [CUE] in:TIME [selected:INPUT] | cue standby LIST CUE | cue back|skip|stop|reset|confirm LIST"
+pub const CUE_BOARD_TIME_USAGE: str = "TIME = 1500ms, 90s or 2.5s, up to 24 hours. Without CUE, the one on standby fires. selected: gives the input that a cue marked needs=selection acts on."
+
+@derive(Copy, Eq, Show)
+pub enum CueBoardAction {
+    Help
+    Query(freemix.protocol.CueDeskQuery)
+    Run(freemix.protocol.CueDeskCommand)
+}
+
+/// The least role. A cue may need more, which its `needs` row tells.
+pub fn CueBoardAction.role(action: CueBoardAction) -> freemix.protocol.Role {
+    match action { .Run(_) => .Operator, _ => .Viewer }
+}
+
+pub fn cue_board_help() -> str { "  ${CUE_BOARD_USAGE}\n    ${CUE_BOARD_TIME_USAGE}\n" }
+
+/// Whether `parse_cue_board` takes this line.
+pub fn is_cue_board(words: [str]) -> bool { !words.is_empty() && (words[0] == "cue" || words[0] == "cues") }
+
+priv fn cue_digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 8 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Milliseconds in `1500ms`, `90s` or `2.5s`.
+pub fn cue_board_time(text: str) -> Option<u32> {
+    let limit = freemix.protocol.MAX_CUE_ARM_MS.to_u64()
+    let total: u64 = 0
+    if text.ends_with("ms") {
+        total = cue_digits(text[0..text.len() - 2].clone())?
+    } else {
+        if !text.ends_with("s") { return .None }
+        let parts = text[0..text.len() - 1].clone().split(".")
+        if parts.len() > 2 { return .None }
+        total = cue_digits(parts[0])? * 1_000
+        if parts.len() == 2 {
+            let part = cue_digits(parts[1])?
+            total += match parts[1].len() { 1 => part * 100, 2 => part * 10, 3 => part, _ => return .None }
+        }
+    }
+    if total == 0 || total > limit { return .None }
+    .Some(total.to_u32())
+}
+
+priv fn parse_cue_fire(words: [str], armed: bool) -> freemix.protocol.CueDeskCommand fails { Usage } {
+    let list = positive(words[2], "cue list ID")?
+    let cue: Option<u64> = .None
+    let in_ms: Option<u32> = .None
+    let chosen: Option<freemix.protocol.WireInputId> = .None
+    for i in 3..words.len() {
+        let word = words[i]
+        if word.starts_with("selected:") && chosen.is_none() {
+            chosen = .Some(input_id(word[9..])?)
+        } else if armed && word.starts_with("in:") && in_ms.is_none() {
+            in_ms = cue_board_time(word[3..].clone())
+            if in_ms.is_none() { fail problem(CUE_BOARD_TIME_USAGE) }
+        } else if i == 3 {
+            cue = .Some(positive(word, "cue ID")?)
+        } else { fail problem(CUE_BOARD_USAGE) }
+    }
+    if !armed { return .Go { list, cue, selected: chosen } }
+    let .Some(wait) = in_ms else { fail problem(CUE_BOARD_USAGE) }
+    .Arm { list, cue, in_ms: wait, selected: chosen }
+}
+
+/// Parses a line that starts with `cue` or `cues`. Errors repeat no argument.
+pub fn parse_cue_board(words: [str]) -> CueBoardAction fails { Usage } {
+    if !is_cue_board(words) || words.len() > 6 { fail problem(CUE_BOARD_USAGE) }
+    let count = words.len()
+    if count == 2 && words[1] == "help" { return .Help }
+    if words[0] == "cues" {
+        if count == 1 || (count == 2 && words[1] == "list") { return .Query(.Index) }
+        if count != 2 { fail problem(CUE_BOARD_USAGE) }
+        return .Query(.List { list: positive(words[1], "cue list ID")? })
+    }
+    if count < 3 { fail problem(CUE_BOARD_USAGE) }
+    if words[1] == "go" { return .Run(parse_cue_fire(words, false)?) }
+    if words[1] == "arm" { return .Run(parse_cue_fire(words, true)?) }
+    let list = positive(words[2], "cue list ID")?
+    let command: freemix.protocol.CueDeskCommand = match words[1] {
+        "standby" if count == 4 => .Standby { list, cue: positive(words[3], "cue ID")? },
+        "back" if count == 3 => .Back { list },
+        "skip" if count == 3 => .Skip { list },
+        "stop" if count == 3 => .Stop { list },
+        "reset" if count == 3 => .Reset { list },
+        "confirm" if count == 3 => .Confirm { list },
+        _ => fail problem(CUE_BOARD_USAGE),
+    }
+    .Run(command)
+}
+
+// ---- Checks --------------------------------------------------------------
+
+pub fn cue_board_row(cues: [freemix.protocol.CueDeskCue], id: u64) -> Option<freemix.protocol.CueDeskCue> {
+    for cue in cues { if cue.id == id { return .Some(cue.clone()) } }
+    .None
+}
+
+/// The cue that a GO or an arm fires.
+pub fn cue_board_target(status: freemix.protocol.CueDeskStatus, cmd: freemix.protocol.CueDeskCommand) -> Option<u64> {
+    match cmd {
+        .Go { cue, .. } | .Arm { cue, .. } => if cue.is_some() { cue } else { status.standby },
+        _ => .None,
+    }
+}
+
+/// What the command needs besides the Transition permission.
+pub fn cue_board_needs(status: freemix.protocol.CueDeskStatus, cues: [freemix.protocol.CueDeskCue],
+    cmd: freemix.protocol.CueDeskCommand) -> freemix.protocol.CueDeskNeeds {
+    if cmd is .Confirm { .. } && status.confirm is .Some(needs) { return needs.clone() }
+    if cue_board_target(status, cmd) is .Some(id) && cue_board_row(cues, id) is .Some(cue) { return cue.needs.clone() }
+    freemix.protocol.CueDeskNeeds {}
+}
+
+/// Why the daemon would refuse the command on this picture of the list, as
+/// its issue code. The daemon decides again. Stop is never held back for
+/// having nothing to stop, because the picture may be old.
+pub fn cue_board_issue(status: freemix.protocol.CueDeskStatus, cues: [freemix.protocol.CueDeskCue],
+    cmd: freemix.protocol.CueDeskCommand) -> Option<str> {
+    if (try cmd.validate()).is_err() { return .Some("invalid_cue_command") }
+    if cmd.list() != status.list { return .Some("unknown_cue_list") }
+    if status.unavailable is .Some(why) && !(cmd is .Reset { .. } && why == "invalid_cursor") { return .Some(why.clone()) }
+    let target: Option<u64> = match cmd {
+        .Go { .. } | .Arm { .. } => {
+            let next = cue_board_target(status, cmd)
+            if next.is_none() { return .Some("no_cue_on_standby") }
+            next
+        },
+        .Standby { cue, .. } => .Some(cue),
+        .Skip { .. } => return if status.standby.is_none() { .Some("no_cue_on_standby") } else { .None },
+        .Confirm { .. } => {
+            let .Some(needs) = status.confirm else { return .Some("nothing_held") }
+            return needs.blocked.clone()
+        },
+        .Back { .. } | .Stop { .. } | .Reset { .. } => return .None,
+    }
+    let .Some(cue) = cue_board_row(cues, target ?? 0) else { return .Some("unknown_cue") }
+    if !cue.enabled { return .Some("cue_disabled") }
+    let chosen: Option<freemix.protocol.WireInputId> = match cmd {
+        .Go { selected, .. } | .Arm { selected, .. } => selected,
+        _ => return .None,
+    }
+    if cue.needs.blocked is .Some(why) { return .Some(why.clone()) }
+    if cue.needs.selection && chosen.is_none() { return .Some("unbound") }
+    .None
+}
+
+/// Fixed English and Spanish words for an issue code. An unknown code is not
+/// repeated.
+pub fn cue_board_words(issue: str) -> (str, str) {
+    match issue {
+        "invalid_list" => ("This saved list is not valid.", "La lista guardada no es válida."),
+        "unsaved_list" => ("This list is not saved in the show.", "La lista no está guardada en el proyecto."),
+        "invalid_cursor" => ("The saved position does not fit this list. Reset it.", "La posición guardada no sirve. Reinicia la lista."),
+        "missing_input" => ("A cue uses an input that is not in the show.", "Un cue usa una entrada que no existe."),
+        "missing_stream" => ("A cue uses a stream that is not in the show.", "Un cue usa un stream que no existe."),
+        "missing_cue" => ("A cue fires a cue that does not exist.", "Un cue lanza otro que no existe."),
+        "cue_loop" => ("A cue leads back to itself.", "Un cue vuelve a sí mismo."),
+        "script_unsupported" => ("Cues cannot run scripts yet.", "Los cues aún no ejecutan scripts."),
+        "page_unsupported" => ("Cues cannot turn pages yet.", "Los cues aún no cambian de página."),
+        "invalid_delay" => ("A cue has a delay the show rate cannot time.", "Un cue tiene una espera no válida."),
+        "unknown_cue_list" => ("This cue list was removed.", "La lista ya no existe."),
+        "unknown_cue" => ("This cue was removed.", "El cue ya no existe."),
+        "no_cue_on_standby" => ("No cue is on standby.", "No hay ningún cue en espera."),
+        "cue_disabled" => ("This cue is turned off.", "El cue está desactivado."),
+        "nested_selection" => ("A cue fired from a timer cannot use the selected input.", "Un cue temporizado no puede usar la entrada elegida."),
+        "nothing_held" => ("No timer is on hold.", "No hay temporizadores retenidos."),
+        "unbound" => ("This cue acts on the selected input. Choose one first.", "El cue usa la entrada elegida. Elige una."),
+        "unbound_target" => ("The input of this step was not bound.", "La entrada de este paso no estaba asignada."),
+        "unknown_input" => ("The selected input was removed.", "La entrada elegida ya no existe."),
+        "no_free_overlay" => ("Every overlay channel is in use.", "Todos los canales están ocupados."),
+        "conflicting_takes" => ("The cue takes Program twice on one frame.", "El cue cambia Programa dos veces a la vez."),
+        "cue_budget" => ("The cue runs too many steps on one frame.", "El cue ejecuta demasiados pasos a la vez."),
+        "cue_nesting" => ("Cues fire each other too deeply.", "Demasiados cues encadenados."),
+        "out_of_range" => ("The time is out of range.", "El tiempo está fuera de rango."),
+        "invalid_cue_command" => ("Check the cue command.", "Revisa la orden del cue."),
+        "permission_denied" => ("Your role does not allow this.", "Tu rol no lo permite."),
+        "project_locked" => ("The show is locked.", "El proyecto está bloqueado."),
+        _ => ("The daemon refused this.", "El servidor lo rechazó."),
+    }
+}
+
+// ---- Text ----------------------------------------------------------------
+
+/// Frames left at `frame`, and whether the timer is on hold.
+pub fn cue_timer_left(timer: freemix.protocol.CueDeskTimer, frame: u64) -> (u64, bool) {
+    match timer.due { .Frame { frame: due } => (due.saturating_sub(frame), false), .Held { frames_left } => (frames_left, true) }
+}
+
+priv fn cue_timer_text(timer: freemix.protocol.CueDeskTimer, frame: u64) -> str {
+    let left = cue_timer_left(timer, frame)
+    let step = if timer.step == 0 { "" } else { ",step:${timer.step}" }
+    "cue:${timer.cue}${step},${if left.1 { "held" } else { "frames" }}:${left.0}"
+}
+
+priv fn cue_targets_text(targets: freemix.protocol.CueDeskTargets) -> str {
+    let out: Vec<str> = []
+    if targets.preview is .Some(id) { out.push("preview:${id.value}") }
+    if targets.program is .Some(id) { out.push("program:${id.value}") }
+    if targets.selected is .Some(id) { out.push("selected:${id.value}") }
+    if out.is_empty() { "-" } else { std.text.join(out, ",") }
+}
+
+pub fn cue_needs_text(needs: freemix.protocol.CueDeskNeeds) -> str {
+    let out: Vec<str> = []
+    if needs.selection { out.push("selection") }
+    if needs.edit { out.push("edit") }
+    if needs.audio { out.push("audio") }
+    std.text.join(out, ",")
+}
+
+/// One line for a list, without a line end.
+pub fn cue_status_text(status: freemix.protocol.CueDeskStatus, frame: u64) -> str {
+    let out = "list ${status.list} name=${std.json.encode(status.name)} cues=${status.cues}"
+    if status.unavailable is .Some(why) { out.push(" unavailable=${why}") }
+    if status.standby is .Some(id) { out.push(" standby=${id}") }
+    if status.live is .Some(id) { out.push(" live=${id}") }
+    if status.waiting is .Some(timer) { out.push(" waiting=${cue_timer_text(timer, frame)}") }
+    if status.armed is .Some(timer) { out.push(" armed=${cue_timer_text(timer, frame)}") }
+    if status.targets is .Some(t) { out.push(" bound=${cue_targets_text(t)}") }
+    if status.armed_targets is .Some(t) { out.push(" armed_bound=${cue_targets_text(t)}") }
+    if status.fault is .Some(f) { out.push(" fault=cue:${f.cue},step:${f.step},${f.issue ?? "unknown"}") }
+    if status.confirm is .Some(needs) {
+        out.push(" confirm=${if needs.blocked is .Some(why) { why.clone() } else { "waiting" }}")
+        let extra = cue_needs_text(needs)
+        if !extra.is_empty() { out.push(" confirm_needs=${extra}") }
+    }
+    out
+}
+
+/// One line for a cue, without a line end.
+pub fn cue_row_text(status: freemix.protocol.CueDeskStatus, cue: freemix.protocol.CueDeskCue) -> str {
+    let marks: Vec<str> = []
+    if status.standby == .Some(cue.id) { marks.push("standby") }
+    if status.live == .Some(cue.id) { marks.push("live") }
+    if status.played.contains(cue.id) { marks.push("played") }
+    if !cue.enabled { marks.push("off") }
+    let steps = cue.steps.map { step => step.token() }
+    let out = "  cue ${cue.id} name=${std.json.encode(cue.name)}"
+    if !marks.is_empty() { out.push(" ${std.text.join(marks, ",")}") }
+    out.push(" steps=${if steps.is_empty() { "-" } else { std.text.join(steps, ",") }}")
+    if cue.auto_follow { out.push(" follow") }
+    let needs = cue_needs_text(cue.needs)
+    if !needs.is_empty() { out.push(" needs=${needs}") }
+    if cue.needs.blocked is .Some(why) { out.push(" blocked=${why}") }
+    out
+}
+
+/// The whole answer to `cues` or `cues LIST`.
+pub fn cue_board_text(msg: freemix.protocol.CueDeskMessage) -> str {
+    let out = "Revision ${msg.revision} frame ${msg.frame}\n"
+    match msg.reply {
+        .Index { lists } => {
+            if lists.is_empty() { out.push("No cue lists\n") }
+            for status in lists { out.push("${cue_status_text(status, msg.frame)}\n") }
+        },
+        .List { status, cues } => {
+            out.push("${cue_status_text(status, msg.frame)}\n")
+            for cue in cues { out.push("${cue_row_text(status, cue)}\n") }
+        },
+        .UnknownList { list } => out.push("Cue list ${list} does not exist\n"),
+    }
+    out
+}

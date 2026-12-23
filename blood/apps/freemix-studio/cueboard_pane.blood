@@ -1,0 +1,194 @@
+namespace freemix_studio_main
+
+// The Cue page of the Outputs window. The host owns the session: it calls
+// `cue_board_frame` once per pass and performs what that returns.
+
+priv struct CueBoardLine { button: Ref, mark: TextLine, name: TextLine, steps: TextLine, spoken: str = "" }
+
+priv struct CueBoardPane {
+    root: Ref
+    summary: TextLine
+    lists: Picker<u64>
+    pages: TextLine
+    place: TextLine
+    timers: TextLine
+    fault: TextLine
+    lines: Vec<CueBoardLine>
+    detail: TextLine
+    input: Picker<u64>
+    binding: TextLine
+    targets: TextLine
+    wait: Ref
+    buttons: Vec<(i64, Ref)>
+    hint: TextLine
+    // What the controls were last painted with. Only a difference from this
+    // is the operator's doing.
+    list_shown: u64 = 0
+    input_shown: u64 = 0
+    wait_shown: str = ""
+    again_shown: i64 = 0
+    held_shown: bool = false
+    seen: CueBoardSeen = CueBoardSeen {}
+}
+
+priv fn cue_board_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+    let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
+    OutputKit.speak(view, words(spoken))
+    OutputKit.tip(view, words(spoken))
+    view
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_cue_board_pane(root: Ref, picks: Ref) -> CueBoardPane needs { OutputKit } {
+    let buttons: Vec<(i64, Ref)> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let lists = picker<u64>(root, "Cue list / Lista de cues", "Cue list to run. / Lista de cues que se controla.", 16.0, 88.0, 330.0)
+    let pages = text_line(root, 356.0, 93.0, 116.0)
+    buttons.push((CB_PREVIOUS, cue_board_button(root, picks, "Previous", "Previous cues. / Cues anteriores.", CB_PREVIOUS, 474.0, 87.0, 98.0)))
+    buttons.push((CB_NEXT, cue_board_button(root, picks, "Next", "Next cues. / Cues siguientes.", CB_NEXT, 570.0, 87.0, 94.0)))
+    let place = text_line(root, 20.0, 122.0, 640.0, true)
+    let timers = text_line(root, 20.0, 143.0, 640.0)
+    let fault = text_line(root, 20.0, 164.0, 640.0, true)
+    OutputKit.ink(fault.view, OutputKit.red(OutputKit.color_class()))
+    let lines: Vec<CueBoardLine> = []
+    for i in 0..CB_ROWS {
+        let y = 190.0 + i.to_f64() * 21.0
+        lines.push(CueBoardLine { button: push_button(root, picks, "", CB_ROW + i.to_i64(), spot(15.0, y - 2.0, 60.0, 22.0)),
+            mark: text_line(root, 80.0, y, 140.0, true), name: text_line(root, 224.0, y, 216.0), steps: text_line(root, 444.0, y, 216.0) })
+    }
+    let detail = text_line(root, 20.0, 406.0, 640.0, true)
+    caption_at(root, 20.0, 434.0, 110.0, "Selected input")
+    let input = picker<u64>(root, "Input for cues that use the selected one / Entrada elegida para los cues",
+        "Sent with GO and Arm when the cue uses the selected input. / Se envía si el cue usa la entrada elegida.", 130.0, 430.0, 250.0)
+    let binding = text_line(root, 390.0, 434.0, 270.0)
+    let targets = text_line(root, 20.0, 460.0, 640.0)
+    buttons.push((CB_GO, cue_board_button(root, picks, "GO", "Fire the cue on standby. / Lanzar el cue en espera.", CB_GO, 15.0, 488.0, 150.0)))
+    buttons.push((CB_STANDBY, cue_board_button(root, picks, "Standby chosen", "Put the chosen cue on standby. / Poner en espera el cue elegido.",
+        CB_STANDBY, 167.0, 488.0, 163.0)))
+    buttons.push((CB_BACK, cue_board_button(root, picks, "Back", "Move standby to the cue before. / Volver al cue anterior.", CB_BACK, 332.0, 488.0, 163.0)))
+    buttons.push((CB_SKIP, cue_board_button(root, picks, "Skip", "Move standby on without firing. / Saltar sin lanzar.", CB_SKIP, 497.0, 488.0, 167.0)))
+    buttons.push((CB_ARM, cue_board_button(root, picks, "Arm", "Fire the cue on standby after this time. / Lanzar tras este tiempo.", CB_ARM, 15.0, 524.0, 80.0)))
+    caption_at(root, 100.0, 529.0, 20.0, "in")
+    let wait = input_field(root, "Seconds until the armed cue fires / Segundos hasta lanzar", "0.001 to 86400 seconds. / Segundos.", 122.0, 527.0, 60.0)
+    caption_at(root, 188.0, 529.0, 60.0, "seconds")
+    buttons.push((CB_CONFIRM, cue_board_button(root, picks, "Confirm timers", "Start the timers held since a restart. Their steps can go on air. / Reanudar los temporizadores retenidos.",
+        CB_CONFIRM, 250.0, 524.0, 140.0)))
+    buttons.push((CB_STOP, cue_board_button(root, picks, "Stop", "Press twice. Drops waiting steps, the armed cue and held timers. / Pulsa dos veces para detener.",
+        CB_STOP, 392.0, 524.0, 135.0)))
+    buttons.push((CB_RESET, cue_board_button(root, picks, "Reset", "Press twice. Starts the list over. / Pulsa dos veces para reiniciar la lista.",
+        CB_RESET, 529.0, 524.0, 135.0)))
+    caption_at(root, 20.0, 566.0, 640.0, "Firing a cue also drops the steps still waiting in its list. / Lanzar un cue descarta los pasos pendientes.")
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    CueBoardPane { root, summary, lists, pages, place, timers, fault, lines: move lines, detail, input, binding, targets, wait, buttons: move buttons, hint }
+}
+
+// Takes what the operator changed since the last pass.
+priv fn cue_board_collect(mut p: CueBoardPane, mut s: CueBoardState, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    if selected(p.lists) is .Some(list) && list != p.list_shown {
+        p.list_shown = list
+        if s.lists is .Some(rows) && (rows.any { row => row.list == list }) { cue_board_choose_list(mut s, list) }
+    }
+    if selected(p.input) is .Some(input) && input != p.input_shown {
+        p.input_shown = input
+        cue_board_choose_input(mut s, view, input)
+        cue_board_say(mut s, "")
+    }
+    let wait = exact_text(p.wait)
+    if wait != p.wait_shown {
+        p.wait_shown = wait.clone()
+        s.wait = move wait
+        cue_board_say(mut s, "")
+    }
+}
+
+priv fn paint_cue_board_rows(mut p: CueBoardPane, s: CueBoardState) needs { OutputKit } {
+    let rows = cue_board_rows(s)
+    for i in 0..p.lines.len() {
+        let cue: Option<freemix.protocol.CueDeskCue> = if s.open is .Some(open) && i < rows.len() {
+            freemix.routing.cue_board_row(open.cues, rows[i])
+        } else { .None }
+        OutputKit.hide(p.lines[i].button, cue.is_none())
+        let .Some(row) = cue else {
+            tool_line(mut p.lines[i].mark, "")
+            tool_line(mut p.lines[i].name, "")
+            tool_line(mut p.lines[i].steps, "")
+            continue
+        }
+        let mark = if s.open is .Some(open) { cue_board_mark(open.status, row) } else { "" }
+        let chosen = row.id == s.cue
+        let title = "${if chosen { "▸ " } else { "" }}${s.page * CB_ROWS + i + 1}"
+        let spoken = "Choose / Elegir ${row.id} ${row.name}, ${mark}${if chosen { ", chosen / elegido" } else { "" }}"
+        if p.lines[i].spoken != "${title} ${spoken}" {
+            p.lines[i].spoken = "${title} ${spoken}"
+            OutputKit.title(p.lines[i].button, words(title))
+            OutputKit.speak(p.lines[i].button, words(spoken))
+        }
+        tool_line(mut p.lines[i].mark, mark)
+        tool_line(mut p.lines[i].name, "${row.id}   ${row.name}")
+        tool_line(mut p.lines[i].steps, cue_board_steps(row))
+    }
+}
+
+priv fn paint_cue_board(mut p: CueBoardPane, s: CueBoardState, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    tool_line(mut p.summary, cue_board_header(s))
+    fill_picker(mut p.lists, cue_board_choices(s))
+    pick_value(p.lists, s.list)
+    p.list_shown = selected(p.lists) ?? 0
+    OutputKit.enable(p.lists.view, s.online && !p.lists.values.is_empty())
+    let count = if s.open is .Some(open) { open.cues.len() } else { 0 }
+    put(mut p.pages, if s.open.is_none() { "" } else { title_desk_range(s.page, CB_ROWS, count) })
+    tool_line(mut p.place, cue_board_place(s))
+    put(mut p.timers, cue_board_timers(s, view))
+    let held = s.open is .Some(open) && open.status.confirm.is_some()
+    if held != p.held_shown {
+        p.held_shown = held
+        let c = OutputKit.color_class()
+        OutputKit.ink(p.timers.view, if held { OutputKit.orange(c) } else { OutputKit.plain_color(c) })
+    }
+    tool_line(mut p.fault, cue_board_fault(s))
+    paint_cue_board_rows(mut p, s)
+    tool_line(mut p.detail, cue_board_detail(s))
+    let inputs: Vec<(u64, str)> = [(0u64, "None")]
+    for row in view.catalogue { inputs.push((row.input.value, "${row.input.value}   ${row.name}")) }
+    fill_picker(mut p.input, inputs)
+    pick_value(p.input, s.input)
+    p.input_shown = selected(p.input) ?? 0
+    OutputKit.enable(p.input.view, s.online)
+    tool_line(mut p.binding, cue_board_binding_hint(s))
+    tool_line(mut p.targets, cue_board_bindings(s, view))
+    put_field(p.wait, s.wait)
+    p.wait_shown = exact_text(p.wait)
+    for row in p.buttons {
+        OutputKit.enable(row.1, match row.0 {
+            CB_PREVIOUS => s.page > 0,
+            CB_NEXT => s.page < title_desk_last_page(count, CB_ROWS),
+            tag => cue_board_plan(s, view, tag).is_ok(),
+        })
+        if p.again_shown != s.again && (row.0 == CB_STOP || row.0 == CB_RESET) {
+            let name = if row.0 == CB_STOP { "Stop" } else { "Reset" }
+            OutputKit.title(row.1, words(if s.again == row.0 { "${name}: again" } else { name }))
+        }
+    }
+    p.again_shown = s.again
+    tool_line(mut p.hint, cue_board_hint(s, view))
+    p.seen = cue_board_seen(s)
+}
+
+/// One pass of the page: takes what was changed, follows the session,
+/// repaints and returns the next query. `now` is in nanoseconds.
+priv fn cue_board_frame(mut p: CueBoardPane, mut s: CueBoardState, view: freemix.studio_admin.OutputView, now: u64) -> Option<CueBoardOperation> needs { OutputKit } {
+    cue_board_collect(mut p, mut s, view)
+    cue_board_sync(mut s, view, now / 1_000_000)
+    let next = cue_board_next(mut s, view)
+    paint_cue_board(mut p, s, view)
+    next
+}
+
+/// Handles the tag of a pressed control or menu item from CB_FIRST to CB_LAST.
+/// Send a returned command now: it was planned for this very picture.
+priv fn cue_board_pressed(mut p: CueBoardPane, mut s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<CueBoardOperation> needs { OutputKit } {
+    cue_board_collect(mut p, mut s, view)
+    cue_board_sync(mut s, view, now / 1_000_000)
+    cue_board_press(mut s, view, tag, p.seen)
+}

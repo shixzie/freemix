@@ -1,0 +1,567 @@
+namespace freemix_studio_main
+
+// The Cue page without AppKit (RC-017): which list is open, which cue and
+// input the operator chose, and the next request for the daemon. One command
+// and one query are out at a time. Only the daemon runs due steps.
+
+priv const CB_FIRST: i64 = 1001
+priv const CB_GO: i64 = 1001
+priv const CB_ARM: i64 = 1002
+priv const CB_STANDBY: i64 = 1003
+priv const CB_BACK: i64 = 1004
+priv const CB_SKIP: i64 = 1005
+priv const CB_STOP: i64 = 1006
+priv const CB_RESET: i64 = 1007
+priv const CB_CONFIRM: i64 = 1008
+priv const CB_PREVIOUS: i64 = 1009
+priv const CB_NEXT: i64 = 1010
+priv const CB_ROW: i64 = 1021
+priv const CB_ROWS: u64 = 10
+priv const CB_LAST: i64 = 1099
+
+// An unanswered query is repeated after ASK. Answered ones keep PACE apart,
+// so that a busy show does not turn into constant asking.
+priv const CUE_BOARD_ASK_MS: u64 = 1_000
+priv const CUE_BOARD_PACE_MS: u64 = 200
+// Stop and Reset must be pressed again within this time.
+priv const CUE_BOARD_AGAIN_MS: u64 = 4_000
+// The second click of a double click must not fire the next cue.
+priv const CUE_BOARD_GO_GAP_MS: u64 = 400
+
+/// What the page asks its host to do. Every command is answered once through
+/// `cue_board_answer`, unless the session goes offline.
+@derive(Eq, Show)
+priv enum CueBoardOperation {
+    Query { query: freemix.protocol.CueDeskQuery }
+    /// `revision` is the one the operator saw.
+    Submit { token: u64, command: freemix.protocol.CueDeskCommand, revision: u64 }
+}
+
+@derive(Eq, Show)
+priv enum CueBoardAnswer {
+    Accepted { token: u64, revision: u64 }
+    /// `issue` is the daemon's issue code. Its message is never shown.
+    Refused { token: u64, issue: str }
+}
+
+/// The open list, as the daemon described it when the page's clock read `at_ms`.
+priv struct CueBoardOpen {
+    status: freemix.protocol.CueDeskStatus
+    cues: Vec<freemix.protocol.CueDeskCue>
+    revision: u64
+    frame: u64
+    at_ms: u64
+}
+
+/// What was on screen when a control was pressed.
+@derive(Eq)
+priv struct CueBoardSeen {
+    list: u64 = 0
+    cue: u64 = 0
+    rows: Vec<u64> = []
+    standby: Option<freemix.protocol.CueDeskCue> = .None
+    waiting: Option<freemix.protocol.CueDeskTimer> = .None
+    armed: Option<freemix.protocol.CueDeskTimer> = .None
+}
+
+priv struct CueBoardFlight { token: u64, tag: i64 }
+
+priv struct CueBoardState {
+    online: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    lists: Option<Vec<freemix.protocol.CueDeskStatus>> = .None
+    lists_revision: u64 = 0
+    list: u64 = 0
+    open: Option<CueBoardOpen> = .None
+    // The chosen cue, and the input that cues act on as the selected one.
+    // 0 is none. Neither is ever guessed.
+    cue: u64 = 0
+    input: u64 = 0
+    page: u64 = 0
+    wait: str = "5"
+    // Stop or Reset, pressed once, and until when the second press counts.
+    again: i64 = 0
+    again_until: u64 = 0
+    went_ms: Option<u64> = .None
+    flight: Option<CueBoardFlight> = .None
+    landed: u64 = 0
+    tokens: u64 = 0
+    asked: Option<(freemix.protocol.CueDeskQuery, u64)> = .None
+    index_ms: Option<u64> = .None
+    list_ms: Option<u64> = .None
+    now_ms: u64 = 0
+    note: str = ""
+    warn: bool = false
+}
+
+priv fn cue_board_say(mut s: CueBoardState, text: str, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn cue_board_reason(issue: str) -> str {
+    let text = freemix.routing.cue_board_words(issue)
+    "${text.0} / ${text.1}"
+}
+
+// ---- Server to screen ----------------------------------------------------
+
+priv fn cue_board_calm(mut s: CueBoardState) {
+    s.again = 0
+    s.again_until = 0
+}
+
+priv fn cue_board_close(mut s: CueBoardState) {
+    s.open = .None
+    s.cue = 0
+    s.page = 0
+    s.asked = .None
+    s.list_ms = .None
+    cue_board_calm(mut s)
+}
+
+/// Opens another list.
+priv fn cue_board_choose_list(mut s: CueBoardState, list: u64) {
+    if list == s.list { return }
+    s.list = list
+    cue_board_close(mut s)
+    cue_board_say(mut s, "")
+}
+
+/// Chooses the input that cues act on as the selected one, or 0 for none.
+priv fn cue_board_choose_input(mut s: CueBoardState, view: freemix.studio_admin.OutputView, input: u64) {
+    s.input = if input != 0 && catalogue_row(view, input).is_none() { 0 } else { input }
+}
+
+priv fn cue_board_disconnect(mut s: CueBoardState) {
+    if s.flight.is_some() {
+        cue_board_say(mut s, "Connection lost. Check whether the last cue ran. / Conexión perdida. Comprueba si se ejecutó el último cue.")
+    }
+    s.online = false
+    s.flight = .None
+    s.landed = 0
+    s.lists = .None
+    s.lists_revision = 0
+    s.index_ms = .None
+    let (cue, page) = (s.cue, s.page)
+    cue_board_close(mut s)
+    s.cue = cue
+    s.page = page
+}
+
+/// Follows the session. Call once per frame, before anything else.
+priv fn cue_board_sync(mut s: CueBoardState, view: freemix.studio_admin.OutputView, now_ms: u64) {
+    s.now_ms = now_ms
+    if !view.online {
+        if s.online { cue_board_disconnect(mut s) }
+        return
+    }
+    s.online = true
+    if s.again != 0 && now_ms >= s.again_until { cue_board_calm(mut s) }
+    if s.input != 0 && catalogue_row(view, s.input).is_none() {
+        s.input = 0
+        cue_board_say(mut s, cue_board_reason("unknown_input"))
+    }
+}
+
+/// Takes the daemon's answer to a query. False when it is of no use: late,
+/// invalid, or about another list.
+priv fn cue_board_receive(mut s: CueBoardState, msg: freemix.protocol.CueDeskMessage) -> bool {
+    if !s.online || (try msg.validate()).is_err() { return false }
+    if s.server != .Some(msg.server.clone()) {
+        if s.server is .Some(old) {
+            cue_board_disconnect(mut s)
+            s.online = true
+            // Another show may use the same IDs for other things.
+            if old.project_id != msg.server.project_id {
+                cue_board_close(mut s)
+                s.list = 0
+                s.input = 0
+            }
+        }
+        s.server = .Some(msg.server.clone())
+    }
+    let query: freemix.protocol.CueDeskQuery = match msg.reply {
+        .Index { .. } => .Index, .List { status, .. } => .List { list: status.list }, .UnknownList { list } => .List { list },
+    }
+    if s.asked is .Some(last) && last.0 == query { s.asked = .None }
+    match msg.reply {
+        .Index { lists } => {
+            if s.lists.is_some() && msg.revision < s.lists_revision { return false }
+            s.lists = .Some(lists.clone())
+            s.lists_revision = msg.revision
+            if !(lists.any { row => row.list == s.list }) {
+                if s.list != 0 { cue_board_say(mut s, cue_board_reason("unknown_cue_list")) }
+                s.list = if lists.is_empty() { 0 } else { lists[0].list }
+                cue_board_close(mut s)
+            }
+        },
+        .List { status, cues } => {
+            if status.list != s.list { return false }
+            if s.open is .Some(open) && (msg.revision < open.revision || (msg.revision == open.revision && msg.frame < open.frame)) { return false }
+            s.open = .Some(CueBoardOpen { status: status.clone(), cues: cues.clone(), revision: msg.revision, frame: msg.frame, at_ms: s.now_ms })
+            s.page = std.num.min(s.page, title_desk_last_page(cues.len(), CB_ROWS))
+            if s.cue != 0 && freemix.routing.cue_board_row(cues, s.cue).is_none() {
+                s.cue = 0
+                cue_board_say(mut s, cue_board_reason("unknown_cue"))
+            }
+        },
+        .UnknownList { list } => {
+            if list != s.list { return false }
+            // The next index says which lists are left.
+            s.open = .None
+            s.lists = .None
+        },
+    }
+    true
+}
+
+/// The engine frame about now. The daemon only reports frames with changes.
+priv fn cue_board_frame_now(s: CueBoardState, view: freemix.studio_admin.OutputView) -> u64 {
+    let .Some(open) = s.open else { return view.mix_frame }
+    let rate = view.show_rate
+    let ran: u64 = if rate.den == 0 { 0 } else {
+        std.num.min(s.now_ms.saturating_sub(open.at_ms), 86_400_000).saturating_mul(rate.num) / (1_000 * rate.den)
+    }
+    std.num.max(view.mix_frame, open.frame.saturating_add(ran))
+}
+
+priv fn cue_board_overdue(s: CueBoardState, view: freemix.studio_admin.OutputView) -> bool {
+    let .Some(open) = s.open else { return false }
+    let frame = cue_board_frame_now(s, view)
+    for timer in [open.status.waiting, open.status.armed] {
+        if timer is .Some(t) && t.due is .Frame { frame: due } && due < frame { return true }
+    }
+    false
+}
+
+/// The next query, if one is due.
+priv fn cue_board_next(mut s: CueBoardState, view: freemix.studio_admin.OutputView) -> Option<CueBoardOperation> {
+    if !s.online { return .None }
+    let now = s.now_ms
+    if s.asked is .Some(last) && now >= last.1 && now - last.1 < CUE_BOARD_ASK_MS { return .None }
+    let index = s.lists.is_none() || s.lists_revision < view.revision
+    let list = s.list != 0 && (match s.open {
+        .Some(open) => open.revision < std.num.max(view.revision, s.landed) || cue_board_overdue(s, view),
+        .None => s.lists.is_some(),
+    })
+    let query: freemix.protocol.CueDeskQuery = if list && cue_board_rested(s.list_ms, now) {
+        s.list_ms = .Some(now)
+        .List { list: s.list }
+    } else if index && cue_board_rested(s.index_ms, now) {
+        s.index_ms = .Some(now)
+        .Index
+    } else { return .None }
+    s.asked = .Some((query, now))
+    .Some(.Query { query })
+}
+
+priv fn cue_board_rested(last: Option<u64>, now: u64) -> bool {
+    if last is .Some(at) { now < at || now - at >= CUE_BOARD_PACE_MS } else { true }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// Why no cue command can be sent now, or "".
+priv fn cue_board_blocked(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+    if !view.online || !s.online { return "Waiting for the daemon. / Esperando al servidor." }
+    if s.lists is .Some(lists) && lists.is_empty() { return "This show has no cue lists. / El proyecto no tiene listas de cues." }
+    let .Some(open) = s.open else { return "Loading the cue list. / Cargando la lista." }
+    if s.flight.is_some() || view.busy || open.revision < s.landed { return "Waiting for the last change. / Esperando el último cambio." }
+    if !view.can_take_mix { return "Running cues needs the operator or admin role. / Requiere el rol operador o administrador." }
+    ""
+}
+
+priv fn cue_board_bound(s: CueBoardState, needs: freemix.protocol.CueDeskNeeds) -> Option<freemix.protocol.WireInputId> {
+    if needs.selection && s.input != 0 { .Some(input_wire(s.input)) } else { .None }
+}
+
+/// The command behind a button, or why it is off. GO and Arm name the cue
+/// shown on standby, so that they never fire one the operator has not seen.
+priv fn cue_board_plan(s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64) -> Result<freemix.protocol.CueDeskCommand, str> {
+    let why = cue_board_blocked(s, view)
+    if !why.is_empty() { return .Err(why) }
+    let .Some(open) = s.open else { return .Err(why) }
+    let list = s.list
+    let command: freemix.protocol.CueDeskCommand = match tag {
+        CB_GO | CB_ARM => {
+            let next: freemix.protocol.CueDeskCommand = .Go { list, cue: open.status.standby, selected: .None }
+            let bound = cue_board_bound(s, freemix.routing.cue_board_needs(open.status, open.cues, next))
+            if tag == CB_GO { .Go { list, cue: open.status.standby, selected: bound } } else {
+                let .Some(in_ms) = freemix.routing.cue_board_time("${s.wait.trim()}s") else {
+                    return .Err("Enter 0.001 to 86400 seconds. / Escribe de 0.001 a 86400 segundos.")
+                }
+                .Arm { list, cue: open.status.standby, in_ms, selected: bound }
+            }
+        },
+        CB_STANDBY => {
+            if s.cue == 0 { return .Err("Choose a cue in the list. / Elige un cue de la lista.") }
+            if open.status.standby == .Some(s.cue) { return .Err("This cue is already on standby. / El cue ya está en espera.") }
+            .Standby { list, cue: s.cue }
+        },
+        CB_BACK => .Back { list },
+        CB_SKIP => .Skip { list },
+        CB_STOP => .Stop { list },
+        CB_RESET => .Reset { list },
+        CB_CONFIRM => .Confirm { list },
+        _ => return .Err(""),
+    }
+    if freemix.routing.cue_board_issue(open.status, open.cues, command) is .Some(issue) { return .Err(cue_board_reason(issue)) }
+    if freemix.routing.cue_board_needs(open.status, open.cues, command).edit && view.edit_refusal is .Some(refusal) {
+        return .Err("This cue edits the show: ${refusal}. / El cue edita el proyecto.")
+    }
+    .Ok(command)
+}
+
+/// The IDs of the cues on the page shown.
+priv fn cue_board_rows(s: CueBoardState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(open) = s.open else { return out }
+    let first = s.page * CB_ROWS
+    for i in first..std.num.max(first, std.num.min(open.cues.len(), first + CB_ROWS)) { out.push(open.cues[i].id) }
+    out
+}
+
+priv fn cue_board_seen(s: CueBoardState) -> CueBoardSeen {
+    let seen = CueBoardSeen { list: s.list, cue: s.cue, rows: cue_board_rows(s) }
+    if s.open is .Some(open) {
+        seen.standby = freemix.routing.cue_board_row(open.cues, open.status.standby ?? 0)
+        seen.waiting = open.status.waiting
+        seen.armed = open.status.armed
+    }
+    seen
+}
+
+/// Presses a control of the picture the operator saw. If what it acts on is
+/// now something else, nothing is sent.
+priv fn cue_board_press(mut s: CueBoardState, view: freemix.studio_admin.OutputView, tag: i64, seen: CueBoardSeen) -> Option<CueBoardOperation> {
+    let again = s.again
+    cue_board_calm(mut s)
+    if tag == CB_PREVIOUS || tag == CB_NEXT {
+        let count = if s.open is .Some(open) { open.cues.len() } else { 0 }
+        s.page = if tag == CB_NEXT { std.num.min(s.page + 1, title_desk_last_page(count, CB_ROWS)) } else { s.page.saturating_sub(1) }
+        return .None
+    }
+    let now = cue_board_seen(s)
+    let row = tag >= CB_ROW && tag < CB_ROW + CB_ROWS.to_i64()
+    let same = seen.list == s.list && (match tag {
+        CB_GO | CB_ARM => seen.standby == now.standby,
+        CB_STANDBY => seen.cue == now.cue,
+        CB_CONFIRM => seen.waiting == now.waiting && seen.armed == now.armed,
+        _ => true,
+    })
+    if row {
+        let id = seen.rows.get_cloned((tag - CB_ROW).to_u64()) ?? 0
+        if same && s.open is .Some(open) && freemix.routing.cue_board_row(open.cues, id).is_some() {
+            s.cue = id
+            cue_board_say(mut s, "")
+            return .None
+        }
+        same = false
+    } else if tag < CB_FIRST || tag > CB_CONFIRM { return .None }
+    if !same {
+        cue_board_say(mut s, "The list changed. Look again before pressing. / La lista cambió. Revisa antes de pulsar.")
+        return .None
+    }
+    if tag == CB_GO && s.went_ms is .Some(at) && s.now_ms >= at && s.now_ms - at < CUE_BOARD_GO_GAP_MS { return .None }
+    let command = match cue_board_plan(s, view, tag) {
+        .Ok(command) => command,
+        .Err(why) => {
+            cue_board_say(mut s, why)
+            return .None
+        }
+    }
+    if (tag == CB_STOP || tag == CB_RESET) && again != tag {
+        s.again = tag
+        s.again_until = s.now_ms.saturating_add(CUE_BOARD_AGAIN_MS)
+        cue_board_say(mut s, "")
+        return .None
+    }
+    cue_board_say(mut s, "")
+    if tag == CB_GO { s.went_ms = .Some(s.now_ms) }
+    s.tokens += 1
+    s.flight = .Some(CueBoardFlight { token: s.tokens, tag })
+    let revision = if s.open is .Some(open) { open.revision } else { 0 }
+    .Some(.Submit { token: s.tokens, command, revision })
+}
+
+/// Reports what became of a command. Unknown tokens are ignored.
+priv fn cue_board_answer(mut s: CueBoardState, answer: CueBoardAnswer) -> bool {
+    let token = match answer { .Accepted { token, .. } => token, .Refused { token, .. } => token }
+    let .Some(flight) = s.flight else { return false }
+    if flight.token != token { return false }
+    let tag = flight.tag
+    s.flight = .None
+    // Either way the list is asked for again at once.
+    s.list_ms = .None
+    match answer {
+        .Accepted { revision, .. } => {
+            s.landed = std.num.max(s.landed, revision)
+            cue_board_say(mut s, match tag {
+                CB_GO => "Cue fired. / Cue lanzado.", CB_ARM => "Cue armed. / Cue armado.", CB_STOP => "Stopped. Program stays as it is. / Detenido.",
+                CB_RESET => "The list starts over. / La lista vuelve al inicio.", CB_CONFIRM => "Timers running. / Temporizadores en marcha.",
+                _ => "Standby moved. / Espera cambiada.",
+            }, false)
+        }
+        .Refused { issue, .. } => cue_board_say(mut s, cue_board_reason(issue)),
+    }
+    true
+}
+
+// ---- Words ---------------------------------------------------------------
+
+// No shortcuts yet: firing a cue needs a deliberate choice of key.
+priv fn cue_board_menu() -> Vec<MenuRow> {
+    [menu_row("Go", CB_GO), menu_row("Arm Cue", CB_ARM), menu_row("Put Chosen Cue on Standby", CB_STANDBY), menu_row("Standby Back", CB_BACK),
+        menu_row("Skip Standby Cue", CB_SKIP), menu_row("Confirm Held Timers", CB_CONFIRM), menu_row("Stop Cue List", CB_STOP),
+        menu_row("Reset Cue List", CB_RESET), menu_row("Previous Cues", CB_PREVIOUS), menu_row("Next Cues", CB_NEXT)].to_vec()
+}
+
+/// Whole seconds, rounded up, so that the line changes once a second.
+priv fn cue_board_clock(frames: u64, rate: freemix.types.FrameRate) -> str {
+    if rate.num == 0 || rate.den == 0 { return "${frames} frames" }
+    let ticks = frames.saturating_mul(rate.den)
+    let seconds = ticks / rate.num + (if ticks % rate.num == 0 { 0u64 } else { 1u64 })
+    let (m, sec) = (seconds / 60 % 60, seconds % 60)
+    let tail = "${if sec < 10 { "0" } else { "" }}${sec}"
+    if seconds < 3_600 { return "${m}:${tail}" }
+    "${seconds / 3_600}:${if m < 10 { "0" } else { "" }}${m}:${tail}"
+}
+
+priv fn cue_board_name(s: CueBoardState, id: Option<u64>) -> str {
+    let .Some(cue) = id else { return "none" }
+    if s.open is .Some(open) && freemix.routing.cue_board_row(open.cues, cue) is .Some(row) { return "${cue} ${row.name}" }
+    "${cue}"
+}
+
+/// The newer of the index row and the open list.
+priv fn cue_board_statuses(s: CueBoardState) -> Vec<freemix.protocol.CueDeskStatus> {
+    let out = s.lists.clone() ?? []
+    if s.open is .Some(open) && open.revision >= s.lists_revision {
+        for i in 0..out.len() { if out[i].list == open.status.list { out[i] = open.status.clone() } }
+    }
+    out
+}
+
+priv fn cue_board_attention(status: freemix.protocol.CueDeskStatus) -> str {
+    if status.unavailable.is_some() { "UNAVAILABLE" } else if status.confirm.is_some() { "CONFIRM TIMERS" } else if status.fault.is_some() { "FAULT" }
+    else { "" }
+}
+
+priv fn cue_board_choices(s: CueBoardState) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for row in cue_board_statuses(s) {
+        let mark = cue_board_attention(row)
+        if mark.is_empty() && (row.waiting.is_some() || row.armed.is_some()) { mark = "running" }
+        out.push((row.list, "${row.list}   ${row.name}${if mark.is_empty() { "" } else { "   ·   ${mark}" }}"))
+    }
+    out
+}
+
+priv fn cue_board_header(s: CueBoardState) -> str {
+    if !s.online { return "Cues   ·   Waiting for the daemon" }
+    let rows = cue_board_statuses(s)
+    if s.lists.is_none() { return "Cues   ·   Loading" }
+    if rows.is_empty() { return "This show has no cue lists" }
+    let bad = 0u64
+    for row in rows { if !cue_board_attention(row).is_empty() { bad += 1 } }
+    "Cues   ·   ${rows.len()} lists${if bad > 0 { "   ·   ${bad} need attention" } else { "" }}"
+}
+
+priv fn cue_board_place(s: CueBoardState) -> str {
+    let .Some(open) = s.open else { return "" }
+    "Standby: ${cue_board_name(s, open.status.standby)}   ·   Live: ${cue_board_name(s, open.status.live)}"
+}
+
+/// The timers, or what is held since a restart.
+priv fn cue_board_timers(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+    let .Some(open) = s.open else { return "" }
+    let frame = cue_board_frame_now(s, view)
+    let parts: Vec<str> = []
+    if open.status.confirm is .Some(needs) {
+        parts.push(if needs.blocked is .Some(issue) { "ON HOLD: ${cue_board_reason(issue)}" } else { "ON HOLD since a restart. Confirm or stop" })
+    }
+    for (timer, what) in [(open.status.waiting, "continues"), (open.status.armed, "fires")] {
+        let .Some(t) = timer else { continue }
+        let left = freemix.routing.cue_timer_left(t, frame)
+        let step = if t.step == 0 { "" } else { " step ${t.step}" }
+        parts.push("Cue ${t.cue}${step} ${what} in ${cue_board_clock(left.0, view.show_rate)}${if left.1 { " once confirmed" } else { "" }}")
+    }
+    if parts.is_empty() { "No timers" } else { std.text.join(parts, "   ·   ") }
+}
+
+priv fn cue_board_fault(s: CueBoardState) -> str {
+    let .Some(open) = s.open else { return "" }
+    if open.status.unavailable is .Some(issue) { return "Unavailable: ${cue_board_reason(issue)}" }
+    let .Some(f) = open.status.fault else { return "" }
+    "Cue ${f.cue} stopped at step ${f.step}: ${if f.issue is .Some(issue) { cue_board_reason(issue) } else { "the reason was not kept. / No se guardó el motivo." }}"
+}
+
+priv fn cue_board_input_name(view: freemix.studio_admin.OutputView, id: u64) -> str {
+    if catalogue_row(view, id) is .Some(row) { row.name.clone() } else { "input ${id}" }
+}
+
+priv fn cue_board_targets(view: freemix.studio_admin.OutputView, targets: freemix.protocol.CueDeskTargets) -> str {
+    let parts: Vec<str> = []
+    if targets.preview is .Some(id) { parts.push("Preview ${cue_board_input_name(view, id.value)}") }
+    if targets.program is .Some(id) { parts.push("Program ${cue_board_input_name(view, id.value)}") }
+    if targets.selected is .Some(id) { parts.push("Selected ${cue_board_input_name(view, id.value)}") }
+    std.text.join(parts, ", ")
+}
+
+/// The inputs that the running and the armed cue were bound to.
+priv fn cue_board_bindings(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+    let .Some(open) = s.open else { return "" }
+    let parts: Vec<str> = []
+    if open.status.targets is .Some(t) { parts.push("Bound at GO: ${cue_board_targets(view, t)}") }
+    if open.status.armed_targets is .Some(t) { parts.push("Bound when armed: ${cue_board_targets(view, t)}") }
+    std.text.join(parts, "   ·   ")
+}
+
+/// Whether the cue on standby acts on the chosen input.
+priv fn cue_board_binding_hint(s: CueBoardState) -> str {
+    let .Some(open) = s.open else { return "" }
+    let .Some(cue) = freemix.routing.cue_board_row(open.cues, open.status.standby ?? 0) else { return "" }
+    if !cue.needs.selection { return "Not used by the cue on standby" }
+    if s.input == 0 { "NEEDED by cue ${cue.id} on standby" } else { "Used by cue ${cue.id} on standby" }
+}
+
+priv fn cue_board_mark(status: freemix.protocol.CueDeskStatus, cue: freemix.protocol.CueDeskCue) -> str {
+    let parts: Vec<str> = []
+    if status.standby == .Some(cue.id) { parts.push("STANDBY") }
+    if status.live == .Some(cue.id) { parts.push("LIVE") }
+    if status.fault is .Some(f) && f.cue == cue.id { parts.push("FAULT") }
+    if status.waiting is .Some(t) && t.cue == cue.id { parts.push("waiting") }
+    if status.armed is .Some(t) && t.cue == cue.id { parts.push("armed") }
+    if !cue.enabled { parts.push("off") } else if cue.needs.blocked.is_some() { parts.push("cannot run") }
+    if parts.is_empty() && status.played.contains(cue.id) { parts.push("played") }
+    std.text.join(parts, ", ")
+}
+
+priv fn cue_board_steps(cue: freemix.protocol.CueDeskCue) -> str {
+    let steps = cue.steps.map { step => step.token() }
+    let out = if steps.is_empty() { "no steps" } else { std.text.join(steps, ", ") }
+    if cue.auto_follow { out.push(", then follows on") }
+    out
+}
+
+priv fn cue_board_detail(s: CueBoardState) -> str {
+    let .Some(open) = s.open else { return "" }
+    let .Some(cue) = freemix.routing.cue_board_row(open.cues, s.cue) else { return "No cue chosen. Press a number to choose one. / Pulsa un número para elegir." }
+    let out = "Chosen: ${cue.id} ${cue.name}"
+    let needs = freemix.routing.cue_needs_text(cue.needs)
+    if !needs.is_empty() { out.push("   ·   needs ${needs.replace(",", ", ")}") }
+    if cue.needs.blocked is .Some(issue) { out.push("   ·   ${cue_board_reason(issue)}") }
+    out
+}
+
+priv fn cue_board_hint(s: CueBoardState, view: freemix.studio_admin.OutputView) -> str {
+    if s.again == CB_STOP { return "Press Stop again to drop the waiting steps, the armed cue and held timers. / Pulsa otra vez para detener." }
+    if s.again == CB_RESET { return "Press Reset again to start the list over and drop its timers. / Pulsa otra vez para reiniciar." }
+    if !s.note.is_empty() && s.warn { return s.note.clone() }
+    let why = cue_board_blocked(s, view)
+    if !why.is_empty() { return why }
+    if !s.note.is_empty() { return s.note.clone() }
+    if cue_board_plan(s, view, CB_GO) is .Err(off) { return "GO is off: ${off}" }
+    "GO fires the cue on standby. / GO lanza el cue en espera."
+}
