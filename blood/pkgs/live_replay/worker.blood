@@ -147,7 +147,10 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
         if id == .A { w.a = p } else { w.b = p }
         return .None
     }
-    let out = ReplayOutput { event, position_ns: c.cursor_ns, picture: .None, audio: [], lost_samples: 0 }
+    let out = ReplayOutput {
+        event, position_ns: c.cursor_ns, picture: .None, audio: [], lost_samples: 0,
+        moving: c.rate.permille != 0 && (c.transport == .Playing || c.transport == .Shuttle),
+    }
     if (try deck_audio(w.store, c, clip, mut p, count, mut out.audio)) is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
     if picture {
         // Reading the same picture again, or the same broken one, would only load the disk.

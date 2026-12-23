@@ -77,6 +77,12 @@ test "camera capture, both deck routes and stereo playback share the show clock 
                 consume_queue(mut w)
             }
             assert core.revision() == 2 && core.snapshot().desired_program == wid(1)
+            // The worker can advance several ticks while a still is held.
+            // No replay audio was playing, even if its final frame is on air.
+            for n in 21..=36 { play_decks(mut w, n * 50_000_000) }
+            blocks.clear()
+            session.frame(core.show(), p, mut cache, mixer, mut frames, mut blocks, 2800)
+            for block in blocks { assert block.input.value != 11 }
             assert session.diagnostics().lost_audio_frames == 0
             assert freemix.control.recover_control_core(cfg, root)?.snapshot().desired_program == wid(1)
             // An already-ended still taken back to Program is intentional.

@@ -224,8 +224,11 @@ pub struct ReplayOutput {
     pub position_ns: i64
     /// The newest picture, or nothing when it has not changed.
     pub picture: Option<ReplayPicture>
-    /// Everything since the last `take`, at most half a second. Silent while paused.
+    /// Up to half a second of playback, or one block of idle silence.
     pub audio: Vec<f32>
+    /// Describes the ticks that produced the audio. The final moving tick
+    /// belongs to the clip even though the next deck position is paused.
+    pub moving: bool
     /// Stereo samples lost because nobody took them in time.
     pub lost_samples: u64
 }

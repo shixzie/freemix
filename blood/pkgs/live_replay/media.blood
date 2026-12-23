@@ -150,7 +150,7 @@ priv fn present_deck(
     let audio: Vec<f32> = []
     if output.take() is .Some(o) {
         lost = lost.saturating_add(o.lost_samples)
-        audio = std.mem.take(mut o.audio)
+        if o.moving { audio = std.mem.take(mut o.audio) }
         if o.picture.take() is .Some(p) && !row.frozen {
             let f = format
             f.pixel = .Rgba8
@@ -162,8 +162,7 @@ priv fn present_deck(
             deck.blank = false
         }
     }
-    if !position.playing && !position.ended { deck.extra.clear() }
-    if !row.lifecycle.paused && (position.playing || position.ended) {
+    if !row.lifecycle.paused && (position.playing || (position.ended && (!audio.is_empty() || !deck.extra.is_empty()))) {
         let sound = fit_block(mut deck, move audio, 2 * samples, mut lost)
         blocks.push(freemix.live_audio.SourceBlock { input, samples: move sound })
     } else { deck.extra.clear() }

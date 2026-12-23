@@ -185,7 +185,14 @@ priv fn merge(mut slot: Option<ReplayOutput>, move out: ReplayOutput) {
     let held = old
     held.event = out.event
     held.position_ns = out.position_ns
-    for x in out.audio { held.audio.push(x) }
+    // Wall time on a paused still must neither evict the end of a clip nor
+    // delay the next play. Real playback of recorded silence still counts.
+    if !held.moving {
+        held.audio = move out.audio
+        held.moving = out.moving
+    } else if out.moving {
+        for x in out.audio { held.audio.push(x) }
+    }
     if held.audio.len() > HELD_AUDIO {
         let extra = held.audio.len() - HELD_AUDIO
         held.audio = held.audio[extra..].to_vec()

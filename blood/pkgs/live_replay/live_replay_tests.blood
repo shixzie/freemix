@@ -159,6 +159,35 @@ test "a restarted source continues, an old time is refused and both are visible"
     }
 }
 
+test "paused ticks do not displace the final playback block or count as lost audio" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 10)
+            assert did(mut w, .SaveLast { seconds: 1, name: "ending", angles: [] })
+            assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
+            for n in 1..=12 { play_decks(mut w, n * FRAME) }
+            let .Some(still) = ReplayDesk.take(.A) else { assert false; return }
+            assert still.picture.is_some() && !still.moving && still.audio.len() == 9600 && still.lost_samples == 0
+            play_decks(mut w, 13 * FRAME)
+            assert did(mut w, .Play { deck: .A, permille: 1000 })
+            for n in 14..=22 {
+                play_decks(mut w, n * FRAME)
+                let .Some(tick) = ReplayDesk.take(.A) else { assert false; return }
+                assert tick.moving && tick.audio.len() == 9600 && tick.audio[5000] == 0.25
+            }
+            for n in 23..=35 { play_decks(mut w, n * FRAME) }
+            let pair = ReplayDesk.playout()
+            assert pair.state.a.ended
+            let .Some(last) = pair.a else { assert false; return }
+            assert last.moving && last.lost_samples == 0 && last.audio.len() == 9600 && last.audio[5000] == 0.25
+            stop_worker(mut w)?
+        }
+    }
+}
+
 test "marks, decks and protected reels" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
