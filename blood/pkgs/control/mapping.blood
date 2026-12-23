@@ -29,7 +29,11 @@ pub fn ms_to_frames(show: freemix.engine.ShowState, ms: u64) -> u32 {
 
 /// Converts whole output frames to milliseconds at the show frame rate.
 pub fn frames_to_ms(show: freemix.engine.ShowState, frames: u64) -> u64 {
-    frames.saturating_mul(show.frame_ms())
+    let rate = show.frame_rate
+    if rate.num == 0 { return frames.saturating_mul(show.frame_ms()) }
+    let scale = rate.den.saturating_mul(1_000)
+    let whole = (frames / rate.num).saturating_mul(scale)
+    whole.saturating_add((frames % rate.num).saturating_mul(scale) / rate.num)
 }
 
 pub fn auto_transition_kind(kind: freemix.protocol.AutoTransitionKind) -> freemix.switcher.TransitionKind {
@@ -89,13 +93,15 @@ fn playlist_operation_to_engine(
         .Start { at, from } => match at {
             .Now => match from {
                 .None => .Ok(freemix.engine.PlaylistOperation.Start),
-                .Some(entry) => .Ok(freemix.engine.PlaylistOperation.Jump { entry }),
+                .Some(_) => .Ok(.Schedule { start_frame: now_frame, from }),
             },
-            .After { .. } | .At { .. } => .Err(ControlRefusal.unsupported(
-                "operation",
-                "scheduled_playlist_start_unsupported",
-                "scheduled playlist start (after/at) is not supported by the engine playlist reducer",
-            )),
+            .After { frames } => {
+                if frames > freemix.model.MAX_PLAYLIST_FRAME.saturating_sub(now_frame) {
+                    return .Err(ControlRefusal.invalid("frames", "playlist_frame", "start delay exceeds the show timeline"))
+                }
+                .Ok(.Schedule { start_frame: now_frame + frames, from })
+            },
+            .At { frame } => .Ok(.Schedule { start_frame: frame, from }),
         },
         .Stop => .Ok(freemix.engine.PlaylistOperation.Stop),
         .Pause => .Ok(freemix.engine.PlaylistOperation.Pause),

@@ -143,6 +143,7 @@ pub struct ControlCore {
     /// Process-local capability and tally. Neither belongs in a project file.
     priv recorded_replay: Option<RecordedReplay> = .None
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
+    priv playlist_retry: Option<PlaylistRetry> = .None
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
@@ -186,7 +187,7 @@ pub fn ControlCore.new(
         journal_sequence: 0,
         commits_since_checkpoint: 0,
         last_checkpoint_ms: 0,
-        now_frame: 0,
+        now_frame: show.current_frame,
         now_ms: config.now_ms,
         retained_limit: limit,
         checkpoint_interval_commits: config.checkpoint_interval_commits,
@@ -327,7 +328,7 @@ pub fn ControlCore.tick(
     frame: u64,
     now_ms: u64,
 ) -> freemix.engine.TickResult {
-    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms)
+    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms, false)
     observe_program(mut core)
     core.runtime = result.runtime.clone()
     core.now_frame = frame

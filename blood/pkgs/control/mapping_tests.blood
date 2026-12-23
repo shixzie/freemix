@@ -355,7 +355,7 @@ test "mapping: page navigate playlist replay reel and scripts" {
         }
     }) {
         .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.PlaylistControl {
-            operation: .Jump { entry: 9 }
+            operation: .Schedule { start_frame: 7, from: .Some(9) }
             frame: 7
         },
         .Err(_) => assert false,
@@ -366,8 +366,10 @@ test "mapping: page navigate playlist replay reel and scripts" {
             from: Option.None
         }
     }) {
-        .Err(refusal) => assert refusal.issue == "scheduled_playlist_start_unsupported",
-        .Ok(_) => assert false,
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.PlaylistControl {
+            operation: .Schedule { start_frame: 37, from: .None }, frame: 7
+        },
+        .Err(_) => assert false,
     }
     let playlist_ops = [
         freemix.protocol.PlaylistOperation.Stop,

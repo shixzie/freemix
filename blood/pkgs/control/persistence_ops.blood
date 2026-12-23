@@ -149,7 +149,7 @@ pub fn recover_control_core(
         journal_sequence: recovered.head_sequence
         commits_since_checkpoint: recovered.last_revision.saturating_sub(recovered.checkpoint_revision)
         last_checkpoint_ms: config.now_ms
-        now_frame: 0
+        now_frame: recovered.project.playlist.observed_frame
         now_ms: config.now_ms
         retained_limit: limit
         checkpoint_interval_commits: config.checkpoint_interval_commits

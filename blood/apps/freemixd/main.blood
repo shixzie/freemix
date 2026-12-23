@@ -339,7 +339,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             defer { let _ = try freemix.server.SessionServer.begin_draining() }
             let started_ms = std.sys.Clock.now() / 1_000_000
             provide { PublicTokens, freemix.api.ControlApiLive, freemix.api.ControlApi.App,
-                DaemonTicker(timebase, started_ms, options.stop_after_ms) } {
+                DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame) } {
                 provide { freemix.web_access.PairingApi, SessionTicker(server) } {
                     provide { MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {

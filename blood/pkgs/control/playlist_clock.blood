@@ -1,0 +1,59 @@
+namespace freemix.control
+
+// A failed append must never leak a prepared take into the renderer. Retain
+// only the retry schedule. Every subsequent attempt reads the current show.
+@derive(Copy)
+priv struct PlaylistRetry {
+    revision: u64
+    attempts: u64
+    next_frame: u64
+}
+
+priv fn refused_boundary(mut core: ControlCore, mut tick: freemix.engine.TickResult, again: bool, detail: str) {
+    let revision = core.revision()
+    let frame = core.now_frame
+    let attempts = if core.playlist_retry is .Some(r) && r.revision == revision {
+        r.attempts.saturating_add(1)
+    } else { 1u64 }
+    let delay = if attempts <= 4 { 1u64 } else { 25u64 }
+    core.playlist_retry = .Some(PlaylistRetry {
+        revision, attempts, next_frame: if again { frame.saturating_add(delay) } else { std.u64.MAX },
+    })
+    tick.diagnostics.push(.RefusedWork { frame, detail: detail.clone() })
+}
+
+priv fn commit_playlist_boundary(mut core: ControlCore, mut tick: freemix.engine.TickResult)
+    needs { freemix.persistence.ProjectPersistence } {
+    let frame = core.now_frame
+    let .Some(op) = freemix.engine.playlist_due(tick.show, frame) else {
+        core.playlist_retry = .None
+        return
+    }
+    // Don't journal a missed transition or touch the T-bar. The following
+    // frame rechecks this before taking the entry at its scheduled offset.
+    if tick.show.switcher.mix(1) is .Some(main) && !main.is_idle() { return }
+    let revision = core.revision()
+    let id = "playlist-clock-${revision}-${frame}"
+    if core.playlist_retry is .Some(retry) && retry.revision == revision {
+        if frame < retry.next_frame { return }
+        id.push("-retry-${retry.attempts}")
+    }
+    let command = freemix.engine.EngineCommand.PlaylistControl { operation: op, frame }
+    let plan = ControlCommandPlan { commands: [command] }
+    let intent = Submission {
+        id: id.clone(), idempotency_key: id, expected_revision: .Some(revision), origin: .PlaylistClock(op),
+    }
+    let now = core.now_ms
+    match (try submit_plan(mut core, intent, plan, now)) {
+        .Ok(.Accepted { .. }) => {
+            core.playlist_retry = .None
+            tick.show = core.show()
+            tick.runtime = core.runtime.clone()
+        }
+        .Ok(.Rejected { code, message, retryable, .. }) => {
+            let again = retryable || code == "conflict" || code == "resource_exhausted"
+            refused_boundary(mut core, mut tick, again, message)
+        }
+        .Err(_) => refused_boundary(mut core, mut tick, true, "playlist journal append failed"),
+    }
+}

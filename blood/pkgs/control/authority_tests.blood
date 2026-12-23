@@ -491,17 +491,24 @@ test "authority: ControlDefault and ControlMemoryRig wiring work without bundle"
 }
 
 test "runtime: tick advances frame without bumping durable revision" {
-    let core = ControlCore.demo(at_config())
-    let first = tick_control(mut core, 12, 500)
-    assert first.show.current_frame == 12
-    assert first.runtime.frame == 12
-    assert ControlCore.revision(core) == 0
-    assert ControlCore.event_sequence(core) == 0
-    assert core.now_frame == 12 && core.now_ms == 500
-    assert ms_to_frames(freemix.engine.ShowState.demo(), 100) == 4
-    assert frames_to_ms(freemix.engine.ShowState.demo(), 4) == 132
-    let second = tick_control(mut core, 13, 533)
-    assert second.show.current_frame == 13
-    assert ControlCore.revision(core) == 0
-    assert core.runtime_events.len() == 0
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = ControlCore.demo(at_config())
+        let first = tick_control(mut core, 12, 500)
+        assert first.show.current_frame == 12
+        assert first.runtime.frame == 12
+        assert ControlCore.revision(core) == 0
+        assert ControlCore.event_sequence(core) == 0
+        assert core.now_frame == 12 && core.now_ms == 500
+        let show = freemix.engine.ShowState.demo()
+        assert ms_to_frames(show, 100) == 3 && ms_to_frames(show, 101) == 4
+        assert frames_to_ms(show, 4) == 133 && frames_to_ms(show, 30) == 1_000
+        show.frame_rate = freemix.types.FPS_2997
+        assert frames_to_ms(show, 30_000) == 1_001_000
+        assert ms_to_frames(show, 1_001) == 30 && ms_to_frames(show, 1_002) == 31
+        assert frames_to_ms(show, std.u64.MAX) == std.u64.MAX
+        let second = tick_control(mut core, 13, 533)
+        assert second.show.current_frame == 13
+        assert ControlCore.revision(core) == 0
+        assert core.runtime_events.len() == 0
+    }
 }

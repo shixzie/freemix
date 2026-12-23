@@ -106,6 +106,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays,
         std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
+    live.meters.frame = core.now_frame
     live.delivery = delivery.clone()
     if core.project_template.live_lan.enabled { live.delivery.status.state = .Unavailable }
     let .Some(config) = options.native else { return move live }

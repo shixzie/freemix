@@ -233,7 +233,7 @@ test "daemon: serving ticker settles a fade and publishes live overlay state wit
             let core = freemix.control.recover_control_core(config, ready.root)?
             provide {
                 freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), DaemonTicker(timebase, 5000, 300),
+                DaemonControlLayer(core, new_media()), DaemonTicker(timebase, 5000, 300, 0),
                     StaticTokens(options.keys), PublicTokens,
                 freemix.api.ControlApiLive,
             } {

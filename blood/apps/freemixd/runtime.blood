@@ -360,7 +360,7 @@ pub fn DaemonCadence.advance(
 }
 
 pub layer DaemonTicker(
-    timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64,
+    timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64, start_frame: u64,
 ): http.Ticker needs { DaemonMaintenance } {
     let cadence: std.sync.Mutex<DaemonCadence> = std.sync.Mutex.new(DaemonCadence {})
 
@@ -371,7 +371,7 @@ pub layer DaemonTicker(
         if first != 0 {
             for frame in first..=last {
                 let deadline = started_ms.saturating_add(timebase.frame_to_ns(frame) / 1_000_000)
-                let _ = DaemonMaintenance.tick(frame, deadline)
+                let _ = DaemonMaintenance.tick(start_frame.saturating_add(frame), deadline)
             }
         }
         if tick_should_stop(elapsed, stop_after_ms) { .Stop } else { .Continue }

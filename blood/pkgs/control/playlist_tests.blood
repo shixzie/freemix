@@ -1,0 +1,114 @@
+namespace freemix.control
+
+priv fn scheduled_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    project.playlist.entries = [
+        freemix.model.PlaylistEntry { id: 10, input: project.inputs[2].id, duration_frames: 10 },
+        freemix.model.PlaylistEntry { id: 42, input: project.inputs[3].id, duration_frames: 8,
+            transition: freemix.model.PlaylistTransition { kind: .Fade, duration_frames: 3 } },
+    ]
+    move project
+}
+
+priv fn pl_command(id: str, operation: freemix.protocol.PlaylistOperation) -> freemix.protocol.CommandMessage {
+    pc_cmd(id, id, .Playlist { operation })
+}
+
+test "playlist clock: a journal failure holds Program, retries at the scheduled offset and recovers the intended fade" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "schedule.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let project = scheduled_project()?
+        let core = ControlCore.from_project(config, project)?
+        let _ = save_control_project(mut core)?
+        let start = pl_command("schedule", .Start { at: .At { frame: 5 }, from: .None })
+        let op = pc_caller(.Operator)
+        for role in [freemix.protocol.Role.Graphics, .Viewer, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), start, 0)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, op, start, 0)?) == 1
+        assert tick_control(mut core, 4, 132).show.current_program() == .Some(project.inputs[0].id)
+        assert core.journal_sequence == 1 && core.revision() == 1
+        provide { NoReturnWrites } {
+            let failed = tick_control(mut core, 5, 165)
+            assert failed.diagnostics.len() == 1 && failed.show.current_program() == .Some(project.inputs[0].id)
+            assert failed.show.playlist.next_take == 1 && core.show().playlist.observed_frame == 4
+            assert core.journal_sequence == 1 && core.revision() == 1
+        }
+        let retry = tick_control(mut core, 6, 198)
+        assert retry.show.current_program() == .Some(project.inputs[2].id)
+        assert retry.show.playlist.state == .Playing { entry: 10, take: 1, cycle: 0, started_frame: 5 }
+        assert core.receipt_exists("playlist-clock-1-6-retry-1") && !core.receipt_exists("playlist-clock-1-5")
+        assert core.journal_sequence == 2 && core.revision() == 2
+        assert pc_accepted_revision(control_submit_at(mut core, op, start, 200)?) == 1
+        let at = tick_control(mut core, 15, 495)
+        assert at.show.switcher.mixes[0].transition is .Some(run) && run.kind == .Fade && run.elapsed_frames == 0
+        assert core.revision() == 3 && core.journal_sequence == 3
+        let restored = recover_control_core(config, root)?
+        assert restored.snapshot().desired_program == pc_id(4) && restored.snapshot().realized_program == pc_id(4)
+        assert restored.now_frame == 15 && restored.show().playlist.due_frame() == .Some(23)
+        let _ = tick_control(mut restored, 22, 700)
+        assert restored.revision() == 3 && restored.show().playlist.observed_frame == 22
+        let done = tick_control(mut restored, 23, 750)
+        assert done.show.playlist.state == .Finished { last: .Some(42) }
+        assert restored.revision() == 4 && restored.journal_sequence == 4
+        let durable = recover_control_core(config, root)?
+        assert durable.show().playlist == done.show.playlist && durable.receipt_exists("playlist-clock-3-23")
+    }
+}
+
+test "playlist clock: relative schedules, paused navigation and remaining time survive checkpoints and restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "pause.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, scheduled_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Admin)
+        let _ = tick_control(mut core, 99, 3000)
+        let bad = pl_command("huge", .Start { at: .After { frames: std.u64.MAX }, from: .None })
+        assert control_submit_at(mut core, op, bad, 3001)? is .Rejected { .. }
+        let start = pl_command("delay", .Start { at: .After { frames: 6 }, from: .Some(10) })
+        let _ = control_submit_at(mut core, op, start, 3002)?
+        assert core.show().playlist.due_frame() == .Some(106)
+        let _ = tick_control(mut core, 103, 3150)
+        let _ = checkpoint_control(mut core)?
+        let core = recover_control_core(config, root)?
+        assert core.now_frame == 103 && core.snapshot().frame == 103
+        let _ = tick_control(mut core, 106, 3250)
+        let _ = tick_control(mut core, 109, 3350)
+        let _ = control_submit_at(mut core, op, pl_command("pause", .Pause), 3350)?
+        assert core.show().playlist.state == .Paused { entry: 10, take: 1, cycle: 0, elapsed_frames: 4 }
+        let _ = tick_control(mut core, 500, 16900)
+        let _ = checkpoint_control(mut core)?
+        let core = recover_control_core(config, root)?
+        assert core.now_frame == 500 && core.show().playlist.due_frame().is_none()
+        let _ = control_submit_at(mut core, op, pl_command("resume", .Resume), 16910)?
+        assert core.show().playlist.due_frame() == .Some(507)
+        let _ = tick_control(mut core, 506, 17100)
+        assert core.snapshot().desired_program == pc_id(3)
+        let _ = tick_control(mut core, 507, 17133)
+        assert core.show().destination() is .Some(mix) && mix.desired_program.value == 4
+        assert core.revision() == 5
+    }
+}
+
+test "playlist clock: a held Main bus defers the boundary and never publishes a transient partial take" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "busy.freemix"
+        let config = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(config, scheduled_project()?)?
+        let _ = save_control_project(mut core)?
+        let op = pc_caller(.Operator)
+        let start = pl_command("delay", .Start { at: .At { frame: 2 }, from: .None })
+        let _ = control_submit_at(mut core, op, start, 0)?
+        let _ = control_submit_at(mut core, op, pc_cmd("fade", "fade", .Fade { duration_frames: 4 }), 1)?
+        for frame in 1..4 {
+            let tick = tick_control(mut core, frame, frame * 33)
+            assert tick.diagnostics.is_empty() && core.revision() == 2 && tick.show.playlist.next_take == 1
+        }
+        let settled = tick_control(mut core, 4, 132)
+        assert settled.show.playlist.state == .Playing { entry: 10, take: 1, cycle: 0, started_frame: 2 }
+        assert settled.show.current_program() == .Some(freemix.types.InputId { value: 3 })
+        assert core.journal_sequence == 3 && core.batches.len() == 3
+    }
+}

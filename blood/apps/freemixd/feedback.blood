@@ -40,7 +40,8 @@ priv fn commit_media_steps(
                 },
                 .Delivered(id) => {
                     if show.media_index(id) is .Some(i) && show.media[i].provider_clock {
-                        let _ = show.media[i].playback.tick()
+                        let tick = show.media[i].playback.tick()
+                        freemix.engine.observe_playlist_media(mut show, id, tick.events)
                     }
                 },
                 .ListEnded(id) => {
