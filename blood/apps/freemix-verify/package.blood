@@ -1,0 +1,8 @@
+Package {
+    name: "freemix-verify"
+    src: "."
+    entry: "freemix_verify.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+    ]
+}

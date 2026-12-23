@@ -1,0 +1,127 @@
+namespace freemix_verify
+
+// Only indexed declarations become arguments to Blood. Feature IDs never
+// become paths or commands. App package names can differ from namespaces.
+priv struct Selection {
+    members: Vec<str> = []
+    names: Vec<str> = []
+    summary: str = ""
+}
+
+priv fn select_tests(ledger: toml.Value, tests: Map<str, Declaration>, ids: [str]) -> Selection fails { Invalid } {
+    if ids.is_empty() || ids.len() > 16 { fail Invalid { detail: "choose 1 to 16 feature IDs" } }
+    let .Some(rows) = ledger.get_array("features") else { fail Invalid { detail: "missing features" } }
+    let selected = Selection {}
+    let seen: Vec<str> = []
+    for id in ids {
+        if seen.contains(id) { fail Invalid { detail: "duplicate feature: ${id}" } }
+        let found = false
+        for row in rows {
+            let .Some(contract) = row.get_table("contract") else { fail Invalid { detail: "missing contract" } }
+            if (contract.get_str("id") ?? "") != id { continue }
+            let .Some(refs) = row.get_array("evidence") else { fail Invalid { detail: "${id}: missing evidence" } }
+            if refs.is_empty() { fail Invalid { detail: "${id}: no evidence" } }
+            let status = row.get_str("status") ?? ""
+            selected.summary.push("${id}: ${status}, ${refs.len()} references\n")
+            for item in refs {
+                let .Str(key) = item else { fail Invalid { detail: "${id}: invalid test name" } }
+                let .Some(decl) = tests.lookup(key) else { fail Invalid { detail: "${id}: unknown test: ${key}" } }
+                if !selected.members.contains(decl.member) { selected.members.push(decl.member.clone()) }
+                if !selected.names.contains(decl.name) { selected.names.push(decl.name.clone()) }
+            }
+            found = true
+        }
+        if !found { fail Invalid { detail: "unknown feature: ${id}" } }
+        seen.push(id.clone())
+    }
+    move selected
+}
+
+@derive(std.Json)
+priv struct Observation { ran: u64, stop: str }
+
+@derive(std.Json)
+priv struct Choice { name: str, cached: bool, observation: Observation }
+
+@derive(std.Json)
+priv struct Verdict {
+    ok: bool
+    picked: u64
+    executed: u64
+    passed: u64
+    failed: u64
+    skipped: u64
+    refused: u64
+    cached: u64
+    choices: Vec<Choice>
+}
+
+priv fn verify_execution(selection: Selection, text: str) -> u64 fails { Invalid } {
+    let result = std.json.decode<Verdict>(text) catch { _ => fail Invalid { detail: "invalid Blood test report" } }
+    let n = selection.names.len()
+    if n == 0 || !result.ok || result.picked != n || result.executed != n || result.passed != n ||
+        result.choices.len() != n || result.cached != 0 || result.failed != 0 || result.skipped != 0 || result.refused != 0 {
+        fail Invalid { detail: "expected ${n} uncached tests; ${result.picked} selected, ${result.executed} executed, ${result.passed} passed" }
+    }
+    let seen: Vec<str> = []
+    let cases = 0u64
+    for choice in result.choices {
+        if seen.contains(choice.name) || !selection.names.contains(choice.name) || choice.cached ||
+            choice.observation.stop != "Complete" || choice.observation.ran == 0 {
+            fail Invalid { detail: "unexpected or incomplete result for ${choice.name}" }
+        }
+        seen.push(choice.name.clone())
+        cases = cases.saturating_add(choice.observation.ran)
+    }
+    cases
+}
+
+// A nonzero exit carries useful diagnostics too (including JSON refusals).
+// Bound both pipes and reject a partial verdict, even after a clean exit.
+priv fn invoke(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Invalid } {
+    let output = std.sys.run_bytes(cmd, 4_194_304) catch {
+        std.sys.IoError { kind, .. } => fail Invalid { detail: "could not run blood ${cmd.args[0]}: ${std.text.show(kind)}" }
+    }
+    if output.timed_out { fail Invalid { detail: "blood ${cmd.args[0]} exceeded ten minutes" } }
+    if output.truncated { fail Invalid { detail: "blood ${cmd.args[0]} exceeded the 4 MiB output limit" } }
+    let text = std.text.from_utf8_lossy(output.stdout.view_of())
+    if !(output.status is .Code { code: 0 }) {
+        let errors = std.text.from_utf8_lossy(output.stderr.view_of())
+        fail Invalid { detail: "blood ${cmd.args[0]} failed (${output.status}). ${errors}\n${text}" }
+    }
+    move text
+}
+
+priv fn run_features(root: str, db: str, ids: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Invalid } {
+    if !db.starts_with("/") || db.len() < 2 { fail Invalid { detail: "use an absolute, private compiler database path" } }
+    let base = "${root}/blood"
+    let index = workspace(base)?
+    let ledger = document("${base}/roadmap.toml")?
+    let _ = report(document("${root}/parity.toml")?, ledger, read("${root}/docs/spec/feature-parity.md")?, index, false)?
+    let selection = select_tests(ledger, index.tests, ids)?
+    let .Some(compiler) = std.sys.which("blood", .BinaryOnly) else { fail Invalid { detail: "blood is missing from PATH" } }
+    let cmd = std.sys.command(compiler)
+    cmd.cwd = base.clone()
+    cmd.timeout_ns = 600_000_000_000
+    let env = ["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_JOBS=2", "FM_REQUIRE_FFMPEG=1"].to_vec()
+    for (key, value) in std.sys.Env.vars() {
+        if key == "BLOOD_JOBS" || key == "BLOOD_NO_VERDICT_CACHE" || key == "FM_REQUIRE_FFMPEG" ||
+            key.starts_with("BLOOD_TEST_") || key.starts_with("FREEMIX_") || key.starts_with("FREEMIXD_") { continue }
+        env.push("${key}=${value}")
+    }
+    cmd.env = .Some(move env)
+    // Check and test the same members. Blood 0.0.19's --frozen compares the
+    // whole checkout against the targeted check's smaller dependency closure.
+    cmd.args = ["check", "--db", db.clone()]
+    cmd.args.append_cloned(selection.members)
+    let _ = invoke(cmd)?
+    cmd.args = ["test", "--db", db.clone(), "--format=json", "--exact"]
+    cmd.args.append_cloned(selection.members)
+    for name in selection.names {
+        cmd.args.push("-k")
+        cmd.args.push(name.clone())
+    }
+    let cases = verify_execution(selection, invoke(cmd)?)?
+    "${selection.summary}Passed ${selection.names.len()} uncached tests (${cases} cases). Local evidence only.\n"
+}

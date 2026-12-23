@@ -1,0 +1,126 @@
+namespace freemix_verify
+
+test "manifest ignores comments and separates production and test edges" {
+    let edges = manifest("Package { name: \"freemix.sim\" // Dep { name: \"no\" }\n deps: [Dep { name: \"freemix.types\" }] test_deps: [ Dep { source: .Blood, name: \"verify\" } ] }", "freemix.sim")?
+    assert edges.len() == 2
+    assert !edges[0].testing && edges[1].testing && edges[1].external
+    assert !allowed(.Sim, .Service, "freemix.engine")
+    assert !allowed(.Sim, .Foundation, "freemix.protocol")
+    assert allowed(.Sim, .Foundation, "freemix.types")
+    assert !allowed(.Client, .Io, "freemix.io")
+    assert allowed(.Service, .Sim, "freemix.sim")
+}
+
+test "duplicate specification rows fail" {
+    let row = "| IN-001 | P0 | Capability | Acceptance |\n"
+    assert (try requirements("${row}${row}")).is_err()
+}
+
+test "only the Studio connection boundary may consume transport in the UI" {
+    let members: Map<str, Vec<Edge>> = Map.new()
+    members.insert("freemix.transport", [])
+    members.insert("freemix.studio_admin", [Edge { target: "freemix.transport", external: false, testing: false }])
+    dependencies(members)?
+    members.insert("freemix.ui", [Edge { target: "freemix.transport", external: false, testing: false }])
+    assert (try dependencies(members)).is_err()
+    members.insert("freemix.ui", [])
+    members.insert("freemix.engine", [Edge { target: "freemix.studio_admin", external: false, testing: false }])
+    assert (try dependencies(members)).is_err()
+}
+
+test "production cycles fail while a test back edge is allowed" {
+    let packages: Map<str, Vec<Edge>> = Map.new()
+    packages.insert("freemix.model", [Edge { target: "freemix.command", external: false, testing: false }])
+    assert (try dependencies(packages)).is_err()
+    packages.insert("freemix.command", [Edge { target: "freemix.model", external: false, testing: false }])
+    assert (try dependencies(packages)).is_err()
+    packages.insert("freemix.command", [Edge { target: "freemix.model", external: false, testing: true }])
+    dependencies(packages)?
+}
+
+test "source discovery finds seeded tests, skips comments and validates namespaces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("blood/pkgs/model")?
+        std.sys.Fs.make_dir_all("blood/apps")?
+        std.sys.Fs.write_atomic("blood/pkgs/model/package.blood", b"Package { name: \"freemix.model\" }")?
+        std.sys.Fs.write_atomic("blood/pkgs/model/cases.blood", b"namespace freemix.model\n// test \"ghost\" {}\ntest \"real\" (seed: u64, mut t: std.Tape) {}\n")?
+        let index = workspace("blood")?
+        assert index.tests.len() == 1
+        assert index.tests.contains("freemix.model#real")
+        assert index.tests.lookup("freemix.model#real") is .Some(d) && d.name == "freemix.model.real"
+        std.sys.Fs.write_atomic("blood/pkgs/model/cases.blood", b"namespace wrong\ntest \"real\" {}\n")?
+        assert (try workspace("blood")).is_err()
+    }
+}
+
+test "runner selects exact app and package tests, shares evidence and refuses unlisted IDs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("blood/pkgs/model")?
+        std.sys.Fs.make_dir_all("blood/apps/freemixd")?
+        std.sys.Fs.write_atomic("blood/pkgs/model/package.blood", b"Package { name: \"freemix.model\" }")?
+        std.sys.Fs.write_atomic("blood/apps/freemixd/package.blood", b"Package { name: \"freemixd\" }")?
+        std.sys.Fs.write_atomic("blood/pkgs/model/t.blood", b"namespace freemix.model; // contract\ntest \"same case\" {}\n")?
+        std.sys.Fs.write_atomic("blood/apps/freemixd/t.blood", b"namespace freemixd_main\ntest \"same case\" {}\n")?
+        let index = workspace("blood")?
+        let ledger = toml.parse("[[features]]\nstatus = \"adapter\"\nevidence = [\"freemixd#same case\", \"freemix.model#same case\"]\n[features.contract]\nid = \"A\"\n[[features]]\nstatus = \"blocked\"\nevidence = [\"freemixd#same case\"]\n[features.contract]\nid = \"B\"\n")?
+        let selected = select_tests(ledger, index.tests, ["A", "B"])?
+        assert selected.names == ["freemixd_main.same case", "freemix.model.same case"].to_vec()
+        assert selected.members == ["apps/freemixd", "pkgs/model"].to_vec()
+        assert selected.summary.contains("B: blocked")
+        assert (try select_tests(ledger, index.tests, [])).is_err()
+        assert (try select_tests(ledger, index.tests, ["A", "A"])).is_err()
+        assert (try select_tests(ledger, index.tests, ["A", "--all-reaching"])).is_err()
+    }
+}
+
+test "only uncached successful verdicts for every named test count" {
+    let plan = Selection { names: ["freemix.model.real"] }
+    let good = "{\"choices\":[{\"name\":\"freemix.model.real\",\"engine\":\"vm\",\"cached\":false,\"observation\":{\"stop\":\"Complete\",\"ran\":8}}],\"picked\":1,\"executed\":1,\"passed\":1,\"failed\":0,\"skipped\":0,\"refused\":0,\"cached\":0,\"ok\":true,\"exit_code\":0}"
+    assert verify_execution(plan, good)? == 8
+    for bad in [
+        "{}",
+        good.replace("freemix.model.real", "freemix.model.other"),
+        good.replace("\"ran\":8", "\"ran\":0"),
+        good.replace("\"executed\":1", "\"executed\":0"),
+        good.replace("\"skipped\":0", "\"skipped\":1"),
+        good.replace("\"refused\":0", "\"refused\":1"),
+        good.replace("Complete", "Aborted"),
+        good.replace("false", "true"),
+    ] { assert (try verify_execution(plan, bad)).is_err() }
+}
+
+test "contract joins fail closed on drift, uncovered phases, duplicate rows and stale evidence" {
+    let source = "schema_version = 3\n"
+    let ledger = "schema_version = 1\n"
+    let spec = ""
+    let tests: Map<str, Declaration> = Map.new()
+    tests.insert("freemix.model#case", Declaration { member: "pkgs/model", file: "pkgs/model/cases.blood#L2", name: "freemix.model.case" })
+    let index = Index { packages: Map.new(), tests }
+    for n in 1..=9 {
+        let fields = "id = \"IN-00${n}\"\nphase = ${n}\npriority = \"P0\"\nowner = \"workstream\"\nkind = \"adapter\"\nstatus = \"planned\"\ndependencies = []\ncapability_profiles = [\"hd\"]\ntests = [\"accept\"]\nsubstitution_policy = \"equivalent-behavior-allowed\"\n"
+        let row = "[[features]]\nstatus = \"model\"\ngap = \"Lab run\"\nevidence = [\"freemix.model#case\"]\ncapability = \"Camera\"\nacceptance = \"Hot plug\"\n[features.contract]\n${fields}"
+        source.push("[[features]]\n${fields}")
+        ledger.push(row)
+        spec.push("| IN-00${n} | P0 | Camera | Hot plug |\n")
+        if n == 8 {
+            let p = toml.parse(source)?
+            let r = toml.parse(ledger)?
+            assert (try report(p, r, spec, index, false)).is_err()
+        }
+    }
+    let p = toml.parse(source)?
+    let valid = toml.parse(ledger)?
+    let matrix = report(p, valid, spec, index, true)?
+    assert matrix.contains("pkgs/model/cases.blood#L2")
+    for invalid in [
+        std.text.replace(ledger, "IN-009", "IN-001"),
+        std.text.replace(ledger, "workstream", "other"),
+        std.text.replace(ledger, "#case", "#ghost"),
+        std.text.replace(ledger, "Hot plug", "Other"),
+        std.text.replace(ledger, "\"Lab run\"", "\" \""),
+        std.text.replace(ledger, "\"model\"", "\"certified\""),
+    ] {
+        let bad = toml.parse(invalid)?
+        assert (try report(p, bad, spec, index, false)).is_err()
+    }
+}

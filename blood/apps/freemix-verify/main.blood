@@ -1,0 +1,57 @@
+namespace freemix_verify
+
+@derive(Show)
+priv struct Invalid { detail: str }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let result: Option<str> = try std.sys.Fs.read_text(path)
+    match result {
+        .Some(text) => text
+        .None => fail Invalid { detail: "cannot read UTF-8: ${path}" }
+    }
+}
+
+priv fn document(path: str) -> toml.Value needs { std.sys.Fs } fails { Invalid } {
+    let text = read(path)?
+    match (try toml.parse(text)) {
+        .Ok(doc) => doc
+        .Err(e) => fail Invalid { detail: "${path}: ${std.text.show(e)}" }
+    }
+}
+
+priv fn check(root: str, mode: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let index = workspace("${root}/blood")?
+    if mode == "deps" { return "Checked ${index.packages.len()} Blood manifests.\n" }
+    let parity = document("${root}/parity.toml")?
+    let ledger = document("${root}/blood/roadmap.toml")?
+    let spec = read("${root}/docs/spec/feature-parity.md")?
+    let matrix = report(parity, ledger, spec, index, true)?
+    if mode == "matrix" { return matrix }
+    if read("${root}/blood/coverage.md")? != matrix {
+        fail Invalid { detail: "stale blood/coverage.md; regenerate with freemix-verify matrix" }
+    }
+    report(parity, ledger, spec, index, false)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let mode = args.get_cloned(0) ?? "check"
+    if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||
+        (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps"))) {
+        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)")
+        return 2
+    }
+    let root = args.get_cloned(1) ?? "."
+    let result = if mode == "run" { try run_features(root, args[2], args[3..]) } else { try check(root, mode) }
+    match result {
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.detail)
+            1
+        }
+        .Ok(text) => {
+            let bytes = std.bytes.of_str(text)
+            if (try std.sys.Stdio.write_out(bytes.view_of())).is_err() { return 1 }
+            0
+        }
+    }
+}
