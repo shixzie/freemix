@@ -21,7 +21,7 @@ pub struct RemoteLiveLanEdit {
     pub clear_pin: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum RemoteAction {
     Status { section: RemoteSection }
     Watch { seconds: u64 }
@@ -29,6 +29,10 @@ pub enum RemoteAction {
     Record { slot: u8, active: bool }
     Stream { target: u64, active: bool }
     History { redo: bool, edit: Option<u64> }
+    ReplayStatus
+    Replay { op: freemix.protocol.ReplayOperation }
+    ReelStatus
+    Reel { edit: RemoteReelEdit }
 }
 
 @derive(Eq, Show)
@@ -39,6 +43,8 @@ pub struct RemoteInvocation {
     pub wait: bool = false
     pub timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
     pub expect_revision: Option<u64> = .None
+    /// How long `--wait` follows an export.
+    pub wait_seconds: u64 = DEFAULT_EXPORT_WAIT_SECONDS
 }
 
 priv fn remote_usage(message: str) -> CliUsageError {
@@ -93,6 +99,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     let endpoint = require_arg(args, 0, "control endpoint (127.0.0.1:PORT)")?
     let _ = remote_address(endpoint)?
     let command = remote_word(args, 1)
+    if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
     let verb = remote_word(args, 2)
     let at: u64 = 3
     let edit = RemoteLiveLanEdit {}
@@ -137,7 +144,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
         "" => fail remote_usage("missing remote command"),
         _ => fail remote_usage("unknown remote command"),
     }
-    let out = RemoteInvocation { endpoint, action }
+    let out = RemoteInvocation { endpoint, action: action.clone() }
     let settings = action is .LiveLanSet { .. }
     let switches = action is .Record { .. } | .Stream { .. }
     let mutates = !(action is .Status { .. } | .Watch { .. })
@@ -208,5 +215,6 @@ pub fn remote_help() -> str {
     out.push("  whatever it was, and can restore an earlier PIN.\n")
     out.push("  --wait returns once the output reports it is running or stopped.\n")
     out.push("  Exit codes: 0 done, 1 not applied, 2 usage, 3 outcome unknown or not confirmed.\n")
+    out.push(remote_deck_help())
     out
 }

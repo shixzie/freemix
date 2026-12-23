@@ -47,6 +47,7 @@ priv fn remote_text(w: RemoteWire, text: str) -> str {
     for secret in w.secrets {
         if text.contains(secret) { return "details withheld" }
     }
+    if remote_names_path(text) { return "details withheld" }
     remote_clean(text)
 }
 

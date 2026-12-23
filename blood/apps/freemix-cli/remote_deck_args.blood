@@ -1,0 +1,359 @@
+namespace freemix_cli_main
+
+// `freemix-cli remote ... replay|reel` arguments. Inputs, events, lists, reels
+// and jobs are named by the IDs that the status commands print.
+
+pub const DEFAULT_EXPORT_WAIT_SECONDS: u64 = 600
+priv const MAX_ID: u64 = 18_446_744_073_709_551_615
+priv const MAX_ID_32: u64 = 4_294_967_295
+priv const EXPORT_PREFIX: str = "/exports/"
+/// The daemon keeps room for the suffix of its partial file.
+priv const MAX_EXPORT_FILE_BYTES: u64 = 200
+
+/// A reel change. New reel and job IDs are chosen from what the daemon lists.
+@derive(Eq, Show)
+pub enum RemoteReelEdit {
+    Create { name: str, clips: Vec<freemix.protocol.ReelClip> }
+    Replace { reel: u64, name: str, clips: Vec<freemix.protocol.ReelClip> }
+    Delete { reel: u64 }
+    Export { reel: u64, destination: str, job: Option<u64> }
+    Cancel { job: u64 }
+    Forget { job: u64 }
+}
+
+priv struct DeckOptions {
+    json: bool = false
+    wait: bool = false
+    timeout_ms: Option<u64> = .None
+    expect: Option<u64> = .None
+    seconds: Option<u64> = .None
+    name: Option<str> = .None
+    angle: Option<u64> = .None
+    speed: Option<freemix.protocol.ReplaySpeed> = .None
+    job: Option<u64> = .None
+}
+
+priv fn deck_misplaced(option: str) -> CliUsageError { remote_usage("${option} does not apply to this command") }
+
+priv fn deck_input(words: Vec<str>, at: u64, what: str) -> freemix.protocol.WireInputId fails { CliUsageError } {
+    freemix.protocol.WireInputId { value: remote_number(require_arg(words, at, what)?, what, 1, MAX_ID)? }
+}
+
+priv fn deck_u32(words: Vec<str>, at: u64, what: str) -> u32 fails { CliUsageError } {
+    remote_number(require_arg(words, at, what)?, what, 1, MAX_ID_32)?.to_u32()
+}
+
+priv fn deck_u64(words: Vec<str>, at: u64, what: str) -> u64 fails { CliUsageError } {
+    remote_number(require_arg(words, at, what)?, what, 1, MAX_ID)?
+}
+
+priv fn deck_speed(text: str) -> freemix.protocol.ReplaySpeed fails { CliUsageError } {
+    match text {
+        "25" => .Quarter,
+        "50" => .Half,
+        "75" => .ThreeQuarters,
+        "100" => .Full,
+        _ => fail remote_usage("speed must be 25, 50, 75 or 100"),
+    }
+}
+
+/// `EVENT[:ANGLE][@SPEED]`
+priv fn deck_playlist_entry(text: str) -> freemix.protocol.ReplayPlaylistEntry fails { CliUsageError } {
+    let speed: freemix.protocol.ReplaySpeed = .Full
+    let halves: Vec<str> = []
+    for part in text.split("@") { halves.push(part.clone()) }
+    if halves.len() > 2 { fail remote_usage("a playlist entry is EVENT[:ANGLE][@SPEED]") }
+    if halves.len() == 2 { speed = deck_speed(halves[1])? }
+    let ids: Vec<str> = []
+    for part in halves[0].split(":") { ids.push(part.clone()) }
+    if ids.len() > 2 { fail remote_usage("a playlist entry is EVENT[:ANGLE][@SPEED]") }
+    let angle: Option<freemix.protocol.WireInputId> = .None
+    if ids.len() == 2 { angle = .Some(deck_input(ids, 1, "playlist angle")?) }
+    freemix.protocol.ReplayPlaylistEntry { event: deck_u32(ids, 0, "playlist event")?, angle, speed }
+}
+
+/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse]`
+priv fn deck_clip(text: str, first: bool) -> freemix.protocol.ReelClip fails { CliUsageError } {
+    let parts: Vec<str> = []
+    for part in text.split(",") { parts.push(part.clone()) }
+    let ids: Vec<str> = []
+    for part in parts[0].split(":") { ids.push(part.clone()) }
+    if ids.len() != 2 { fail remote_usage("a clip starts with EVENT:ANGLE") }
+    let clip = freemix.protocol.ReelClip {
+        event: deck_u32(ids, 0, "clip event")?, angle: deck_input(ids, 1, "clip angle")?,
+        trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0,
+    }
+    let trim = freemix.protocol.MAX_REEL_TRIM_FRAMES.to_u64()
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if part == "reverse" {
+            clip.reverse = true
+        } else if part.starts_with("speed=") {
+            clip.speed_percent = deck_speed(part[6..part.len()].clone())?.percent()
+        } else if part.starts_with("trim-in=") {
+            clip.trim_in_frames = remote_number(part[8..part.len()].clone(), "trim-in", 0, trim)?.to_u32()
+        } else if part.starts_with("trim-out=") {
+            clip.trim_out_frames = remote_number(part[9..part.len()].clone(), "trim-out", 0, trim)?.to_u32()
+        } else if part.starts_with("dissolve=") {
+            let most = freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_u64()
+            clip.dissolve_frames = remote_number(part[9..part.len()].clone(), "dissolve", 0, most)?.to_u32()
+        } else {
+            fail remote_usage("clip settings are speed=P, trim-in=F, trim-out=F, dissolve=F and reverse")
+        }
+    }
+    if first && clip.dissolve_frames > 0 { fail remote_usage("the first clip cannot dissolve") }
+    clip
+}
+
+priv fn deck_clips(words: Vec<str>, from: u64) -> Vec<freemix.protocol.ReelClip> fails { CliUsageError } {
+    let clips: Vec<freemix.protocol.ReelClip> = []
+    for i in from..words.len() { clips.push(deck_clip(words[i], i == from)?) }
+    if clips.len() == 0 || clips.len() > freemix.protocol.MAX_REEL_CLIPS { fail remote_usage("a reel needs 1 to 64 clips") }
+    clips
+}
+
+priv fn deck_reel_name(words: Vec<str>, at: u64) -> str fails { CliUsageError } {
+    let name = require_arg(words, at, "reel name")?
+    if !freemix.protocol.reel_name_is_valid(name) { fail remote_usage("a reel name must be 1 to 64 bytes without control characters") }
+    name
+}
+
+priv fn deck_event_name(name: str) -> str fails { CliUsageError } {
+    if !freemix.protocol.replay_event_name_is_valid(name) { fail remote_usage("an event name must be 1 to 64 bytes without control characters") }
+    name.clone()
+}
+
+/// The daemon's own rule for `/exports/<file>`; the prefix may be left out.
+priv fn deck_destination(text: str) -> str fails { CliUsageError } {
+    let file = if text.starts_with(EXPORT_PREFIX) { text[EXPORT_PREFIX.len()..text.len()].clone() } else { text.clone() }
+    let good = file.len() > 0 && file.len() <= MAX_EXPORT_FILE_BYTES && !file.starts_with(".")
+        && (file.ends_with(".mp4") || file.ends_with(".mkv"))
+    for b in std.bytes.of_str(file) {
+        if b < 32 || b == 127 || b == '/' || b == '\\' { good = false }
+    }
+    if !good { fail remote_usage("export to /exports/FILE.mp4 or /exports/FILE.mkv; the daemon picks the directory") }
+    "${EXPORT_PREFIX}${file}"
+}
+
+priv fn deck_step(text: str) -> i32 fails { CliUsageError } {
+    let back = text.starts_with("-")
+    let digits = if back || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let count = remote_number(digits, "step frames (either way)", 1, freemix.protocol.MAX_REPLAY_STEP_FRAMES.to_u64())?.to_i32()
+    if back { -count } else { count }
+}
+
+/// Refuses words left over after `count`.
+priv fn deck_end(words: Vec<str>, count: u64) fails { CliUsageError } {
+    if words.len() > count { fail remote_usage("too many arguments (quote names that have spaces)") }
+}
+
+priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAction fails { CliUsageError } {
+    let count: u64 = 1
+    let op: freemix.protocol.ReplayOperation = match verb {
+        "status" => {
+            deck_end(words, 0)?
+            return .ReplayStatus
+        }
+        "mark-in" => {
+            count = 0
+            .MarkIn
+        }
+        "mark-out" => {
+            count = 0
+            .MarkOut
+        }
+        "capture" => {
+            count = 0
+            if options.name is .Some(name) { let _ = deck_event_name(name)? }
+            .CaptureMarks { name: options.name.clone() }
+        }
+        "capture-last" => match require_arg(words, 0, "seconds (5, 10 or 20)")? {
+            "5" => .CaptureLast { seconds: 5 },
+            "10" => .CaptureLast { seconds: 10 },
+            "20" => .CaptureLast { seconds: 20 },
+            _ => fail remote_usage("capture-last takes 5, 10 or 20 seconds"),
+        },
+        "rename" => {
+            count = 2
+            .RenameEvent { event: deck_u32(words, 0, "event ID")?, name: deck_event_name(require_arg(words, 1, "event name")?)? }
+        }
+        "delete" => .DeleteEvent { event: deck_u32(words, 0, "event ID")? },
+        "cue" => {
+            count = 2
+            let angle: Option<freemix.protocol.WireInputId> = .None
+            if options.angle is .Some(id) { angle = .Some(freemix.protocol.WireInputId { value: id }) }
+            .Cue { input: deck_input(words, 0, "Replay input ID")?, event: deck_u32(words, 1, "event ID")?, angle }
+        }
+        "angle" => {
+            count = 2
+            .Angle { input: deck_input(words, 0, "Replay input ID")?, angle: deck_input(words, 1, "angle input ID")? }
+        }
+        "play" => .Play { input: deck_input(words, 0, "Replay input ID")?, speed: options.speed ?? .Full },
+        "pause" => .Pause { input: deck_input(words, 0, "Replay input ID")? },
+        "step" => {
+            count = 2
+            .Step { input: deck_input(words, 0, "Replay input ID")?, frames: deck_step(require_arg(words, 1, "step frames")?)? }
+        }
+        "next" => .PlaylistNext { input: deck_input(words, 0, "Replay input ID")? },
+        "prev" => .PlaylistPrev { input: deck_input(words, 0, "Replay input ID")? },
+        "playlist" => {
+            let input = deck_input(words, 0, "Replay input ID")?
+            match require_arg(words, 1, "playlist set, clear or list")? {
+                "clear" => {
+                    count = 2
+                    .PlaylistSet { input, entries: [] }
+                }
+                "list" => {
+                    count = 3
+                    .PlaylistFromList { input, list: deck_u32(words, 2, "event list ID")? }
+                }
+                "set" => {
+                    count = words.len()
+                    let entries: Vec<freemix.protocol.ReplayPlaylistEntry> = []
+                    for i in 2..words.len() { entries.push(deck_playlist_entry(words[i])?) }
+                    if entries.len() == 0 || entries.len() > freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES {
+                        fail remote_usage("playlist set needs 1 to 16 entries")
+                    }
+                    .PlaylistSet { input, entries }
+                }
+                _ => fail remote_usage("playlist needs set, clear or list"),
+            }
+        }
+        "link" => {
+            count = 2
+            let input = deck_input(words, 0, "Replay input ID")?
+            let other = deck_input(words, 1, "other Replay input ID")?
+            if input == other { fail remote_usage("a Replay input cannot be linked to itself") }
+            .Link { input, linked: .Some(other) }
+        }
+        "unlink" => .Link { input: deck_input(words, 0, "Replay input ID")?, linked: .None },
+        "live" => {
+            count = 2
+            let input = deck_input(words, 0, "Replay input ID")?
+            match require_arg(words, 1, "on or off")? {
+                "on" => .Live { input, live: true },
+                "off" => .Live { input, live: false },
+                _ => fail remote_usage("live needs on or off"),
+            }
+        }
+        "return" => {
+            count = 2
+            .Return { input: deck_input(words, 0, "Replay input ID")?, to: deck_input(words, 1, "input ID to return to")? }
+        }
+        _ => fail remote_usage("unknown or missing replay command"),
+    }
+    deck_end(words, count)?
+    .Replay { op }
+}
+
+priv fn deck_reel(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteAction fails { CliUsageError } {
+    let count: u64 = 1
+    let edit: RemoteReelEdit = match verb {
+        "status" | "list" => {
+            deck_end(words, 0)?
+            return .ReelStatus
+        }
+        "create" => {
+            count = words.len()
+            .Create { name: deck_reel_name(words, 0)?, clips: deck_clips(words, 1)? }
+        }
+        "replace" => {
+            count = words.len()
+            .Replace { reel: deck_u64(words, 0, "reel ID")?, name: deck_reel_name(words, 1)?, clips: deck_clips(words, 2)? }
+        }
+        "delete" => .Delete { reel: deck_u64(words, 0, "reel ID")? },
+        "export" => {
+            count = 2
+            .Export {
+                reel: deck_u64(words, 0, "reel ID")?, destination: deck_destination(require_arg(words, 1, "export file")?)?, job: options.job,
+            }
+        }
+        "cancel" => .Cancel { job: deck_u64(words, 0, "export job ID")? },
+        "forget" => .Forget { job: deck_u64(words, 0, "export job ID")? },
+        _ => fail remote_usage("unknown or missing reel command"),
+    }
+    deck_end(words, count)?
+    .Reel { edit }
+}
+
+/// `args` start with the endpoint, then `replay` or `reel`.
+priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let replay = args[1] == "replay"
+    let verb = remote_word(args, 2)
+    let words: Vec<str> = []
+    let o = DeckOptions {}
+    let at: u64 = 3
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        if !word.starts_with("--") {
+            words.push(word)
+            continue
+        }
+        if word == "--json" {
+            o.json = true
+            continue
+        }
+        if word == "--wait" {
+            o.wait = true
+            continue
+        }
+        match word {
+            "--timeout-ms" => o.timeout_ms = .Some(remote_number(remote_value(args, at - 1, word)?, word, 100, 60_000)?),
+            "--expect-revision" => o.expect = .Some(remote_number(remote_value(args, at - 1, word)?, word, 0, MAX_ID)?),
+            "--seconds" => o.seconds = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, 86_400)?),
+            "--name" => o.name = .Some(remote_value(args, at - 1, word)?),
+            "--angle" => o.angle = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, MAX_ID)?),
+            "--speed" => o.speed = .Some(deck_speed(remote_value(args, at - 1, word)?)?),
+            "--job" => o.job = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, MAX_ID)?),
+            _ => fail remote_usage("unknown remote option (secrets go in ${REMOTE_TOKEN_ENV}, never arguments)"),
+        }
+        at += 1
+    }
+    let export = !replay && verb == "export"
+    let waits = export || !replay && verb == "cancel"
+    if o.wait && !waits { fail deck_misplaced("--wait") }
+    if o.seconds is .Some(_) && !o.wait { fail remote_usage("--seconds needs --wait") }
+    if o.name is .Some(_) && !(replay && verb == "capture") { fail deck_misplaced("--name") }
+    if o.angle is .Some(_) && !(replay && verb == "cue") { fail deck_misplaced("--angle") }
+    if o.speed is .Some(_) && !(replay && verb == "play") { fail deck_misplaced("--speed") }
+    if o.job is .Some(_) && !export { fail deck_misplaced("--job") }
+    let action = if replay { deck_replay(verb, words, o)? } else { deck_reel(verb, words, o)? }
+    if o.expect is .Some(_) && action is .ReplayStatus | .ReelStatus { fail deck_misplaced("--expect-revision") }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action, json: o.json, wait: o.wait,
+        timeout_ms: o.timeout_ms ?? DEFAULT_REMOTE_TIMEOUT_MS, expect_revision: o.expect,
+        wait_seconds: o.seconds ?? DEFAULT_EXPORT_WAIT_SECONDS,
+    }
+}
+
+priv fn remote_deck_help() -> str {
+    let out: str = "\nReplay and reels of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R replay status\n")
+    out.push("  R replay mark-in | mark-out | capture [--name NAME] | capture-last 5|10|20\n")
+    out.push("  R replay rename <EVENT> <NAME> | delete <EVENT>\n")
+    out.push("  R replay cue <INPUT> <EVENT> [--angle INPUT] | angle <INPUT> <ANGLE>\n")
+    out.push("  R replay play <INPUT> [--speed 25|50|75|100] | pause <INPUT> | step <INPUT> <FRAMES>\n")
+    out.push("  R replay playlist <INPUT> set <EVENT[:ANGLE][@SPEED]>... | clear | list <LIST>\n")
+    out.push("  R replay next <INPUT> | prev <INPUT>\n")
+    out.push("  R replay link <INPUT> <OTHER> | unlink <INPUT>\n")
+    out.push("  R replay live <INPUT> on|off      Show live video, or go back to the cued event.\n")
+    out.push("  R replay return <INPUT> <TO>      Take Program from the Replay input to another input.\n")
+    out.push("  R reel status\n")
+    out.push("  R reel create <NAME> <CLIP>... | replace <REEL> <NAME> <CLIP>... | delete <REEL>\n")
+    out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
+    out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")
+    out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse], in frames.\n\n")
+    out.push("  Status needs viewer access, reel create, replace and delete need graphics or admin, the\n")
+    out.push("  rest needs replay or operator. INPUT is a Replay input; ANGLE is a recorded input.\n")
+    out.push("  --wait follows an export to its end (default 600 seconds). Forgetting a job keeps its file.\n")
+    out.push("  A command is sent once and never repeated; after exit code 3, check status first.\n\n")
+    out.push("Examples:\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 replay capture-last 10\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 replay cue 5 1 --angle 2\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 replay play 5 --speed 50\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 replay playlist 5 set 1:2@50 3\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 reel create \"First half\" 1:2 3:1,speed=50,dissolve=15\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 reel export 1 /exports/first-half.mp4 --wait\n")
+    out
+}

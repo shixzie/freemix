@@ -96,10 +96,15 @@ pub fn run_remote(args: Vec<str>) -> CliOutcome needs {
 
 priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
     match action {
-        .Status { .. } | .Watch { .. } => .Viewer,
+        .Status { .. } | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } => .Graphics,
+        .Replay { .. } => .Replay,
+        .Reel { edit } => match edit {
+            .Create { .. } | .Replace { .. } | .Delete { .. } => .Graphics,
+            .Export { .. } | .Cancel { .. } | .Forget { .. } => .Replay,
+        },
     }
 }
 
@@ -158,6 +163,9 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
             remote_watch(fd, mut w, seconds, call.json)?
             ""
         }
+        .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
+        .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
+        .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
         _ => remote_change(fd, mut w, call, snapshot, pin, until)?,
     }
 }

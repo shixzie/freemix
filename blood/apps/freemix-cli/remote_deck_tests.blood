@@ -1,0 +1,398 @@
+namespace freemix_cli_main
+
+// A fake daemon on loopback. It decodes with the real codec, clamps roles and
+// checks permissions like the real one, and hands every operation to
+// `freemix.live_replay`'s own wire checks.
+
+priv struct FakeDesk {
+    max_role: freemix.protocol.Role
+    commands: Vec<freemix.protocol.CommandPayload> = []
+    reels: Vec<freemix.protocol.ReelStatus> = []
+    exports: Vec<freemix.protocol.ReelExportStatus> = []
+    /// How the next export ends.
+    ends: freemix.protocol.ReelExportState = .Completed
+    /// Close the socket instead of answering a command.
+    hang_up: bool = false
+    /// Answer status with the regular report, which has no request ID.
+    broadcast: bool = false
+    unsupported: bool = false
+    reject: Option<str> = .None
+    connections: u64 = 0
+}
+
+/// Accepts what passed the wire checks.
+priv layer freemix.live_replay.ReplayDesk.Tap: freemix.live_replay.ReplayDesk {
+    fn offer(move frame: freemix.live_replay.ReplayInput) -> freemix.live_replay.ReplayOffer {
+        let _ = frame
+        .NotRunning
+    }
+    fn submit(action: freemix.live_replay.ReplayAction) -> u64 fails { freemix.live_replay.LiveReplayError } {
+        let _ = action
+        1
+    }
+    fn answer(ticket: u64) -> freemix.live_replay.ReplayAnswer {
+        let _ = ticket
+        .Unknown
+    }
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<freemix.live_replay.ReplayOutput> {
+        let _ = deck
+        .None
+    }
+    fn health() -> freemix.live_replay.ReplayHealth {
+        freemix.live_replay.ReplayHealth {
+            phase: .Running, cameras: [], queued_bytes: 0, queued_actions: 0, faults: 0, last_fault: "",
+            view: freemix.live_replay.ReplayView {},
+        }
+    }
+    fn library() -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
+    fn shutdown() {}
+}
+
+priv fn deck_id(n: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: n } }
+
+/// Inputs 3 and 4 are the Replay inputs, 1 and 2 are recorded.
+priv fn deck_wiring() -> freemix.live_replay.ReplayWiring {
+    let settings = freemix.protocol.ReplaySettings.default()
+    settings.sources = [deck_id(1), deck_id(2)]
+    freemix.live_replay.ReplayWiring { settings, decks: [deck_id(3), deck_id(4)], fps_num: 30, fps_den: 1, export_dir: "/private/out" }
+}
+
+priv fn deck_test_clip(event: u32, angle: u64) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip {
+        event, angle: deck_id(angle), trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 0,
+    }
+}
+
+priv fn deck_test_status(id: Option<str>) -> freemix.protocol.ReplayStatusMessage {
+    let settings = deck_wiring().settings
+    settings.storage_root = .Some("/private/secret-root")
+    freemix.protocol.ReplayStatusMessage {
+        server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: id.clone(), feed: .Recorded, settings,
+        root: "/private/secret-root", live_frame: .Some(900), mark_in: .Some(700), mark_out: .None,
+        recorded: [freemix.protocol.ReplaySourceStatus { input: deck_id(1), segments: 1, bytes: 5, first_frame: .Some(1), last_frame: .Some(900) }],
+        events: [freemix.protocol.ReplayEventStatus {
+            id: 1, name: "Goal", in_frame: 100, out_frame: 200, angles: [deck_id(1), deck_id(2)], complete: false,
+        }],
+        lists: [],
+        players: [freemix.protocol.ReplayPlayerStatus {
+            input: deck_id(3), event: .Some(1), angle: .Some(deck_id(2)), speed: .Half, rate_milli: 0, shuttling: false,
+            playing: true, frame: .Some(150),
+            playlist: [freemix.protocol.ReplayPlaylistEntry { event: 1, angle: .Some(deck_id(2)), speed: .Quarter }],
+            playlist_index: .Some(0), linked: .None, live: false,
+        }],
+        storage: .Some(freemix.protocol.ReplayStorageStatus {
+            free_bytes: 10, bytes_per_second: 1, remaining_seconds: .Some(10), level: .Critical, smart: .None,
+        }),
+    }
+}
+
+/// Each status moves a waiting export one state on.
+priv fn FakeDesk.reel_status(mut d: FakeDesk, id: Option<str>) -> freemix.protocol.ReelStatusMessage {
+    let ends = d.ends
+    for x in mut d.exports {
+        if x.state == .Running {
+            x.state = ends
+            if ends == .Failed { x.failure = .Some("cannot write /private/out/a.mp4") }
+        }
+        if x.state == .Queued { x.state = .Running }
+    }
+    freemix.protocol.ReelStatusMessage {
+        server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: id.clone(),
+        reels: d.reels.clone(), exports: d.exports.clone(),
+    }
+}
+
+/// What the daemon's replay desk would refuse, else `.None`.
+priv fn FakeDesk.apply(mut d: FakeDesk, payload: freemix.protocol.CommandPayload) -> Option<str>
+    needs { freemix.live_replay.ReplayDesk } {
+    match payload {
+        // Program is the server's to change, so the desk never sees this one.
+        .Replay { operation } if operation is .Return { .. } => (),
+        .Replay { operation } => match (try freemix.live_replay.submit_replay(deck_wiring(), operation)) {
+            .Ok(_) => (),
+            .Err(e) => return .Some(freemix.live_replay.replay_error_text(e)),
+        },
+        .Reel { operation } => {
+            match (try freemix.live_replay.submit_reel(deck_wiring(), operation)) {
+                .Ok(_) => (),
+                .Err(e) => return .Some(freemix.live_replay.replay_error_text(e)),
+            }
+            match operation {
+                .Set { spec } => {
+                    d.reels.retain { r => r.id != spec.id }
+                    d.reels.push(freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(100), error: .None })
+                }
+                .Export { job, reel, destination } => d.exports.push(freemix.protocol.ReelExportStatus {
+                    job, reel, destination: destination.clone(), state: .Queued, completed_frames: 0, total_frames: .Some(100),
+                    bytes: .None, failure: .None,
+                }),
+                .CancelExport { job } => {
+                    for x in mut d.exports { if x.job == job { x.state = .Cancelled } }
+                }
+                .Delete { reel } => d.reels.retain { r => r.id != reel },
+                .ForgetExport { job } => d.exports.retain { x => x.job != job },
+            }
+        }
+        _ => return .Some("unexpected command"),
+    }
+    .None
+}
+
+/// Answers one line. An empty answer hangs up.
+priv fn FakeDesk.answer(mut d: FakeDesk, line: str, mut role: freemix.protocol.Role, snapshot: freemix.protocol.SnapshotMessage) -> str
+    needs { freemix.live_replay.ReplayDesk } fails { freemix.protocol.WireError } {
+    let server = freemix.control.ControlConfig.default_server()
+    match freemix.protocol.decode_client_line(line)? {
+        .Handshake(hello) => {
+            role = freemix.server.clamp_role(hello.desired_role, d.max_role)
+            let reply = freemix.protocol.encode_server_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server, current_revision: snapshot.revision, outcome: .Snapshot { reason: .NoCursor },
+            }))?
+            let state = freemix.protocol.encode_server_line(.Snapshot(snapshot.clone()))?
+            "${reply}${state}"
+        }
+        .ReplayStatusRequest(r) => {
+            if d.unsupported { return deck_test_error(r.request_id)? }
+            freemix.protocol.encode_server_line(.ReplayStatus(deck_test_status(if d.broadcast { .None } else { .Some(r.request_id.clone()) })))?
+        }
+        .ReelStatusRequest(r) => {
+            if d.unsupported { return deck_test_error(r.request_id)? }
+            let id: Option<str> = if d.broadcast { .None } else { .Some(r.request_id.clone()) }
+            freemix.protocol.encode_server_line(.ReelStatus(d.reel_status(id)))?
+        }
+        .Command(c) => {
+            d.commands.push(c.payload.clone())
+            if d.hang_up { return "" }
+            let refusal = d.reject.clone()
+            if !freemix.control.payload_permitted_for_role(role, c.payload) { refusal = .Some("caller role is not authorized") }
+            if refusal is .None { refusal = d.apply(c.payload) }
+            freemix.client.encode_command_result_line(match refusal {
+                .Some(message) => .Rejected {
+                    id: c.id.clone(), code: "invalid_command", message, fields: [], current_revision: snapshot.revision,
+                    retryable: true, reason: .None,
+                },
+                .None => .Accepted { id: c.id.clone(), revision: snapshot.revision, scheduled_frame: .None },
+            })?
+        }
+        _ => "",
+    }
+}
+
+priv fn deck_test_error(id: str) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_server_line(.Error(freemix.protocol.ErrorMessage {
+        request_id: .Some(id.clone()), current_revision: .None,
+        error: freemix.protocol.StructuredError.new("unsupported", "no host service", false),
+    }))?
+}
+
+priv fn deck_serve_one(peer: std.os.Fd, desk: std.sync.Mutex<FakeDesk>, snapshot: freemix.protocol.SnapshotMessage)
+    needs { std.sys.Net, freemix.live_replay.ReplayDesk } {
+    let rx = freemix.transport.TcpLineSplitter.new()
+    let role: freemix.protocol.Role = .Viewer
+    let greeted = false
+    loop {
+        let n = std.sys.Net.recv_upto(peer, mut rx.buffer, 4096) catch { _ => return }
+        if n == 0 { return }
+        let lines = rx.extract_lines() catch { _ => return }
+        for line in lines {
+            if !greeted {
+                greeted = true
+                continue
+            }
+            let reply = desk.with { mut d => d.answer(line, mut role, snapshot) ?? "" }
+            if reply.is_empty() { return }
+            let bytes = std.bytes.of_str(reply)
+            std.sys.Net.send(peer, bytes.view_of()) catch { _ => return }
+        }
+    }
+}
+
+priv fn deck_commands(desk: std.sync.Mutex<FakeDesk>) -> u64 { desk.with { d => d.commands.len() } }
+
+priv fn deck_op(line: str) -> freemix.protocol.ReplayOperation fails { CliUsageError } {
+    match remote_parsed("127.0.0.1:9 replay ${line}")?.action {
+        .Replay { op } => op,
+        _ => fail remote_usage("not a replay command"),
+    }
+}
+
+test "deck args: every replay command" {
+    assert remote_parsed("127.0.0.1:9 replay status --json")?.action == .ReplayStatus
+    assert deck_op("mark-in")? == .MarkIn && deck_op("mark-out")? == .MarkOut
+    assert deck_op("capture")? == .CaptureMarks { name: .None } && deck_op("capture --name Goal")? == .CaptureMarks { name: .Some("Goal") }
+    assert deck_op("capture-last 20")? == .CaptureLast { seconds: 20 }
+    assert deck_op("rename 2 Save")? == .RenameEvent { event: 2, name: "Save" } && deck_op("delete 2")? == .DeleteEvent { event: 2 }
+    assert deck_op("cue 3 1 --angle 2")? == .Cue { input: deck_id(3), event: 1, angle: .Some(deck_id(2)) }
+    assert deck_op("angle 3 1")? == .Angle { input: deck_id(3), angle: deck_id(1) }
+    assert deck_op("play 3")? == .Play { input: deck_id(3), speed: .Full } && deck_op("play --speed 25 3")? == .Play { input: deck_id(3), speed: .Quarter }
+    assert deck_op("pause 3")? == .Pause { input: deck_id(3) }
+    assert deck_op("step 3 -600")? == .Step { input: deck_id(3), frames: -600 } && deck_op("step 3 +1")? == .Step { input: deck_id(3), frames: 1 }
+    assert deck_op("playlist 3 set 1:2@50 4")? == .PlaylistSet { input: deck_id(3), entries: [
+        freemix.protocol.ReplayPlaylistEntry { event: 1, angle: .Some(deck_id(2)), speed: .Half },
+        freemix.protocol.ReplayPlaylistEntry { event: 4, angle: .None, speed: .Full },
+    ] }
+    assert deck_op("playlist 3 clear")? == .PlaylistSet { input: deck_id(3), entries: [] }
+    assert deck_op("playlist 3 list 7")? == .PlaylistFromList { input: deck_id(3), list: 7 }
+    assert deck_op("next 3")? == .PlaylistNext { input: deck_id(3) } && deck_op("prev 3")? == .PlaylistPrev { input: deck_id(3) }
+    assert deck_op("link 3 4")? == .Link { input: deck_id(3), linked: .Some(deck_id(4)) } && deck_op("unlink 3")? == .Link { input: deck_id(3), linked: .None }
+    assert deck_op("live 3 on")? == .Live { input: deck_id(3), live: true } && deck_op("live 3 off")? == .Live { input: deck_id(3), live: false }
+    assert deck_op("return 3 1")? == .Return { input: deck_id(3), to: deck_id(1) }
+    for bad in ["", "nope", "status 1", "status --expect-revision 1", "mark-in 1", "capture Goal", "capture-last 7", "rename 2", "rename 2 a b",
+        "delete 0", "delete 4294967296", "cue 3", "cue 0 1", "play 3 --speed 30", "pause 3 --speed 50", "step 3 0", "step 3 601", "step 3 --1",
+        "playlist 3 set", "playlist 3 set 1@50@50", "playlist 3 set 1:2:3", "playlist 3 list", "link 3 3", "live 3", "live 3 maybe",
+        "return 3", "play 3 --wait", "play 3 --job 1", "play 3 --bogus"] {
+        assert remote_refused("127.0.0.1:9 replay ${bad}")
+    }
+}
+
+test "deck args: reels, clips and export files" {
+    let clip = deck_test_clip(2, 1)
+    clip.speed_percent = 50
+    clip.trim_in_frames = 3
+    clip.trim_out_frames = 4
+    clip.dissolve_frames = 5
+    clip.reverse = true
+    let clips = [deck_test_clip(1, 2), clip].to_vec()
+    let text = "1:2 2:1,speed=50,trim-in=3,trim-out=4,dissolve=5,reverse"
+    assert remote_parsed("127.0.0.1:9 reel create Best ${text}")?.action == .Reel { edit: .Create { name: "Best", clips: clips.clone() } }
+    assert remote_parsed("127.0.0.1:9 reel replace 4 Best ${text}")?.action == .Reel { edit: .Replace { reel: 4, name: "Best", clips } }
+    // Status prints a clip the way it is typed.
+    assert deck_clip(deck_clip_text(clip), false)? == clip
+    let export = remote_parsed("127.0.0.1:9 reel export 4 a.mkv --job 9 --wait --seconds 30")?
+    assert export.action == .Reel { edit: .Export { reel: 4, destination: "/exports/a.mkv", job: .Some(9) } } && export.wait && export.wait_seconds == 30
+    assert remote_parsed("127.0.0.1:9 reel cancel 9 --wait")?.action == .Reel { edit: .Cancel { job: 9 } }
+    assert remote_parsed("127.0.0.1:9 reel forget 9")?.action == .Reel { edit: .Forget { job: 9 } }
+    for bad in ["", "create", "create Best", "create Best 1", "create Best 1:2,dissolve=5", "create Best 1:2,speed=60", "create Best 1:2,x",
+        "create Best 1:2,trim-in=999999", "replace Best 1:2", "delete", "export 4", "export 4 /exports/", "export 4 /exports/../a.mp4",
+        "export 4 /exports/a/b.mp4", "export 4 /private/out/a.mp4", "export 4 .a.mp4", "export 4 a.mov", "export 4 a\\b.mp4", "export 4 a.mp4 --job 0",
+        "export 4 a.mp4 --seconds 3", "forget 9 --wait", "delete 4 --wait"] {
+        assert remote_refused("127.0.0.1:9 reel ${bad}")
+    }
+    for line in ["replay rename 1 a 00987654", "replay --token=00987654", "replay play 00987654x", "reel export 1 /private/00987654.mp4"] {
+        match (try remote_parsed("127.0.0.1:9 ${line}")) {
+            .Ok(_) => assert false,
+            .Err(error) => assert !error.message.contains(PIN),
+        }
+    }
+}
+
+test "daemon text that names a path is withheld" {
+    for path in ["cannot open /Users/me/a.mp4", "/tmp/x", "in \"/var/x\"", "file:/x/y", "C:\\media", "/exports/../etc/x", "~/a"] {
+        assert remote_names_path(path)
+    }
+    for plain in ["done", "5/10 frames", "and/or", "a / b", "/exports/a.mp4 exists", ""] { assert !remote_names_path(plain) }
+    assert deck_export_name("/exports/a.mp4") == "/exports/a.mp4" && deck_export_name("/private/a.mp4") == "withheld"
+}
+
+test "replay and reel control over loopback: one command each, roles, exports and lost sessions" {
+    let project = default_project("Test")?
+    let core = freemix.control.ControlCore.new(freemix.engine.from_project(project)?, project, freemix.control.ControlConfig.demo())
+    let desk: std.sync.Mutex<FakeDesk> = std.sync.Mutex.new(FakeDesk { max_role: .Operator })
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    provide {
+        std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, freemix.ingress.Authority.ControlWith(core),
+        freemix.live_replay.ReplayDesk.Tap,
+    } {
+        let snapshot = freemix.ingress.Authority.snapshot()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server = fork {
+                while !stop.load(.Acquire) {
+                    match (try std.sys.Net.accept(listener)) {
+                        .Ok(peer) => {
+                            desk.with { mut d => d.connections += 1 }
+                            std.sys.Net.set_nonblocking(peer, false) ?? ()
+                            deck_serve_one(peer, desk, snapshot)
+                            std.sys.Net.close_quiet(move peer)
+                        }
+                        .Err(_) => std.tasks.sleep(std.time.millis(1)) ?? (),
+                    }
+                }
+            }
+            defer server.join_ok()
+            defer stop.store(true, .Release)
+
+            // Status, by reply and by the report that may replace it.
+            desk.with { mut d => d.max_role = .Viewer }
+            let status = remote_as(VIEWER, port, "replay status")?
+            assert status.exit_code == 0 && status.stdout.contains("level=critical") && status.stdout.contains("state=playing event=1 angle=2 speed=50")
+            assert status.stdout.contains("event id=1 name=\"Goal\"") && status.stdout.contains("complete=no") && status.stdout.contains("playlist=*1:2@25")
+            assert !status.stdout.contains("secret-root")
+            desk.with { mut d => d.broadcast = true }
+            let json = remote_as(VIEWER, port, "replay status --json")?
+            assert !json.stdout.contains("secret-root") && std.json.decode<RemoteReplayStatus>(json.stdout)?.players.len() == 1
+            desk.with { mut d => d.broadcast = false }
+            assert remote_as(VIEWER, port, "replay play 3")?.stderr.contains("needs replay access")
+            assert remote_as(VIEWER, port, "reel delete 1")?.stderr.contains("needs graphics access")
+            assert deck_commands(desk) == 0
+
+            // Everything the replay role may do passes the daemon's wire checks.
+            desk.with { mut d => d.max_role = .Operator }
+            let lines = ["mark-in", "mark-out", "capture", "capture --name Goal", "capture-last 5", "rename 1 Save", "delete 1", "cue 3 1", "cue 3 1 --angle 2",
+                "angle 3 1", "play 3 --speed 75", "pause 3", "step 3 -5", "playlist 3 set 1:2@50 2", "playlist 3 clear", "playlist 3 list 1",
+                "next 3", "prev 3", "link 3 4", "unlink 3", "live 3 on", "live 3 off", "return 3 1"].to_vec()
+            for line in lines {
+                let out = remote_as(OPERATOR, port, "replay ${line}")?
+                assert out.exit_code == 0 && out.stdout.contains("accepted revision=")
+            }
+            assert deck_commands(desk) == lines.len()
+            let wrong = remote_as(OPERATOR, port, "replay pause 1")?
+            assert wrong.exit_code == 1 && wrong.stderr.contains("input 1 is not one of the first two Replay inputs")
+            assert remote_as(OPERATOR, port, "replay pause 77")?.stderr.contains("no input 77")
+            desk.with { mut d => d.reject = .Some("cannot write /private/out/x") }
+            let private = remote_as(OPERATOR, port, "replay mark-in")?
+            assert private.exit_code == 1 && private.stderr.contains("details withheld") && !private.stderr.contains("/private")
+            desk.with { mut d => d.reject = .None }
+
+            // Reels are project edits, exports are operation.
+            assert remote_as(OPERATOR, port, "reel create Best 1:2")?.stderr.contains("needs graphics access")
+            desk.with { mut d => d.max_role = .Graphics }
+            assert remote_as(EDITOR, port, "reel create Best 1:2 2:1,dissolve=5")?.stdout == "reel_set accepted revision=${snapshot.revision} reel=1\n"
+            assert remote_as(EDITOR, port, "reel create Next 1:1")?.stdout.contains("reel=2")
+            assert remote_as(EDITOR, port, "reel replace 2 Later 1:1,speed=50")?.exit_code == 0
+            assert remote_as(EDITOR, port, "reel replace 9 Later 1:1")?.stderr.contains("no reel 9")
+            assert remote_as(EDITOR, port, "reel create Bad 1:3")?.stderr.contains("input 3 is not recorded for replay")
+            assert remote_as(EDITOR, port, "reel delete 1")?.exit_code == 0
+            let reels = remote_as(EDITOR, port, "reel status")?
+            assert reels.stdout.contains("reel id=2 name=\"Later\" frames=100 clips=\"1:1,speed=50\"") && !reels.stdout.contains("id=1 ")
+
+            desk.with { mut d => d.max_role = .Replay }
+            let done = remote_as(OPERATOR, port, "reel export 2 /exports/a.mp4 --wait --json")?
+            let receipt = std.json.decode<RemoteDeckReceipt>(done.stdout)?
+            assert done.exit_code == 0 && receipt.confirmed && receipt.job == .Some(1) && receipt.reel == .Some(2)
+            desk.with { mut d => d.ends = .Failed }
+            let failed = remote_as(OPERATOR, port, "reel export 2 b.mp4 --wait")?
+            assert failed.exit_code == 3 && failed.stderr.contains("export 2 failed: details withheld")
+            let listed = remote_as(OPERATOR, port, "reel status")?
+            assert listed.stdout.contains("job=2 reel=2 state=failed") && listed.stdout.contains("failure=\"details withheld\"")
+            desk.with { mut d => d.ends = .Running }
+            let slow = remote_as(OPERATOR, port, "reel export 2 c.mp4 --job 8 --wait --seconds 1")?
+            assert slow.exit_code == 3 && slow.stderr.contains("did not end in time (running")
+            assert remote_as(OPERATOR, port, "reel cancel 8 --wait")?.stdout.contains("job=8 cancelled")
+            assert remote_as(OPERATOR, port, "reel forget 8")?.exit_code == 0
+
+            // A lost session is reported, and nothing is sent again.
+            let sent = deck_commands(desk)
+            let before = desk.with { mut d =>
+                d.hang_up = true
+                d.connections
+            }
+            let lost = remote_as(OPERATOR, port, "replay play 3")?
+            assert lost.exit_code == 3 && lost.stderr.contains("outcome is unknown")
+            assert deck_commands(desk) == sent + 1 && desk.with { d => d.connections } == before + 1
+            desk.with { mut d => d.hang_up = false }
+
+            desk.with { mut d => d.unsupported = true }
+            let absent = remote_as(OPERATOR, port, "replay status")?
+            assert absent.exit_code == 1 && absent.stderr.contains("no replay status (unsupported)")
+            assert remote_as(OPERATOR, port, "reel export 2 d.mp4")?.exit_code == 1 && deck_commands(desk) == sent + 1
+        }
+    }
+}
