@@ -1,5 +1,60 @@
 namespace freemix.live_replay
 
+test "both decks deliver one clock boundary, and a repeated cue invalidates previously buffered samples" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/pair")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 20)
+            assert did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [] })
+            assert tell(mut w, .Cue { input: wid(11), event: 1, angle: .Some(wid(2)) }) == .Done(.Done)
+            assert tell(mut w, .Link { input: wid(11), linked: .Some(wid(12)) }) == .Done(.Done)
+            assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
+            play_decks(mut w, FRAME)
+            let first = ReplayDesk.playout()
+            assert first.state.a.playing && first.state.b.playing
+            assert first.a is .Some(a) && first.b is .Some(b) && a.position_ns == b.position_ns && a.audio == b.audio
+            assert ReplayDesk.take(.A).is_none() && ReplayDesk.take(.B).is_none()
+            play_decks(mut w, 2 * FRAME)
+            assert tell(mut w, .Cue { input: wid(11), event: 1, angle: .None }) == .Done(.Done)
+            let again = ReplayDesk.playout()
+            assert again.generation_a != first.generation_a && again.generation_b != first.generation_b
+            assert !again.state.a.playing && again.state.b.event.is_some() && again.a.is_none() && again.b.is_none()
+            assert tell(mut w, .Live { input: wid(11), live: true }) == .Done(.Done)
+            let live = ReplayDesk.playout()
+            assert live.state.a.live == .Some(cam(1)) && live.state.b.live.is_some()
+        }
+    }
+}
+
+test "storage forecast measures active camera samples and excludes the disk reserve from remaining time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/rate")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 13)
+            report_view(mut w, 0, true)
+            let h = ReplayDesk.health()
+            let bps = (64u64 * 48 * 4 + 9600 * 4 + 64) * 10
+            assert h.view.bytes_per_second == bps * 2
+            assert storage_status(h, 5000).is_none()
+            assert did(mut w, .SetRecording { cameras: [cam(1)], retention_seconds: 30 })
+            assert recording_rate(w) == bps
+            for n in [0u64, 119, 120, 599, 600] {
+                h.view.free_bytes = .Some(bps * 2 * n + 5000)
+                let .Some(s) = storage_status(h, 5000) else { assert false; return }
+                assert s.remaining_seconds == .Some(n) && s.smart.is_none()
+                if n == 0 { assert s.level == .Full }
+                else if n < 120 { assert s.level == .Critical }
+                else if n < 600 { assert s.level == .Warning }
+                else { assert s.level == .Ok }
+            }
+            h.cameras[0].last = .Some(.Full)
+            assert storage_status(h, 5000) is .Some(s) && s.level == .Full
+        }
+    }
+}
+
 test "recording edits are ordered with frames and cannot exceed the launch grants" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")

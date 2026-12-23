@@ -1,0 +1,65 @@
+namespace freemix.live_replay
+
+/// Measure accepted bytes over the camera's own clock, so a burst from a
+/// backed up queue does not inflate the estimate. A new window starts after
+/// each second. Keep the previous complete window until the next is ready.
+priv struct CameraRate {
+    id: freemix.replay.CameraId
+    bytes: u64 = 0
+    first_ns: u64 = 0
+    length_ns: u64 = 0
+    complete: u64 = 0
+}
+
+priv fn per_second(bytes: u64, ns: u64) -> u64 {
+    if ns == 0 { return 0 }
+    (bytes / ns).saturating_mul(1_000_000_000).saturating_add((bytes % ns) * 1_000_000_000 / ns)
+}
+
+priv fn note_rate(mut rate: CameraRate, frame: ReplayInput) {
+    if rate.bytes == 0 { rate.first_ns = frame.at_ns }
+    rate.length_ns = frame.at_ns.saturating_sub(rate.first_ns).saturating_add(frame.duration_ns)
+    rate.bytes = rate.bytes.saturating_add(frame_bytes(frame) + 64)
+    if rate.length_ns >= 1_000_000_000 {
+        // The first frame after an outage starts a fresh estimate.
+        if rate.length_ns > 3_000_000_000 {
+            rate.complete = 0
+        } else { rate.complete = per_second(rate.bytes, rate.length_ns) }
+        rate.bytes = 0
+        rate.length_ns = 0
+    }
+}
+
+priv fn recording_rate(w: Worker) -> u64 {
+    let bytes: u64 = 0
+    for rate in w.rates {
+        if !w.recording.contains(rate.id) { continue }
+        let amount = if rate.complete > 0 { rate.complete } else { per_second(rate.bytes, rate.length_ns) }
+        bytes = bytes.saturating_add(amount)
+    }
+    bytes
+}
+
+/// The drive's free space and the time until the reserve is reached at
+/// the measured recording rate. A circular store can reclaim expired
+/// segments, so this is a conservative estimate without future evictions.
+pub fn storage_status(health: ReplayHealth, minimum: u64) -> Option<freemix.protocol.ReplayStorageStatus> {
+    let .Some(free) = health.view.free_bytes else { return .None }
+    let rate = health.view.bytes_per_second
+    let left: Option<u64> = if rate > 0 { .Some(free.saturating_sub(minimum) / rate) } else { .None }
+    let full = health.view.storage_low || free <= minimum
+    for c in health.cameras {
+        if c.last == .Some(.Full) && health.view.recording.contains(c.camera) { full = true }
+    }
+    let level: freemix.protocol.ReplayStorageLevel = if full {
+        .Full
+    } else if left is .Some(seconds) && seconds < 120 {
+        .Critical
+    } else if left is .Some(seconds) && seconds < 600 {
+        .Warning
+    } else { .Ok }
+    .Some(freemix.protocol.ReplayStorageStatus {
+        free_bytes: free, bytes_per_second: rate, remaining_seconds: if full { .Some(0) } else { left },
+        level, smart: .None,
+    })
+}

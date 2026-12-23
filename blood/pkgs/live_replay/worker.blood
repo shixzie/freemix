@@ -14,6 +14,7 @@ priv struct Worker {
     marks: freemix.replay.ReplayMarks
     /// Last source sequence of each configured camera in this run.
     sequences: Vec<Option<u64>>
+    rates: Vec<CameraRate>
     rate: TickRate
     tick: u64 = 0
     a: Player = Player {}
@@ -69,7 +70,7 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
     let w = Worker {
         config: c.clone(), recording, store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
-        decks, marks: freemix.replay.ReplayMarks.new(), sequences
+        decks, marks: freemix.replay.ReplayMarks.new(), sequences, rates: c.store.cameras.map { id => CameraRate { id } }
         rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
     resume_decks(mut w)
@@ -106,6 +107,11 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
                 source_sequence: f.source_sequence, source_frame: f.source_frame
             }, f.rgba.view_of(), f.audio.view_of())?
         } catch { error => fail LiveReplayError.Store { error } }
+        if got is .Stored { .. } {
+            for rate in mut w.rates {
+                if rate.id == f.camera { note_rate(mut rate, f) }
+            }
+        }
         Result<CaptureNote, LiveReplayError>.Ok(if got is .Full { .Full } else { .Stored })
     } catch { e => Result<CaptureNote, LiveReplayError>.Err(e) }
     match result {
@@ -120,14 +126,26 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     }
 }
 
+priv fn desk_position(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> DeckPosition {
+    if p.live { return DeckPosition { live: .Some(c.angle) } }
+    if cued(c) is .Some((event, _)) {
+        return DeckPosition { event: .Some(event), playing: plays_on(c), ended: p.ended }
+    }
+    DeckPosition {}
+}
+
+priv fn desk_state(w: Worker) -> DeckState {
+    DeckState { a: desk_position(w.decks.a, w.player_a), b: desk_position(w.decks.b, w.player_b) }
+}
+
 priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64, picture: bool)
-    needs { ReplayFeed, std.sys.Fs } {
+    -> Option<ReplayOutput> needs { ReplayFeed, std.sys.Fs } {
     let c = freemix.replay.ReplayDecks.channel(w.decks, id)
     let p = if id == .A { w.a } else { w.b }
     let .Some((event, clip)) = cued(c) else {
         p = Player {}
         if id == .A { w.a = p } else { w.b = p }
-        return
+        return .None
     }
     let out = ReplayOutput { event, position_ns: c.cursor_ns, picture: .None, audio: [], lost_samples: 0 }
     if (try deck_audio(w.store, c, clip, mut p, count, mut out.audio)) is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
@@ -147,7 +165,7 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
         }
     }
     if id == .A { w.a = p } else { w.b = p }
-    ReplayFeed.show(id, move out)
+    .Some(move out)
 }
 
 /// Runs the deck ticks that are due. Each presents the cursor and then moves it.
@@ -163,8 +181,8 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
     for t in w.tick + 1..=due {
         let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
         let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
-        play_deck(mut w, .A, count, t == due)
-        play_deck(mut w, .B, count, t == due)
+        let a = play_deck(mut w, .A, count, t == due)
+        let b = play_deck(mut w, .B, count, t == due)
         let live = w.store.live_edge_ns() ?? w.start_ns
         let a_plays = plays_on(w.decks.a)
         let b_plays = plays_on(w.decks.b)
@@ -174,6 +192,7 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         w.a.expect_ns = w.decks.a.cursor_ns
         w.b.expect_ns = w.decks.b.cursor_ns
         settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
+        ReplayFeed.present(desk_state(w), move a, move b)
     }
     w.tick = due
 }
@@ -247,7 +266,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
         store: .Some(w.store.status()), mount: .Some(w.mount.clone()), live_edge_ns: w.store.live_edge_ns()
         decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved || w.decks_unsaved, skipped_ticks: w.skipped
         player_a: w.player_a.clone(), player_b: w.player_b.clone(), sources: source_infos(w)
-        free_bytes: w.floor.free, storage_low: w.floor.low, exports_low: w.floor.exports_low
+        free_bytes: w.floor.free, bytes_per_second: recording_rate(w), storage_low: w.floor.low, exports_low: w.floor.exports_low
     })
 }
 
@@ -291,6 +310,7 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
         }
         .Action(r) => {
             let answer: ReplayAnswer = match (try act_on(mut w, r.action)) { .Ok(d) => .Done(d), .Err(e) => .Failed(e) }
+            ReplayFeed.present(desk_state(w), .None, .None)
             w.stale = true
             // Whoever sees the answer also sees its effect in `health` and `library`.
             report_view(mut w, now_ns, true)
@@ -367,6 +387,7 @@ priv fn serve(c: LiveReplayConfig)
         fail e
     }
     let w = mount_worker(c)?
+    ReplayFeed.present(desk_state(w), .None, .None)
     if !w.resume_note.is_empty() { ReplayFeed.fault(w.resume_note) }
     report_view(mut w, std.sys.Clock.now(), true)
     ReplayFeed.enter(.Running)

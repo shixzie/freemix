@@ -286,6 +286,9 @@ pub struct ReplayView {
     pub sources: Vec<ReplaySourceInfo> = []
     /// Last measured for the store. Nothing without `minimum_free_bytes`, or if it cannot be measured.
     pub free_bytes: Option<u64> = .None
+    /// Bytes of video, audio and frame records written per second of
+    /// captured media. Counts only currently selected cameras.
+    pub bytes_per_second: u64 = 0
     /// Frames are refused because of `minimum_free_bytes`.
     pub storage_low: bool = false
     /// Exports wait because of `minimum_free_bytes`.

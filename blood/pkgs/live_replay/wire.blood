@@ -67,7 +67,7 @@ priv fn check_event_name(name: str) fails { LiveReplayError } {
 /// Queues a client's command. The ticket's `ReplayDesk.answer` tells what became of it;
 /// `replay_error_text` turns a failure into text for the client. Authorize the client first.
 ///
-/// `Configure` needs a new worker and `Return` changes Program, so both are refused here.
+/// `Configure` and `Return` are project commands owned by the authority.
 pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation) -> u64
     needs { ReplayDesk } fails { LiveReplayError } {
     let action: ReplayAction = match op {

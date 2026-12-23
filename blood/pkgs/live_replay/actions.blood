@@ -255,6 +255,9 @@ priv fn set_recording(mut w: Worker, cameras: Vec<freemix.replay.CameraId>, rete
         }
     }
     w.recording = cameras.clone()
+    for rate in mut w.rates {
+        if !cameras.contains(rate.id) { rate = CameraRate { id: rate.id } }
+    }
     w.store.state.catalog.cache_duration_ns = age.to_i64()
     align_live_angles(mut w)
     .Done

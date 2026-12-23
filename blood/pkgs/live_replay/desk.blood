@@ -10,6 +10,9 @@ pub shareable service ReplayDesk {
     fn answer(ticket: u64) -> ReplayAnswer
     /// Moves out what a deck produced, for one consumer. Nothing while the deck is live.
     fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput>
+    /// One consumer takes both decks at the same clock boundary. Reading
+    /// this does not copy the recovery report or any catalog entries.
+    fn playout() -> ReplayPlayout
     fn health() -> ReplayHealth
     fn library() -> ReplayLibrary
     /// Refuses new work and lets the worker drain, save and return. Safe to call twice.
@@ -22,6 +25,7 @@ pub layer ReplayDesk.Off: ReplayDesk {
     fn submit(action: ReplayAction) -> u64 fails { LiveReplayError } { fail LiveReplayError.NotRunning }
     fn answer(ticket: u64) -> ReplayAnswer { .Unknown }
     fn take(deck: freemix.replay.ReplayChannelId) -> Option<ReplayOutput> { .None }
+    fn playout() -> ReplayPlayout { ReplayPlayout {} }
     fn health() -> ReplayHealth {
         ReplayHealth {
             phase: .Stopped, cameras: [], queued_bytes: 0, queued_actions: 0, faults: 0, last_fault: "", view: ReplayView {}
@@ -55,7 +59,7 @@ pub shareable service ReplayFeed {
     fn fault(detail: str)
     fn publish(move view: ReplayView)
     fn publish_library(move library: ReplayLibrary)
-    fn show(deck: freemix.replay.ReplayChannelId, move out: ReplayOutput)
+    fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>)
     fn clear(deck: freemix.replay.ReplayChannelId)
     /// Drops queued frames, answers queued actions `NotRunning` and accepts nothing more.
     fn abandon()
@@ -78,7 +82,35 @@ priv struct Inbox {
 
 priv struct Answered { ticket: u64, answer: ReplayAnswer }
 
+/// The angle and event are those of the next tick. The last tick of the
+/// outgoing event still owns its sound and picture at a playlist boundary.
+@derive(Copy, Eq, Show)
+pub struct DeckPosition {
+    pub live: Option<freemix.replay.CameraId> = .None
+    pub event: Option<freemix.replay.EventId> = .None
+    pub playing: bool = false
+    pub ended: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeckState {
+    pub a: DeckPosition = DeckPosition {}
+    pub b: DeckPosition = DeckPosition {}
+}
+
+pub struct ReplayPlayout {
+    pub state: DeckState = DeckState {}
+    pub a: Option<ReplayOutput> = .None
+    pub b: Option<ReplayOutput> = .None
+    /// Changes on a seek or a cue, even to exactly the same event.
+    pub generation_a: u64 = 0
+    pub generation_b: u64 = 0
+}
+
 priv struct Outputs {
+    state: DeckState = DeckState {}
+    generation_a: u64 = 0
+    generation_b: u64 = 0
     a: Option<ReplayOutput> = .None
     b: Option<ReplayOutput> = .None
 }
@@ -202,6 +234,15 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
         }
     }
 
+    fn playout() -> ReplayPlayout {
+        outputs.with { mut o =>
+            ReplayPlayout {
+                state: o.state, generation_a: o.generation_a, generation_b: o.generation_b,
+                a: o.a.take(), b: o.b.take(),
+            }
+        }
+    }
+
     fn health() -> ReplayHealth {
         let view = reports.with { r => r.view.clone() }
         inbox.with { b =>
@@ -285,20 +326,27 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
 
     fn publish_library(move library: ReplayLibrary) { reports.with { mut r => { r.library = move library } } }
 
-    fn show(deck: freemix.replay.ReplayChannelId, move out: ReplayOutput) {
+    fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>) {
         outputs.with { mut o =>
-            match deck {
-                .A => merge(mut o.a, move out),
-                .B => merge(mut o.b, move out),
-            }
+            o.state = state
+            if a.take() is .Some(out) { merge(mut o.a, move out) }
+            if b.take() is .Some(out) { merge(mut o.b, move out) }
         }
     }
 
     fn clear(deck: freemix.replay.ReplayChannelId) {
         outputs.with { mut o =>
             match deck {
-                .A => { o.a = .None },
-                .B => { o.b = .None },
+                .A => {
+                    o.a = .None
+                    o.state.a = DeckPosition {}
+                    o.generation_a = o.generation_a.wrapping_add(1)
+                },
+                .B => {
+                    o.b = .None
+                    o.state.b = DeckPosition {}
+                    o.generation_b = o.generation_b.wrapping_add(1)
+                },
             }
         }
     }
