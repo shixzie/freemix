@@ -12,13 +12,21 @@ pub struct ScreenStatus {
     pub frames: u64 = 0
     pub rejected: u64 = 0
     pub sample: Option<DisplaySample> = .None
+    pub missing_cells: u64 = 0
 }
 
 priv fn from_saved_display(d: freemix.model.DisplayOutputConfig) -> freemix.io.DisplayOutputConfig
     fails { MediaError } {
     let display: freemix.io.DisplaySelector = match d.display {
         .Index { index } => .Index { index },
-        .Id { id } => .Id { id: freemix.io.DisplayId { value: "${id}" } },
+        .Id { id } => .Id { id: freemix.io.DisplayId.make(id) catch { _ => fail MediaError { message: "invalid display id" } } },
+        .IdOrName { id, name } => {
+            freemix.io.validate_display_text(name) catch { _ => fail MediaError { message: "invalid display name" } }
+            .IdOrName {
+                id: freemix.io.DisplayId.make(id) catch { _ => fail MediaError { message: "invalid display id" } },
+                name: name.clone(),
+            }
+        },
         .Name { name } => {
             freemix.io.validate_display_text(name) catch { _ => fail MediaError { message: "invalid display name" } }
             .Name { name: name.clone() }
@@ -50,7 +58,14 @@ priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputS
         .Program => PictureRoute { bus: .Program },
         .Preview => PictureRoute { bus: .Preview },
         .Output { id } => picture_route(p, .Some(id))?,
-        .Multiview { .. } | .Confidence { .. } => fail MediaError { message: "a configured multiview slot is required" },
+        .Multiview { slot } | .Confidence { slot } => {
+            if slot < 1 || slot > 2 { fail MediaError { message: "invalid multiview slot" } }
+            let wall = Wall {
+                slot: slot.to_u8(),
+                view: if source is .Confidence { .. } { .Confidence } else { .Multiview },
+            }
+            PictureRoute { bus: .Program, wall: .Some(wall) }
+        },
     }
 }
 

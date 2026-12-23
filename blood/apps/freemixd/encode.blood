@@ -248,6 +248,9 @@ pub service PictureRenderer {
     fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
         frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError }
     fn gpu_composites() -> u64
 }
 
@@ -258,6 +261,13 @@ pub layer PictureRenderer.Local: PictureRenderer needs { freemix.metal.MetalComp
         freemix.live_video.render_local(mut cache, show, project, frames, bus, width, height)?
     }
     fn gpu_composites() -> u64 { freemix.metal.MetalCompositor.stats().composites }
+    fn multiview(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], wall: Wall, clock: Option<str>, audio: freemix.live_video.MultiviewAudio)
+        -> freemix.live_video.MultiviewPicture fails { freemix.live_video.MultiviewRenderError } {
+        let dims = project.settings.video.dims
+        freemix.live_video.render_multiview_local(mut cache, show, project, frames, wall.slot, wall.view,
+            dims.width, dims.height, clock, .Some(audio.clone()))?
+    }
 }
 
 priv fn render_route(
@@ -303,6 +313,10 @@ priv fn output_tick(
         if !routes.contains(slot.route) { routes.push(slot.route) }
     }
     for route in routes {
+        if route.wall is .Some(wall) {
+            display_wall(mut live, show, p, wall, windows.view_of())
+            continue
+        }
         let result = try render_route(mut live.video, show, p, live.frames.view_of(), route)
         if result is .Ok(frame) {
             for (window, selected) in windows {
@@ -332,7 +346,19 @@ priv fn output_tick(
         }
     }
     if live.presenting {
-        live.displays = freemix.presenter.Presenter.status().outputs.map { row => report_display(row) }
+        let statuses: Vec<ScreenStatus> = []
+        for row in freemix.presenter.Presenter.status().outputs {
+            let status = report_display(row)
+            if (try screen_route(p, row.source)) is .Ok(route) && route.wall is .Some(wall) {
+                for entry in live.walls {
+                    if entry.wall != wall || entry.remote { continue }
+                    status.missing_cells = entry.missing_cells
+                    if status.state == "active" && !entry.available { status.state = "waiting_for_multiview" }
+                }
+            }
+            statuses.push(move status)
+        }
+        live.displays = move statuses
     }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
     if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(2000) }

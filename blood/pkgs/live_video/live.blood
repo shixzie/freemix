@@ -170,6 +170,23 @@ pub fn monitor_png(
     try { image.png_encode(img)? } catch { _ => fail VideoError.Encode }
 }
 
+/// The monitor protocol uses opaque RGB QOI. Starting from the encoder's
+/// opaque-black initial pixel, constant alpha means no RGBA op is emitted.
+/// Mark the stream as three-channel sRGB only after proving that invariant.
+pub fn monitor_qoi(move frame: freemix.types.RawVideo) -> Vec<u8> fails { VideoError } {
+    let d = frame.format.dims
+    if d.width == 0 || d.height == 0 || d.width > 640 || d.height > 360 ||
+        frame.format.pixel != .Rgba8 || frame.data.len() != d.width * d.height * 4 {
+        fail VideoError.InvalidCanvas
+    }
+    for i in 0..d.width * d.height { if frame.data[i * 4 + 3] != 255 { fail VideoError.Encode } }
+    let pixels = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move frame.data }
+    let bytes = image.qoi_encode(pixels) catch { _ => fail VideoError.Encode }
+    if bytes.len() < 22 || bytes[13] != 0 { fail VideoError.Encode }
+    bytes[12] = 3
+    move bytes
+}
+
 priv fn visit(mut cache: Cache, depth: u64) fails { VideoError } {
     if depth >= 32 || cache.remaining == 0 { fail VideoError.GraphLimit }
     cache.remaining -= 1

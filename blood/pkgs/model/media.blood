@@ -2073,13 +2073,14 @@ pub fn validate_logical_outputs(
 /// Fullscreen display output configuration (OR-011).
 @derive(Eq, Show, std.Json)
 pub enum DisplaySelector {
-    Id { id: u64 = 0 }
+    Id { id: str = "" }
     Name { name: str = "" }
+    IdOrName { id: str, name: str }
     Index { index: u64 = 0 }
 }
 
 impl std.Default for DisplaySelector {
-    fn default() -> Self { DisplaySelector.Id { id: 0 } }
+    fn default() -> Self { DisplaySelector.Id { id: "" } }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -2113,7 +2114,7 @@ pub enum HdrRequest {
 
 @derive(Eq, Show, std.Json)
 pub struct DisplayOutputConfig {
-    pub display: DisplaySelector = DisplaySelector.Id { id: 0 }
+    pub display: DisplaySelector = DisplaySelector.Id { id: "" }
     pub source: DisplayOutputSource = DisplayOutputSource.Program
     pub mode: DisplayModeRequest = DisplayModeRequest.Current
     pub scaling: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
@@ -2123,7 +2124,7 @@ pub struct DisplayOutputConfig {
 impl std.Default for DisplayOutputConfig {
     fn default() -> Self {
         DisplayOutputConfig {
-            display: DisplaySelector.Id { id: 0 },
+            display: DisplaySelector.Id { id: "" },
             source: DisplayOutputSource.Program,
             mode: DisplayModeRequest.Current,
             scaling: freemix.types.OutputScaling.Fit,
@@ -2163,9 +2164,13 @@ pub fn validate_display_outputs(
             j += 1
         }
         match entry.config.display {
-            .Id { id } => if id == 0 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
-            .Name { name } => if name.trim().is_empty() { fail ModelError.EmptyName { what: "display_outputs.display" } },
-            .Index { index } => if index > 255 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
+            .Id { id } => validate_display_identifier(id)?,
+            .Name { name } => validate_display_identifier(name)?,
+            .IdOrName { id, name } => {
+                validate_display_identifier(id)?
+                validate_display_identifier(name)?
+            },
+            .Index { index } => if index > 63 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
         }
         match entry.config.mode {
             .Current => {},
@@ -2198,8 +2203,22 @@ pub fn validate_display_outputs(
     }
 }
 
+priv fn validate_display_identifier(s: str) fails { ModelError } {
+    if s.trim().is_empty() { fail ModelError.EmptyName { what: "display_outputs.display" } }
+    if s.len() > 256 { fail ModelError.OutOfRange { field: "display_outputs.display" } }
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < 32 || b == 127 || b == ',' { fail ModelError.OutOfRange { field: "display_outputs.display" } }
+    }
+}
+
 priv fn display_selector_equal(a: DisplaySelector, b: DisplaySelector) -> bool {
-    a == b
+    match (a, b) {
+        (.IdOrName { id, .. }, .Id { id: other }) |
+        (.Id { id }, .IdOrName { id: other, .. }) |
+        (.IdOrName { id, .. }, .IdOrName { id: other, .. }) => id == other,
+        _ => a == b,
+    }
 }
 
 @derive(Eq, Show, Default, std.Json)

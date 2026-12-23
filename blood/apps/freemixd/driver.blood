@@ -300,6 +300,10 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         let delivered = source_tick(mut live, show, project)
+        if !project.multiviews.is_empty() {
+            let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+            if seconds >= 0 { live.clock = .Some(freemix.live_video.multiview_clock(seconds.to_u64())) }
+        }
         reconcile_viewers(mut live, show.live_lan, project, now_ms)
         if live.delivery.root is .Some(_) {
             for slot in mut live.destinations {

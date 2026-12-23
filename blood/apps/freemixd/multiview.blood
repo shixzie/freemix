@@ -1,0 +1,169 @@
+namespace freemixd_main
+
+@derive(Copy, Eq, Show)
+pub struct Wall {
+    pub slot: u8
+    pub view: freemix.model.MultiviewView
+}
+
+priv struct WallSample {
+    frame: u64
+    revision: u64
+    width: u16
+    height: u16
+    qoi: Vec<u8>
+}
+
+/// At most two slots x two views x two consumers. Changing the wire size
+/// replaces the previous sample, never growing the cache with client input.
+priv struct WallCache {
+    wall: Wall
+    remote: bool
+    rasters: freemix.live_video.Cache
+    sample: Option<WallSample> = .None
+    available: bool = false
+    missing_cells: u64 = 0
+}
+
+priv fn wall_index(mut walls: Vec<WallCache>, wall: Wall, remote: bool) -> u64 {
+    for i in 0..walls.len() {
+        if walls[i].wall == wall && walls[i].remote == remote { return i }
+    }
+    walls.push(WallCache { wall, remote, rasters: freemix.live_video.Cache.new() })
+    walls.len() - 1
+}
+
+priv fn wall_peak(peak: f32) -> u32 {
+    if !std.f32.is_finite(peak) || peak <= 0.0 { return 0 }
+    if peak >= 1.0 { return 1_000_000 }
+    (peak * 1_000_000.0 + 0.5).to_u32()
+}
+
+priv fn wall_level(peaks: freemix.live_audio.StereoPeaks) -> freemix.live_video.MultiviewLevel {
+    freemix.live_video.MultiviewLevel.from_peaks([wall_peak(peaks.left), wall_peak(peaks.right)])
+}
+
+priv fn mix_level(show: freemix.engine.ShowState, audio: freemix.live_video.MultiviewAudio,
+    source: freemix.switcher.MixSource) -> freemix.live_video.MultiviewLevel {
+    let current = source
+    for _ in 0..=show.switcher.mixes.len() {
+        match current {
+            .Input(id) => {
+                for item in audio.inputs { if item.input == id { return item.level } }
+                break
+            },
+            .Mix(1) => return audio.master,
+            .Mix(number) => {
+                let .Some(mix) = show.switcher.mix(number) else { break }
+                current = mix.program
+            },
+        }
+    }
+    freemix.live_video.MultiviewLevel {}
+}
+
+priv fn wall_view(view: freemix.protocol.WireMultiviewView) -> freemix.model.MultiviewView {
+    match view { .Multiview => .Multiview, .Confidence => .Confidence }
+}
+
+priv fn display_wall(
+    mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, wall: Wall,
+    windows: [(freemix.presenter.Route, PictureRoute)],
+) needs { PictureRenderer, freemix.presenter.Presenter } {
+    let i = wall_index(mut live.walls, wall, false)
+    live.video.swap_rasters(mut live.walls[i].rasters)
+    let rendered = try PictureRenderer.multiview(mut live.video, show, p, live.frames, wall, live.clock, live.levels)
+    live.video.swap_rasters(mut live.walls[i].rasters)
+    live.walls[i].available = rendered.is_ok()
+    live.walls[i].missing_cells = if rendered is .Ok(pic) { pic.failures.len() } else { 0 }
+    for (window, route) in windows {
+        if route.wall != .Some(wall) { continue }
+        match rendered {
+            .Ok(picture) => { let _ = try freemix.presenter.Presenter.present(window.output, window.source, picture.frame) },
+            .Err(_) => freemix.presenter.Presenter.blank(window.output, window.source),
+        }
+    }
+}
+
+priv fn read_wall(
+    media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore, request: freemix.protocol.MultiviewFrameRequest,
+) -> Option<freemix.server.MultiviewPixels> {
+    media.with { mut live => wall_sample(mut live, freemix.engine.authority_show_view(core.engine),
+        core.project_template, core.revision(), request) }
+}
+
+priv fn wall_sample(
+    mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, revision: u64,
+    request: freemix.protocol.MultiviewFrameRequest,
+) -> Option<freemix.server.MultiviewPixels> {
+    if !freemix.protocol.monitor_frame_size_valid(request.width, request.height) || request.slot < 1 || request.slot > 2 {
+        return .None
+    }
+    let wall = Wall { slot: request.slot, view: wall_view(request.view) }
+    let i = wall_index(mut live.walls, wall, true)
+    let frame = show.current_frame
+    if live.walls[i].sample is .Some(sample) && sample.frame == frame && sample.revision == revision &&
+        request.width == sample.width && request.height == sample.height {
+        return .Some(freemix.server.MultiviewPixels { frame, qoi: sample.qoi.clone() })
+    }
+    live.walls[i].sample = .None
+    live.video.swap_rasters(mut live.walls[i].rasters)
+    let result = try freemix.live_video.render_multiview(mut live.video, show, project, live.frames, wall.slot, wall.view,
+        request.width.to_u64(), request.height.to_u64(), live.clock, .Some(live.levels.clone()))
+    live.video.swap_rasters(mut live.walls[i].rasters)
+    let .Ok(picture) = result else { return .None }
+    let .Ok(qoi) = (try freemix.live_video.monitor_qoi(move picture.frame)) else { return .None }
+    live.walls[i].sample = .Some(WallSample { frame, revision, width: request.width, height: request.height, qoi: qoi.clone() })
+    .Some(freemix.server.MultiviewPixels { frame, qoi: move qoi })
+}
+
+priv fn wall_command(core: freemix.control.ControlCore, op: freemix.protocol.MultiviewOperation)
+    -> Result<freemix.protocol.CommandPayload, str> {
+    match op {
+        .Set { slot, definition } => .Ok(.MultiviewSet { slot, definition: .Some(definition.clone()) }),
+        .Clear { slot } => .Ok(.MultiviewSet { slot, definition: .None }),
+        .Preview { slot, view, x, y, width, height } => {
+            let hit = try freemix.live_video.multiview_source_at(core.project_template, slot, wall_view(view),
+                width.to_u64(), height.to_u64(), x.to_u64(), y.to_u64())
+            match hit {
+                .Ok(.Some(.Input(id))) => .Ok(.SelectPreview { input: freemix.protocol.WireInputId { value: id.value } }),
+                .Ok(.Some(_)) => .Err("only input cells can select Preview"),
+                .Ok(.None) => .Err("no cell at that pixel"),
+                .Err(_) => .Err("multiview or confidence view is not configured"),
+            }
+        },
+        .Status => .Err("status is read only"),
+    }
+}
+
+/// Hit-test and submit while holding the authority lock. Request identifiers
+/// name one operation for this session; an explicit Command carries its own
+/// durable idempotency key across reconnects.
+priv fn wall_request(
+    mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest,
+) -> freemix.server.MultiviewAnswer needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let reply = freemix.protocol.MultiviewResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: request.request_id.clone(),
+        slots: [], selected: .None, error: .None,
+    }
+    if !(request.operation is .Status) {
+        match wall_command(core, request.operation) {
+            .Err(reason) => reply.error = .Some(reason),
+            .Ok(payload) => {
+                let key = freemix.persistence.sha256_text("${core.server.log_id}:${caller.principal_id}:${caller.session_id}:${request.request_id}:${std.json.encode(payload)}")
+                let cmd = freemix.protocol.CommandMessage {
+                    protocol: request.protocol, id: "mv-${key}", idempotency_key: "mv-${key}",
+                    expected_revision: .Some(core.revision()), deadline_ms: .None, payload: payload.clone(),
+                }
+                let now = core.now_ms
+                match (try freemix.control.control_submit_at(mut core, caller, cmd, now)) {
+                    .Err(_) => reply.error = .Some("multiview commit unavailable"),
+                    .Ok(.Rejected { message, .. }) => reply.error = .Some(message),
+                    .Ok(.Accepted { .. }) => if payload is .SelectPreview { input } { reply.selected = .Some(input) },
+                }
+            },
+        }
+    }
+    reply.slots = freemix.control.public_multiviews(freemix.engine.authority_show_view(core.engine).multiviews)
+    freemix.server.MultiviewAnswer { revision: core.revision(), response: move reply }
+}

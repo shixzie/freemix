@@ -1,0 +1,113 @@
+namespace freemixd_main
+
+priv fn test_wall() -> freemix.protocol.WireMultiviewDefinition {
+    let input = freemix.protocol.WireInputId { value: 3 }
+    freemix.protocol.WireMultiviewDefinition {
+        name: "Band", columns: 2, rows: 1, sources: [.Program, .Input(input)],
+        confidence: .SingleInput(input), confidence_display: .Separate,
+        overlays: freemix.protocol.WireMultiviewOverlays.none(), audio_meters: [],
+    }
+}
+
+priv fn request_wall(role: freemix.protocol.Role, id: str, op: freemix.protocol.MultiviewOperation)
+    -> freemix.server.MultiviewAnswer needs { freemix.server.MultiviewHost } fails { MediaError } {
+    let caller = freemix.ingress.CallerContext { principal_id: 8, session_id: 4, role }
+    freemix.server.MultiviewHost.request(caller, freemix.protocol.MultiviewRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), operation: op.clone(),
+    }) ?? fail MediaError { message: "missing multiview host" }
+}
+
+priv fn sample_request() -> freemix.protocol.MultiviewFrameRequest {
+    freemix.protocol.MultiviewFrameRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "snapshot", slot: 2,
+        view: .Confidence, width: 160, height: 90,
+    }
+}
+
+test "multiview: the authority resolves clicks against committed cells and withdraws cached pictures on edits" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "show.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project)
+        let core = freemix.control.recover_control_core(config, root)?
+        provide { MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let frame = sample_request()
+            assert freemix.server.MultiviewHost.picture(frame) is .None
+            let command = freemix.protocol.MultiviewOperation.Set { slot: 2, definition: test_wall() }
+            assert request_wall(.Operator, "edit", command)?.response.error.is_some()
+            assert request_wall(.Admin, "edit", command)?.revision == 1
+            assert request_wall(.Admin, "edit", command)?.revision == 1
+            let status = request_wall(.Viewer, "read", .Status)?
+            assert status.response.slots[0].definition == test_wall()
+            let .Some(pixels) = freemix.server.MultiviewHost.picture(frame) else { assert false; return }
+            let picture = image.decode(pixels.qoi, image.Caps.default())?
+            assert picture.w == 160 && picture.h == 90 && pixels.qoi[12] == 3
+            assert freemix.server.MultiviewHost.picture(frame) is .Some(again) && again.qoi == pixels.qoi
+            let bad = freemix.protocol.MultiviewOperation.Preview {
+                slot: 2, view: .Multiview, x: 2, y: 2, width: 160, height: 90,
+            }
+            assert request_wall(.Admin, "pgm", bad)?.response.error.is_some()
+            let click = freemix.protocol.MultiviewOperation.Preview {
+                slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90,
+            }
+            assert request_wall(.Viewer, "click", click)?.response.error.is_some()
+            let selected = request_wall(.Operator, "click", click)?
+            assert selected.revision == 2 && selected.response.selected is .Some(input) && input.value == 3
+            assert freemix.ingress.Authority.snapshot()?.desired_preview.value == 3
+            let clear = request_wall(.Graphics, "clear", .Clear { slot: 2 })?
+            assert clear.response.slots.is_empty() && clear.revision == 3
+            assert freemix.server.MultiviewHost.picture(frame) is .None
+            assert DaemonMaintenance.checkpoint()? == 3
+        }
+        let restored = freemix.control.recover_control_core(config, root)?
+        assert restored.snapshot().multiviews.is_empty() && restored.snapshot().desired_preview.value == 3
+    }
+}
+
+test "multiview: display and confidence share input providers but preserve view-specific caches and blank on clear" {
+    provide { NativeTestHost, std.sys.SystemStdio } {
+        let tmp = std.test.TempDir.with_prefix("freemix-grid")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/inventory"
+        std.sys.Fs.write_atomic(path, b"id=cg:44\tname=Left\tmode=128x72\nid=cg:45\tmode=128x72\n")?
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
+                "--diagnostic-display-inventory", path.clone()])?
+            let p = default_demo_project()?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 128, height: 72 }
+            p.display_outputs = [
+                freemix.model.DisplayOutputEntry { slot: freemix.model.DisplayOutputSlot(1),
+                    config: freemix.model.DisplayOutputConfig {
+                        display: .IdOrName { id: "cg:44", name: "Left" }, source: .Multiview { slot: 2 },
+                    } },
+                freemix.model.DisplayOutputEntry { slot: freemix.model.DisplayOutputSlot(2),
+                    config: freemix.model.DisplayOutputConfig { display: .Id { id: "cg:45" }, source: .Confidence { slot: 2 } } },
+            ]
+            let show = freemix.engine.ShowState.demo()
+            let input = show.inputs[1].id
+            let live = new_media()
+            live.presenting = start_displays(options, p)?
+            let _ = freemix.presenter.Presenter.poll(0)
+            output_tick(mut live, show, p, 0)
+            assert live.displays[0].state == "waiting_for_multiview" && live.displays[1].health == .Blank
+            p.set_multiview(2, freemix.model.MultiviewDefinition {
+                columns: 1, rows: 1, sources: [.Input(input)], confidence: .SingleInput(input), confidence_display: .Separate,
+                overlays: freemix.model.MultiviewOverlayFlags { tally: false, labels: false },
+            })?
+            output_tick(mut live, show, p, 34)
+            assert live.walls.len() == 2 && live.displays.len() == 2
+            for row in live.displays { assert row.sample is .Some(s) && s.center_rgb == 0xc82828 }
+            let .Some(pic) = wall_sample(mut live, show, p, 1, sample_request()) else { assert false; return }
+            assert image.decode(pic.qoi, image.Caps.default())?.pixels[0] == 200
+            assert live.walls.len() == 3
+            show.inputs[1].source = .Device { stable_key: "absent" }
+            output_tick(mut live, show, p, 67)
+            for row in live.displays { assert row.missing_cells == 1 && row.sample is .Some(s) && s.center_rgb == 0 }
+            p.clear_multiview(2)?
+            output_tick(mut live, show, p, 100)
+            for row in live.displays { assert row.health == .Blank && row.sample.is_none() }
+            freemix.presenter.Presenter.shutdown()
+        }
+    }
+}

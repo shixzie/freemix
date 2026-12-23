@@ -67,7 +67,7 @@ test "display: saved secondary slot needs a grant and presents clean and individ
             }]
             p.display_outputs = [freemix.model.DisplayOutputEntry {
                 slot: freemix.model.DisplayOutputSlot(2), config: freemix.model.DisplayOutputConfig {
-                    display: .Id { id: 32 }, source: .Output { output },
+                    display: .Id { id: "32" }, source: .Output { output },
                 },
             }]
             let show = freemix.engine.ShowState.demo()

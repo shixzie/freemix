@@ -18,6 +18,8 @@ pub service Presenter default Presenter.Off {
     fn routes() -> Vec<Route>
     /// Show one packed RGBA8 picture. `source` must still be the output's route.
     fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError }
+    /// Drop a missing source's last picture without changing the display binding.
+    fn blank(output: u64, source: freemix.io.DisplayOutputSource)
     /// List displays again on the next poll instead of after `RECONCILE_MS`.
     fn retry()
     fn status() -> PresenterStatus
@@ -37,6 +39,7 @@ pub layer Presenter.Off: Presenter {
     fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError } {
         fail PresenterError.NotStarted
     }
+    fn blank(output: u64, source: freemix.io.DisplayOutputSource) {}
     fn retry() {}
     fn status() -> PresenterStatus { PresenterStatus {} }
     fn inventory() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { fail PresenterError.Unsupported }
@@ -97,6 +100,17 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     fn routes() -> Vec<Route> { state.with { mut c => core_routes(c) } }
     fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError } {
         state.with_try(|mut c: Core| -> () { core_present(mut c, output, source, frame)? })
+    }
+    fn blank(output: u64, source: freemix.io.DisplayOutputSource) {
+        state.with { mut c =>
+            if c.started && output < c.slots.len() && c.slots[output].attached &&
+                c.slots[output].shown.is_some() && c.tracker.config(output) is .Some(config) && config.source == source {
+                Stage.blank(output)
+                c.slots[output].shown = .None
+                c.slots[output].pts = .None
+                c.slots[output].fault = .None
+            }
+        }
     }
     fn retry() { state.with { mut c => { c.due = 0 } } }
     fn status() -> PresenterStatus { state.with { mut c => core_status(c) } }

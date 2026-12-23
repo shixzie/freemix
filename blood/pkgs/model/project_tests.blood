@@ -252,7 +252,7 @@ pub fn sample_project() -> Project fails { ModelError } {
     project.display_outputs.push(DisplayOutputEntry {
         slot: DisplayOutputSlot(1),
         config: DisplayOutputConfig {
-            display: DisplaySelector.Id { id: 42 },
+            display: DisplaySelector.Id { id: "cg:42" },
             source: DisplayOutputSource.Program,
             mode: DisplayModeRequest.Current,
             scaling: freemix.types.OutputScaling.Fit,

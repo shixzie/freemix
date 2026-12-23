@@ -32,7 +32,9 @@ pub service DaemonMaintenance {
 /// Production single-writer authority layer over a recovered/created
 /// `ControlCore` with the real persistence journal + `AuthGate` policy, plus
 /// the maintenance operations used for bounded graceful shutdown.
-pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState): freemix.ingress.Authority, DaemonMaintenance needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver } {
+pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
+    freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
 
@@ -104,6 +106,15 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError } {
         state.with_try { core => read_monitor(media, core, bus)? }
+    }
+
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
+        -> Option<freemix.server.MultiviewAnswer> {
+        state.with { mut core => .Some(wall_request(mut core, caller, request)) }
+    }
+
+    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<freemix.server.MultiviewPixels> {
+        state.with { core => read_wall(media, core, request) }
     }
 
     fn meters() -> AudioStatus {

@@ -34,6 +34,7 @@ pub struct DestinationStatus {
 @derive(Copy, Eq, Show)
 priv struct PictureRoute {
     bus: freemix.live_video.Bus
+    wall: Option<Wall> = .None
     overlays: u64 = 255
     routed_to: Option<freemix.types.OutputId> = .None
 }
@@ -96,6 +97,7 @@ priv fn picture_route(p: freemix.model.Project, number: Option<u64>) -> PictureR
                 .Preview => .Preview,
                 .Input { input } => .Input(input),
                 .Mix { number: mix } if mix == 1 => .Program,
+                .Mix { number: mix } => .Mix(mix.to_u8()),
                 _ => fail destination_error(id, "unsupported logical output source"),
             }
             let mask: u64 = match cfg.overlays {

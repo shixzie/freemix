@@ -36,6 +36,9 @@ pub struct AudioStatus {
 
 pub struct MediaState {
     video: freemix.live_video.Cache
+    walls: Vec<WallCache> = []
+    clock: Option<str> = .None
+    levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
     program: Option<MonitorFrame>
     preview: Option<MonitorFrame>
     audio: Option<freemix.live_audio.LiveAudio>
@@ -122,11 +125,23 @@ priv fn render_audio(
     status.true_peak_dbtp = report.loudness.true_peak_dbtp
     status.error = .None
     status.inputs.clear()
+    live.levels.master = wall_level(freemix.live_audio.stereo_peaks(mixer.master()))
+    live.levels.inputs.clear()
+    live.levels.mixes.clear()
     for row in show.inputs {
+        if mixer.strip_peaks(row.id) is .Some(peaks) {
+            live.levels.inputs.push(freemix.live_video.MultiviewInputLevel { input: row.id, level: wall_level(peaks) })
+        }
         if mixer.strip_meter(row.id) is .Some(m) {
             status.inputs.push(InputMeter {
                 input: row.id.value, muted: row.strip.muted, peak_dbfs: m.peak_db(), rms_dbfs: m.rms_db(),
             })
+        }
+    }
+    for mix in show.switcher.mixes {
+        if mix.number != 1 {
+            let level = mix_level(show, live.levels, mix.program)
+            live.levels.mixes.push((mix.number, level))
         }
     }
     live.meters = move status
@@ -140,6 +155,7 @@ priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, proj
     live.meters.skipped_ticks = live.meters.skipped_ticks.saturating_add(gap)
     live.meters.frame = show.current_frame
     if (try render_audio(mut live, show, project, sources)) is .Err(error) {
+        live.levels = freemix.live_video.MultiviewAudio {}
         live.meters = AudioStatus {
             frame: show.current_frame, skipped_ticks: live.meters.skipped_ticks,
             samples_processed: live.meters.samples_processed, error: .Some(std.text.show(error)),

@@ -147,6 +147,25 @@ test "program grade compiles once, affects only program and follows live edits" 
     assert render(mut cache, show, project, [], .Program, 64, 32)?.data[0] == 200
 }
 
+test "monitor QOI is lossless opaque RGB and rejects transparency and oversize frames" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let frame = render(mut cache, show, project, [], .Program, 640, 360)?
+    for i in 0..640u64*360 {
+        frame.data[i*4] = (i % 251).to_u8()
+        frame.data[i*4+1] = ((i * 231) % 253).to_u8()
+        frame.data[i*4+2] = ((i * 147) % 241).to_u8()
+    }
+    let stream = monitor_qoi(frame.clone())?
+    assert stream[12] == 3 && stream[13] == 0 && stream.len() < 32 * 32768
+    assert image.decode(stream, image.Caps.default())?.pixels == frame.data
+    frame.data[3] = 12
+    assert (try monitor_qoi(frame.clone())) is .Err(.Encode)
+    frame.format.dims.width = 641
+    assert (try monitor_qoi(move frame)) is .Err(.InvalidCanvas)
+}
+
 test "monitor PNG decodes to animated sim pixels over a short burst" {
     let cache = Cache.new()
     let show = freemix.engine.ShowState.demo()
