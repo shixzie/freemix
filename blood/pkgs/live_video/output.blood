@@ -1,0 +1,194 @@
+namespace freemix.live_video
+
+// Logical outputs (SW-012): what one project output shows. A single feed is
+// drawn as background, chosen overlays, program grade, then the output's own
+// Fade to Black. A MultiView shows clean feeds and whole other outputs.
+//
+// The project may be unvalidated. Repeated cells are refused and a slot may
+// appear once on the path being drawn, so four slots bound the whole walk.
+// Every cell draws at cell size and is released before the next one starts.
+
+priv const OUTPUT_CELLS: u64 = 16
+priv const OUTPUT_CHANNELS: u64 = 8
+
+priv fn output_bus(id: u64, cell: freemix.model.LogicalMultiViewCell) -> Bus fails { VideoError } {
+    match cell {
+        .Program => .Program
+        .Preview => .Preview
+        .Input { input } => .Input(input)
+        .Mix { number } => if number == 1 { .Program } else { .Mix(number.to_u8()) }
+        .Output { .. } => fail VideoError.InvalidOutput(id)
+    }
+}
+
+priv fn output_channels(
+    show: freemix.engine.ShowState, id: freemix.types.OutputId, policy: freemix.model.LogicalOverlayPolicy,
+) -> Vec<bool> fails { VideoError } {
+    let chosen: Vec<bool> = Vec.filled(OUTPUT_CHANNELS, policy is .All)
+    match policy {
+        .All | .Clean => {}
+        .Channels { channels } => {
+            for number in channels {
+                if number < 1 || number > OUTPUT_CHANNELS { fail VideoError.InvalidOutput(id.value) }
+                chosen[number - 1] = true
+            }
+        }
+        .Routed => {
+            for i in 0..std.num.min(OUTPUT_CHANNELS, show.switcher.overlays.len()) {
+                chosen[i] = show.switcher.overlays[i].is_included_in(id)
+            }
+        }
+    }
+    move chosen
+}
+
+// Preview and inputs are settled and never fade. Overlay channels belong to
+// the main switcher, so a secondary mix has none to draw.
+priv fn feed_frame(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, bus: Bus, move channels: Vec<bool>,
+    width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    let number: u8 = if bus is .Mix(n) { n } else { 1 }
+    let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+    let black: u32 = 0
+    let out = match bus {
+        .Program | .Mix(_) => {
+            if !project.fade_to_black_excluded_outputs.contains(id) { black = mix.fade_to_black.position }
+            switched(mut cache, c, show, project, sources, mix, 0)?
+        }
+        .Preview => {
+            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+            bus_source(mut cache, c, show, project, sources, source, 0)?
+        }
+        .Input(input) => bus_source(mut cache, c, show, project, sources, .Input(input), 0)?
+        .Scene(_) => fail VideoError.InvalidOutput(id.value)
+    }
+    if number == 1 { out = overlays(mut cache, c, show, project, sources, .Some(move channels), move out)? }
+    out = program_graded(mut cache, show, move out)?
+    fade(mut out, black)?
+    stamp(c, mut out)
+    move out
+}
+
+priv fn output_frame(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, path: [u64], width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let scene: Option<freemix.types.SceneId> = .None
+    for output in project.outputs {
+        if output.id == id { scene = .Some(output.video_source) }
+    }
+    let .Some(fallback) = scene else { fail VideoError.MissingOutput(id.value) }
+    let index: Option<u64> = .None
+    for i in 0..project.logical_outputs.len() {
+        if project.logical_outputs[i].output != id { continue }
+        if index is .Some(_) { fail VideoError.InvalidOutput(id.value) }
+        index = .Some(i)
+    }
+    let .Some(at) = index else {
+        return render_on(mut cache, show, project, sources, .Scene(fallback), width, height)?
+    }
+    let config = project.logical_outputs[at]
+    let slot: u64 = config.slot
+    for above in path { if above == slot { fail VideoError.GraphLimit } }
+    let single: freemix.model.LogicalMultiViewCell = match config.source {
+        .Program => .Program
+        .Preview => .Preview
+        .Input { input } => .Input { input }
+        .Mix { number } => .Mix { number }
+        .MultiView { cells } => {
+            let below = path.to_vec()
+            below.push(slot)
+            return output_grid(mut cache, show, project, sources, id, cells, below, width, height)?
+        }
+    }
+    let channels = output_channels(show, id, config.overlays)?
+    feed_frame(mut cache, show, project, sources, id, output_bus(id.value, single)?, move channels, width, height)?
+}
+
+priv fn output_in_slot(
+    project: freemix.model.Project, viewer: freemix.types.OutputId, slot: u64,
+) -> freemix.types.OutputId fails { VideoError } {
+    let found: Option<freemix.types.OutputId> = .None
+    for config in project.logical_outputs {
+        let candidate: u64 = config.slot
+        if candidate != slot { continue }
+        if found is .Some(_) { fail VideoError.InvalidOutput(viewer.value) }
+        found = .Some(config.output)
+    }
+    let .Some(output) = found else { fail VideoError.InvalidOutput(viewer.value) }
+    output
+}
+
+priv fn output_grid(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.OutputId, cells: [freemix.model.LogicalMultiViewCell],
+    path: [u64], width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    if cells.len() == 0 || cells.len() > OUTPUT_CELLS { fail VideoError.InvalidOutput(id.value) }
+    for i in 0..cells.len() {
+        for j in 0..i { if cells[i] == cells[j] { fail VideoError.InvalidOutput(id.value) } }
+    }
+    let c = begin(mut cache, show, project, width, height)?
+    let grid = try {
+        freemix.compositor.plan_grid(width, height, freemix.compositor.GridLayout.for_cells(cells.len())?, cells.len())?
+    } catch { _ => fail VideoError.InvalidCanvas }
+    let w = grid.cells[0].width
+    let h = grid.cells[0].height
+    for cell in grid.cells {
+        w = std.num.min(w, cell.width)
+        h = std.num.min(h, cell.height)
+    }
+    let (pw, ph) = fit_picture(w, h, c.design)
+    let out = solid(c, 0, 0, 0, 255)
+    let diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
+    for i in 0..cells.len() {
+        let picture = match cells[i] {
+            .Output { slot } => {
+                let shown = output_in_slot(project, id, slot)?
+                output_frame(mut cache, show, project, sources, shown, path, pw, ph)?
+            }
+            _ => {
+                let clean: Vec<bool> = []
+                feed_frame(mut cache, show, project, sources, id, output_bus(id.value, cells[i])?, move clean, pw, ph)?
+            }
+        }
+        paint_cell(mut out.data, width, grid.cells[i], picture.data, pw, ph)
+        for d in cache.diagnostics {
+            if diagnostics.len() < 1024 { diagnostics.push(d.clone()) }
+        }
+    }
+    cache.diagnostics = diagnostics
+    stamp(c, mut out)
+    move out
+}
+
+/// Draw what project output `id` shows, trying Metal first like
+/// `render_local`. Its entry in `project.logical_outputs` decides; without
+/// one the output shows its own `video_source` scene.
+///
+/// Routing is read from `project`, live switching from `show`: pass a project
+/// whose logical outputs hold the current edits. A missing source refuses the
+/// whole output, including from inside a MultiView, rather than airing a hole.
+/// Outputs in `fade_to_black_excluded_outputs` stay live; all others follow
+/// their mix's one Fade-to-Black position.
+///
+/// Keep one `Cache` per output, as for `render_multiview_local`.
+pub fn render_output_local(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    provide { Raster.Cpu, Raster.Accelerated } {
+        output_frame(mut cache, show, project, frames, id, [], width, height)?
+    }
+}
+
+/// The CPU reference for `render_output_local`, with no authority.
+pub fn render_output(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Raster.Cpu } { output_frame(mut cache, show, project, frames, id, [], width, height)? }
+}

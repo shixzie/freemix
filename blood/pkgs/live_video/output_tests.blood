@@ -1,0 +1,183 @@
+namespace freemix.live_video
+
+priv fn oid(n: u64) -> freemix.types.OutputId { freemix.types.OutputId { value: n } }
+
+// Outputs 1 to 5 on scene 1, a full red box. Output n is routed by slot n.
+// Input 1 is black on Program, 2 red on Preview, 3 green.
+priv fn out_rig(configs: [(freemix.model.LogicalOutputSource, freemix.model.LogicalOverlayPolicy)]) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    for n in 1..=5 { project.outputs.push(freemix.model.Output { id: oid(n) }) }
+    let slots: [freemix.model.LogicalOutputSlot; 4] = [1, 2, 3, 4]
+    for i in 0..configs.len() {
+        project.logical_outputs.push(freemix.model.LogicalOutputConfig {
+            slot: slots[i], output: oid(i + 1), source: configs[i].0.clone(), overlays: configs[i].1.clone() })
+    }
+    (show, project)
+}
+
+priv fn out(show: freemix.engine.ShowState, project: freemix.model.Project, n: u64) -> freemix.types.RawVideo fails { VideoError } {
+    render_output(mut Cache.new(), show, project, [], oid(n), W, H)?
+}
+
+priv fn rgb(f: freemix.types.RawVideo, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * f.format.dims.width + x) * 4
+    (f.data[i], f.data[i+1], f.data[i+2])
+}
+
+priv fn grid(cells: [freemix.model.LogicalMultiViewCell]) -> freemix.model.LogicalOutputSource {
+    .MultiView { cells: cells.to_vec() }
+}
+
+priv fn refusal(show: freemix.engine.ShowState, project: freemix.model.Project, n: u64) -> Option<VideoError> {
+    match (try out(show, project, n)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "output: single feeds equal their buses and unrouted outputs show their scene" {
+    let (show, project) = out_rig([(.Program, .All), (.Preview, .All), (.Input { input: freemix.switcher.input(3) }, .All), (.Mix { number: 2 }, .All)])
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(freemix.switcher.input(2)) }))
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    show.current_frame = 7
+    let buses = [Bus.Program, Bus.Preview, Bus.Input(freemix.switcher.input(3)), Bus.Mix(2), Bus.Scene(freemix.types.SceneId { value: 1 })]
+    for i in 0..buses.len() {
+        assert out(show, project, i + 1)? == render(mut Cache.new(), show, project, [], buses[i], W, H)?
+    }
+    assert rgb(out(show, project, 1)?, 5, 5) == (100u8, 20u8, 20u8)
+    // Mix 1 is Program, overlays and all.
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    project.logical_outputs[1].source = .Mix { number: 1 }
+    assert out(show, project, 2)? == out(show, project, 1)?
+}
+
+test "output: overlay policies choose channels and secondary mixes carry none" {
+    let (show, project) = out_rig([(.Program, .All), (.Program, .Clean), (.Preview, .Channels { channels: [2] }), (.Program, .Routed)])
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    show.switcher.overlays[0].position = .TopLeft
+    show.switcher.overlays[1].take(freemix.switcher.input(3))
+    show.switcher.overlays[1].position = .BottomRight
+    show.switcher.overlays[0].set_output_inclusion(oid(4), true)
+    show.switcher.overlays[1].set_output_inclusion(oid(1), true)
+    let green = rgb(render(mut Cache.new(), show, project, [], .Input(freemix.switcher.input(3)), W, H)?, 4, 4)
+    let black = (0u8, 0u8, 0u8)
+    let red = (200u8, 40u8, 40u8)
+    let all = out(show, project, 1)?
+    assert rgb(all, 4, 4) == green && rgb(all, 60, 28) == green
+    let clean = out(show, project, 2)?
+    assert rgb(clean, 4, 4) == black && rgb(clean, 60, 28) == black
+    let subset = out(show, project, 3)?
+    assert rgb(subset, 4, 4) == red && rgb(subset, 60, 28) == green
+    let routed = out(show, project, 4)?
+    assert rgb(routed, 4, 4) == green && rgb(routed, 60, 28) == black
+    show.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(freemix.switcher.input(2)) }))
+    project.logical_outputs[0].source = .Mix { number: 2 }
+    assert rgb(out(show, project, 1)?, 4, 4) == red
+}
+
+test "output: fade to black follows the mix, spares excluded outputs and settled feeds" {
+    let (show, project) = out_rig([(.Program, .All), (.Program, .All), (.Preview, .All), (grid([.Program, .Preview, .Output { slot: 1 }, .Output { slot: 2 }]), .All)])
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    show.switcher.mixes[0].fade_to_black.position = 65_535
+    project.fade_to_black_excluded_outputs = [oid(2)]
+    let black = (0u8, 0u8, 0u8)
+    let red = (200u8, 40u8, 40u8)
+    assert rgb(out(show, project, 1)?, 9, 9) == black
+    assert rgb(out(show, project, 2)?, 9, 9) == red && rgb(out(show, project, 3)?, 9, 9) == red
+    // A Program cell fades with the output showing it, an output cell with its own.
+    let wall = out(show, project, 4)?
+    assert rgb(wall, 16, 8) == black && rgb(wall, 48, 8) == red
+    assert rgb(wall, 16, 24) == black && rgb(wall, 48, 24) == red
+    project.fade_to_black_excluded_outputs = [oid(4)]
+    let live = out(show, project, 4)?
+    assert rgb(live, 16, 8) == red && rgb(live, 16, 24) == black && rgb(live, 48, 24) == black
+}
+
+test "output: grids keep cells clean, nest whole outputs, pad and grade once" {
+    let (show, project) = out_rig([
+        (grid([.Program, .Output { slot: 3 }, .Input { input: freemix.switcher.input(2) }]), .All),
+        (grid([.Output { slot: 1 }, .Output { slot: 3 }]), .All),
+        (.Program, .All)])
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    let small = render_output(mut Cache.new(), show, project, [], oid(3), 32, 16)?
+    let wall = out(show, project, 1)?
+    assert rgb(wall, 16, 8) == (0u8, 0u8, 0u8) && rgb(wall, 48, 8) == rgb(small, 16, 8)
+    assert rgb(wall, 16, 24) == (200u8, 40u8, 40u8) && rgb(wall, 48, 24) == (0u8, 0u8, 0u8)
+    assert wall.pts_ns == show.frame_rate.pts_ns(show.current_frame) && wall.keyframe
+    // Two cells sit side by side, letterboxed; the first holds the wall above.
+    let nested = out(show, project, 2)?
+    assert rgb(nested, 24, 7) == (0u8, 0u8, 0u8) && rgb(nested, 24, 12) == rgb(small, 16, 8)
+    assert rgb(nested, 8, 20) == (200u8, 40u8, 40u8) && rgb(nested, 48, 16) == rgb(small, 16, 8)
+    // The nested picture must not pass through the program grade twice.
+    show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { exposure_millistops: -1000 } })
+    let graded = render_output(mut Cache.new(), show, project, [], oid(3), 32, 16)?
+    assert graded.data != small.data
+    let dim = out(show, project, 1)?
+    assert rgb(dim, 48, 8) == rgb(graded, 16, 8)
+}
+
+test "output: unvalidated routing refuses instead of recursing" {
+    let (show, project) = out_rig([(grid([.Output { slot: 2 }]), .All), (grid([.Program, .Output { slot: 1 }]), .All), (grid([]), .All)])
+    assert refusal(show, project, 1) == .Some(.GraphLimit) && refusal(show, project, 2) == .Some(.GraphLimit)
+    assert refusal(show, project, 3) == .Some(.InvalidOutput(3))
+    assert refusal(show, project, 9) == .Some(.MissingOutput(9))
+    project.logical_outputs[0].source = grid([.Output { slot: 1 }])
+    assert refusal(show, project, 1) == .Some(.GraphLimit)
+    project.logical_outputs[0].source = grid([.Output { slot: 4 }])
+    assert refusal(show, project, 1) == .Some(.InvalidOutput(1))
+    project.logical_outputs[0].source = grid([.Program, .Program])
+    assert refusal(show, project, 1) == .Some(.InvalidOutput(1))
+    let many: Vec<freemix.model.LogicalMultiViewCell> = []
+    for n in 1..=17 { many.push(.Input { input: freemix.switcher.input(n) }) }
+    project.logical_outputs[0].source = .MultiView { cells: many }
+    assert refusal(show, project, 1) == .Some(.InvalidOutput(1))
+    project.logical_outputs[0].source = grid([.Program, .Input { input: freemix.switcher.input(77) }])
+    assert refusal(show, project, 1) == .Some(.MissingInput(77))
+    project.logical_outputs[0].source = .Mix { number: 9 }
+    assert refusal(show, project, 1) == .Some(.MissingBus)
+    project.logical_outputs[0].source = .Program
+    project.logical_outputs[0].overlays = .Channels { channels: [9] }
+    assert refusal(show, project, 1) == .Some(.InvalidOutput(1))
+    project.logical_outputs[0].overlays = .All
+    assert refusal(show, project, 1) is .None
+    // Two routes for one output, then two outputs in one slot.
+    project.logical_outputs[1] = freemix.model.LogicalOutputConfig { slot: 2, output: oid(1) }
+    assert refusal(show, project, 1) == .Some(.InvalidOutput(1))
+    project.logical_outputs[1] = freemix.model.LogicalOutputConfig { slot: 1, output: oid(2) }
+    project.logical_outputs[2].source = grid([.Output { slot: 1 }])
+    assert refusal(show, project, 3) == .Some(.InvalidOutput(3))
+    assert (try render_output(mut Cache.new(), show, project, [], oid(5), 0, 32)) is .Err(.InvalidCanvas)
+}
+
+priv fn check_outputs() -> u64 needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    let sources = [noise_frame(1, 192, 108, true), noise_frame(2, 77, 45, false), noise_frame(3, 192, 108, false)].to_vec()
+    let (show, project) = studio(sources)
+    let (_, routes) = out_rig([
+        (grid([.Program, .Preview, .Output { slot: 2 }, .Input { input: freemix.switcher.input(3) }, .Output { slot: 3 }]), .All),
+        (.Program, .All), (grid([.Mix { number: 1 }, .Output { slot: 2 }]), .All)])
+    project.outputs = routes.outputs.clone()
+    project.logical_outputs = routes.logical_outputs.clone()
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 13
+    show.switcher.mixes[0].transition = .Some(run)
+    show.switcher.mixes[0].fade_to_black.position = 20_000
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    show.switcher.overlays[0].opacity = 90
+    let cache = Cache.new()
+    let wrong: u64 = 0
+    for n in [1u64, 2, 3, 5] {
+        let expected = render_output(mut cache, show, project, sources, oid(n), 321, 181)?
+        if expected != render_output_local(mut cache, show, project, sources, oid(n), 321, 181)? { wrong += 1 }
+        for i in 0u64..321u64 * 181u64 { if expected.data[i * 4 + 3] != 255 { wrong += 1 } }
+    }
+    wrong
+}
+
+test "output: local renders equal the reference with a GPU and without one" {
+    provide { freemix.metal.MetalCompositor.Unavailable } { assert check_outputs()? == 0 }
+    if std.os.target() is .MacOs {
+        provide { freemix.metal.MetalSys, freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+            assert check_outputs()? == 0
+            assert freemix.metal.MetalCompositor.stats().composites > 0
+        }
+    }
+}

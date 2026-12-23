@@ -275,6 +275,10 @@ priv fn cell_picture_size(plan: freemix.compositor.MultiviewPlan, design: freemi
         w = std.num.min(w, cell.cell.width)
         h = std.num.min(h, cell.cell.height)
     }
+    fit_picture(w, h, design)
+}
+
+priv fn fit_picture(w: u64, h: u64, design: freemix.types.VideoDimensions) -> (u64, u64) {
     if w * design.height <= h * design.width {
         (w, std.num.max(1u64, w * design.height / design.width))
     } else {

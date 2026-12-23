@@ -230,11 +230,16 @@ priv fn paint_overlay(
     }
 }
 
+// `only` picks channels by position; none means every channel.
 priv fn overlays(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], move base: freemix.types.RawVideo,
+    sources: [freemix.render.SourceFrame], only: Option<Vec<bool>>, move base: freemix.types.RawVideo,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
-    for ch in show.switcher.overlays {
+    for n in 0..show.switcher.overlays.len() {
+        if only is .Some(chosen) {
+            if n >= chosen.len() || !chosen[n] { continue }
+        }
+        let ch = show.switcher.overlays[n]
         let .Some(id) = ch.source else { continue }
         if !ch.shows(id) || ch.opacity == 0 { continue }
         let position: freemix.render.OverlayPosition = match ch.position {

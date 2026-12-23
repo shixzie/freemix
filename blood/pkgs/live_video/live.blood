@@ -24,6 +24,10 @@ pub enum VideoError {
     Transition(freemix.compositor.TransitionError)
     Stinger(freemix.compositor.StingerRenderError)
     Encode
+    MissingOutput(u64)
+    /// Contradictory logical routing: repeated slots, outputs or cells, a
+    /// missing slot, too many cells or an unknown overlay channel.
+    InvalidOutput(u64)
 }
 
 /// One cache per loaded show. Replace on project reload (title IDs and
@@ -126,8 +130,6 @@ priv fn render_on(
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let c = begin(mut cache, show, project, width, height)?
-    let rate = c.rate
-    let frame = c.frame
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {
         .Scene(id) => {
@@ -143,22 +145,31 @@ priv fn render_on(
         }
         .Program | .Mix(_) => {
             let base = switched(mut cache, c, show, project, sources, mix, 0)?
-            let out = overlays(mut cache, c, show, project, sources, move base)?
-            if show.grading.program is .Some(g) {
-                let grades = freemix.render.GradeSet.new()
-                grades.set_program(resolve_grade(show.grading, g)?, 0)
-                out = try { freemix.render.grade_program_frame(mut cache.grades, grades, out)? }
-                    catch { e => fail VideoError.Render(e) }
-            }
+            let out = overlays(mut cache, c, show, project, sources, .None, move base)?
+            out = program_graded(mut cache, show, move out)?
             fade(mut out, mix.fade_to_black.position)?
             move out
         }
     }
-    result.format = freemix.sim.sim_video_format(width, height, rate)
-    result.pts_ns = rate.pts_ns(frame)
-    result.duration_ns = freemix.sim.sim_frame_duration_ns(rate, frame)
-    result.keyframe = true
+    stamp(c, mut result)
     move result
+}
+
+priv fn stamp(c: Canvas, mut out: freemix.types.RawVideo) {
+    out.format = freemix.sim.sim_video_format(c.width, c.height, c.rate)
+    out.pts_ns = c.rate.pts_ns(c.frame)
+    out.duration_ns = freemix.sim.sim_frame_duration_ns(c.rate, c.frame)
+    out.keyframe = true
+}
+
+priv fn program_graded(
+    mut cache: Cache, show: freemix.engine.ShowState, move out: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let .Some(g) = show.grading.program else { return move out }
+    let grades = freemix.render.GradeSet.new()
+    grades.set_program(resolve_grade(show.grading, g)?, 0)
+    try { freemix.render.grade_program_frame(mut cache.grades, grades, out)? }
+        catch { e => fail VideoError.Render(e) }
 }
 
 pub fn monitor_png(
