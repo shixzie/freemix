@@ -1,0 +1,202 @@
+namespace freemix.local_identity
+
+// Only exit codes, modes and equality are asserted: no key material is shown.
+
+priv bundle Host = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live }
+
+priv layer Shifted(days: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + days * DAY_NS } }
+    ..
+}
+
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { IdentityError, std.sys.IoError } {
+    let dir = "${std.sys.temp_dir()}/freemix-local-identity-${random_id()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn tool_ok(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { IdentityError } {
+    (try openssl(find_tool()?, "/", args)).is_ok()
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn loads(id: Identity) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cert = std.sys.Fs.read(id.cert)?
+    let key = std.sys.Fs.read(id.key)?
+    match (try tls.ServerIdentity.from_pem(cert.view_of(), key.view_of(), id.dns_names.clone())) {
+        .Ok(identity) => {
+            tls.ServerIdentity.wipe(move identity)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Verifies as a TLS client that trusts only `id.ca`.
+priv fn names_host(id: Identity, host: str) -> bool needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, tls.BadServerName } {
+    let store = tls.TrustStore.from_pem(std.sys.Fs.read(id.ca)?.view_of())?
+    let der = tls.cfg_chain_pem(std.sys.Fs.read(id.cert)?.view_of())?[0].clone()
+    let span = std.bytes.Span { off: 0, len: der.len().to_u32() }
+    let name = tls.ServerName.parse(host)?
+    (try tls.verify_server_chain(store, der.view_of(), [span], name, std.sys.Clock.wall())).is_ok()
+}
+
+/// The same through OpenSSL, or `None` where only LibreSSL, which has no name
+/// options for `verify`, is installed.
+priv fn openssl_names(id: Identity, host: str) -> Option<bool> needs { std.sys.Fs, std.sys.Process } {
+    for tool in TOOLS {
+        if !((try std.sys.Fs.exists(tool)) is .Ok(true)) { continue }
+        let probe: Vec<str> = ["verify", "-verify_hostname", "localhost", "-CAfile", id.ca.clone(), id.cert.clone()]
+        if (try openssl(tool, "/", probe)).is_err() { continue }
+        let flag = if (try std.sys.IpAddr.parse(host)).is_ok() { "-verify_ip" } else { "-verify_hostname" }
+        let args: Vec<str> = ["verify", flag, host.clone(), "-CAfile", id.ca.clone(), id.cert.clone()]
+        return .Some((try openssl(tool, "/", args)).is_ok())
+    }
+    .None
+}
+
+test "issues a private, constrained, verifiable identity and reuses it" {
+    provide { Host, std.sys.Clock.Live } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let state = "${dir}/a state $$ENV::HOME"
+        let hosts: Vec<str> = ["Studio.local.", "192.168.1.20", "fd00::20", "studio.example.lan"]
+        let id = ensure(state, hosts)?
+        assert loads(id)?
+        assert id.dns_names == ["localhost", "studio.local", "studio.example.lan"].to_vec()
+        for path in [id.key.clone(), id.cert.clone(), "${state}/web-tls/ca/key.pem"] {
+            assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        }
+        assert (std.sys.Fs.stat("${state}/web-tls")?.mode & 0o777) == 0o700
+        assert tool_ok(["verify", "-purpose", "sslserver", "-CAfile", id.ca.clone(), id.cert.clone()])?
+        for name in ["localhost", "studio.local", "studio.example.lan", "127.0.0.1", "192.168.1.20", "fd00::20"] {
+            assert names_host(id, name)?
+            assert openssl_names(id, name) ?? true
+        }
+        for name in ["example.com", "x.studio.local", "192.168.1.21", "fd00::21"] {
+            assert !names_host(id, name)?
+            assert !(openssl_names(id, name) ?? false)
+        }
+        assert ensure(state, hosts)? == id
+        assert ensure(state, ["studio.local"])?.cert == id.cert
+        // Only the lock, pointer, root and one leaf remain.
+        assert std.sys.Fs.list("${state}/web-tls")?.len() == 4
+        let other = ensure("${dir}/other", hosts)?
+        assert text(other.ca)? != text(id.ca)?
+        assert !tool_ok(["verify", "-CAfile", other.ca.clone(), id.cert])?
+    }
+}
+
+test "a new host or a due renewal replaces the leaf and keeps the root" {
+    provide { Host, std.sys.Clock.Live } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let first = ensure(dir, ["10.0.0.5"])?
+        let root = text(first.ca)?
+        let second = ensure(dir, ["10.0.0.5", "10.0.0.6"])?
+        assert second.cert != first.cert
+        assert loads(second)?
+        assert loads(first)?
+        assert text(second.ca)? == root
+        provide { Shifted(300) } { assert ensure(dir, ["10.0.0.6"])? == second }
+        provide { Shifted(370) } {
+            let third = ensure(dir, ["10.0.0.6"])?
+            assert third.cert != second.cert
+            assert loads(third)?
+            assert text(third.ca)? == root
+        }
+        assert !std.sys.Fs.exists(first.cert)?
+        assert (try ensure(dir, ["203.0.113.7"])) is .Err(.HostNotPermitted)
+        assert (try ensure(dir, ["example.com"])) is .Err(.HostNotPermitted)
+        assert text(first.ca)? == root
+        provide { Shifted(CA_DAYS + 1) } {
+            assert (try ensure(dir, ["10.0.0.6"])) is .Err(.CaExpired { .. })
+        }
+        assert text(first.ca)? == root
+    }
+}
+
+test "a leaf never outlives the root" {
+    provide { Host, std.sys.Clock.Live } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let first = ensure(dir, [])?
+        provide { Shifted(CA_DAYS - 100) } {
+            let last = ensure(dir, [])?
+            assert last.cert != first.cert
+            let ca = tls.Cert.parse_anchor(tls.cfg_chain_pem(std.sys.Fs.read(last.ca)?.view_of())?[0].view_of())?
+            let leaf = tls.Cert.parse(tls.cfg_chain_pem(std.sys.Fs.read(last.cert)?.view_of())?[0].view_of())?
+            assert leaf.not_after == ca.not_after
+        }
+    }
+}
+
+test "a damaged leaf is replaced; a damaged root is refused and left alone" {
+    provide { Host, std.sys.Clock.Live } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let root = "${dir}/web-tls"
+        let first = ensure(dir, [])?
+        let authority = text(first.ca)?
+        std.sys.Fs.remove(first.key)?
+        let second = ensure(dir, [])?
+        assert second.cert != first.cert
+        std.sys.Fs.write_atomic("${root}/current", b"../../elsewhere")?
+        std.sys.Fs.create_dir_mode("${root}/.stage-dead", 0o700)?
+        let third = ensure(dir, [])?
+        assert loads(third)?
+        assert !std.sys.Fs.exists("${root}/.stage-dead")?
+        assert text(third.ca)? == authority
+        std.sys.Fs.write_atomic(first.ca, b"not a certificate")?
+        assert (try ensure(dir, [])) is .Err(.CaInvalid { .. })
+        assert text(first.ca)? == "not a certificate"
+        // Another root's certificate does not match this key.
+        let other = ensure("${dir}/other", [])?
+        std.sys.Fs.write_atomic(first.ca, std.sys.Fs.read(other.ca)?.view_of())?
+        assert (try ensure(dir, [])) is .Err(.CaInvalid { .. })
+        std.sys.Fs.remove_tree("${root}/ca")?
+        assert (try ensure(dir, [])) is .Err(.CaInvalid { .. })
+        assert !std.sys.Fs.exists("${root}/ca")?
+    }
+}
+
+test "links and shared modes are refused" {
+    provide { Host, std.sys.Clock.Live } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.create_dir_mode("${dir}/target", 0o700)?
+        std.sys.Fs.create_dir_mode("${dir}/linked", 0o700)?
+        std.sys.Fs.symlink("${dir}/target", "${dir}/linked/web-tls")?
+        assert (try ensure("${dir}/linked", [])) is .Err(.UnsafeState { .. })
+        assert std.sys.Fs.list("${dir}/target")?.len() == 0
+        std.sys.Fs.make_dir_all("${dir}/open/web-tls")?
+        assert (try ensure("${dir}/open", [])) is .Err(.UnsafeState { .. })
+        let id = ensure("${dir}/keys", [])?
+        let ca_key = "${dir}/keys/web-tls/ca/key.pem"
+        let fd = std.sys.Fs.open(ca_key, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o644)?
+        assert (try ensure("${dir}/keys", [])) is .Err(.UnsafeState { .. })
+        assert loads(id)?
+        assert (try ensure("", [])) is .Err(.InvalidStateDir)
+    }
+}
+
+test "hosts that are not plain names or addresses are refused" {
+    let bad: Vec<str> = [
+        "", ".", "*.local", "a b", "a\nDNS.9 = evil", "a,DNS:b", "$${ENV::HOME}", "-a.local", "a-.local",
+        "a..b", "1.2.3", "256.1.1.1", "0.0.0.0", "::", "a_b", "https://a", "a:8443", "é.local",
+    ]
+    for host in bad {
+        assert (try normalize_hosts([host.clone()])) is .Err(.InvalidHost { .. })
+    }
+    let many: Vec<str> = []
+    for i in 0..=MAX_HOSTS { many.push("h${i}.local") }
+    assert (try normalize_hosts(many)) is .Err(.TooManyHosts)
+    let same = normalize_hosts(["LOCALHOST", "localhost.", "127.0.0.1"])?
+    assert all_names(same) == ["localhost", "127.0.0.1"].to_vec()
+}

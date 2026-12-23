@@ -1,0 +1,108 @@
+namespace freemix.local_identity
+
+/// Strict LDH host name, already lowercase. Everything accepted here is also
+/// inert inside an OpenSSL configuration value.
+priv fn valid_dns(name: str) -> bool {
+    if name.len() == 0 || name.len() > 253 { return false }
+    let label: u64 = 0
+    let numeric = true
+    let last: u8 = '.'
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '.' {
+            if label == 0 || last == '-' { return false }
+            label = 0
+            numeric = true
+        } else {
+            let digit = b >= '0' && b <= '9'
+            if !digit && !(b >= 'a' && b <= 'z') && b != '-' { return false }
+            if b == '-' && label == 0 { return false }
+            if !digit { numeric = false }
+            label += 1
+            if label > 63 { return false }
+        }
+        last = b
+    }
+    // A numeric final label would read as a malformed IPv4 address.
+    label > 0 && last != '-' && !numeric
+}
+
+priv fn normalize_hosts(hosts: Vec<str>) -> Hosts fails { IdentityError } {
+    if hosts.len() > MAX_HOSTS { fail IdentityError.TooManyHosts }
+    let out = Hosts { dns: ["localhost"], ips: [std.sys.IpAddr.parse("127.0.0.1") catch { _ => fail IdentityError.IssueFailed }] }
+    for raw in hosts {
+        match (try std.sys.IpAddr.parse(raw)) {
+            .Ok(ip) => {
+                let text = ip.text()
+                if text == "0.0.0.0" || text == "::" { fail IdentityError.InvalidHost { host: raw.clone() } }
+                if !out.ips.contains(ip) { out.ips.push(ip) }
+            }
+            .Err(_) => {
+                let name = lower(raw)
+                if name.ends_with(".") { name = std.text.strip_suffix(name, ".") catch { _ => name.clone() } }
+                if !valid_dns(name) { fail IdentityError.InvalidHost { host: raw.clone() } }
+                if !out.dns.contains(name) { out.dns.push(name) }
+            }
+        }
+    }
+    out
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv const LOCAL_ZONES: [str; 4] = ["local", "localhost", "home.arpa", "internal"]
+priv const LOCAL_NETS: [str; 9] = [
+    "10.0.0.0/255.0.0.0", "172.16.0.0/255.240.0.0", "192.168.0.0/255.255.0.0",
+    "100.64.0.0/255.192.0.0", "169.254.0.0/255.255.0.0", "127.0.0.0/255.0.0.0",
+    "fc00::/fe00::", "fe80::/ffc0::", "::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+]
+
+/// Critical constraints limit what a stolen root key could vouch for: private
+/// ranges and names, plus the exact hosts present when the root was made.
+priv fn constraints(hosts: Hosts) -> str {
+    let out = "".clone()
+    let n: u64 = 0
+    for zone in LOCAL_ZONES {
+        out.push("permitted;DNS.${n} = ${zone}\n")
+        n += 1
+    }
+    for net in LOCAL_NETS {
+        out.push("permitted;IP.${n} = ${net}\n")
+        n += 1
+    }
+    for name in hosts.dns {
+        let local = false
+        for zone in LOCAL_ZONES { if name == zone || name.ends_with(".${zone}") { local = true } }
+        if !local {
+            out.push("permitted;DNS.${n} = ${name}\n")
+            n += 1
+        }
+    }
+    for ip in hosts.ips {
+        let mask = if ip is .V4(_) { "255.255.255.255" } else { "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" }
+        out.push("permitted;IP.${n} = ${ip.text()}/${mask}\n")
+        n += 1
+    }
+    out
+}
+
+priv fn subject_names(hosts: Hosts) -> str {
+    let out = "".clone()
+    let n: u64 = 0
+    for name in hosts.dns {
+        out.push("DNS.${n} = ${name}\n")
+        n += 1
+    }
+    for ip in hosts.ips {
+        out.push("IP.${n} = ${ip.text()}\n")
+        n += 1
+    }
+    out
+}

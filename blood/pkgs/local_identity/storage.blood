@@ -1,0 +1,94 @@
+namespace freemix.local_identity
+
+priv fn storage(path: str) -> IdentityError { IdentityError.Storage { path: path.clone() } }
+
+/// Answers the canonical private directory. An existing one must be a real
+/// directory with no access for others; setting its mode proves ownership,
+/// because only the owner may do that.
+priv fn private_root(state_dir: str) -> str needs { std.sys.Fs } fails { IdentityError } {
+    if state_dir.trim().len() == 0 || state_dir.contains("\0") { fail IdentityError.InvalidStateDir }
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        let base = std.sys.Fs.resolve(state_dir)?
+        let root = std.path.join_in(std.path.host_flavor(), base, STATE_SUBDIR)
+        if !std.sys.Fs.exists(root)? {
+            try { std.sys.Fs.create_dir_mode(root, 0o700)? } catch {
+                e => if !(e.kind is .Exists) { fail storage(root) }
+            }
+        }
+        if !(std.sys.Fs.stat(root)?.kind is .Dir) { fail IdentityError.UnsafeState { path: root } }
+        let fd = std.sys.Fs.open(root, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .Dir) || (st.mode & 0o077) != 0 { fail IdentityError.UnsafeState { path: root } }
+        if (try std.sys.set_file_mode(fd, 0o700)).is_err() { fail IdentityError.UnsafeState { path: root } }
+        root
+    } catch {
+        std.sys.IoError { .. } => fail storage(state_dir),
+        e => fail e,
+    }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { IdentityError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch { _ => fail storage(path) }
+}
+
+priv fn read_pem(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PEM)?) } catch { _ => .None }
+}
+
+priv fn is_private_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File && (st.mode & 0o077) == 0
+    } catch { _ => false }
+}
+
+priv fn leaf_name(s: str) -> bool {
+    if s.len() != 37 || !s.starts_with("leaf-") { return false }
+    for i in 5..37 {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn current_leaf(root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(raw) = read_pem("${root}/current") else { return .None }
+    let name = std.text.from_utf8_lossy(raw.view_of())
+    if leaf_name(name) { .Some(name) } else { .None }
+}
+
+/// Makes the finished pair durable and visible in one rename.
+priv fn publish(root: str, stage: str, name: str) needs { std.sys.Fs } fails { IdentityError } {
+    try {
+        for entry in std.sys.Fs.list(stage)? {
+            if entry.name != "cert.pem" && entry.name != "key.pem" {
+                std.sys.Fs.remove_tree("${stage}/${entry.name}")?
+            }
+        }
+        for file in ["cert.pem", "key.pem"] {
+            let fd = std.sys.Fs.open("${stage}/${file}", .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage))?
+        std.sys.Fs.rename(stage, "${root}/${name}")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    } catch { _ => fail storage(root) }
+}
+
+/// Removes abandoned stages, and leaves other than the two in `keep`. Losing
+/// this race to a full disk or a stray file is harmless.
+priv fn prune(root: str, keep: Option<(str, str)>) needs { std.sys.Fs } {
+    let .Ok(entries) = (try std.sys.Fs.list(root)) else { return }
+    for entry in entries {
+        let stale = entry.name.starts_with(".stage-")
+        if keep is .Some(pair) && leaf_name(entry.name) && entry.name != pair.0 && entry.name != pair.1 { stale = true }
+        if stale { let _ = try std.sys.Fs.remove_tree("${root}/${entry.name}") }
+    }
+}

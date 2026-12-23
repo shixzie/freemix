@@ -1,0 +1,91 @@
+namespace freemix.local_identity
+
+/// Absolute locations only, so PATH cannot substitute the tool.
+priv const TOOLS: [str; 4] = [
+    "/usr/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl",
+    "/run/current-system/sw/bin/openssl",
+]
+
+priv fn find_tool() -> str needs { std.sys.Fs } fails { IdentityError } {
+    for tool in TOOLS {
+        if (try std.sys.Fs.exists(tool)) is .Ok(true) { return tool.clone() }
+    }
+    fail IdentityError.MissingTool
+}
+
+/// Runs in the private stage with relative names, a minimal environment and
+/// its own configuration. Output is dropped.
+priv fn openssl(tool: str, stage: str, args: Vec<str>) needs { std.sys.Process } fails { IdentityError } {
+    let cmd = std.sys.command(tool)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = stage.clone()
+    cmd.env = .Some(["LC_ALL=C", "OPENSSL_CONF=openssl.cnf", "RANDFILE=.rnd"])
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let out = try { std.sys.run_bytes(cmd, 65_536)? } catch { _ => fail IdentityError.IssueFailed }
+    if out.timed_out || out.truncated || !(out.status is .Code { code: 0 }) { fail IdentityError.IssueFailed }
+}
+
+priv fn stamp(ns: i64) -> str {
+    let t = std.time.Timestamp { ns }
+    // RFC 5280: UTCTime until 2049, GeneralizedTime after it.
+    let fmt = if ns / 1_000_000_000 < 2_524_608_000 { "%y%m%d%H%M%SZ" } else { "%Y%m%d%H%M%SZ" }
+    std.time.format_civil(std.time.utc(t), fmt)
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { IdentityError } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail IdentityError.IssueFailed }
+    // A positive serial with no leading zero octet.
+    raw[0] = (raw[0] & 0x3f) | 0x40
+    std.enc.hex_str(raw.view_of())
+}
+
+priv fn config(subject: str, hosts: Hosts) -> str {
+    let out = "[req]\nprompt = no\nstring_mask = utf8only\ndistinguished_name = dn\n[dn]\nO = FreeMix\nCN = ${subject}\n".clone()
+    out.push("[ca]\ndefault_ca = issue\n[issue]\ndatabase = index.txt\nnew_certs_dir = new\nserial = serial\n")
+    out.push("default_md = sha256\npolicy = any\nunique_subject = no\nemail_in_dn = no\n")
+    out.push("[any]\norganizationName = optional\ncommonName = optional\n")
+    out.push("[root]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\n")
+    out.push("subjectKeyIdentifier = hash\nnameConstraints = critical,@permitted\n")
+    out.push("[leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\n")
+    out.push("extendedKeyUsage = serverAuth\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n")
+    out.push("subjectAltName = @names\n[names]\n")
+    out.push(subject_names(hosts))
+    out.push("[permitted]\n")
+    out.push(constraints(hosts))
+    out
+}
+
+/// Makes a P-256 key and its certificate in `stage`. The root signs itself;
+/// a leaf is signed with the published root.
+priv fn issue(
+    stage: str, id: str, hosts: Hosts, root: bool, from_ns: i64, until_ns: i64,
+) needs { std.sys.Fs, std.sys.Process } fails { IdentityError } {
+    let tool = find_tool()?
+    try { std.sys.Fs.create_dir_mode(stage, 0o700)? } catch { _ => fail storage(stage) }
+    try { std.sys.Fs.create_dir_mode("${stage}/new", 0o700)? } catch { _ => fail storage(stage) }
+    let subject = if root { "FreeMix local CA ${id[0..8]}" } else { "FreeMix web gateway" }
+    write_private("${stage}/openssl.cnf", config(subject, hosts))?
+    write_private("${stage}/serial", "${id}\n")?
+    write_private("${stage}/index.txt", "")?
+    // LibreSSL creates outputs with the umask, so they exist as 0600 first.
+    write_private("${stage}/key.pem", "")?
+    write_private("${stage}/cert.pem", "")?
+    openssl(tool, stage, [
+        "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-pkeyopt", "ec_param_enc:named_curve", "-out", "key.pem",
+    ])?
+    openssl(tool, stage, [
+        "req", "-new", "-sha256", "-config", "openssl.cnf", "-key", "key.pem", "-out", "request.pem",
+    ])?
+    let args: Vec<str> = [
+        "ca", "-batch", "-notext", "-config", "openssl.cnf", "-in", "request.pem", "-out", "cert.pem",
+        "-startdate", stamp(from_ns), "-enddate", stamp(until_ns),
+    ]
+    let extra: Vec<str> = if root {
+        ["-selfsign", "-keyfile", "key.pem", "-extensions", "root"]
+    } else {
+        ["-keyfile", "../ca/key.pem", "-cert", "../ca/cert.pem", "-extensions", "leaf"]
+    }
+    for a in extra { args.push(a.clone()) }
+    openssl(tool, stage, args)?
+}

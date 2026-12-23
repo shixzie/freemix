@@ -1,0 +1,53 @@
+namespace freemix.local_identity
+
+/// Absolute paths of the PEM files. `cert` is the leaf, `key` its PKCS#8 key
+/// (mode 0600) and `ca` the root certificate that clients install.
+/// `dns_names` are the DNS subject names, ready for `tls.ServerIdentity.from_pem`.
+@derive(Eq, Show)
+pub struct Identity {
+    pub cert: str
+    pub key: str
+    pub ca: str
+    pub dns_names: Vec<str>
+}
+
+/// Failures never carry subprocess output or file contents.
+@derive(Eq, Show)
+pub enum IdentityError {
+    InvalidStateDir
+    InvalidHost { host: str }
+    TooManyHosts
+    /// The root's name constraints, fixed when it was made, exclude a host that
+    /// is outside the private ranges and names.
+    HostNotPermitted
+    /// The state is a link, belongs to another user or is open to other users.
+    UnsafeState { path: str }
+    /// The root is damaged or missing. It is never replaced silently: remove
+    /// the directory at `path` to make a new one, which clients must install.
+    CaInvalid { path: str }
+    CaExpired { path: str }
+    MissingTool
+    IssueFailed
+    Storage { path: str }
+}
+
+pub const STATE_SUBDIR: str = "web-tls"
+pub const MAX_HOSTS: u64 = 16
+pub const CA_DAYS: i64 = 3650
+/// Includes the day of backdating that absorbs client clock skew.
+pub const LEAF_DAYS: i64 = 397
+pub const RENEW_BEFORE_DAYS: i64 = 30
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const MAX_PEM: u64 = 65_536
+
+priv struct Hosts {
+    pub dns: Vec<str>
+    pub ips: Vec<std.sys.IpAddr>
+}
+
+priv fn all_names(h: Hosts) -> Vec<str> {
+    let out = h.dns.clone()
+    for ip in h.ips { out.push(ip.text()) }
+    out
+}

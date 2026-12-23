@@ -1,0 +1,129 @@
+namespace freemix.local_identity
+
+priv struct Root {
+    pub der: Vec<u8>
+    pub not_after_ns: i64
+}
+
+/// Loads the published root and proves that it can still sign.
+priv fn load_root(root: str, now: i64) -> Root needs { std.sys.Fs } fails { IdentityError } {
+    let path = "${root}/ca"
+    let bad = IdentityError.CaInvalid { path: root.clone() }
+    let st = std.sys.Fs.stat(path) catch { _ => fail bad }
+    if !(st.kind is .Dir) { fail bad }
+    if !is_private_file("${path}/key.pem") { fail IdentityError.UnsafeState { path: "${path}/key.pem" } }
+    let .Some(cert_pem) = read_pem("${path}/cert.pem") else { fail bad }
+    let .Some(key_pem) = read_pem("${path}/key.pem") else { fail bad }
+    defer key_pem.zeroize()
+    let chain = tls.cfg_chain_pem(cert_pem.view_of()) catch { _ => fail bad }
+    if chain.len() != 1 { fail bad }
+    let der = chain[0].clone()
+    let cert = tls.Cert.parse_anchor(der.view_of()) catch { _ => fail bad }
+    let signs = match cert.key_usage {
+        .Some(usage) => usage.key_cert_sign,
+        .None => true,
+    }
+    let key = tls.ServerKey.from_pem(key_pem.view_of()) catch { _ => fail bad }
+    let same = key.matches(cert.key, der.view_of())
+    key.wipe()
+    if !cert.ca || !signs || !same || now / 1_000_000_000 < cert.not_before { fail bad }
+    if now / 1_000_000_000 >= cert.not_after { fail IdentityError.CaExpired { path: root.clone() } }
+    Root { der, not_after_ns: cert.not_after * 1_000_000_000 }
+}
+
+/// Checks the pair as `tls` will serve it and as a client that trusts only
+/// this root will verify it, for every host at every given time.
+priv fn check_leaf(dir: str, root: Root, hosts: Hosts, times: Vec<i64>) needs { std.sys.Fs } fails { IdentityError } {
+    if !is_private_file("${dir}/key.pem") { fail IdentityError.IssueFailed }
+    let .Some(cert_pem) = read_pem("${dir}/cert.pem") else { fail IdentityError.IssueFailed }
+    let .Some(key_pem) = read_pem("${dir}/key.pem") else { fail IdentityError.IssueFailed }
+    defer key_pem.zeroize()
+    let id = tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), hosts.dns.clone()) catch {
+        _ => fail IdentityError.IssueFailed
+    }
+    tls.ServerIdentity.wipe(move id)
+    let chain = tls.cfg_chain_pem(cert_pem.view_of()) catch { _ => fail IdentityError.IssueFailed }
+    if chain.len() != 1 { fail IdentityError.IssueFailed }
+    let store = tls.TrustStore.new()
+    try { store.insert_der(root.der.view_of())? } catch { _ => fail IdentityError.IssueFailed }
+    let span = std.bytes.Span { off: 0, len: chain[0].len().to_u32() }
+    for host in all_names(hosts) {
+        for ns in times {
+            try {
+                let name = tls.ServerName.parse(host)?
+                let _ = tls.verify_server_chain(store, chain[0].view_of(), [span], name, std.time.Timestamp { ns })?
+            } catch {
+                tls.CertRejected { fault, .. } => {
+                    if fault is .NameConstraints { fail IdentityError.HostNotPermitted }
+                    fail IdentityError.IssueFailed
+                }
+                _ => fail IdentityError.IssueFailed,
+            }
+        }
+    }
+}
+
+priv fn ensure_locked(root: str, hosts: Hosts) -> Identity
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    prune(root, .None)
+    let now = std.sys.Clock.wall().ns
+    let previous = current_leaf(root)
+    let has_ca = std.sys.Fs.exists("${root}/ca") catch { _ => fail storage(root) }
+    if !has_ca {
+        // Issued leaves without a root mean that the root was lost, and
+        // clients may still trust it.
+        let entries = std.sys.Fs.list(root) catch { _ => fail storage(root) }
+        for entry in entries {
+            if entry.name == "current" || entry.name.starts_with("leaf-") {
+                fail IdentityError.CaInvalid { path: root.clone() }
+            }
+        }
+        let id = random_id()?
+        let stage = "${root}/.stage-${id}"
+        defer { let _ = try std.sys.Fs.remove_tree(stage) }
+        issue(stage, id, hosts, true, now - DAY_NS, now + CA_DAYS * DAY_NS)?
+        publish(root, stage, "ca")?
+    }
+    let ca = load_root(root, now)?
+    if previous is .Some(name) {
+        if (try check_leaf("${root}/${name}", ca, hosts, [now, now + RENEW_BEFORE_DAYS * DAY_NS])).is_ok() {
+            return identity(root, name, hosts)
+        }
+    }
+    let id = random_id()?
+    let stage = "${root}/.stage-${id}"
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let until = now + (LEAF_DAYS - 1) * DAY_NS
+    issue(stage, id, hosts, false, now - DAY_NS, if until < ca.not_after_ns { until } else { ca.not_after_ns })?
+    check_leaf(stage, ca, hosts, [now])?
+    let name = "leaf-${id}"
+    publish(root, stage, name)?
+    try { std.sys.Fs.write_durable("${root}/current", std.bytes.of_str(name).view_of(), .Stable)? } catch { _ => fail storage(root) }
+    prune(root, .Some((name.clone(), previous ?? name.clone())))
+    identity(root, name, hosts)
+}
+
+priv fn identity(root: str, name: str, hosts: Hosts) -> Identity {
+    Identity {
+        cert: "${root}/${name}/cert.pem", key: "${root}/${name}/key.pem",
+        ca: "${root}/ca/cert.pem", dns_names: hosts.dns.clone(),
+    }
+}
+
+/// Answers a served identity for `hosts` (DNS names or IP literals), always
+/// including `localhost` and `127.0.0.1`, under `state_dir/web-tls`.
+///
+/// The root is made once. The leaf is replaced when it is damaged, within 30
+/// days of its end or does not cover `hosts`; its paths then change, and the
+/// previous pair stays until the next replacement. Processes are serialized.
+pub fn ensure(state_dir: str, hosts: Vec<str>) -> Identity
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    let names = normalize_hosts(hosts)?
+    let root = private_root(state_dir)?
+    try {
+        std.sys.Fs.with_lock("${root}/lock", .Exclusive) { ensure_locked(root, names)? }?
+    } catch {
+        std.sys.IoError { .. } => fail storage(root),
+        e => fail e,
+    }
+}
