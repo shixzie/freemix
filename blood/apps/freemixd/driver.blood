@@ -44,6 +44,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     omt_statuses(live.omt, mut inputs)
     srt_statuses(live.srt, mut inputs)
     for status in move describe_browser(live.browser) { inputs.push(move status) }
+    telestrator_status(live.telestrator, mut inputs)
     for item in live.images.inputs { inputs.push(item.status.clone()) }
     alias_statuses(live.roster.aliases, mut inputs)
     let buffers = live.stingers.loads.map { item => item.report.clone() }
@@ -181,6 +182,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.guests = prepare_guests(options.guests, prepared, project, core.server.state_epoch, guest_run)?
     live.discs = prepare_discs(options.discs, prepared, project)?
     live.browser = prepare_browser(options.browser, prepared, project, options.native)?
+    live.telestrator = prepare_telestrator(options.telestrator, prepared, project, mut live.frames)?
     check_relay_ports(options.device_ports, project)?
     live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
@@ -414,7 +416,7 @@ priv fn receive(
 /// pre-fader blocks and the media feedback; pictures are in `live.frames`.
 priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> (u64, Vec<freemix.live_audio.SourceBlock>, Vec<MediaStep>) needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     // Replay borrows pre-fader strips before render_audio. Give it the
     // current roster, including generation changes that preserve ID/order.
     if live.audio is .Some(previous) && (live.rebuild_audio || !previous.matches_inputs(show)) {
@@ -472,7 +474,10 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
 
 priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     now_ms: u64, samples: u64, mut blocks: Vec<freemix.live_audio.SourceBlock>, mut delivered: Vec<MediaStep>)
-    needs { freemix.live_source.Sources, freemix.process.Processes, OmtPeers, SrtFeeds, DiscFeeds, std.sys.Fs, freemix.live_source.ScreenFeeds } {
+    needs { freemix.live_source.Sources, freemix.process.Processes, OmtPeers, SrtFeeds, DiscFeeds, TelestratorDesk, std.sys.Fs, freemix.live_source.ScreenFeeds } {
+    if live.telestrator.owner.is_some() {
+        telestrator_tick(mut live.telestrator, show, project.settings.video, now_ms, mut live.frames)
+    }
     if !live.discs.slots.is_empty() {
         disc_receive_tick(mut live.discs, show, samples, now_ms, mut live.frames, mut blocks)
     }
@@ -500,7 +505,7 @@ priv fn read_sources(mut live: MediaState, show: freemix.engine.ShowState, proje
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
-        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, freemix.live_source.ScreenFeeds } {
+        freemix.process.Processes, TimedImageQueue, OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.live_source.ScreenFeeds } {
     let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
     plugin_tick(mut live.plugins, show, mut blocks, samples, now_ms)
     advance_media(mut live, show, project, blocks.view_of())
@@ -512,7 +517,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
-    OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
+    OmtPeers, SrtFeeds, DiscFeeds, GuestStudio, TelestratorDesk, freemix.discovery.Responder, DirectControl, freemix.live_source.ScreenFeeds,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn restart_processor(mut live: MediaState, show: freemix.engine.ShowState, target: freemix.control.PluginRestartTarget) -> bool {
@@ -529,6 +534,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         revoke_plugins(mut live.plugins, show)
         retire_discs(mut live.discs, show, mut live.frames)
         retire_guests(mut live, show)
+        retire_telestrator(mut live.telestrator, show, mut live.frames)
         follow_direct(live.direct, show, project)
         revoke_iso(mut live.iso, show)
         retire_delays(mut live.delays, show, mut live.frames)
@@ -603,6 +609,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         if !live.native { return true }
         if draining {
             GuestStudio.close(mut live)
+            end_telestrator(mut live.telestrator)
             withdraw_publications(mut live.delivery)
             close_timed_images(mut live.images)
             let ok = live.meters.error is .None

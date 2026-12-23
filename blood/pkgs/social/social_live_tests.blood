@@ -1,0 +1,221 @@
+namespace freemix.social
+
+// Everything here runs in memory. Bodies follow the shape of the platforms'
+// documented answers; none was recorded from a live service.
+
+priv fn live_parse(place: SocialPlace, body: str, now: u64) -> SocialRead fails { SocialFault } {
+    place.parse("main", std.bytes.of_str(body).view_of(), Timestamp.new(now))?
+}
+
+priv fn live_refusal(place: SocialPlace, status: u16, after: Option<str>, body: str) -> SocialFault {
+    place.refusal(status, after, std.bytes.of_str(body).view_of())
+}
+
+priv const LIVE_NOW: u64 = 1_900_000_000_000
+
+test "social live: YouTube chat keeps its page, pause, deletions and end" {
+    let place = SocialPlace.YouTube { live_chat_id: "Cg0KC-_x" }
+    assert place.valid() && place.needs_secret() && !place.is_chat()
+    assert !(SocialPlace.YouTube { live_chat_id: "a&key=b" }).valid()
+    let request = place.request(.Some("next/+=")).get()?
+    assert request.bearer && request.url.starts_with("https://youtube.googleapis.com/youtube/v3/liveChat/messages?")
+    assert request.url.ends_with("&pageToken=next%2F%2B%3D")
+    let read = live_parse(place, "{\"kind\":\"x\",\"nextPageToken\":\"n2\",\"pollingIntervalMillis\":7000,\"items\":[{\"id\":\"m1\",\"snippet\":{\"type\":\"textMessageEvent\",\"publishedAt\":\"2024-01-02T03:04:05.678Z\",\"displayMessage\":\"Hi\\u202e \\u0007all\"},\"authorDetails\":{\"channelId\":\"UC1\",\"displayName\":\"Ana\"}},{\"id\":\"m0\",\"snippet\":{\"type\":\"tombstone\"}},{\"id\":\"b\",\"snippet\":{\"type\":\"userBannedEvent\",\"userBannedDetails\":{\"bannedUserDetails\":{\"channelId\":\"UC9\"}}}}]}", LIVE_NOW)?
+    assert read.cursor == .Some("n2") && read.wait_ms == .Some(7_000) && !read.ended
+    assert read.messages.len() == 1 && read.messages[0].body == "Hi  all" && read.messages[0].author_name == "Ana"
+    assert read.messages[0].created_at.ms == 1_704_164_645_678
+    assert read.withdrawn == [MessageId.new("m0")] && read.removed_authors == [AuthorId.new("UC9")]
+    let over = live_parse(place, "{\"items\":[{\"id\":\"e\",\"snippet\":{\"type\":\"chatEndedEvent\"}}]}", LIVE_NOW)?
+    assert over.ended
+    assert (try live_parse(place, "<html>", LIVE_NOW)) is .Err(.Malformed)
+    assert live_refusal(place, 403, .None, "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"quotaExceeded\"}]}}") is .RateLimited { .. }
+    assert live_refusal(place, 403, .None, "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"liveChatEnded\"}]}}") == .Ended
+    assert live_refusal(place, 401, .None, "secret text") == .Denied
+}
+
+test "social live: Bluesky replies use the server's time and skip missing posts" {
+    let place = SocialPlace.Bluesky { post: "at://did:plc:abc/app.bsky.feed.post/3k" }
+    assert place.valid() && !place.needs_secret()
+    assert !(SocialPlace.Bluesky { post: "https://bsky.app/profile/x" }).valid()
+    let request = place.request(.None).get()?
+    assert !request.bearer && request.url.ends_with("uri=at%3A%2F%2Fdid%3Aplc%3Aabc%2Fapp.bsky.feed.post%2F3k")
+    let read = live_parse(place, "{\"thread\":{\"post\":{\"uri\":\"at://root\"},\"replies\":[{\"post\":{\"uri\":\"at://r1\",\"author\":{\"did\":\"did:plc:x\",\"handle\":\"bo.test\"},\"record\":{\"text\":\"Hello\",\"createdAt\":\"1999-01-01T00:00:00Z\"},\"indexedAt\":\"2024-01-02T03:04:05Z\"}},{\"uri\":\"at://gone\",\"notFound\":true}]}}", LIVE_NOW)?
+    assert !read.ended && read.messages.len() == 1
+    assert read.messages[0].author_name == "@bo.test" && read.messages[0].created_at.ms == 1_704_164_645_000
+    assert live_parse(place, "{\"thread\":{\"uri\":\"at://root\",\"notFound\":true}}", LIVE_NOW)?.ended
+}
+
+test "social live: Facebook comments without an author stay apart, and its codes are read" {
+    let place = SocialPlace.Facebook { object: "123_456", version: "v23.0" }
+    assert place.valid() && !(SocialPlace.Facebook { object: "1/2", version: "v23.0" }).valid()
+    assert !(SocialPlace.Facebook { object: "1", version: "23" }).valid()
+    let read = live_parse(place, "{\"data\":[{\"id\":\"c1\",\"message\":\"One\",\"created_time\":\"2024-01-02T03:04:05+0000\"},{\"id\":\"c2\",\"message\":\"Two\",\"created_time\":\"2999-01-02T03:04:05+0000\",\"from\":{\"id\":\"9\",\"name\":\"Cy\"}},{\"id\":\"c3\"}]}", LIVE_NOW)?
+    assert read.messages.len() == 2
+    assert read.messages[0].author_id == AuthorId.new("comment:c1") && read.messages[0].created_at.ms == 1_704_164_645_000
+    // A time ahead of ours is not believed.
+    assert read.messages[1].author_name == "Cy" && read.messages[1].created_at.ms == LIVE_NOW
+    assert live_refusal(place, 400, .None, "{\"error\":{\"code\":190,\"message\":\"token abc\"}}") == .Denied
+    assert live_refusal(place, 400, .None, "{\"error\":{\"code\":4}}") is .RateLimited { .. }
+    assert live_refusal(place, 429, .Some("30"), "") == .RateLimited { wait_ms: .Some(30_000) }
+    assert live_refusal(place, 500, .None, "") == .Http { status: 500 }
+}
+
+test "social live: Twitch chat joins, answers pings and takes deletions" {
+    let place = SocialPlace.Twitch { channel: "Show", login: "Bot" }
+    assert place.valid() && place.is_chat() && place.request(.None) is .None && place.chat_url() == .Some(TWITCH_CHAT_URL.clone())
+    assert !(SocialPlace.Twitch { channel: "a\nPRIVMSG", login: "b" }).valid()
+    let chat = SocialChat.open(place, "main", Timestamp.new(LIVE_NOW)).get()?
+    assert chat.hello(.Some("tok")) == ["CAP REQ :twitch.tv/tags twitch.tv/commands", "PASS oauth:tok", "NICK bot", "JOIN #show"]
+    let first = chat.receive(":tmi.twitch.tv 001 bot :Welcome\r\n:bot!bot@bot JOIN #show\r\nPING :tmi.twitch.tv\r\n", Timestamp.new(LIVE_NOW))
+    assert chat.joined() && first.replies == ["PONG :tmi.twitch.tv"]
+    let step = chat.receive("@display-name=An\\sa;id=m-1;user-id=77;tmi-sent-ts=1704164645678 :ana!ana@ana PRIVMSG #show :hello :) there\r\n@id=x :eve!e@e PRIVMSG #other :no\r\n@target-msg-id=m-0 :tmi.twitch.tv CLEARMSG #show :bad\r\n@target-user-id=9 :tmi.twitch.tv CLEARCHAT #show :eve\r\n", Timestamp.new(LIVE_NOW))
+    assert step.read.messages.len() == 1 && step.fault is .None
+    let message = step.read.messages[0]
+    assert message.body == "hello :) there" && message.author_name == "An a" && message.author_id == AuthorId.new("77")
+    assert message.message_id == MessageId.new("m-1") && message.created_at.ms == 1_704_164_645_678
+    assert step.read.withdrawn == [MessageId.new("m-0")] && step.read.removed_authors == [AuthorId.new("9")]
+    let refused = SocialChat.open(place, "main", Timestamp.new(LIVE_NOW)).get()?
+    assert refused.receive(":tmi.twitch.tv NOTICE * :Login authentication failed\r\n", Timestamp.new(LIVE_NOW)).fault == .Some(.Denied)
+    assert chat.receive(":tmi.twitch.tv RECONNECT\r\n", Timestamp.new(LIVE_NOW)).fault == .Some(.Unreachable)
+}
+
+test "social live: IRC waits for its welcome, reads actions and invents separate ids" {
+    let place = SocialPlace.Irc { url: "wss://irc.example.org/ws", channel: "#show", nick: "fm" }
+    assert place.valid() && !(SocialPlace.Irc { url: "ws://irc.example.org", channel: "#show", nick: "fm" }).valid()
+    assert !(SocialPlace.Irc { url: "wss://irc.example.org", channel: "#a,#b", nick: "fm" }).valid()
+    let chat = SocialChat.open(place, "main", Timestamp.new(LIVE_NOW)).get()?
+    assert chat.hello(.None) == ["CAP REQ :message-tags", "CAP REQ :account-tag", "NICK fm", "USER fm 0 * :FreeMix", "CAP END"]
+    assert chat.receive(":srv 001 fm :hi", Timestamp.new(LIVE_NOW)).replies == ["JOIN #show"]
+    let step = chat.receive(":Ana!a@h PRIVMSG #show :\u{1}ACTION waves\u{1}\r\n:Ana!a@h PRIVMSG #show :\u{1}VERSION\u{1}\r\n:Ana!a@h PRIVMSG #show :two", Timestamp.new(LIVE_NOW))
+    assert step.read.messages.len() == 2 && step.read.messages[0].body == "waves"
+    assert step.read.messages[0].author_id == AuthorId.new("ana") && step.read.messages[0].message_id != step.read.messages[1].message_id
+    assert chat.receive(":srv 474 fm #show :banned", Timestamp.new(LIVE_NOW)).fault == .Some(.Denied)
+    assert parse_irc_line("") is .None && parse_irc_line("@a=b") is .None && parse_irc_line(std.text.repeat("x", 9_000)) is .None
+}
+
+test "social live: a schedule backs off, obeys the platform and stops at the end" {
+    let s = SocialSchedule.new(5_000)
+    assert s.claim(0) && !s.claim(0) && s.next_in(0) is .None
+    s.succeed(.Some("p"), .Some(9_000), false, 100)
+    assert s.state == .Live && s.cursor() == .Some("p") && s.next_in(100) == .Some(9_000) && !s.claim(9_099)
+    assert s.claim(9_100)
+    s.failed(.Timeout, 9_100)
+    assert s.state == .BackingOff && s.next_in(9_100) == .Some(5_000)
+    for _ in 0..12 { s.failed(.Unreachable, 9_100) }
+    assert s.next_in(9_100) == .Some(300_000)
+    s.failed(.Http { status: 400 }, 9_100)
+    assert s.cursor() is .None
+    s.failed(.RateLimited { wait_ms: .Some(900_000_000) }, 0)
+    assert s.state == .RateLimited && s.next_in(0) == .Some(86_400_000)
+    s.connected()
+    s.failed(.Denied, 0)
+    assert s.failures == 1 && s.next_in(0) == .Some(900_000)
+    s.succeed(.None, .None, true, 0)
+    assert s.state == .Ended && !s.claim(99_999_999) && s.next_in(0) is .None
+}
+
+test "social live: a read sends its token once, only as a bearer, and follows nothing" {
+    let place = SocialPlace.YouTube { live_chat_id: "chat" }
+    let url = place.request(.None).get()?.url
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 200, "{\"items\":[]}")
+        assert (try read_social(place, "main", .None, .None, Timestamp.new(1))) is .Err(.SecretMissing)
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert read_social(place, "main", .Some("tok-123"), .None, Timestamp.new(1))?.messages.is_empty()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == url && !url.contains("tok-123")
+        assert sent[0].headers.get("Authorization") == .Some("Bearer tok-123")
+        assert sent[0].max_response_bytes == SOCIAL_MAX_RESPONSE_BYTES && sent[0].timeout.total_ms == SOCIAL_TOTAL_TIMEOUT_MS
+    }
+    for (status, fault) in [(302u16, SocialFault.Redirected), (401u16, SocialFault.Denied), (503u16, SocialFault.Http { status: 503 })] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, status, "")
+            let got: Result<SocialRead, SocialFault> = try read_social(place, "main", .Some("tok-123"), .None, Timestamp.new(1))
+            assert got is .Err(why) && why == fault
+        }
+    }
+}
+
+test "social live: an outside role gates commands, withdrawal clears air and trimming forgets for good" {
+    let config = DeskConfig { audit_capacity: 100, rotation_capacity: 8, max_operators: 1, rotation_dwell: 1_000 }
+    let desk = ModerationDesk.new(SocialAggregator.new(20, ContentPolicy.default()), config, oid("daemon"))?
+    for i in 1..11u64 { let _ = desk.ingest(incoming("youtube", "main", "m${i}", "a${i}", "text ${i}", i), ts(20))? }
+    let key = incoming("youtube", "main", "m1", "a1", "", 1).key()
+    let second = incoming("youtube", "main", "m2", "a2", "", 2).key()
+    assert (try desk.execute_as(oid("p"), .Viewer, .Approve(key.clone()), ts(21))) is .Err(.PermissionDenied { .. })
+    assert (try desk.execute_as(oid("p"), .Admin, .SetRole { operator: oid("p"), role: .Admin }, ts(21))).is_err()
+    desk.execute_as(oid("p"), .Moderator, .Approve(key.clone()), ts(22))?
+    assert (try desk.execute_as(oid("p"), .Moderator, .Feature(key.clone()), ts(22))) is .Err(.PermissionDenied { .. })
+    desk.execute_as(oid("p"), .Producer, .Feature(key.clone()), ts(23))?
+    desk.execute_as(oid("p"), .Producer, .Reject { key: second.clone(), reason: "no" }, ts(23))?
+    assert desk.pending_len() == 8 && desk.pending_page(6, 25).len() == 2 && desk.approved_page(5)[0].on_air
+    // Only m2 is decided and off air, so only it can go.
+    assert desk.trim(3) == 1 && desk.message_count() == 9
+    assert desk.ingest(incoming("youtube", "main", "m2", "a2", "text 2", 2), ts(24))? is .Duplicate(_)
+    assert desk.withdraw(key, ts(25))? && desk.on_air() is .None && desk.is_hidden(key)
+    assert !desk.withdraw(key, ts(25))?
+    assert desk.withdraw_author(ProviderId.new("youtube"), AccountId.new("main"), AuthorId.new("a3"), ts(26))? == 1
+    assert desk.pending_len() == 7
+}
+
+test "social live: YouTube queues what viewers wrote, not its own event text" {
+    let place = SocialPlace.YouTube { live_chat_id: "chat" }
+    let who = "\"authorDetails\":{\"channelId\":\"UC1\",\"displayName\":\"Ana\"}"
+    let read = live_parse(place, "{\"items\":[{\"id\":\"s\",\"snippet\":{\"type\":\"superChatEvent\",\"displayMessage\":\"$5 from Ana\",\"superChatDetails\":{\"userComment\":\"Go team\"}},${who}},{\"id\":\"n\",\"snippet\":{\"type\":\"newSponsorEvent\",\"displayMessage\":\"Ana joined\"},${who}},{\"id\":\"o\",\"snippet\":{\"type\":\"sponsorOnlyModeStartedEvent\",\"displayMessage\":\"Members only\"},${who}}]}", LIVE_NOW)?
+    assert read.messages.len() == 1 && read.messages[0].body == "Go team"
+}
+
+test "social live: Facebook without comment ids and Bluesky without its post are told apart" {
+    let page = SocialPlace.Facebook { object: "123_456", version: "v27.0" }
+    assert (try live_parse(page, "{\"data\":[{\"message\":\"One\"}]}", LIVE_NOW)) is .Err(.Denied)
+    assert live_parse(page, "{\"data\":[]}", LIVE_NOW)?.messages.is_empty()
+    assert live_refusal(page, 400, .None, "{\"error\":{\"code\":102}}") == .Denied
+    assert live_refusal(page, 400, .None, "{\"error\":{\"code\":368}}") is .RateLimited { .. }
+    let post = SocialPlace.Bluesky { post: "at://did:plc:abc/app.bsky.feed.post/3k" }
+    assert live_refusal(post, 400, .None, "{\"error\":\"NotFound\",\"message\":\"x\"}") == .Ended
+    assert live_refusal(post, 400, .None, "{\"error\":\"InvalidRequest\"}") == .Http { status: 400 }
+}
+
+test "social live: IRC frames follow each network's WebSocket rules" {
+    let irc = SocialPlace.Irc { url: "wss://irc.example.org/ws", channel: "#show", nick: "fm" }
+    let twitch = SocialPlace.Twitch { channel: "show", login: "bot" }
+    assert irc.chat_protocol() == .Some("text.ircv3.net") && twitch.chat_protocol() is .None
+    assert irc.chat_frame("NICK fm") == "NICK fm" && twitch.chat_frame("NICK bot") == "NICK bot\r\n"
+}
+
+test "social live: Twitch reports a cleared room and a channel it cannot read" {
+    let place = SocialPlace.Twitch { channel: "show", login: "bot" }
+    let now = Timestamp.new(LIVE_NOW)
+    let chat = SocialChat.open(place, "main", now).get()?
+    assert chat.hello(.Some("oauth:tok"))[1] == "PASS oauth:tok"
+    let step = chat.receive("@id=a :eve!e@e PRIVMSG #show :before\r\n:tmi.twitch.tv CLEARCHAT #show\r\n@id=b :eve!e@e PRIVMSG #show :after\r\n", now)
+    assert step.read.cleared && step.read.messages.len() == 1 && step.read.messages[0].body == "after"
+    assert chat.receive("@msg-id=msg_channel_suspended :tmi.twitch.tv NOTICE #show :gone\r\n", now).fault == .Some(.Denied)
+}
+
+test "social live: a cleared chat withdraws one account only" {
+    let config = DeskConfig { audit_capacity: 100, rotation_capacity: 8, max_operators: 1, rotation_dwell: 1_000 }
+    let desk = ModerationDesk.new(SocialAggregator.new(20, ContentPolicy.default()), config, oid("daemon"))?
+    let _ = desk.ingest(incoming("twitch", "main", "m1", "a1", "one", 1), ts(20))?
+    let _ = desk.ingest(incoming("twitch", "other", "m1", "a1", "two", 1), ts(20))?
+    assert desk.withdraw_account(ProviderId.new("twitch"), AccountId.new("main"), ts(21))? == 1
+    assert desk.pending_len() == 1 && desk.withdraw_account(ProviderId.new("twitch"), AccountId.new("main"), ts(22))? == 0
+}
+
+test "social live: a producer unblocks one author and a moderator cannot" {
+    let config = DeskConfig { audit_capacity: 100, rotation_capacity: 8, max_operators: 1, rotation_dwell: 1_000 }
+    let desk = ModerationDesk.new(SocialAggregator.new(20, ContentPolicy.default()), config, oid("daemon"))?
+    for i in 1..3u64 {
+        let _ = desk.ingest(incoming("youtube", "main", "m${i}", "a${i}", "text ${i}", i), ts(21))?
+        desk.execute_as(oid("p"), .Moderator, .Block(incoming("youtube", "main", "m${i}", "a${i}", "", i).key()), ts(21))?
+    }
+    assert desk.blocked_page().len() == 2
+    let lift = DeskCommand.Unblock { provider_id: ProviderId.new("youtube"), account_id: AccountId.new("main"), author_id: AuthorId.new("a1") }
+    assert lift.required_role() == .Producer
+    assert (try desk.execute_as(oid("p"), .Moderator, lift, ts(22))) is .Err(.PermissionDenied { .. })
+    assert desk.blocked_page().len() == 2
+    desk.execute_as(oid("p"), .Producer, lift, ts(23))?
+    let left = desk.blocked_page()
+    assert left.len() == 1 && left[0].author.author_id == AuthorId.new("a2")
+    assert (try desk.execute_as(oid("p"), .Producer, lift, ts(24))) is .Err(.AuthorNotBlocked)
+}

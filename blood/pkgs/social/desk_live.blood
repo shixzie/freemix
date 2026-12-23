@@ -1,0 +1,141 @@
+namespace freemix.social
+
+// What a long-running host needs from the desk: bounded memory, withdrawals by
+// the platform, and short pages that do not copy the whole queue.
+
+/// One message as a moderation page shows it.
+pub struct DeskRow {
+    pub message: SocialMessage
+    pub hidden: bool
+    pub on_air: bool
+    pub in_rotation: bool
+}
+
+pub fn ModerationDesk.pending_len(desk: ModerationDesk) -> u64 { desk.social.pending.len() }
+pub fn ModerationDesk.message_count(desk: ModerationDesk) -> u64 { desk.social.message_order.len() }
+
+priv fn desk_airs(desk: ModerationDesk, key: MessageKey) -> bool {
+    desk.on_air is .Some(air) && same_key(air.key, key)
+}
+
+priv fn desk_rotates(desk: ModerationDesk, key: MessageKey) -> bool {
+    for entry in desk.rotation { if same_key(entry, key) { return true } }
+    false
+}
+
+priv fn desk_row(desk: ModerationDesk, key: MessageKey) -> Option<DeskRow> {
+    let .Some(message) = desk.social.messages.lookup(key) else { return .None }
+    .Some(DeskRow { message, hidden: desk.hidden.contains(key), on_air: desk_airs(desk, key), in_rotation: desk_rotates(desk, key) })
+}
+
+/// Up to `limit` messages that wait for a decision, oldest first.
+pub fn ModerationDesk.pending_page(desk: ModerationDesk, offset: u64, limit: u64) -> Vec<DeskRow> {
+    let out: Vec<DeskRow> = []
+    let at = offset
+    while at < desk.social.pending.len() && out.len() < limit {
+        if desk_row(desk, desk.social.pending[at]) is .Some(row) { out.push(row.clone()) }
+        at += 1
+    }
+    out
+}
+
+/// Up to `limit` approved messages, newest first.
+pub fn ModerationDesk.approved_page(desk: ModerationDesk, limit: u64) -> Vec<DeskRow> {
+    let out: Vec<DeskRow> = []
+    let at = desk.social.message_order.len()
+    while at > 0 && out.len() < limit {
+        at -= 1
+        if desk_row(desk, desk.social.message_order[at]) is .Some(row) && row.message.moderation is .Approved { out.push(row.clone()) }
+    }
+    out
+}
+
+/// One blocked author. `name` is the id when no name is known.
+pub struct BlockedRow {
+    pub author: BlockedAuthor
+    pub name: str
+}
+
+/// Every blocked author, by name. People make blocks one at a time, so the
+/// list is short.
+pub fn ModerationDesk.blocked_page(desk: ModerationDesk) -> Vec<BlockedRow> {
+    let out: Vec<BlockedRow> = []
+    for author in desk.social.blocked_authors.items_view() {
+        let name: str = desk.social.blocked_names.lookup(author) ?? author.author_id.as_str()
+        out.push(BlockedRow { author: author.clone(), name: name.clone() })
+    }
+    out.sort_by { (a: BlockedRow, b: BlockedRow) -> std.Ordering =>
+        let by_name = std.text.cmp(a.name, b.name)
+        if by_name != .Equal { return by_name }
+        let by_account = std.text.cmp(a.author.account_id.value, b.author.account_id.value)
+        if by_account != .Equal { by_account } else { std.text.cmp(a.author.author_id.value, b.author.author_id.value) }
+    }
+    out
+}
+
+/// Takes a message back because its platform did: a pending one expires, and
+/// an approved one is hidden, which also takes it off air. Returns whether
+/// anything changed.
+pub fn ModerationDesk.withdraw(mut desk: ModerationDesk, key: MessageKey, now: Timestamp) -> bool fails { DeskError } {
+    observe(mut desk, now)?
+    let .Some(message) = desk.social.message(key) else { return false }
+    if message.moderation is .Pending { return (try desk.social.expire(key)).is_ok() }
+    if !(message.moderation is .Approved) || desk.hidden.contains(key) { return false }
+    let done: Result<(), DeskError> = try apply_command(mut desk, .Hide(key.clone()), now)
+    if done.is_err() { return false }
+    record(mut desk, now, .System, .Command(.Hide(key.clone())), .Applied)
+    true
+}
+
+/// Withdraws everything one author wrote on one account.
+pub fn ModerationDesk.withdraw_author(
+    mut desk: ModerationDesk, provider: ProviderId, account: AccountId, author: AuthorId, now: Timestamp,
+) -> u64 fails { DeskError } {
+    let keys: Vec<MessageKey> = []
+    for key in desk.social.message_order {
+        if key.provider_id != provider || key.account_id != account { continue }
+        if desk.social.messages.get_view(key) is .Some(message) && message.author_id == author { keys.push(key.clone()) }
+    }
+    let count: u64 = 0
+    for key in keys { if desk.withdraw(key, now)? { count += 1 } }
+    count
+}
+
+/// Withdraws everything from one account, after its chat was cleared.
+pub fn ModerationDesk.withdraw_account(mut desk: ModerationDesk, provider: ProviderId, account: AccountId, now: Timestamp)
+    -> u64 fails { DeskError } {
+    let keys: Vec<MessageKey> = []
+    for key in desk.social.message_order {
+        if key.provider_id == provider && key.account_id == account { keys.push(key.clone()) }
+    }
+    let count: u64 = 0
+    for key in keys { if desk.withdraw(key, now)? { count += 1 } }
+    count
+}
+
+/// Forgets the oldest decided messages until at most `keep` are left. What is
+/// pending, on air or in rotation always stays, so the queue and rotation
+/// capacities bound the rest.
+pub fn ModerationDesk.trim(mut desk: ModerationDesk, keep: u64) -> u64 {
+    let total = desk.social.message_order.len()
+    if total <= keep { return 0 }
+    let over = total - keep
+    let gone: Vec<MessageKey> = []
+    let rest: Vec<MessageKey> = []
+    for key in desk.social.message_order {
+        let pending = false
+        if desk.social.messages.get_view(key) is .Some(message) { pending = message.moderation is .Pending }
+        if gone.len() < over && !pending && !desk_airs(desk, key) && !desk_rotates(desk, key) { gone.push(key.clone()) }
+        else { rest.push(key.clone()) }
+    }
+    for key in gone {
+        let origin = MessageOrigin { provider_id: key.provider_id.clone(), account_id: key.account_id.clone() }
+        if desk.social.messages.remove(key) is .Some(message) {
+            let floor = desk.social.floors.lookup(origin) ?? 0
+            desk.social.floors.insert(origin.clone(), std.num.max(floor, message.created_at.ms))
+        }
+        let _ = desk.hidden.remove(key)
+    }
+    desk.social.message_order = rest
+    gone.len()
+}

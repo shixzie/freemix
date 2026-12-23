@@ -1,0 +1,234 @@
+namespace freemix.social
+
+// The IRC side of Twitch and of networks that offer IRC over a WebSocket. It
+// is pure: `SocialChat` turns received text into messages and replies, and
+// never writes anything to a channel.
+
+pub const TWITCH_CHAT_URL: str = "wss://irc-ws.chat.twitch.tv:443"
+priv const IRC_MAX_LINE_BYTES: u64 = 8_704
+
+/// One parsed line. Tag values are unescaped.
+@derive(Eq, Show)
+pub struct IrcLine {
+    pub tags: Vec<(str, str)> = []
+    pub source: str = ""
+    pub command: str = ""
+    pub params: Vec<str> = []
+}
+
+pub fn IrcLine.tag(line: IrcLine, name: str) -> str {
+    for (key, value) in line.tags { if key == name { return value.clone() } }
+    ""
+}
+
+priv fn irc_param(line: IrcLine, at: u64) -> str { if at < line.params.len() { line.params[at].clone() } else { "" } }
+
+priv fn irc_nick(line: IrcLine) -> str {
+    let end = std.text.find(line.source, "!") ?? line.source.len()
+    line.source[0..end].clone()
+}
+
+priv fn irc_unescape(value: str) -> str {
+    let out: str = ""
+    let escaped = false
+    for code in value.chars() {
+        if escaped {
+            escaped = false
+            if code == ':' { out.push(";") }
+            else if code == 's' { out.push(" ") }
+            else if code == 'r' || code == 'n' { out.push(" ") }
+            else { out.push(std.text.from_scalar(code)) }
+        } else if code == '\\' { escaped = true }
+        else { out.push(std.text.from_scalar(code)) }
+    }
+    out
+}
+
+/// Splits at the first space and drops any further ones after it.
+priv fn irc_cut(text: str) -> (str, str) {
+    let at = std.text.find(text, " ") ?? text.len()
+    let rest = at
+    while rest < text.len() && text.byte(rest) == ' ' { rest += 1 }
+    (text[0..at].clone(), text[rest..].clone())
+}
+
+/// `None` for an empty, oversized or incomplete line.
+pub fn parse_irc_line(text: str) -> Option<IrcLine> {
+    if text.is_empty() || text.len() > IRC_MAX_LINE_BYTES { return .None }
+    let line = IrcLine {}
+    let rest = text.clone()
+    if rest.starts_with("@") {
+        let (tags, after) = irc_cut(rest[1..].clone())
+        for pair in std.text.split(tags, ";") {
+            let cut = std.text.find(pair, "=") ?? pair.len()
+            let value: str = if cut < pair.len() { pair[cut + 1..].clone() } else { "" }
+            line.tags.push((pair[0..cut].clone(), irc_unescape(value)))
+        }
+        rest = after
+    }
+    if rest.starts_with(":") {
+        let (source, after) = irc_cut(rest[1..].clone())
+        line.source = source
+        rest = after
+    }
+    let (command, params) = irc_cut(rest)
+    if command.is_empty() { return .None }
+    line.command = std.text.ascii_upper_str(command)
+    let left = params
+    while !left.is_empty() && line.params.len() < 15 {
+        if left.starts_with(":") {
+            line.params.push(left[1..].clone())
+            break
+        }
+        let (word, after) = irc_cut(left)
+        line.params.push(word.clone())
+        left = after
+    }
+    .Some(line)
+}
+
+/// One connection's state. It holds the channel but no token.
+pub struct SocialChat {
+    priv account: str
+    priv twitch: bool
+    priv channel: str
+    priv nick: str
+    priv joined: bool = false
+    priv count: u64 = 0
+    /// Keeps invented ids apart between connections.
+    priv opened_ms: u64
+}
+
+pub struct ChatStep {
+    pub read: SocialRead = SocialRead {}
+    /// Lines to send, without their line ends.
+    pub replies: Vec<str> = []
+    pub fault: Option<SocialFault> = .None
+}
+
+/// `None` for a source that is polled.
+pub fn SocialChat.open(place: SocialPlace, account: str, now: Timestamp) -> Option<SocialChat> {
+    match place {
+        .Twitch { channel, login } => .Some(SocialChat {
+            account: account.clone(), twitch: true, channel: "#${std.text.ascii_lower_str(channel)}"
+            nick: std.text.ascii_lower_str(login), opened_ms: now.ms
+        })
+        .Irc { channel, nick, .. } => .Some(SocialChat {
+            account: account.clone(), twitch: false, channel: channel.clone(), nick: nick.clone(), opened_ms: now.ms
+        })
+        _ => .None
+    }
+}
+
+pub fn SocialChat.joined(chat: SocialChat) -> bool { chat.joined }
+
+pub fn SocialPlace.chat_url(place: SocialPlace) -> Option<str> {
+    match place {
+        .Twitch { .. } => .Some(TWITCH_CHAT_URL.clone())
+        .Irc { url, .. } => .Some(url.clone())
+        _ => .None
+    }
+}
+
+/// What to ask for as `Sec-WebSocket-Protocol`. Twitch documents none.
+pub fn SocialPlace.chat_protocol(place: SocialPlace) -> Option<str> {
+    if place is .Irc { .. } { .Some("text.ircv3.net") } else { .None }
+}
+
+/// One line as a WebSocket message. IRCv3 forbids the line end there.
+pub fn SocialPlace.chat_frame(place: SocialPlace, line: str) -> str {
+    if place is .Irc { .. } { line.clone() } else { "${line}\r\n" }
+}
+
+/// The first lines of a connection. One of them holds the token: send them and
+/// drop them.
+pub fn SocialChat.hello(chat: SocialChat, secret: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if chat.twitch {
+        out.push("CAP REQ :twitch.tv/tags twitch.tv/commands")
+        let token = secret ?? ""
+        out.push(if token.starts_with("oauth:") { "PASS ${token}" } else { "PASS oauth:${token}" })
+        out.push("NICK ${chat.nick}")
+        out.push("JOIN ${chat.channel}")
+    } else {
+        // Without these a network sends neither message ids nor accounts. One
+        // that lacks them says so and goes on.
+        out.push("CAP REQ :message-tags")
+        out.push("CAP REQ :account-tag")
+        // The channel is joined after the network's welcome.
+        if secret is .Some(password) { out.push("PASS ${password}") }
+        out.push("NICK ${chat.nick}")
+        out.push("USER ${chat.nick} 0 * :FreeMix")
+        out.push("CAP END")
+    }
+    out
+}
+
+priv fn chat_message(mut chat: SocialChat, line: IrcLine, now: Timestamp) -> Option<IncomingMessage> {
+    let body = irc_param(line, 1)
+    // `/me` wraps the text in CTCP ACTION; other CTCP requests are not chat.
+    if body.starts_with("\u{1}") {
+        if !body.starts_with("\u{1}ACTION ") { return .None }
+        body = std.text.replace(body[8..].clone(), "\u{1}", "")
+    }
+    let nick = irc_nick(line)
+    chat.count += 1
+    let id = line.tag(if chat.twitch { "id" } else { "msgid" })
+    if id.is_empty() { id = "${chat.opened_ms}-${chat.count}" }
+    let author = line.tag(if chat.twitch { "user-id" } else { "account" })
+    if author.is_empty() { author = std.text.ascii_lower_str(nick) }
+    let at = std.num.parse_u64(line.tag("tmi-sent-ts")) ?? now.ms
+    let name = line.tag("display-name")
+    if name.is_empty() { name = nick.clone() }
+    social_message(if chat.twitch { "twitch" } else { "irc" }, chat.account, id, author, name, "@${nick}", body, std.num.min(at, now.ms))
+}
+
+priv fn chat_line(mut chat: SocialChat, line: IrcLine, mut step: ChatStep, now: Timestamp) {
+    let ours = std.text.eq_ignore_ascii_case(irc_param(line, 0), chat.channel)
+    match line.command {
+        "PING" => step.replies.push("PONG :${irc_param(line, 0)}")
+        "001" => if !chat.twitch { step.replies.push("JOIN ${chat.channel}") }
+        "JOIN" => if ours && std.text.eq_ignore_ascii_case(irc_nick(line), chat.nick) { chat.joined = true }
+        "PRIVMSG" => if ours && step.read.messages.len() < SOCIAL_MAX_BATCH {
+            if chat_message(mut chat, line, now) is .Some(message) { step.read.messages.push(message.clone()) }
+        }
+        "CLEARMSG" => if chat.twitch && ours {
+            let id = line.tag("target-msg-id")
+            if !id.is_empty() { step.read.withdrawn.push(MessageId.new(id)) }
+        }
+        "CLEARCHAT" => if chat.twitch && ours {
+            let id = line.tag("target-user-id")
+            if !id.is_empty() { step.read.removed_authors.push(AuthorId.new(id)) }
+            else if line.params.len() == 1 {
+                step.read.messages = []
+                step.read.cleared = true
+            }
+        }
+        // Only a ban or a kick makes us leave.
+        "PART" => if ours && std.text.eq_ignore_ascii_case(irc_nick(line), chat.nick) { step.fault = .Some(.Denied) }
+        "KICK" => if ours && std.text.eq_ignore_ascii_case(irc_param(line, 1), chat.nick) { step.fault = .Some(.Denied) }
+        "NOTICE" => if chat.twitch && !chat.joined {
+            let text = irc_param(line, 1)
+            if line.tag("msg-id") == "msg_channel_suspended" || line.tag("msg-id") == "tos_ban" { step.fault = .Some(.Denied) }
+            if text.contains("authentication failed") || text.contains("Improperly formatted auth") { step.fault = .Some(.Denied) }
+        }
+        // Wrong password, banned, invite only, bad key, no such channel.
+        "464" | "465" | "473" | "474" | "475" | "403" => step.fault = .Some(.Denied)
+        // The name is taken: connect again later.
+        "433" => step.fault = .Some(.Unreachable)
+        "RECONNECT" | "ERROR" => step.fault = .Some(.Unreachable)
+        _ => {}
+    }
+}
+
+/// Reads one WebSocket message, which may hold several lines. After a fault the
+/// connection must be closed; what came before it still counts.
+pub fn SocialChat.receive(mut chat: SocialChat, text: str, now: Timestamp) -> ChatStep {
+    let step = ChatStep {}
+    for raw in std.text.split(text, "\n") {
+        let trimmed: str = std.text.replace(raw, "\r", "")
+        if parse_irc_line(trimmed) is .Some(line) { chat_line(mut chat, line, mut step, now) }
+        if step.fault is .Some(_) { break }
+    }
+    step
+}

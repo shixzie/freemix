@@ -1,0 +1,265 @@
+namespace freemixd_main
+
+// What a guest's request may cost, and what happens to sound and pictures
+// that arrive after they were withdrawn. The real routes, HTTP parser, lobby,
+// links and JPEG code, all in memory. `gm_*` comes from `guest_media_tests`.
+
+/// Another endpoint of the same listener, with the server's own limit.
+priv layer GuestBodyNeighbour: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/other", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, "${req.body_bytes().len()}") }
+}
+
+/// Comments before the picture's own segments, up to exactly `total` bytes.
+priv fn gx_padded(jpeg: [u8], total: u64) -> Vec<u8> {
+    let out = jpeg[0..2].to_vec()
+    let left = total - jpeg.len()
+    while left > 0 {
+        let take = std.num.min(left, 65_537)
+        // A segment has 4 bytes at least.
+        if left - take > 0 && left - take < 4 { take -= 4 }
+        out.push_bytes([0xffu8, 0xfe, ((take - 2) / 256).to_u8(), ((take - 2) % 256).to_u8()])
+        for _ in 0..take - 4 { out.push(0) }
+        left -= take
+    }
+    out.push_bytes(jpeg[2..jpeg.len()])
+    out
+}
+
+/// Where the first segment of this kind starts, and where it ends.
+priv fn gx_segment(jpeg: [u8], kind: u8) -> (u64, u64) {
+    let at = 2u64
+    while at + 4 <= jpeg.len() {
+        let end = at + 2 + jpeg[at + 2].to_u64() * 256 + jpeg[at + 3].to_u64()
+        if jpeg[at + 1] == kind { return (at, end) }
+        at = end
+    }
+    (0, 0)
+}
+
+priv fn gx_insert(jpeg: [u8], at: u64, extra: [u8]) -> Vec<u8> {
+    let out = jpeg[0..at].to_vec()
+    out.push_bytes(extra)
+    out.push_bytes(jpeg[at..jpeg.len()])
+    out
+}
+
+/// The guest's own switches.
+priv fn gx_share(link: freemix.guest.LobbyLink, video: bool) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.report(link, freemix.guest.LobbyReport {
+        preflight: freemix.guest.LobbyPreflight { camera: .Ready, microphone: .Ready, speaker: .Ready,
+            signal: freemix.guest.LatencyEchoHealth { round_trip_ms: .Some(40), echo_return_loss_db: .None } },
+        audio_on: true, video_on: video,
+    })?
+}
+
+/// The producer's permission.
+priv fn gx_allow(lobby: u64, guest: freemix.guest.GuestId, video: bool) needs { freemix.guest.GuestLobby } fails { freemix.guest.LobbyRefusal } {
+    freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby,
+        .Allow { guest, allows: freemix.guest.LobbyAllows { audio: true, video } })?
+}
+
+priv fn gx_format() -> freemix.types.VideoFormat {
+    let project = freemix.model.Project {}
+    let format = project.settings.video
+    format.dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+    format.pixel = .Rgba8
+    format
+}
+
+priv fn gx_tick(mut g: GuestPictures, now_ms: u64) needs { freemix.guest.MediaLinks, GuestPictureQueue } {
+    let lines = freemix.guest.MediaLinks.lines()
+    collect_guest_pictures(mut g, lines, gx_format(), now_ms)
+}
+
+/// Samples kept of the first guest.
+priv fn gx_heard() -> u64 needs { freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let rows = freemix.guest.MediaLinks.status(freemix.guest.lobby_operator_grants())?
+    rows[0].samples
+}
+
+test "guest body: the largest picture and sound get through whole, and one byte more does not" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (link, seat) = gm_join(lobby, "Ana")?
+            let ticket = freemix.guest.GuestLobby.ticket(link)?
+            let opened = server.call(gm_open(seat, ticket.token))
+            let key = opened.json<GuestMediaKey>()?
+            // The limit is for the body: long headers take nothing from it.
+            let agent: str = ""
+            while agent.len() < 4000 { agent.push("Browser/1.0-") }
+            let jpeg = gx_padded(gm_jpeg(200)?, freemix.guest.MAX_MEDIA_JPEG)
+            assert jpeg.len() == 131_072
+            let answer = server.call(gm_req("picture", key.token, gm_body(1, jpeg)).header("User-Agent", agent))
+            assert answer.status == 200 && !answer.has_header("Access-Control-Allow-Origin")
+            let .Some(kept) = freemix.guest.MediaLinks.take_photo(link.guest, key.generation) else { assert false; return }
+            assert kept == jpeg && decode_guest_photo(kept, gx_format()).is_some()
+            jpeg.push(0)
+            let more = server.call(gm_req("picture", key.token, gm_body(2, jpeg)))
+            assert more.status == 413 && more.closed
+            assert freemix.guest.MediaLinks.take_photo(link.guest, key.generation).is_none()
+
+            // 400 ms of 16 bit mono.
+            let sound: Vec<u8> = Vec.filled(freemix.guest.MAX_MEDIA_SAMPLES * 2, 0u8)
+            assert sound.len() == 38_400
+            assert server.call(gm_req("sound", key.token, gm_body(1, sound))).status == 200
+            assert gx_heard()? == 19_200
+            sound.push_bytes([0u8, 0])
+            assert server.call(gm_req("sound", key.token, gm_body(2, sound))).status == 413
+            assert gx_heard()? == 19_200
+        } }
+    } } }
+}
+
+test "guest body: a longer one is refused from its headers, and other endpoints keep their limit" {
+    provide { GuestBodyNeighbour, freemix.guest.MediaLinks.Off } { provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+        let server = http.TestServer.new()?
+        let long: Vec<u8> = Vec.filled(200_000, 0u8)
+        for path in ["open", "sound", "picture", "close"] {
+            // The page never waits for leave to send. A client that does is
+            // told no at once, so nothing of the body was read.
+            let answer = server.call(gm_req(path, "x", long.clone()).expect_continue())
+            assert answer.status == 413 && !answer.saw_continue && answer.closed
+        }
+        // Without a length, the first chunk's size is enough: 131081 bytes.
+        let chunked = server.call(gm_req("picture", "x", []).header("Transfer-Encoding", "chunked").body_text("20009\r\n"))
+        assert chunked.status == 413 && chunked.closed
+        let other = server.call(http.TestReq.post("/other").body_bytes(long))
+        assert other.status == 200 && other.body_text()? == "200000"
+    } } }
+}
+
+test "guest body: no other site is let in, and no key means no media" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for path in GUEST_MEDIA_PATHS {
+                let asked = server.call(http.TestReq.options(path).header("Host", "mix.local:8443").header("Origin", "https://evil.example")
+                    .header("Access-Control-Request-Method", "POST").header("Access-Control-Request-Headers", "x-freemix-media"))
+                assert !asked.has_header("Access-Control-Allow-Origin") && !asked.has_header("Access-Control-Allow-Headers")
+                let sent = server.call(http.TestReq.post(path).header("Host", "mix.local:8443").header("Origin", "https://evil.example")
+                    .header("Content-Type", "application/octet-stream").body_bytes(gm_body(1, [])))
+                assert sent.status == 403 && !sent.has_header("Access-Control-Allow-Origin")
+            }
+            for key in ["", "x", "${freemix.guest.MEDIA_KEY_PREFIX}${GP_HEX}"] {
+                for path in ["sound", "picture"] { assert server.call(gm_req(path, key, gm_body(1, []))).status == 409 }
+            }
+        } }
+    } } }
+}
+
+test "guest body: only the size that was checked can reach the decoder" {
+    let jpeg = gm_jpeg(200)?
+    let format = gx_format()
+    assert guest_jpeg_plain(jpeg) && decode_guest_photo(jpeg, format).is_some()
+    let (at, end) = gx_segment(jpeg, 0xc0)
+    assert at > 0
+    let huge = jpeg[at..end].to_vec()
+    for i in 5..9 { huge[i] = 0xff }
+
+    // Too large at once.
+    let first = jpeg.clone()
+    for i in 5..9 { first[at + i] = 0xff }
+    assert freemix.guest.media_jpeg_size(first).is_none() && decode_guest_photo(first, format).is_none()
+    // A second size after the one that is checked.
+    let second = gx_insert(jpeg, end, huge)
+    assert freemix.guest.media_jpeg_size(second) == .Some((64, 36))
+    assert !guest_jpeg_plain(second) && decode_guest_photo(second, format).is_none()
+    // Also as the kind that is sent in passes.
+    huge[1] = 0xc2
+    assert decode_guest_photo(gx_insert(jpeg, end, huge), format).is_none()
+    // The same bytes inside a comment are only a comment.
+    let note = [0xffu8, 0xfe, 0, (huge.len() + 2).to_u8()].to_vec()
+    note.push_bytes(huge)
+    assert decode_guest_photo(gx_insert(jpeg, 2, note), format).is_some()
+    // Sampling that no picture has, and more scans than colours.
+    let odd = jpeg.clone()
+    odd[at + 11] = 0xf0
+    assert decode_guest_photo(odd, format).is_none()
+    let (scan, scan_end) = gx_segment(jpeg, 0xda)
+    let again = jpeg[scan..scan_end].to_vec()
+    let many = jpeg[0..jpeg.len() - 2].to_vec()
+    for _ in 0..3 { many.push_bytes(again) }
+    many.push_bytes([0xffu8, 0xd9])
+    assert !guest_jpeg_plain(many)
+    // Every cut and every wrong byte of the headers ends without a trap.
+    for n in 0..scan_end { assert !guest_jpeg_plain(jpeg[0..n]) }
+    for i in 0..scan_end {
+        let bent = jpeg.clone()
+        bent[i] = 0xff
+        let _ = guest_jpeg_plain(bent)
+    }
+}
+
+test "guest body: a picture withdrawn while it is decoded stays away, also when pictures are allowed again" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestPictureQueue.Live } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
+        let g = new_guest_pictures()
+        let now = 0u64
+        // First the producer takes it back, then the guest.
+        for round in 0..2 {
+            let _ = freemix.guest.MediaLinks.picture(key, round * 2 + 1, gm_jpeg(200)?)?
+            gx_tick(mut g, now)
+            assert g.decoding.len() == 1
+            if round == 0 { gx_allow(lobby, link.guest, false)? } else { gx_share(link, false)? }
+            gx_tick(mut g, now + 20)
+            if round == 0 { gx_allow(lobby, link.guest, true)? } else { gx_share(link, true)? }
+            assert guest_picture_step()
+            gx_tick(mut g, now + 40)
+            assert g.photos.is_empty() && g.decoding.is_empty()
+
+            // One taken after that is shown.
+            gm_wait(600)
+            let _ = freemix.guest.MediaLinks.picture(key, round * 2 + 2, gm_jpeg(100)?)?
+            gx_tick(mut g, now + 60)
+            assert guest_picture_step()
+            gx_tick(mut g, now + 80)
+            assert g.photos.len() == 1
+            g.photos.clear()
+            gm_wait(600)
+            now += 1000
+        }
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest body: what arrives without permission is not kept for later" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, GuestInnerApp } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        provide { GuestMediaRoutes(true) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (link, seat) = gm_join(lobby, "Ana")?
+            let ticket = freemix.guest.GuestLobby.ticket(link)?
+            let opened = server.call(gm_open(seat, ticket.token))
+            let key = opened.json<GuestMediaKey>()?
+            // One waits when the guest stops sharing, one comes after that.
+            assert server.call(gm_req("picture", key.token, gm_body(1, gm_jpeg(200)?))).status == 200
+            gx_share(link, false)?
+            let late = server.call(gm_req("picture", key.token, gm_body(2, gm_jpeg(200)?)))
+            assert late.status == 200 && late.body[1] % 4 < freemix.guest.MEDIA_SEES_GUEST
+            gx_share(link, true)?
+            assert freemix.guest.MediaLinks.take_photo(link.guest, key.generation).is_none()
+            // The number of a refused picture is used up.
+            assert server.call(gm_req("picture", key.token, gm_body(2, gm_jpeg(200)?))).status == 400
+            // The key ends with the seat.
+            freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: link.guest })?
+            assert server.call(gm_req("picture", key.token, gm_body(3, gm_jpeg(200)?))).status == 400
+            assert freemix.guest.MediaLinks.take_photo(link.guest, key.generation).is_none()
+        } }
+    } } }
+}
+
+test "guest body: the page stops an upload whose sound or picture was withdrawn" {
+    let parts = GUEST_MEDIA_SCRIPT.split("function apply(){")
+    assert parts.len() == 2
+    let apply = parts[1].split("function close(){")[0].clone()
+    assert apply.contains("withdraw('sound')") && apply.contains("withdraw('picture')") && apply.contains("turn++")
+    assert GUEST_MEDIA_SCRIPT.contains("if(parts.length)carrying[what]=cut;") && GUEST_MEDIA_SCRIPT.contains("mine!==turn)photo=null;")
+    // The same limits as the routes: 20 pieces of 20 ms, and the JPEG.
+    assert GUEST_MEDIA_SCRIPT.contains("while(pcm.length>20)") && GUEST_AUDIO_SCRIPT.contains("new Int16Array(960)")
+    assert GUEST_MEDIA_SCRIPT.contains("photo.size>${freemix.guest.MAX_MEDIA_JPEG}")
+}

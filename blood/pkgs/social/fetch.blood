@@ -1,0 +1,149 @@
+namespace freemix.social
+
+// When each source is read, and the one bounded HTTPS request that reads it.
+
+pub const SOCIAL_CONNECT_TIMEOUT_MS: u64 = 5_000
+pub const SOCIAL_IDLE_TIMEOUT_MS: u64 = 5_000
+pub const SOCIAL_TOTAL_TIMEOUT_MS: u64 = 10_000
+pub const SOCIAL_MIN_INTERVAL_MS: u64 = 2_000
+pub const SOCIAL_MAX_INTERVAL_MS: u64 = 3_600_000
+priv const SOCIAL_FIRST_BACKOFF_MS: u64 = 2_000
+priv const SOCIAL_MAX_BACKOFF_MS: u64 = 300_000
+/// A refused token will not get better by itself, and asking often may get
+/// the address blocked.
+priv const SOCIAL_DENIED_BACKOFF_MS: u64 = 900_000
+priv const SOCIAL_RATE_BACKOFF_MS: u64 = 60_000
+priv const SOCIAL_MAX_WAIT_MS: u64 = 86_400_000
+
+/// The only client policy to use: HTTPS, one hop, no private address. Wire it
+/// as `http.ClientFetch(social_https_config())` with `http.DnsLookup`, and
+/// stack no redirecting or retrying client on it.
+pub fn social_https_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+}
+
+priv fn social_request_fault(kind: http.RequestError) -> SocialFault {
+    match kind {
+        .Timeout { .. } => .Timeout
+        .Tls { .. } => .Tls
+        .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => .Redirected
+        _ => .Unreachable
+    }
+}
+
+/// Reads a polled source once. This blocks, so call it on a worker and hold no
+/// lock. `account` is the operator's name for the source.
+pub fn read_social(place: SocialPlace, account: str, secret: Option<str>, cursor: Option<str>, now: Timestamp) -> SocialRead
+    needs { http.Client } fails { SocialFault } {
+    let .Some(request) = place.request(cursor) else { fail SocialFault.Malformed }
+    let options = http.RequestOptions {
+        headers: [("Accept", "application/json"), ("Accept-Encoding", "identity")]
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: SOCIAL_CONNECT_TIMEOUT_MS
+            headers_ms: SOCIAL_IDLE_TIMEOUT_MS
+            idle_ms: SOCIAL_IDLE_TIMEOUT_MS
+            total_ms: SOCIAL_TOTAL_TIMEOUT_MS
+        })
+        max_response_bytes: .Some(SOCIAL_MAX_RESPONSE_BYTES)
+    }
+    if request.bearer {
+        let .Some(token) = secret else { fail SocialFault.SecretMissing }
+        options.bearer = .Some(token.clone())
+    }
+    let response = try { http.Client.get(request.url, options)? } catch {
+        http.ClientError.Request { kind, .. } => fail social_request_fault(kind)
+        http.ClientError.Response { kind, status, headers, body, .. } => {
+            if kind is .BodyTooLarge { .. } { fail SocialFault.TooLarge }
+            fail place.refusal(status, headers.get("Retry-After"), body.view_of())
+        }
+    }
+    if http.is_redirect(response.status) { fail SocialFault.Redirected }
+    if response.status != 200 {
+        fail place.refusal(response.status, response.header("Retry-After"), response.body.view_of())
+    }
+    place.parse(account, response.body.view_of(), now)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum SocialFeedState { Waiting, Live, BackingOff, RateLimited, Denied, Ended }
+
+pub fn SocialFeedState.token(state: SocialFeedState) -> str {
+    match state {
+        .Waiting => "waiting"
+        .Live => "live"
+        .BackingOff => "backing_off"
+        .RateLimited => "rate_limited"
+        .Denied => "denied"
+        .Ended => "ended"
+    }
+}
+
+/// One source's timetable. It counts and never holds a message or a token.
+pub struct SocialSchedule {
+    priv interval_ms: u64
+    priv next_ms: u64 = 0
+    priv cursor: Option<str> = .None
+    pub busy: bool = false
+    pub failures: u32 = 0
+    pub state: SocialFeedState = .Waiting
+    pub fault: Option<SocialFault> = .None
+}
+
+pub fn SocialSchedule.new(interval_ms: u64) -> SocialSchedule {
+    SocialSchedule { interval_ms: std.num.max(SOCIAL_MIN_INTERVAL_MS, std.num.min(interval_ms, SOCIAL_MAX_INTERVAL_MS)) }
+}
+
+pub fn SocialSchedule.cursor(s: SocialSchedule) -> Option<str> { s.cursor.clone() }
+
+/// Milliseconds until the next read; `None` while one runs or after the end.
+pub fn SocialSchedule.next_in(s: SocialSchedule, now_ms: u64) -> Option<u64> {
+    if s.busy || s.state == .Ended { .None } else { .Some(s.next_ms.saturating_sub(now_ms)) }
+}
+
+/// Claims the source if it is due. Every claim ends in `succeed` or `failed`.
+pub fn SocialSchedule.claim(mut s: SocialSchedule, now_ms: u64) -> bool {
+    if s.busy || s.state == .Ended || now_ms < s.next_ms { return false }
+    s.busy = true
+    true
+}
+
+/// A held chat connection works, without ending the claim.
+pub fn SocialSchedule.connected(mut s: SocialSchedule) {
+    s.failures = 0
+    s.fault = .None
+    s.state = .Live
+}
+
+pub fn SocialSchedule.succeed(mut s: SocialSchedule, cursor: Option<str>, wait_ms: Option<u64>, ended: bool, now_ms: u64) {
+    s.busy = false
+    s.connected()
+    s.cursor = cursor.clone()
+    let wait = std.num.min(wait_ms ?? 0, SOCIAL_MAX_WAIT_MS)
+    s.next_ms = now_ms.saturating_add(std.num.max(s.interval_ms, wait))
+    if ended { s.state = .Ended }
+}
+
+pub fn SocialSchedule.failed(mut s: SocialSchedule, fault: SocialFault, now_ms: u64) {
+    s.busy = false
+    s.failures = s.failures.saturating_add(1)
+    s.fault = .Some(fault)
+    let wait = SOCIAL_FIRST_BACKOFF_MS
+    for _ in 1..std.num.min(s.failures, 10).to_u64() { wait = std.num.min(wait * 2, SOCIAL_MAX_BACKOFF_MS) }
+    match fault {
+        .Ended => s.state = .Ended
+        .Denied | .SecretMissing => {
+            s.state = .Denied
+            wait = SOCIAL_DENIED_BACKOFF_MS
+        }
+        .RateLimited { wait_ms } => {
+            s.state = .RateLimited
+            wait = std.num.max(wait, std.num.min(wait_ms ?? SOCIAL_RATE_BACKOFF_MS, SOCIAL_MAX_WAIT_MS))
+        }
+        _ => {
+            s.state = .BackingOff
+            // A page the platform no longer knows would fail every time.
+            if fault is .Http { status } && status == 400 { s.cursor = .None }
+        }
+    }
+    s.next_ms = now_ms.saturating_add(std.num.max(s.interval_ms, wait))
+}

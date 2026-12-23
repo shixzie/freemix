@@ -1,0 +1,264 @@
+namespace freemixd_main
+
+// The operator's launch file for live chat. Like the data feed file it lives
+// outside every project, names secrets by environment variable only, and is
+// read once at startup.
+
+priv const SOCIAL_ENV_PREFIX: str = "FREEMIXD_SOCIAL_"
+priv const SOCIAL_MAX_SOURCES: u64 = 16
+/// Each held chat connection has a worker of its own.
+priv const SOCIAL_MAX_CHATS: u64 = 4
+priv const SOCIAL_MAX_PENDING: u64 = 500
+priv const SOCIAL_MAX_TITLE_CHARS: u64 = 500
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestYouTube { live_chat_id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestBluesky { post: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestFacebook { object: str, version: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestTwitch { channel: str, login: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestIrc { url: str, channel: str, nick: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestSocialSource {
+    id: str
+    youtube: Option<ManifestYouTube> = .None
+    bluesky: Option<ManifestBluesky> = .None
+    facebook: Option<ManifestFacebook> = .None
+    twitch: Option<ManifestTwitch> = .None
+    irc: Option<ManifestIrc> = .None
+    secret_env: Option<str> = .None
+    interval_ms: u64 = 10_000
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestSocialField { field: u64, source: str, max_chars: u64 = 280 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestSocialTitle { input: u64, template: str, fields: Vec<ManifestSocialField> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SocialManifest {
+    version: u64
+    sources: Vec<ManifestSocialSource>
+    title: Option<ManifestSocialTitle> = .None
+    rotation_dwell_ms: u64 = 8_000
+}
+
+/// Rows are numbered from 1 in the order written. No message repeats a path,
+/// name, address, variable or value from the file.
+@derive(Copy, Eq, Show)
+pub enum SocialManifestError {
+    File(FeedManifestError)
+    Invalid
+    Version
+    Empty
+    TooMany
+    TooManyChats
+    Dwell
+    Title(SocialTitleProblem)
+    Source { row: u64, problem: SocialSourceProblem }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SocialTitleProblem { Input, Taken, Template, Fields }
+
+@derive(Copy, Eq, Show)
+pub enum SocialSourceProblem { Id, Platform, Place, Interval, SecretName, SecretReused, SecretMissing, SecretUnused }
+
+pub fn SocialManifestError.message(e: SocialManifestError) -> str {
+    match e {
+        .File(problem) => match problem {
+            .NotAbsolute => "--social needs an absolute file path"
+            .Project => "the project folder could not be checked; create its parent folder, then start again"
+            .InsideProject => "the social file must not be inside a project"
+            .Unprotected => "the social file or its folder can be changed by other users"
+            .TooLarge => "the social file is too large"
+            _ => "the social file could not be read as a regular file"
+        }
+        .Invalid => "the social file is not valid"
+        .Version => "the social file has an unsupported version"
+        .Empty => "the social file has no sources"
+        .TooMany => "the social file has too many sources"
+        .TooManyChats => "the social file has more than ${SOCIAL_MAX_CHATS} Twitch and IRC sources"
+        .Dwell => "rotation_dwell_ms must be from 1000 to 600000"
+        .Title(problem) => {
+            let why = match problem {
+                .Input => "the input is not valid"
+                .Taken => "a data feed already writes to this input"
+                .Template => "the template is not valid"
+                .Fields => "the fields are not valid"
+            }
+            "social title: ${why}"
+        }
+        .Source { row, problem } => {
+            let why = match problem {
+                .Id => "the id is not valid or is repeated"
+                .Platform => "give exactly one of youtube, bluesky, facebook, twitch or irc"
+                .Place => "the chat, post, channel or login name is not valid"
+                .Interval => "interval_ms must be from ${freemix.social.SOCIAL_MIN_INTERVAL_MS} to ${freemix.social.SOCIAL_MAX_INTERVAL_MS}"
+                .SecretName => "a secret must name a FREEMIXD_SOCIAL_ environment variable"
+                .SecretReused => "its secret is already used by another source or a FreeMix login"
+                .SecretMissing => "its secret is not set or is not usable"
+                .SecretUnused => "this platform takes no secret"
+            }
+            "social source ${row}: ${why}"
+        }
+    }
+}
+
+/// No `Show`: it holds a secret.
+priv struct SocialSource {
+    id: str
+    place: freemix.social.SocialPlace
+    secret: Option<str>
+    interval_ms: u64
+}
+
+priv struct SocialTitleLink {
+    input: freemix.types.InputId
+    template_uri: str
+    mapping: freemix.social.TypedTitleMapping
+    fields: Vec<freemix.titles.FieldId>
+}
+
+/// Everything the daemon keeps from the file.
+pub struct SocialLaunch {
+    sources: Vec<SocialSource>
+    title: Option<SocialTitleLink>
+    /// Empty; the host starts from a copy.
+    desk: freemix.social.ModerationDesk
+}
+
+priv fn social_env_name(name: str) -> bool {
+    if !name.starts_with(SOCIAL_ENV_PREFIX) || name.len() == SOCIAL_ENV_PREFIX.len() || name.len() > 100 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+/// The same rules as `feed_secret`, under this file's own prefix.
+priv fn social_secret(name: str, row: u64, mut used: FeedCredentials) -> str needs { std.sys.Env } fails { SocialManifestError } {
+    if !social_env_name(name) { fail SocialManifestError.Source { row, problem: .SecretName } }
+    let reused = SocialManifestError.Source { row, problem: .SecretReused }
+    if used.names.contains(name) { fail reused }
+    let missing = SocialManifestError.Source { row, problem: .SecretMissing }
+    let .Some(value) = std.sys.Env.var(name) else { fail missing }
+    if value.len() < 8 || value.len() > 2_048 { fail missing }
+    // A space or line end could start a second header or IRC command.
+    for i in 0..value.len() { if value.byte(i) <= ' ' || value.byte(i) >= 127 { fail missing } }
+    if used.values.contains(value) || used.logins.contains(freemix.auth.TokenDigest.from_token(value)) { fail reused }
+    for (other, held) in std.sys.Env.vars() {
+        if other != name && held == value && other.starts_with("FREEMIX") { fail reused }
+    }
+    used.names.push(name.clone())
+    used.values.push(value.clone())
+    value
+}
+
+priv fn social_place(source: ManifestSocialSource) -> Option<freemix.social.SocialPlace> {
+    let found: Vec<freemix.social.SocialPlace> = []
+    if source.youtube is .Some(p) { found.push(.YouTube { live_chat_id: p.live_chat_id.clone() }) }
+    if source.bluesky is .Some(p) { found.push(.Bluesky { post: p.post.clone() }) }
+    if source.facebook is .Some(p) { found.push(.Facebook { object: p.object.clone(), version: p.version.clone() }) }
+    if source.twitch is .Some(p) { found.push(.Twitch { channel: p.channel.clone(), login: p.login.clone() }) }
+    if source.irc is .Some(p) { found.push(.Irc { url: p.url.clone(), channel: p.channel.clone(), nick: p.nick.clone() }) }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn social_title(given: ManifestSocialTitle, taken: [freemix.types.InputId]) -> SocialTitleLink fails { SocialManifestError } {
+    if given.input == 0 { fail SocialManifestError.Title(.Input) }
+    let input = freemix.types.InputId { value: given.input }
+    for other in taken { if other == input { fail SocialManifestError.Title(.Taken) } }
+    if !feed_plain_text(given.template, freemix.model.MAX_INPUT_SOURCE_BYTES) ||
+        (try freemix.persistence.asset_uri_key(given.template)).is_err() { fail SocialManifestError.Title(.Template) }
+    let bad = SocialManifestError.Title(.Fields)
+    if given.fields.is_empty() || given.fields.len() > 8 { fail bad }
+    let mapping = freemix.social.TypedTitleMapping.new()
+    let fields: Vec<freemix.titles.FieldId> = []
+    for entry in given.fields {
+        let source: freemix.social.TitleSourceField = match entry.source {
+            "author" => .AuthorName
+            "handle" => .AuthorHandle
+            "message" => .Body
+            "platform" => .ProviderId
+            "source" => .AccountId
+            _ => fail bad
+        }
+        let id = freemix.titles.FieldId.new(entry.field)
+        if entry.max_chars == 0 || entry.max_chars > SOCIAL_MAX_TITLE_CHARS || fields.contains(id) { fail bad }
+        fields.push(id)
+        mapping.bindings.push(freemix.social.TypedTitleBinding { field: "${entry.field}", source, max_chars: .Some(entry.max_chars) })
+    }
+    SocialTitleLink { input, template_uri: given.template.clone(), mapping, fields }
+}
+
+priv fn plan_social(bytes: [u8], keys: StaticDigests, taken: [freemix.types.InputId]) -> SocialLaunch
+    needs { std.sys.Env } fails { SocialManifestError } {
+    let raw = std.json.decode_value_bytes(bytes, 16) catch { _ => fail SocialManifestError.Invalid }
+    if feed_repeats_name(raw) { fail SocialManifestError.Invalid }
+    let manifest = std.json.decode_bytes<SocialManifest>(bytes) catch { _ => fail SocialManifestError.Invalid }
+    if manifest.version != 1 { fail SocialManifestError.Version }
+    if manifest.sources.is_empty() { fail SocialManifestError.Empty }
+    if manifest.sources.len() > SOCIAL_MAX_SOURCES { fail SocialManifestError.TooMany }
+    if manifest.rotation_dwell_ms < 1_000 || manifest.rotation_dwell_ms > 600_000 { fail SocialManifestError.Dwell }
+    let used = feed_credentials(keys)
+    let sources: Vec<SocialSource> = []
+    let chats: u64 = 0
+    let row: u64 = 0
+    for given in manifest.sources {
+        row += 1
+        if !feed_name(given.id) || (sources.any { s => s.id == given.id }) { fail SocialManifestError.Source { row, problem: .Id } }
+        let .Some(place) = social_place(given) else { fail SocialManifestError.Source { row, problem: .Platform } }
+        if !place.valid() { fail SocialManifestError.Source { row, problem: .Place } }
+        if given.interval_ms < freemix.social.SOCIAL_MIN_INTERVAL_MS || given.interval_ms > freemix.social.SOCIAL_MAX_INTERVAL_MS {
+            fail SocialManifestError.Source { row, problem: .Interval }
+        }
+        if place.is_chat() { chats += 1 }
+        if given.secret_env.is_none() && place.needs_secret() { fail SocialManifestError.Source { row, problem: .SecretMissing } }
+        if given.secret_env.is_some() && place is .Bluesky { .. } { fail SocialManifestError.Source { row, problem: .SecretUnused } }
+        let secret: Option<str> = .None
+        if given.secret_env is .Some(name) { secret = .Some(social_secret(name, row, mut used)?) }
+        // A dropped chat reconnects soon; the interval is for polling.
+        let interval_ms = if place.is_chat() { freemix.social.SOCIAL_MIN_INTERVAL_MS } else { given.interval_ms }
+        sources.push(SocialSource { id: given.id.clone(), place, secret, interval_ms })
+    }
+    if chats > SOCIAL_MAX_CHATS { fail SocialManifestError.TooManyChats }
+    let title: Option<SocialTitleLink> = .None
+    if manifest.title is .Some(given) { title = .Some(social_title(given, taken)?) }
+    let config = freemix.social.DeskConfig { rotation_dwell: manifest.rotation_dwell_ms, ..freemix.social.DeskConfig.default() }
+    let aggregator = freemix.social.SocialAggregator.new(SOCIAL_MAX_PENDING, freemix.social.ContentPolicy.default())
+    // Every command goes through `execute_as`, so this operator never acts.
+    let desk = freemix.social.ModerationDesk.new(aggregator, config, freemix.social.OperatorId.new("daemon")) catch {
+        _ => fail SocialManifestError.Invalid
+    }
+    SocialLaunch { sources, title, desk }
+}
+
+/// Reads `--social FILE` once at startup, at the same point as
+/// `load_data_feeds`. `keys` are this launch's logins, and `taken` the inputs
+/// that data feeds write to.
+pub fn load_social(path: str, bundle: str, keys: StaticDigests, taken: [freemix.types.InputId]) -> SocialLaunch
+    needs { std.sys.Fs, std.sys.Env } fails { SocialManifestError } {
+    if !feed_absolute(path) { fail SocialManifestError.File(.NotAbsolute) }
+    let bytes = try { read_feed_file(path, feed_project_root(bundle)?)? } catch { e => fail SocialManifestError.File(e) }
+    plan_social(bytes.view_of(), keys, taken)?
+}

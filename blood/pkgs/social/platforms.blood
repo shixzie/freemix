@@ -1,0 +1,463 @@
+namespace freemix.social
+
+// Public chat and comment APIs: which request each one takes, and what its
+// answer means. Everything here is pure. `fetch.blood` sends the requests and
+// `irc.blood` reads the chats that hold a connection open.
+
+pub const SOCIAL_MAX_BATCH: u64 = 200
+pub const SOCIAL_MAX_RESPONSE_BYTES: u64 = 2_097_152
+priv const SOCIAL_MAX_BODY_CHARS: u64 = 2_000
+priv const SOCIAL_MAX_NAME_CHARS: u64 = 100
+priv const SOCIAL_MAX_ID_BYTES: u64 = 512
+
+/// Where one source reads. It holds no secret, but may name a private chat, so
+/// it has no `Show`.
+pub enum SocialPlace {
+    /// `liveChatMessages.list`, with an OAuth access token.
+    YouTube { live_chat_id: str }
+    /// Public replies to one post, through the public AppView. No login.
+    Bluesky { post: str }
+    /// Comments on one page post, photo or live video, with a page token.
+    Facebook { object: str, version: str }
+    /// Twitch chat over its IRC WebSocket, with a `chat:read` token.
+    Twitch { channel: str, login: str }
+    /// One channel of an IRC network that offers a WebSocket.
+    Irc { url: str, channel: str, nick: str }
+}
+
+/// The platform's name, used as `ProviderId` and in reports.
+pub fn SocialPlace.platform(place: SocialPlace) -> str {
+    match place {
+        .YouTube { .. } => "youtube"
+        .Bluesky { .. } => "bluesky"
+        .Facebook { .. } => "facebook"
+        .Twitch { .. } => "twitch"
+        .Irc { .. } => "irc"
+    }
+}
+
+/// Whether the source holds a connection open instead of being polled.
+pub fn SocialPlace.is_chat(place: SocialPlace) -> bool { place is .Twitch { .. } | .Irc { .. } }
+
+pub fn SocialPlace.needs_secret(place: SocialPlace) -> bool {
+    place is .YouTube { .. } | .Facebook { .. } | .Twitch { .. }
+}
+
+/// `extra` lists the allowed bytes besides letters and digits.
+priv fn social_word(text: str, limit: u64, extra: str) -> bool {
+    if text.is_empty() || text.len() > limit { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if plain { continue }
+        let known = false
+        for j in 0..extra.len() { if extra.byte(j) == b { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+priv fn social_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// `v` and a dotted number, as in `v23.0`. The operator picks it, because
+/// Facebook retires versions.
+priv fn social_graph_version(version: str) -> bool {
+    if version.len() < 4 || version.len() > 8 || version.byte(0) != 'v' { return false }
+    let parts = std.text.split(version[1..].clone(), ".")
+    parts.len() == 2 && social_digits(parts[0].clone()) && social_digits(parts[1].clone())
+}
+
+/// Whether the names are well formed. They reach a URL or an IRC line, so
+/// nothing that could end either is allowed.
+pub fn SocialPlace.valid(place: SocialPlace) -> bool {
+    match place {
+        .YouTube { live_chat_id } => social_word(live_chat_id, 256, "-_.=")
+        .Bluesky { post } => post.starts_with("at://did:") && post.contains("/app.bsky.feed.post/")
+            && social_word(post[5..].clone(), 256, ":/.-_%")
+        .Facebook { object, version } => social_word(object, 128, "_") && social_graph_version(version)
+        .Twitch { channel, login } => social_word(channel, 25, "_") && social_word(login, 25, "_")
+        .Irc { url, channel, nick } => url.starts_with("wss://") && url.len() <= 512 && !url.contains("@") && !url.contains("#")
+            && channel.len() > 1 && (channel.starts_with("#") || channel.starts_with("&"))
+            && social_word(channel[1..].clone(), 63, "#-_.+") && social_word(nick, 30, "-_")
+    }
+}
+
+/// Why a read failed. It carries no address, token or server text, so it can
+/// be shown to any moderator.
+@derive(Copy, Eq, Show)
+pub enum SocialFault {
+    /// The token was refused, has expired or lacks a permission.
+    Denied
+    SecretMissing
+    RateLimited { wait_ms: Option<u64> }
+    /// The chat or post is over or gone. It is not read again.
+    Ended
+    Http { status: u16 }
+    Redirected
+    Timeout
+    Tls
+    Unreachable
+    TooLarge
+    Malformed
+}
+
+pub fn SocialFault.code(fault: SocialFault) -> str {
+    match fault {
+        .Denied => "denied"
+        .SecretMissing => "secret_missing"
+        .RateLimited { .. } => "rate_limited"
+        .Ended => "ended"
+        .Http { status } => "http_${status}"
+        .Redirected => "redirect_refused"
+        .Timeout => "timeout"
+        .Tls => "tls"
+        .Unreachable => "unreachable"
+        .TooLarge => "too_large"
+        .Malformed => "malformed"
+    }
+}
+
+/// What one read or one chat line brought.
+pub struct SocialRead {
+    pub messages: Vec<IncomingMessage> = []
+    /// Deleted by the platform or its moderators since.
+    pub withdrawn: Vec<MessageId> = []
+    /// Everything these authors wrote was removed.
+    pub removed_authors: Vec<AuthorId> = []
+    /// The whole chat was cleared before `messages` were written.
+    pub cleared: bool = false
+    pub cursor: Option<str> = .None
+    /// The platform asked for at least this pause.
+    pub wait_ms: Option<u64> = .None
+    pub ended: bool = false
+}
+
+pub struct SocialRequest {
+    pub url: str
+    pub bearer: bool
+}
+
+priv const SOCIAL_HEX: str = "0123456789ABCDEF"
+
+/// Percent-encodes everything but RFC 3986's unreserved characters.
+priv fn social_query(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("%")
+            out.push(std.text.from_scalar(SOCIAL_HEX.byte((b / 16).to_u64()).to_u32()))
+            out.push(std.text.from_scalar(SOCIAL_HEX.byte((b % 16).to_u64()).to_u32()))
+        }
+    }
+    out
+}
+
+/// The next request, or `None` for a source that is not polled. Hosts are
+/// fixed here; nothing from a response can change where a token goes.
+pub fn SocialPlace.request(place: SocialPlace, cursor: Option<str>) -> Option<SocialRequest> {
+    match place {
+        .YouTube { live_chat_id } => {
+            let url = "https://youtube.googleapis.com/youtube/v3/liveChat/messages?part=snippet,authorDetails&maxResults=${SOCIAL_MAX_BATCH}&liveChatId=${social_query(live_chat_id)}"
+            if cursor is .Some(token) { url.push("&pageToken=${social_query(token)}") }
+            .Some(SocialRequest { url, bearer: true })
+        }
+        .Bluesky { post } => .Some(SocialRequest {
+            url: "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?depth=1&parentHeight=0&uri=${social_query(post)}"
+            bearer: false
+        })
+        .Facebook { object, version } => .Some(SocialRequest {
+            url: "https://graph.facebook.com/${version}/${object}/comments?fields=id,message,created_time,from&filter=stream&order=reverse_chronological&limit=100"
+            bearer: true
+        })
+        _ => .None
+    }
+}
+
+/// Text as it may be shown: no control characters, and none that reorder or
+/// hide the text around them.
+priv fn social_clean(text: str, max_chars: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for code in text.chars() {
+        if count >= max_chars { break }
+        if (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069) || code == 0x200E || code == 0x200F || code == 0xFEFF { continue }
+        if code < 32 || (code >= 127 && code < 160) { out.push(" ") } else { out.push(std.text.from_scalar(code)) }
+        count += 1
+    }
+    std.text.trim(out)
+}
+
+priv fn social_id(id: str) -> bool {
+    if id.is_empty() || id.len() > SOCIAL_MAX_ID_BYTES { return false }
+    for i in 0..id.len() { if id.byte(i) <= 32 || id.byte(i) == 127 { return false } }
+    true
+}
+
+/// `None` when there is nothing to moderate. `account` is the operator's name
+/// for the source, which keeps two chats on one platform apart.
+priv fn social_message(platform: str, account: str, id: str, author: str, name: str, handle: str, body: str, at_ms: u64)
+    -> Option<IncomingMessage> {
+    let text = social_clean(body, SOCIAL_MAX_BODY_CHARS)
+    if !social_id(id) || !social_id(author) || text.is_empty() { return .None }
+    let shown = social_clean(name, SOCIAL_MAX_NAME_CHARS)
+    let at_name = social_clean(handle, SOCIAL_MAX_NAME_CHARS)
+    .Some(IncomingMessage {
+        provider_id: ProviderId.new(platform)
+        account_id: AccountId.new(account)
+        message_id: MessageId.new(id)
+        author_id: AuthorId.new(author)
+        author_name: if shown.is_empty() { at_name.clone() } else { shown }
+        author_handle: if at_name.is_empty() { .None } else { .Some(at_name) }
+        body: text
+        created_at: Timestamp.new(at_ms)
+        expires_at: .None
+    })
+}
+
+/// RFC 3339, or Facebook's form of it with `+0000`. A time that is missing or
+/// ahead of ours becomes ours.
+priv fn social_time(text: Option<str>, now: Timestamp) -> u64 {
+    let .Some(raw) = text else { return now.ms }
+    let given = raw.clone()
+    let n = given.len()
+    if n > 5 && (given.byte(n - 5) == '+' || given.byte(n - 5) == '-') {
+        let head: str = given[0..n - 2].clone()
+        let tail: str = given[n - 2..].clone()
+        given = "${head}:${tail}"
+    }
+    let stamp = std.time.parse_rfc3339(given) catch { _ => return now.ms }
+    if stamp.ns <= 0 { return now.ms }
+    std.num.min((stamp.ns / 1_000_000).to_u64(), now.ms)
+}
+
+// ------------------------------------------------------------------ YouTube
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeComment { user_comment: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeBannedUser { channel_id: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeBanned { banned_user_details: Option<YouTubeBannedUser> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeSnippet {
+    @std.Json(rename: "type")
+    kind: str = ""
+    published_at: Option<str> = .None
+    display_message: Option<str> = .None
+    super_chat_details: Option<YouTubeComment> = .None
+    member_milestone_chat_details: Option<YouTubeComment> = .None
+    user_banned_details: Option<YouTubeBanned> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeAuthor { channel_id: str = "", display_name: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubeItem {
+    id: str = ""
+    snippet: Option<YouTubeSnippet> = .None
+    author_details: Option<YouTubeAuthor> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct YouTubePage {
+    next_page_token: Option<str> = .None
+    polling_interval_millis: Option<u64> = .None
+    offline_at: Option<str> = .None
+    items: Vec<YouTubeItem> = []
+}
+
+priv fn read_youtube(account: str, page: YouTubePage, now: Timestamp) -> SocialRead {
+    let out = SocialRead { cursor: page.next_page_token.clone(), wait_ms: page.polling_interval_millis, ended: page.offline_at.is_some() }
+    for item in page.items {
+        let .Some(snippet) = item.snippet else { continue }
+        // A deleted message comes back under its own id.
+        if snippet.kind == "tombstone" {
+            if !item.id.is_empty() { out.withdrawn.push(MessageId.new(item.id)) }
+            continue
+        }
+        if snippet.kind == "userBannedEvent" {
+            if snippet.user_banned_details is .Some(ban) && ban.banned_user_details is .Some(user) && user.channel_id is .Some(id) {
+                out.removed_authors.push(AuthorId.new(id))
+            }
+            continue
+        }
+        if snippet.kind == "chatEndedEvent" {
+            out.ended = true
+            continue
+        }
+        // Other events carry YouTube's own words, not the viewer's.
+        let body: str = ""
+        match snippet.kind {
+            "textMessageEvent" => body = snippet.display_message ?? ""
+            "superChatEvent" => if snippet.super_chat_details is .Some(paid) { body = paid.user_comment ?? "" }
+            "memberMilestoneChatEvent" => if snippet.member_milestone_chat_details is .Some(member) { body = member.user_comment ?? "" }
+            _ => continue
+        }
+        let .Some(author) = item.author_details else { continue }
+        let made = social_message("youtube", account, item.id, author.channel_id, author.display_name, "",
+            body, social_time(snippet.published_at, now))
+        if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Bluesky
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BlueskyAuthor { did: str = "", handle: str = "", display_name: Option<str> = .None }
+
+@derive(std.Json)
+priv struct BlueskyRecord { text: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BlueskyPost {
+    uri: str = ""
+    author: Option<BlueskyAuthor> = .None
+    record: Option<BlueskyRecord> = .None
+    indexed_at: Option<str> = .None
+}
+
+/// Blocked and deleted replies have no `post`.
+@derive(std.Json)
+priv struct BlueskyReply { post: Option<BlueskyPost> = .None }
+
+@derive(std.Json)
+priv struct BlueskyThread { post: Option<BlueskyPost> = .None, replies: Option<Vec<BlueskyReply>> = .None }
+
+@derive(std.Json)
+priv struct BlueskyPage { thread: BlueskyThread }
+
+priv fn read_bluesky(account: str, page: BlueskyPage, now: Timestamp) -> SocialRead {
+    let out = SocialRead {}
+    // The post itself was deleted or its author blocks the public view.
+    if page.thread.post is .None { out.ended = true }
+    let .Some(replies) = page.thread.replies else { return out }
+    for reply in replies {
+        let .Some(post) = reply.post else { continue }
+        let .Some(author) = post.author else { continue }
+        let .Some(record) = post.record else { continue }
+        // `createdAt` is whatever the author's app wrote; this one is not.
+        let made = social_message("bluesky", account, post.uri, author.did, author.display_name ?? "", "@${author.handle}",
+            record.text ?? "", social_time(post.indexed_at, now))
+        if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
+    }
+    out
+}
+
+// ----------------------------------------------------------------- Facebook
+
+@derive(std.Json)
+priv struct FacebookFrom { id: str = "", name: str = "" }
+
+@derive(std.Json)
+priv struct FacebookComment {
+    id: str = ""
+    message: Option<str> = .None
+    created_time: Option<str> = .None
+    @std.Json(rename: "from")
+    writer: Option<FacebookFrom> = .None
+}
+
+@derive(std.Json)
+priv struct FacebookPage { data: Vec<FacebookComment> }
+
+priv fn read_facebook(account: str, page: FacebookPage, now: Timestamp) -> SocialRead {
+    let out = SocialRead {}
+    for item in page.data {
+        // Without the right permission Facebook leaves the author out. Such a
+        // comment is its own author, so that a block cannot cover others.
+        let author: str = "comment:${item.id}"
+        let name: str = "Facebook user"
+        if item.writer is .Some(who) && !who.id.is_empty() {
+            author = who.id.clone()
+            name = who.name.clone()
+        }
+        let made = social_message("facebook", account, item.id, author, name, "", item.message ?? "", social_time(item.created_time, now))
+        if made is .Some(message) && out.messages.len() < SOCIAL_MAX_BATCH { out.messages.push(message.clone()) }
+    }
+    out
+}
+
+/// Parses a 200 answer of a polled source.
+pub fn SocialPlace.parse(place: SocialPlace, account: str, body: [u8], now: Timestamp) -> SocialRead fails { SocialFault } {
+    match place {
+        .YouTube { .. } => {
+            let page = std.json.decode_bytes<YouTubePage>(body) catch { _ => fail SocialFault.Malformed }
+            read_youtube(account, page, now)
+        }
+        .Bluesky { .. } => {
+            let page = std.json.decode_bytes<BlueskyPage>(body) catch { _ => fail SocialFault.Malformed }
+            read_bluesky(account, page, now)
+        }
+        .Facebook { .. } => {
+            let page = std.json.decode_bytes<FacebookPage>(body) catch { _ => fail SocialFault.Malformed }
+            // Facebook leaves out every id when the token may not moderate the page.
+            if !page.data.is_empty() && !(page.data.any { c => !c.id.is_empty() }) { fail SocialFault.Denied }
+            read_facebook(account, page, now)
+        }
+        _ => fail SocialFault.Malformed
+    }
+}
+
+@derive(std.Json)
+priv struct ApiReason { reason: str = "" }
+
+@derive(std.Json)
+priv struct ApiProblem { code: Option<i64> = .None, errors: Option<Vec<ApiReason>> = .None }
+
+@derive(std.Json)
+priv struct ApiFailure { error: ApiProblem }
+
+@derive(std.Json)
+priv struct BlueskyFailure { error: str = "" }
+
+/// Reads why an API refused. Only codes are looked at; its text is dropped.
+pub fn SocialPlace.refusal(place: SocialPlace, status: u16, retry_after: Option<str>, body: [u8]) -> SocialFault {
+    let wait_ms: Option<u64> = .None
+    if retry_after is .Some(text) {
+        let seconds: Option<u64> = try std.num.parse_u64(text)
+        if seconds is .Some(s) && s <= 86_400 { wait_ms = .Some(s * 1_000) }
+    }
+    if status == 429 { return .RateLimited { wait_ms } }
+    let reason: str = ""
+    let code: i64 = 0
+    if !(place is .Bluesky { .. }) && (try std.json.decode_bytes<ApiFailure>(body)) is .Ok(failure) {
+        code = failure.error.code ?? 0
+        if failure.error.errors is .Some(rows) && !rows.is_empty() { reason = rows[0].reason.clone() }
+    }
+    if place is .Bluesky { .. } && (try std.json.decode_bytes<BlueskyFailure>(body)) is .Ok(failure) && failure.error == "NotFound" { return .Ended }
+    if place is .YouTube { .. } {
+        if reason == "rateLimitExceeded" || reason == "quotaExceeded" || reason == "dailyLimitExceeded" { return .RateLimited { wait_ms } }
+        if reason == "liveChatEnded" || reason == "liveChatNotFound" || reason == "liveChatDisabled" { return .Ended }
+    }
+    if place is .Facebook { .. } {
+        // Application, user and page request limits, and a temporary block.
+        if code == 4 || code == 17 || code == 32 || code == 341 || code == 368 || code == 613 || code == 80_001 { return .RateLimited { wait_ms } }
+        // An invalid or expired token comes back as 400.
+        if code == 190 || code == 102 || code == 459 || code == 3 || code == 10 || (code >= 200 && code <= 299) { return .Denied }
+    }
+    if status == 401 || status == 403 { return .Denied }
+    .Http { status }
+}

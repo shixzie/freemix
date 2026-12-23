@@ -1,0 +1,158 @@
+namespace freemixd_main
+
+// Drawing over HTTP. The page at `/draw` and its two addresses take only the
+// cookie of a paired device, which page scripts cannot read, together with a
+// key made for that device, host and run. Other programs send their access
+// token as a bearer to `/v1/telestrator`. Every request is authenticated again,
+// so revoking a device ends its drawing at once.
+
+priv const TELESTRATOR_PAGE: str = "/draw"
+priv const TELESTRATOR_INK: str = "/draw/ink"
+priv const TELESTRATOR_STATE: str = "/draw/state"
+priv const TELESTRATOR_API: str = "/v1/telestrator"
+/// A browser asks before another site may send this header.
+priv const TELESTRATOR_KEY: str = "X-FreeMix-Draw"
+priv const TELESTRATOR_BODY_BYTES: u64 = 8_192
+
+priv fn telestrator_guard(move res: http.Response) -> http.Response {
+    res.with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+priv fn telestrator_json(status: u16, body: str) -> http.Response {
+    telestrator_guard(http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8"))
+        .with_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+}
+
+priv fn telestrator_status_code(why: TelestratorRefusal) -> u16 {
+    match why {
+        .Denied => 403
+        .Malformed => 400
+        .SeatOver | .OutOfOrder | .Full | .Paused => 409
+        .Closed => 410
+        .Busy => 429
+    }
+}
+
+priv fn telestrator_refused(why: TelestratorRefusal) -> http.Response {
+    let res = telestrator_json(telestrator_status_code(why), "{\"refusal\":\"${why.token()}\"}")
+    if why == .Busy { return res.with_header("Retry-After", "1") }
+    res
+}
+
+/// `stale`: sign in again or load the page again.
+priv fn telestrator_stale(status: u16) -> http.Response { telestrator_json(status, "{\"refusal\":\"stale\"}") }
+
+/// Bound to the device, the host and this run, so nothing has to be stored.
+priv fn telestrator_key(key: Vec<u8>, token: str, host: str) -> str {
+    let message = std.bytes.Bytes.new()
+    message.push_str("freemix-draw-v1\n${std.text.ascii_lower_str(host)}\n${token}")
+    std.enc.hex_str(std.crypto.hmac_sha256(key.view_of(), message.view_of()))
+}
+
+priv fn telestrator_html(status: u16, body: str) -> http.Response {
+    let js = std.enc.base64_str(std.crypto.sha256(TELESTRATOR_SCRIPT), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(TELESTRATOR_STYLE), .Standard)
+    telestrator_guard(http.Response.text(status, body.clone()).with_content_type("text/html; charset=utf-8"))
+        // Scripts may still set single style properties, such as the shape of the picture.
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}
+
+priv fn telestrator_problem(status: u16, es: bool, text: str) -> http.Response {
+    telestrator_html(status, telestrator_document(es, "<header><strong>FreeMix</strong></header><main><p role='alert'>${text}</p><p><a href='/operator'>${telestrator_tr(es, "Sign in or pair this device", "Inicia sesión o empareja este dispositivo")}</a></p></main>"))
+}
+
+priv fn telestrator_seat(req: http.Request) -> (u64, u64) {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    (std.num.parse_u64(freemix.api.form_field(query, "seat") ?? "") ?? 0, std.num.parse_u64(freemix.api.form_field(query, "version") ?? "") ?? 0)
+}
+
+priv fn telestrator_read(req: http.Request, who: freemix.ingress.CallerContext) -> http.Response needs { TelestratorDesk, std.sys.Clock } {
+    let (seat, version) = telestrator_seat(req)
+    match (try TelestratorDesk.view(who, seat, version, social_ms())) {
+        .Ok(view) => telestrator_json(200, std.json.encode(view))
+        .Err(why) => telestrator_refused(why)
+    }
+}
+
+priv fn telestrator_write(req: http.Request, who: freemix.ingress.CallerContext) -> http.Response needs { TelestratorDesk, std.sys.Clock } {
+    if req.body_bytes().len() > TELESTRATOR_BODY_BYTES { return telestrator_json(413, "{\"refusal\":\"malformed\"}") }
+    let kind = std.text.split(req.header("Content-Type") ?? "", ";")
+    if std.text.ascii_lower_str(std.text.trim(kind[0])) != "application/json" { return telestrator_json(415, "{\"refusal\":\"malformed\"}") }
+    let ask = std.json.decode_bytes<TelestratorAsk>(req.body_bytes()) catch { _ => return telestrator_refused(.Malformed) }
+    match (try TelestratorDesk.act(who, ask, social_ms())) {
+        .Ok(reply) => telestrator_json(200, std.json.encode(reply))
+        .Err(why) => telestrator_refused(why)
+    }
+}
+
+priv fn telestrator_web(req: http.Request, path: str, key: Vec<u8>, tls: bool) -> http.Response
+    needs { TelestratorDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    let posting = path == TELESTRATOR_INK
+    if posting && req.method() != .Post { return http.Response.wrong_method("POST") }
+    if !posting && req.method() != .Get { return http.Response.wrong_method("GET") }
+    let page = path == TELESTRATOR_PAGE
+    let es = freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", "lang") == .Some("es")
+    let host = req.header("Host") ?? ""
+    // Following a link to the page is fine from anywhere; the rest is not.
+    if !page && (!freemix.server.web_same_origin(req.header("Host"), req.header("Origin"), tls, posting)
+        || (req.header("Sec-Fetch-Site") ?? "same-origin") != "same-origin") { return telestrator_refused(.Denied) }
+    if key.len() != 32 {
+        return if page { telestrator_problem(503, es, telestrator_tr(es, "This page is not available. Restart FreeMix.", "Esta página no está disponible. Reinicia FreeMix.")) }
+            else { telestrator_stale(503) }
+    }
+    let token = social_cookie(req)
+    let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
+    let .Some(who) = caller else {
+        return if page { telestrator_problem(401, es, telestrator_tr(es, "Pair this device to draw.", "Empareja este dispositivo para dibujar.")) }
+            else { telestrator_stale(401) }
+    }
+    let own = telestrator_key(key, token, host)
+    if page {
+        if !telestrator_draws(who) && !telestrator_controls(who) {
+            return telestrator_problem(403, es, telestrator_tr(es, "Drawing needs the Graphics role.", "Para dibujar se necesita el rol Gráficos."))
+        }
+        return telestrator_html(200, telestrator_page(es, own))
+    }
+    if !social_same_secret(own, req.header(TELESTRATOR_KEY) ?? "") { return telestrator_stale(403) }
+    if posting { telestrator_write(req, who) } else { telestrator_read(req, who) }
+}
+
+priv fn telestrator_api(req: http.Request) -> http.Response needs { TelestratorDesk, freemix.api.TokenAuthenticator, std.sys.Clock } {
+    if req.method() != .Get && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
+    // Browsers use the page. A cookie never counts here.
+    if req.header("Cookie").is_some() || req.header("Origin").is_some() || req.header("Sec-Fetch-Site").is_some() { return telestrator_refused(.Denied) }
+    let token = req.bearer() ?? ""
+    let caller: Option<freemix.ingress.CallerContext> = if token.is_empty() { .None } else { freemix.api.TokenAuthenticator.authenticate(token) }
+    let .Some(who) = caller else { return telestrator_stale(401).with_header("WWW-Authenticate", "Bearer") }
+    if req.method() == .Post { telestrator_write(req, who) } else { telestrator_read(req, who) }
+}
+
+/// Mount it directly inside `WebBoundary`, which checks Host, and inside
+/// `PublicTokens`, which refuses admin tokens on the web. `tls` comes from the
+/// listener. Without `--telestrator` its paths fall through to a 404.
+priv layer TelestratorRoutes(tls: bool): http.App
+    needs { http.App, TelestratorDesk, freemix.api.TokenAuthenticator, std.sys.Clock, std.sys.Random } {
+    let key: Vec<u8> = social_key()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        for path in [TELESTRATOR_PAGE, TELESTRATOR_STATE, TELESTRATOR_API] { b.add(.Get, path, b.len().to_u32())? }
+        for path in [TELESTRATOR_INK, TELESTRATOR_API] {
+            b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(TELESTRATOR_BODY_BYTES) })?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if TelestratorDesk.enabled() {
+            if path == TELESTRATOR_PAGE || path == TELESTRATOR_INK || path == TELESTRATOR_STATE { return telestrator_web(req, path, key, tls) }
+            if path == TELESTRATOR_API { return telestrator_api(req) }
+        }
+        http.App.handle(mut req)
+    }
+}

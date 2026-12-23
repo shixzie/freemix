@@ -65,7 +65,7 @@ test "delay routing: the authority delivers late answers without repeating a fre
         let save = freemix.protocol.LiveDelayRequest { request_id: "export", idempotency_key: "s", deadline_ms: .Some(5),
             command: ldd_order(live.delays, .Save { first: 2, end: 5 }) }
         let ask = freemix.protocol.LiveDelayStatusRequest { request_id: "position" }
-        provide { TitlePreviewQueue.Off, DataFeeds.Off, DetachedGuestsAndDiscs, freemix.ptz.PtzDesk.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+        provide { TitlePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks, freemix.ptz.PtzDesk.Off, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
             LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?), DaemonControlLayer(core, move live) } {
             let web = freemix.ingress.CallerContext { web: true, ..op }
             assert freemix.server.ProductionHost.delay_control(web, req, 3) is .Some(.Rejected { code: "forbidden", .. })

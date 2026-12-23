@@ -75,10 +75,47 @@ pub layer GuestPictureQueue.Live: GuestPictureQueue {
 
 // ---- Worker --------------------------------------------------------------
 
+/// Whether the decoder can only find the one size that `media_jpeg_size` read.
+/// That stops at the first frame header, so a later one could still ask for
+/// any amount of memory. Each colour part comes in one scan at most, or a
+/// small file could ask for the work of thousands of pictures.
+priv fn guest_jpeg_plain(b: [u8]) -> bool {
+    let n = b.len()
+    let at = 2u64
+    let parts = 0u64
+    let scans = 0u64
+    while at + 4 <= n {
+        let kind = b[at + 1]
+        let size = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        if b[at] != 0xff || size < 2 || at + 2 + size > n { return false }
+        if kind == 0xc0 {
+            if parts != 0 || size < 11 { return false }
+            parts = b[at + 9].to_u64()
+            if (parts != 1 && parts != 3) || size != 8 + parts * 3 { return false }
+            for i in 0..parts {
+                let across = b[at + 11 + i * 3].to_u64() / 16
+                let down = b[at + 11 + i * 3].to_u64() % 16
+                if across < 1 || across > 4 || down < 1 || down > 4 { return false }
+            }
+        } else if kind == 0xda {
+            scans += 1
+            if scans > parts { return false }
+        } else if kind != 0xc4 && kind != 0xdb && kind != 0xdd && kind != 0xfe && !(kind >= 0xe0 && kind <= 0xef) {
+            return false
+        }
+        at += 2 + size
+        if kind != 0xda { continue }
+        // Up to the next marker. 0 after 0xff is data, and restarts belong to it.
+        while at + 1 < n && (b[at] != 0xff || b[at + 1] == 0 || (b[at + 1] >= 0xd0 && b[at + 1] <= 0xd7)) { at += 1 }
+        if at + 2 == n { return b[at + 1] == 0xd9 }
+    }
+    false
+}
+
 /// `format` has the size to fit the picture into. The rest stays clear.
 priv fn decode_guest_photo(jpeg: [u8], format: freemix.types.VideoFormat) -> Option<freemix.types.RawVideo> {
     // The lobby's side checked the size. Look again before spending memory.
-    if freemix.guest.media_jpeg_size(jpeg).is_none() { return .None }
+    if freemix.guest.media_jpeg_size(jpeg).is_none() || !guest_jpeg_plain(jpeg) { return .None }
     let limits = freemix.video.StillDecodeLimits.default()
     limits.max_encoded_bytes = freemix.guest.MAX_MEDIA_JPEG
     limits.max_width = freemix.guest.MAX_MEDIA_SIDE.to_u32()
@@ -132,6 +169,15 @@ priv struct GuestPhoto {
     fresh: bool = true
 }
 
+/// A picture at the worker.
+priv struct GuestDecoding {
+    guest: u64
+    generation: u64
+    /// The guest or the producer withdrew it meanwhile. Allowing pictures
+    /// again does not bring this one back.
+    withdrawn: bool = false
+}
+
 /// An input that shows a guest now.
 priv struct GuestPlace {
     guest: u64
@@ -151,8 +197,8 @@ priv struct GuestPictures {
     rasters: freemix.live_video.Cache
     photos: Vec<GuestPhoto> = []
     places: Vec<GuestPlace> = []
-    /// Guests whose picture is being decoded.
-    decoding: Vec<u64> = []
+    /// One for each guest at most.
+    decoding: Vec<GuestDecoding> = []
     screens: Vec<GuestScreen> = []
 }
 
@@ -172,14 +218,21 @@ priv fn guest_line(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u6
     .None
 }
 
+priv fn guest_shows(lines: [freemix.guest.LobbyMedia], guest: u64, generation: u64) -> bool {
+    guest_line(lines, guest, generation) is .Some(media) && media.video_in
+}
+
 /// Takes finished work, checks it against `lines`, and offers new decodings.
+/// Call it in every tick: it is what notices that a picture was withdrawn.
 priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.LobbyMedia], format: freemix.types.VideoFormat, now_ms: u64)
     needs { freemix.guest.MediaLinks, GuestPictureQueue } {
+    for job in mut g.decoding { if !guest_shows(lines, job.guest, job.generation) { job.withdrawn = true } }
     while GuestPictureQueue.take() is .Some(done) {
         match move done {
             .Decoded { guest, generation, frame } => {
-                g.decoding.retain { id => id != guest }
-                if frame is .Some(picture) && guest_line(lines, guest, generation) is .Some(media) && media.video_in {
+                let wanted = g.decoding.any { job => job.guest == guest && job.generation == generation && !job.withdrawn }
+                g.decoding.retain { job => job.guest != guest }
+                if wanted && frame is .Some(picture) {
                     g.photos.retain { p => p.guest != guest }
                     g.photos.push(GuestPhoto { guest, generation, at_ms: now_ms, frame: move picture })
                 }
@@ -195,16 +248,18 @@ priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.Lobby
         }
     }
     g.photos.retain { p =>
-        now_ms.saturating_sub(p.at_ms) < GUEST_PHOTO_MS && guest_line(lines, p.guest, p.generation) is .Some(media) && media.video_in
+        now_ms.saturating_sub(p.at_ms) < GUEST_PHOTO_MS && guest_shows(lines, p.guest, p.generation)
     }
     let small = format
     small.dims = guest_box(format.dims, GUEST_PHOTO_SIDE)
     small.pixel = .Rgba8
     for media in lines {
         let guest = media.guest.value
-        if !media.video_in || g.decoding.contains(guest) || g.decoding.len() >= freemix.guest.MAX_GUEST_SESSIONS { continue }
+        if !media.video_in || (g.decoding.any { job => job.guest == guest }) || g.decoding.len() >= freemix.guest.MAX_GUEST_SESSIONS { continue }
         let .Some(jpeg) = freemix.guest.MediaLinks.take_photo(media.guest, media.generation) else { continue }
-        if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, jpeg: move jpeg, format: small }) { g.decoding.push(guest) }
+        if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, jpeg: move jpeg, format: small }) {
+            g.decoding.push(GuestDecoding { guest, generation: media.generation })
+        }
     }
 }
 

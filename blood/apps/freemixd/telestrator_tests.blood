@@ -1,0 +1,328 @@
+namespace freemixd_main
+
+// The whole path in memory: HTTP requests of paired devices, the shared desk,
+// the frame tick, and the renderer. No socket, disk, device or window.
+
+priv const DRAW_HOST: str = "studio.local"
+priv const DRAW_INPUT: u64 = 4
+
+priv fn draw_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 48 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    move p
+}
+
+priv fn draw_launch() -> TelestratorLaunch { TelestratorLaunch { input: .Some(DRAW_INPUT) } }
+
+priv fn draw_caller(person: u64, role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: person, session_id: person + 100, role, web: true }
+}
+
+priv fn draw_device(letter: str) -> str { "fmd1_${std.text.repeat(letter, 43)}" }
+
+priv fn draw_token(letter: str, person: u64, role: freemix.protocol.Role) -> freemix.api.TokenBinding {
+    freemix.api.TokenBinding { token: draw_device(letter), caller: draw_caller(person, role) }
+}
+
+/// A thick line across the picture at row 14 of 48.
+priv fn draw_line(seat: u64, mark: u64, tool: str, color: u32) -> TelestratorAsk {
+    TelestratorAsk { op: "ink", seat, mark, tool: tool.clone(), color, width: if tool == "eraser" { 200 } else { 60 }, points: [6_000, 20_000, 59_000, 20_000], done: true }
+}
+
+priv fn draw_open(path: str, device: str) -> http.TestReq {
+    http.TestReq.get(path).header("Host", DRAW_HOST).header("Cookie", "__Host-freemix-device=${device}")
+}
+
+priv fn draw_post(ask: TelestratorAsk, device: str, key: str, origin: str) -> http.TestReq {
+    http.TestReq.post("/draw/ink").header("Host", DRAW_HOST).header("Origin", origin).header("Sec-Fetch-Site", "same-origin")
+        .header("Content-Type", "application/json").header("Cookie", "__Host-freemix-device=${device}")
+        .header("X-FreeMix-Draw", key).body_text(std.json.encode(ask))
+}
+
+/// Red, green, blue and alpha of the input's picture, whatever its size.
+priv fn draw_pixel(frames: Vec<freemix.render.SourceFrame>, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    for f in frames {
+        if f.input != DRAW_INPUT { continue }
+        let d = f.frame.format.dims
+        let at = if d.width == 1 { 0 } else { (y * d.width + x) * 4 }
+        return (f.frame.data[at], f.frame.data[at + 1], f.frame.data[at + 2], f.frame.data[at + 3])
+    }
+    (1, 2, 3, 4)
+}
+
+priv const DRAW_RED: (u8, u8, u8, u8) = (255, 0, 0, 255)
+priv const DRAW_BLUE: (u8, u8, u8, u8) = (0, 0, 255, 255)
+priv const DRAW_CLEAR: (u8, u8, u8, u8) = (0, 0, 0, 0)
+
+test "telestrator live: the option names one input and needs native media and pairing" {
+    let (rest, launch) = take_telestrator_option(["show.freemix", "--telestrator", "4", "--native-media"])?
+    assert rest == ["show.freemix", "--native-media"].to_vec() && launch.input == .Some(4)
+    let (same, joined) = take_telestrator_option(["--telestrator=7"])?
+    assert same.is_empty() && joined.input == .Some(7)
+    let (_, none) = take_telestrator_option(["show.freemix"])?
+    assert none.input.is_none()
+    for bad in [["--telestrator"].to_vec(), ["--telestrator", "0"].to_vec(), ["--telestrator=x"].to_vec(), ["--telestrator", "--native-media"].to_vec(),
+        ["--telestrator=1", "--telestrator=2"].to_vec()] {
+        assert (try take_telestrator_option(bad)).is_err()
+    }
+}
+
+test "telestrator live: only an open color or test pattern row can be granted" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let off = prepare_telestrator(TelestratorLaunch {}, show, p, mut frames)?
+    assert off.owner.is_none() && frames.is_empty()
+    let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+    assert feed.owner == .Some(input_ticket(show.inputs[3])) && draw_pixel(frames, 0, 0) == DRAW_CLEAR
+    assert (try prepare_telestrator(TelestratorLaunch { input: .Some(99) }, show, p, mut frames)).is_err()
+    let closed = show.clone()
+    closed.inputs[3].lifecycle.closed = true
+    assert (try prepare_telestrator(draw_launch(), closed, p, mut frames)).is_err()
+    let camera = p.clone()
+    camera.inputs[3].kind = .Device { stable_key: "cam", capture: freemix.model.CaptureConfig {} }
+    assert (try prepare_telestrator(draw_launch(), freemix.engine.from_project(camera)?, camera, mut frames)).is_err()
+}
+
+test "telestrator live: two devices draw over HTTP, each with an eraser of its own" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let ana = draw_device("a")
+    let bo = draw_device("b")
+    let viewer = draw_device("v")
+    let tokens = [draw_token("a", 1, .Graphics), draw_token("b", 2, .Graphics), draw_token("v", 3, .Viewer)].to_vec()
+    let origin = "https://${DRAW_HOST}"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+        TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        provide { TelestratorRoutes(true) } { provide { http.Exchange.FromApp } {
+            let frames: Vec<freemix.render.SourceFrame> = []
+            let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+            let format = p.settings.video
+            let server = http.TestServer.new()?
+            assert server.call(http.TestReq.get("/draw").header("Host", DRAW_HOST)).status == 401
+            assert server.call(draw_open("/draw", viewer)).status == 403
+            assert server.call(draw_open("/draw", draw_device("x"))).status == 401
+
+            let keys: Vec<str> = []
+            for device in [ana.clone(), bo.clone()] {
+                let page = server.call(draw_open("/draw", device))
+                let html = page.body_text()?
+                assert page.status == 200 && page.has_header("Content-Security-Policy") && !html.contains(device)
+                let at = std.text.find(html, "data-key='")? + 10
+                keys.push(html[at..at + 64].clone())
+            }
+            assert keys[0] != keys[1]
+
+            // A cookie alone, a foreign page and another device's key do nothing.
+            let join = TelestratorAsk { op: "join" }
+            assert server.call(draw_post(join, ana, "", origin)).status == 403
+            assert server.call(draw_post(join, ana, keys[1], origin)).status == 403
+            assert server.call(draw_post(join, ana, keys[0], "https://evil.example")).status == 403
+            assert server.call(draw_post(join, viewer, keys[0], origin)).status == 403
+            assert server.call(draw_open("/draw/state", ana)).status == 403
+            assert TelestratorDesk.view(draw_caller(1, .Graphics), 0, 0, social_ms())?.seats == 0
+
+            let seats: Vec<u64> = []
+            for i in 0..2 {
+                let answer = server.call(draw_post(join, if i == 0 { ana } else { bo }, keys[i], origin))
+                assert answer.status == 200
+                seats.push(std.json.decode<TelestratorReply>(answer.body_text()?)?.seat)
+            }
+            assert seats[0] != seats[1]
+            // A seat number is no permission.
+            assert server.call(draw_post(draw_line(seats[0], 1, "line", 0x0000ff), bo, keys[1], origin)).status == 409
+
+            assert server.call(draw_post(draw_line(seats[0], 1, "line", 0xff0000), ana, keys[0], origin)).status == 200
+            telestrator_tick(mut feed, show, format, social_ms(), mut frames)
+            assert draw_pixel(frames, 32, 14) == DRAW_RED && draw_pixel(frames, 32, 40) == DRAW_CLEAR
+            assert server.call(draw_post(draw_line(seats[1], 1, "pen", 0x0000ff), bo, keys[1], origin)).status == 200
+            telestrator_tick(mut feed, show, format, social_ms(), mut frames)
+            assert draw_pixel(frames, 32, 14) == DRAW_BLUE
+            assert server.call(draw_post(draw_line(seats[1], 2, "eraser", 0), bo, keys[1], origin)).status == 200
+            telestrator_tick(mut feed, show, format, social_ms(), mut frames)
+            assert draw_pixel(frames, 32, 14) == DRAW_RED
+
+            let state = server.call(draw_open("/draw/state?seat=${seats[1]}&version=0", bo).header("X-FreeMix-Draw", keys[1]))
+            let text = state.body_text()?
+            assert state.status == 200 && text.contains("\"tool\":\"line\"") && text.contains("\"seated\":true") && text.contains("\"control\":false")
+            // Graphics draws, but does not take marks off the air.
+            for op in ["hide", "clear_all"] {
+                assert server.call(draw_post(TelestratorAsk { op: op.clone() }, ana, keys[0], origin)).status == 403
+            }
+            let wide = draw_line(seats[0], 2, "line", 0)
+            wide.points = [70_000, 0, 1, 1]
+            assert server.call(draw_post(wide, ana, keys[0], origin)).status == 400
+            let large = draw_line(seats[0], 2, "pen", 0)
+            for _ in 0..TELESTRATOR_BODY_BYTES / 2 { large.points.push(1) }
+            assert std.json.encode(large).len() > TELESTRATOR_BODY_BYTES
+            let oversized = server.call(draw_post(large, ana, keys[0], origin).expect_continue())
+            assert oversized.status == 413 && oversized.closed && !oversized.saw_continue
+            assert server.call(http.TestReq.get("/other")).status == 404
+        } }
+    }
+}
+
+test "telestrator live: the bearer API takes no browser request, and nothing is mounted without the option" {
+    let p = draw_project()?
+    let device = draw_device("a")
+    let tokens = [draw_token("a", 1, .Graphics), draw_token("v", 3, .Viewer)].to_vec()
+    for enabled in [true, false] {
+        let launch = if enabled { draw_launch() } else { TelestratorLaunch {} }
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+            TelestratorDesk.Live(telestrator_seed(launch, p, 1_000)) } {
+            provide { TelestratorRoutes(true) } { provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let join = http.TestReq.post("/v1/telestrator").header("Content-Type", "application/json").body_text("{\"op\":\"join\"}")
+                if !enabled {
+                    assert server.call(join.clone().header("Authorization", "Bearer ${device}")).status == 404
+                    assert server.call(draw_open("/draw", device)).status == 404
+                    continue
+                }
+                assert server.call(join.clone()).status == 401
+                assert server.call(join.clone().header("Authorization", "Bearer ${draw_device("v")}")).status == 403
+                assert server.call(join.clone().header("Authorization", "Bearer ${device}").header("Origin", "https://${DRAW_HOST}")).status == 403
+                assert server.call(join.clone().header("Cookie", "__Host-freemix-device=${device}")).status == 403
+                assert server.call(join.clone().header("Authorization", "Bearer ${device}")).status == 200
+                let odd = http.TestReq.post("/v1/telestrator").header("Content-Type", "application/json").header("Authorization", "Bearer ${device}")
+                assert server.call(odd.clone().body_text("{\"op\":\"join\",\"role\":\"Admin\"}")).status == 400
+                assert server.call(odd.clone().body_text("{\"op\":\"format\"}")).status == 400
+            } }
+        }
+    }
+}
+
+test "telestrator live: a pause ends seats, and a replaced or reused input never draws again" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let who = draw_caller(1, .Graphics)
+    let format = p.settings.video
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
+        telestrator_tick(mut feed, show, format, 10, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_RED
+
+        show.inputs[3].lifecycle.paused = true
+        telestrator_tick(mut feed, show, format, 20, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_RED
+        assert (try TelestratorDesk.act(who, draw_line(seat, 2, "line", 0), 20)) is .Err(.Paused)
+        assert (try TelestratorDesk.act(who, TelestratorAsk { op: "join", seat }, 20)) is .Err(.Paused)
+        let rows: Vec<FeedStatus> = []
+        telestrator_status(feed, mut rows)
+        assert rows.len() == 1 && rows[0].state == "paused" && rows[0].input == DRAW_INPUT
+
+        show.inputs[3].lifecycle.paused = false
+        telestrator_tick(mut feed, show, format, 30, mut frames)
+        assert (try TelestratorDesk.act(who, draw_line(seat, 2, "line", 0), 30)) is .Err(.SeatOver)
+        let again = TelestratorDesk.act(who, TelestratorAsk { op: "join", seat }, 40)?.seat
+        assert again != seat && draw_pixel(frames, 32, 14) == DRAW_RED
+
+        // Same number, another input.
+        show.inputs[3].generation += 1
+        retire_telestrator(mut feed, show, mut frames)
+        assert feed.owner.is_none() && frames.is_empty()
+        assert (try TelestratorDesk.act(who, draw_line(again, 3, "line", 0), 50)) is .Err(.Closed)
+        assert TelestratorDesk.view(who, again, 0, 50)?.state == "closed"
+        show.inputs[3].generation -= 1
+        telestrator_tick(mut feed, show, format, 60, mut frames)
+        assert frames.is_empty() && (try TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 60)) is .Err(.Closed)
+    }
+}
+
+test "telestrator live: operators show, hide and clear, and other roles do nothing" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let format = p.settings.video
+    let artist = draw_caller(1, .Graphics)
+    let operator = draw_caller(2, .Operator)
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+            for op in ["join", "clear_all", "hide"] {
+                assert (try TelestratorDesk.act(draw_caller(5, role), TelestratorAsk { op: op.clone() }, 0)) is .Err(.Denied)
+            }
+            assert (try TelestratorDesk.view(draw_caller(5, role), 0, 0, 0)) is .Err(.Denied)
+        }
+        let seat = TelestratorDesk.act(artist, TelestratorAsk { op: "join" }, 0)?.seat
+        let _ = TelestratorDesk.act(artist, draw_line(seat, 1, "line", 0xff0000), 0)?
+        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "hide" }, 0)?
+        telestrator_tick(mut feed, show, format, 10, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
+        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "show" }, 20)?
+        telestrator_tick(mut feed, show, format, 30, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_RED
+        let _ = TelestratorDesk.act(operator, TelestratorAsk { op: "clear_all" }, 40)?
+        telestrator_tick(mut feed, show, format, 50, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
+        // A late copy of the cleared mark stays gone, and the seat goes on.
+        let _ = TelestratorDesk.act(artist, draw_line(seat, 1, "line", 0xff0000), 60)?
+        telestrator_tick(mut feed, show, format, 70, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
+        let _ = TelestratorDesk.act(artist, draw_line(seat, 2, "line", 0x0000ff), 80)?
+        telestrator_tick(mut feed, show, format, 90, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_BLUE
+    }
+}
+
+test "telestrator live: a freeze holds the picture and the input's delay postpones it" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let who = draw_caller(1, .Graphics)
+    let format = p.settings.video
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)) } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        show.inputs[3].frozen = true
+        let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
+        telestrator_tick(mut feed, show, format, 10, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_CLEAR
+        show.inputs[3].frozen = false
+        telestrator_tick(mut feed, show, format, 20, mut frames)
+        assert draw_pixel(frames, 32, 14) == DRAW_RED
+
+        show.inputs[3].video_delay_frames = 2
+        show.current_frame = 10
+        telestrator_tick(mut feed, show, format, 30, mut frames)
+        let _ = TelestratorDesk.act(who, draw_line(seat, 2, "line", 0x0000ff), 40)?
+        for (frame, want) in [(11u64, DRAW_RED), (12u64, DRAW_RED), (13u64, DRAW_BLUE)] {
+            show.current_frame = frame
+            telestrator_tick(mut feed, show, format, frame * 33, mut frames)
+            assert draw_pixel(frames, 32, 14) == want
+        }
+        assert feed.waiting.is_empty()
+    }
+}
+
+test "telestrator live: over Program only the marks cover the picture" {
+    let p = draw_project()?
+    let show = freemix.engine.from_project(p)?
+    let who = draw_caller(1, .Graphics)
+    let bare = show.clone()
+    show.switcher.overlays[0].take(freemix.types.InputId { value: DRAW_INPUT })
+    provide { TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 1_000)), freemix.metal.MetalCompositor.Unavailable } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let feed = prepare_telestrator(draw_launch(), show, p, mut frames)?
+        let plain = freemix.live_video.Cache.new()
+        let cache = freemix.live_video.Cache.new()
+        let under = freemix.live_video.render_local(mut plain, bare, p, [], .Program, 64, 48)?
+        // Nothing drawn yet: the input is there, but cannot be seen.
+        let empty = freemix.live_video.render_local(mut cache, show, p, frames.view_of(), .Program, 64, 48)?
+        assert empty.data == under.data
+        let seat = TelestratorDesk.act(who, TelestratorAsk { op: "join" }, 0)?.seat
+        let _ = TelestratorDesk.act(who, draw_line(seat, 1, "line", 0xff0000), 0)?
+        telestrator_tick(mut feed, show, p.settings.video, 10, mut frames)
+        show.current_frame += 1
+        bare.current_frame += 1
+        let drawn = freemix.live_video.render_local(mut cache, show, p, frames.view_of(), .Program, 64, 48)?
+        let before = freemix.live_video.render_local(mut plain, bare, p, [], .Program, 64, 48)?
+        let mark = (14 * 64 + 32) * 4
+        let away = (40 * 64 + 32) * 4
+        assert drawn.data[mark..mark + 3] == [255u8, 0, 0]
+        assert drawn.data[away..away + 4] == before.data[away..away + 4]
+    }
+}

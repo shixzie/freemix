@@ -62,6 +62,7 @@ pub struct MediaState {
     pages: PageDesk = PageDesk {}
     discs: DiscDesk = DiscDesk {}
     guests: Option<GuestMount> = .None
+    telestrator: TelestratorFeed = TelestratorFeed {}
     stingers: StingerPool = StingerPool {}
     sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}

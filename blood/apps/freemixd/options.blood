@@ -46,6 +46,8 @@ pub struct DaemonRuntimeOptions {
     import_files: Vec<str> = []
     /// The operator's data feed file. One launch only, like `import_files`.
     data_feeds: Option<str> = .None
+    social_file: Option<str> = .None
+    telestrator: TelestratorLaunch = TelestratorLaunch {}
     input_triggers: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
@@ -103,6 +105,7 @@ priv struct Credentials {
     admin: Option<str> = .None
     imports: Vec<str> = []
     data_feeds: Option<str> = .None
+    social_file: Option<str> = .None
     input_triggers: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
     direct: DirectLaunch = DirectLaunch {}
@@ -144,7 +147,7 @@ priv fn extract_extra_tokens(
             continue
         }
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" && name != "--input-triggers" && !is_iso_option(name) && !is_headphone_option(name) &&
+            name != "--data-feeds" && name != "--input-triggers" && name != "--social" && !is_iso_option(name) && !is_headphone_option(name) &&
             !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
             !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) && !is_disc_option(name) {
             filtered.push(raw.clone())
@@ -196,15 +199,23 @@ priv fn extract_extra_tokens(
             device_port_option(mut secrets.device_ports, name, value)?
             continue
         }
-        if name == "--data-feeds" || name == "--input-triggers" {
-            let feeds = name == "--data-feeds"
-            if (feeds && secrets.data_feeds.is_some()) || (!feeds && secrets.input_triggers.is_some()) {
+        if name == "--data-feeds" || name == "--input-triggers" || name == "--social" {
+            let already = match name {
+                "--data-feeds" => secrets.data_feeds.is_some(),
+                "--social" => secrets.social_file.is_some(),
+                _ => secrets.input_triggers.is_some(),
+            }
+            if already {
                 fail freemix.daemon_arguments.ArgError { message: "duplicate option `${name}`" }
             }
             if !valid_data_feeds_path(value) {
                 fail freemix.daemon_arguments.ArgError { message: "${name} needs an absolute file path outside any .freemix project" }
             }
-            if feeds { secrets.data_feeds = .Some(move value) } else { secrets.input_triggers = .Some(move value) }
+            match name {
+                "--data-feeds" => secrets.data_feeds = .Some(move value),
+                "--social" => secrets.social_file = .Some(move value),
+                _ => secrets.input_triggers = .Some(move value),
+            }
             continue
         }
         if name == "--allow-import" {
@@ -250,6 +261,10 @@ pub fn daemon_help_text() -> str {
     out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
     out.push("                                (requires --native-media). Keep it outside projects and\n")
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
+    out.push("  --social FILE                  moderate external messages at /social with a paired device\n")
+    out.push("                                (--native-media and Admin pairing; protected absolute JSON\n")
+    out.push("                                file outside projects, FREEMIXD_SOCIAL_ secrets)\n")
+    out.push(TELESTRATOR_HELP)
     out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
     out.push(RECORDER_FORMAT_HELP)
@@ -511,7 +526,8 @@ priv fn resolve_options_with_tokens(
     let (recorders, browser) = take_browser_options(pages)?
     let (sound, formats) = take_recorder_formats(recorders)?
     let (voices, plugins) = take_plugin_options(sound)?
-    let (ordinary, guests) = take_guest_options(voices)?
+    let (drawing, guests) = take_guest_options(voices)?
+    let (ordinary, telestrator) = take_telestrator_option(drawing)?
     let (filtered, secrets) = extract_extra_tokens(ordinary)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
@@ -561,6 +577,12 @@ priv fn resolve_options_with_tokens(
                     fail freemix.daemon_arguments.ArgError { message: "--input-triggers needs a separate file" }
                 }
                 options.input_triggers = .Some(file.clone())
+            }
+            if secrets.social_file.is_some() {
+                if options.native.is_none() || options.keys.admin.is_none() {
+                    fail freemix.daemon_arguments.ArgError { message: "--social requires --native-media, --control-listen and an Admin token to pair devices" }
+                }
+                options.social_file = move secrets.social_file
             }
             check_recorder_formats(formats, options.native)?
             options.recorder_formats = formats
@@ -631,6 +653,8 @@ priv fn resolve_options_with_tokens(
             }
             options.direct = move secrets.direct
             options.browser = move browser
+            check_telestrator_launch(telestrator, options)?
+            options.telestrator = telestrator
             check_headphone_grant(secrets.headphones)?
             if secrets.headphones.device.is_some() && options.native.is_none() {
                 fail freemix.daemon_arguments.ArgError { message: "--headphone-output requires --native-media" }

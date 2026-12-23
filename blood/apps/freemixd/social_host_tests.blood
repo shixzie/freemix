@@ -1,0 +1,255 @@
+namespace freemixd_main
+
+// All in memory: no socket, process, disk or real environment.
+
+priv const SOCIAL_TOKEN: str = "social-token-0123456789"
+priv const SOCIAL_SOURCES: str = "{\"id\":\"yt\",\"youtube\":{\"live_chat_id\":\"chat-1\"},\"secret_env\":\"FREEMIXD_SOCIAL_YT\",\"interval_ms\":5000},{\"id\":\"sky\",\"bluesky\":{\"post\":\"at://did:plc:abc/app.bsky.feed.post/3k\"}},{\"id\":\"irc\",\"irc\":{\"url\":\"wss://irc.example.org/ws\",\"channel\":\"#show\",\"nick\":\"fm\"}}"
+priv const SOCIAL_TITLE: str = "{\"input\":7,\"template\":\"asset://titles/lower.fmtitle\",\"fields\":[{\"field\":1,\"source\":\"message\",\"max_chars\":5}]}"
+
+priv fn social_text(sources: str, title: str) -> str { "{\"version\":1,\"sources\":[${sources}],\"title\":${title}}" }
+
+priv fn social_plan(text: str) -> SocialLaunch fails { SocialManifestError } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_YT", SOCIAL_TOKEN)
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_LOGIN", "operator-0123456789-0123456789-abc")
+        plan_social(std.bytes.of_str(text).view_of(), feed_logins(), [freemix.types.InputId { value: 9 }])?
+    }
+}
+
+priv fn social_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 5, session_id: 6, role, web: true }
+}
+
+priv fn social_incoming(id: str, body: str, at: u64) -> freemix.social.IncomingMessage {
+    freemix.social.IncomingMessage {
+        provider_id: freemix.social.ProviderId.new("youtube"), account_id: freemix.social.AccountId.new("yt")
+        message_id: freemix.social.MessageId.new(id), author_id: freemix.social.AuthorId.new("a-${id}")
+        author_name: "<b>Ana</b>", author_handle: .None, body: body.clone()
+        created_at: freemix.social.Timestamp.new(at), expires_at: .None
+    }
+}
+
+priv fn social_ask(op: str, id: str) -> SocialAsk { SocialAsk { op: op.clone(), platform: "youtube", source: "yt", message: id.clone() } }
+
+test "social live: the launch file names one platform per source and keeps secrets out" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    assert launch.sources.len() == 3 && launch.sources[0].secret == .Some(SOCIAL_TOKEN.clone()) && launch.sources[1].secret is .None
+    assert social_chat_source(launch, 0) == .Some(2) && social_chat_source(launch, 1) is .None
+    let good = social_text(SOCIAL_SOURCES, SOCIAL_TITLE)
+    let cases: Vec<(str, str, SocialManifestError)> = [
+        ("FREEMIXD_SOCIAL_YT", "HOME", .Source { row: 1, problem: .SecretName }),
+        ("FREEMIXD_SOCIAL_YT", "FREEMIXD_SOCIAL_NONE", .Source { row: 1, problem: .SecretMissing }),
+        ("FREEMIXD_SOCIAL_YT", "FREEMIXD_SOCIAL_LOGIN", .Source { row: 1, problem: .SecretReused }),
+        ("\"id\":\"sky\"", "\"id\":\"yt\"", .Source { row: 2, problem: .Id }),
+        ("wss://", "ws://", .Source { row: 3, problem: .Place }),
+        ("\"interval_ms\":5000", "\"interval_ms\":10", .Source { row: 1, problem: .Interval }),
+        ("\"input\":7", "\"input\":9", .Title(.Taken)),
+        ("\"source\":\"message\"", "\"source\":\"token\"", .Title(.Fields)),
+        ("\"version\":1", "\"version\":2", .Version),
+        ("\"nick\"", "\"password\"", .Invalid),
+    ]
+    for (from, to, want) in cases {
+        let got: Result<SocialLaunch, SocialManifestError> = try social_plan(std.text.replace(good, from, to))
+        assert got is .Err(why) && why == want
+        assert !want.message().contains(SOCIAL_TOKEN)
+    }
+}
+
+test "social live: only an approved and featured message reaches the title, through one commit each" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    provide { SocialDesk.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(feed_show(4, 9))
+        let field = freemix.titles.FieldId.new(1)
+        assert SocialDesk.claim(.None, 10) is .None
+        SocialDesk.open(1_900_000_000_000, 10)
+        let job = SocialDesk.claim(.None, 10).get()?
+        assert job.source == 0 && job.at.ms == 1_900_000_000_000
+        SocialDesk.finish(0, .Ok(freemix.social.SocialRead {
+            messages: [social_incoming("m2", "Second", 2), social_incoming("m1", "First one", 1)]
+        }), 20)
+        assert tick_social(mut core, 200) == 0 && core.revision() == 0
+        let seen = SocialDesk.view(social_caller(.Operator), 0, 200)?
+        assert seen.waiting == 2 && seen.pending[0].message == "m1" && !seen.produce && seen.title == "attached"
+        assert seen.sources[0].state == "live" && seen.sources[0].accepted == 2
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+            assert (try SocialDesk.view(social_caller(role), 0, 200)) is .Err(.Denied)
+            assert (try SocialDesk.act(social_caller(role), social_ask("approve", "m1"), 200)) is .Err(.Denied)
+        }
+        assert (try SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 200)) is .Err(.Conflict)
+        SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 210)?
+        assert (try SocialDesk.act(social_caller(.Operator), social_ask("feature", "m1"), 210)) is .Err(.Denied)
+        assert tick_social(mut core, 300) == 0 && core.revision() == 0
+        SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 310)?
+        assert tick_social(mut core, 400) == 0 && core.revision() == 1
+        assert core.show().titles[0].runtime.value(field) == .Some(.Text("First"))
+        assert tick_social(mut core, 500) == 0 && core.revision() == 1
+
+        // Another operator writes, so ours stops until it is taken back.
+        let input = freemix.types.InputId { value: 7 }
+        let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: core.show().titles[0].runtime.revision(),
+            fields: [freemix.titles.FieldUpdate.new(field, .Text("Manual"))] }
+        assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
+        SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "clear" }, 510)?
+        assert tick_social(mut core, 600) == 1 && tick_social(mut core, 1_200) == 0
+        assert core.show().titles[0].runtime.value(field) == .Some(.Text("Manual"))
+        assert SocialDesk.view(social_caller(.Graphics), 0, 1_200)?.title == "held"
+        assert (try SocialDesk.act(social_caller(.Operator), SocialAsk { op: "resume_title" }, 1_200)) is .Err(.Denied)
+        SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "resume_title" }, 1_200)?
+        assert tick_social(mut core, 1_300) == 0
+        assert core.show().titles[0].runtime.value(field) == .Some(.Text(""))
+
+        // A replaced input ends the mapping for this run.
+        SocialDesk.act(social_caller(.Graphics), social_ask("feature", "m1"), 1_310)?
+        core.engine.runtime_update { mut show => show.inputs[0].generation += 1 }
+        assert tick_social(mut core, 1_400) == 1
+        assert SocialDesk.view(social_caller(.Graphics), 0, 1_400)?.title == "detached"
+    }
+}
+
+priv fn social_unblock(author: str) -> SocialAsk { SocialAsk { op: "unblock", platform: "youtube", source: "yt", author: author.clone() } }
+
+test "social live: only Graphics sees and unblocks authors, and new messages then arrive" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    provide { SocialDesk.Live(launch) } {
+        SocialDesk.open(1_900_000_000_000, 0)
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "One", 1)] }, 0)
+        SocialDesk.act(social_caller(.Operator), social_ask("block", "m1"), 10)?
+        assert SocialDesk.view(social_caller(.Operator), 0, 10)?.blocked.is_empty()
+        let listed = SocialDesk.view(social_caller(.Graphics), 0, 10)?.blocked
+        assert listed.len() == 1 && listed[0].author == "a-m1" && listed[0].name == "<b>Ana</b>" && listed[0].source == "yt"
+        let again = social_incoming("m2", "Two", 2)
+        again.author_id = freemix.social.AuthorId.new("a-m1")
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [again] }, 20)
+        assert SocialDesk.view(social_caller(.Graphics), 0, 20)?.waiting == 0
+        for role in [freemix.protocol.Role.Operator, .Viewer, .Audio, .Replay] {
+            assert (try SocialDesk.act(social_caller(role), social_unblock("a-m1"), 30)) is .Err(.Denied)
+        }
+        assert (try SocialDesk.act(social_caller(.Graphics), social_unblock(""), 30)) is .Err(.Malformed)
+        assert SocialDesk.view(social_caller(.Graphics), 0, 30)?.blocked.len() == 1
+        SocialDesk.act(social_caller(.Graphics), social_unblock("a-m1"), 40)?
+        assert (try SocialDesk.act(social_caller(.Graphics), social_unblock("a-m1"), 40)) is .Err(.Conflict)
+        let third = social_incoming("m3", "Three", 3)
+        third.author_id = freemix.social.AuthorId.new("a-m1")
+        SocialDesk.take(0, freemix.social.SocialRead { messages: [third] }, 50)
+        let open = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+        assert open.blocked.is_empty() && open.waiting == 1 && open.pending[0].message == "m3"
+    }
+}
+
+test "social live: unblocking on the page needs the device, its form key and Graphics" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let graphics = social_device("g")
+    let operator = social_device("o")
+    let tokens = [
+        freemix.api.TokenBinding { token: graphics.clone(), caller: social_caller(.Graphics) },
+        freemix.api.TokenBinding { token: operator.clone(), caller: social_caller(.Operator) },
+    ].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens) } {
+        provide { SocialRoutes(true) } {
+            provide { http.Exchange.FromApp } {
+                SocialDesk.open(1_900_000_000_000, 0)
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "One", 1)] }, 0)
+                SocialDesk.act(social_caller(.Operator), social_ask("block", "m1"), 0)?
+                let server = http.TestServer.new()?
+                let form = "op=unblock&platform=youtube&source=yt&author=a-m1"
+                let keys: Vec<str> = []
+                for device in [operator.clone(), graphics.clone()] {
+                    let html = server.call(http.TestReq.get("/social").header("Host", "studio.local").header("Cookie", "__Host-freemix-device=${device}")).body_text()?
+                    assert html.contains("Unblock author") == (device == graphics) && !html.contains("<b>Ana")
+                    // The queue is empty, so only Graphics has a form to read a key from.
+                    if (try std.text.find(html, "name='csrf' value='")) is .Ok(at) { keys.push(html[at + 19..at + 83].clone()) }
+                }
+                assert keys.len() == 1
+                let good = "${form}&csrf=${keys[0]}"
+                assert server.call(social_post(form, graphics, "https://studio.local")).status == 403
+                assert server.call(social_post(good, graphics, "https://evil.example")).status == 403
+                assert server.call(social_post(good, operator, "https://studio.local")).status == 403
+                assert server.call(social_post(good, social_device("x"), "https://studio.local")).status == 401
+                // An operator's own valid key does not help either.
+                let fixed = social_key()
+                let theirs = social_csrf(fixed, operator, "studio.local")
+                let denied = server.call(social_post("${form}&csrf=${theirs}", operator, "https://studio.local"))
+                assert denied.status == 403 && denied.body_text()?.contains("Your role cannot do this.")
+                let body = "{\"op\":\"unblock\",\"platform\":\"youtube\",\"source\":\"yt\",\"author\":\"a-m1\"}"
+                assert server.call(http.TestReq.post("/v1/social/action").header("Authorization", "Bearer ${operator}").body_text(body)).status == 403
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.blocked.len() == 1
+                assert server.call(social_post(good, graphics, "https://studio.local")).status == 303
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.blocked.is_empty()
+                assert server.call(http.TestReq.post("/v1/social/action").header("Authorization", "Bearer ${graphics}").body_text(body)).status == 409
+            }
+        }
+    }
+}
+
+priv layer SocialInnerApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/hello", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(404, "none") }
+}
+
+priv fn social_device(letter: str) -> str { "fmd1_${std.text.repeat(letter, 43)}" }
+
+priv fn social_post(body: str, device: str, origin: str) -> http.TestReq {
+    http.TestReq.post("/social/action").header("Host", "studio.local").header("Origin", origin)
+        .header("Content-Type", "application/x-www-form-urlencoded").header("Cookie", "__Host-freemix-device=${device}").body_text(body)
+}
+
+test "social live: the page and the API check who asks before they show or change anything" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let graphics = social_device("g")
+    let viewer = social_device("v")
+    let tokens = [
+        freemix.api.TokenBinding { token: graphics.clone(), caller: social_caller(.Graphics) },
+        freemix.api.TokenBinding { token: viewer.clone(), caller: social_caller(.Viewer) },
+    ].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens) } {
+        provide { SocialRoutes(true) } {
+            provide { http.Exchange.FromApp } {
+                SocialDesk.open(1_900_000_000_000, 0)
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [social_incoming("m1", "<script>x</script>", 1)] }, 0)
+                let server = http.TestServer.new()?
+                assert server.call(http.TestReq.get("/social").header("Host", "studio.local")).status == 401
+                assert server.call(http.TestReq.get("/social").header("Host", "studio.local").header("Cookie", "__Host-freemix-device=${viewer}")).status == 403
+                let page = server.call(http.TestReq.get("/social").header("Host", "studio.local").header("Cookie", "__Host-freemix-device=${graphics}"))
+                let html = page.body_text()?
+                assert page.status == 200 && page.has_header("Content-Security-Policy")
+                assert html.contains("&lt;script&gt;") && !html.contains("<script") && !html.contains("<b>Ana")
+                assert !html.contains(graphics) && !html.contains(SOCIAL_TOKEN)
+                let start = std.text.find(html, "name='csrf' value='")? + 19
+                let csrf: str = html[start..start + 64].clone()
+                let form = "op=approve&platform=youtube&source=yt&message=m1"
+                assert server.call(social_post("${form}&csrf=${csrf}", graphics, "https://evil.example")).status == 403
+                assert server.call(social_post(form, graphics, "https://studio.local")).status == 403
+                // A form made for one device does not work for another.
+                assert server.call(social_post("${form}&csrf=${csrf}", viewer, "https://studio.local")).status == 403
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.waiting == 1
+                assert server.call(social_post("${form}&csrf=${csrf}", graphics, "https://studio.local")).status == 303
+                assert SocialDesk.view(social_caller(.Graphics), 0, 0)?.waiting == 0
+
+                assert server.call(http.TestReq.get("/v1/social/desk")).status == 401
+                assert server.call(http.TestReq.get("/v1/social/desk").header("Cookie", "__Host-freemix-device=${graphics}")).status == 403
+                assert server.call(http.TestReq.get("/v1/social/desk").header("Authorization", "Bearer ${viewer}")).status == 403
+                let api = server.call(http.TestReq.get("/v1/social/desk").header("Authorization", "Bearer ${graphics}"))
+                assert api.status == 200 && api.body_text()?.contains("\"approved\":[{\"platform\":\"youtube\"") && !api.body_text()?.contains(SOCIAL_TOKEN)
+                let act = http.TestReq.post("/v1/social/action").header("Authorization", "Bearer ${graphics}")
+                assert server.call(act.clone().body_text("{\"op\":\"feature\",\"platform\":\"youtube\",\"source\":\"yt\",\"message\":\"m1\"}")).status == 200
+                assert server.call(act.clone().body_text("{\"op\":\"feature\",\"platform\":\"youtube\",\"source\":\"yt\",\"message\":\"m9\"}")).status == 404
+                assert server.call(act.clone().body_text("{\"op\":\"delete\"}")).status == 400
+                assert server.call(http.TestReq.get("/other")).status == 404
+            }
+        }
+    }
+}
+
+test "social live: a poll reads once, reports only a code and stops after closing" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    provide { std.sys.Clock.Test, SocialDesk.Live(launch), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        SocialDesk.open(1_900_000_000_000, 0)
+        http.ClientStubCtrl.on(.Get, .Url { url: launch.sources[0].place.request(.None).get()?.url }, 401, "{\"error\":\"${SOCIAL_TOKEN}\"}")
+        assert social_poll_once(launch)
+        let report = SocialDesk.view(social_caller(.Operator), 0, 0)?
+        assert report.sources[0].state == "denied" && report.sources[0].fault == .Some("denied")
+        assert !std.json.encode(report).contains(SOCIAL_TOKEN)
+        SocialDesk.close()
+        assert !social_poll_once(launch) && SocialDesk.closed()
+    }
+}

@@ -17,6 +17,17 @@ priv const GUEST_AUDIO_PATH: str = "/guest/audio.js"
 @derive(std.Json)
 priv struct GuestMediaKey { token: str, generation: u64 }
 
+/// The largest body each path takes. The router has it too, and refuses a
+/// longer one from its headers, before a byte of it is kept. The other paths
+/// of this listener keep the server's own limit.
+priv fn guest_media_most(path: str) -> u64 {
+    match path {
+        "/v1/guest/media/sound" => freemix.guest.MEDIA_REQUEST_HEAD + freemix.guest.MAX_MEDIA_SAMPLES * 2,
+        "/v1/guest/media/picture" => freemix.guest.MEDIA_REQUEST_HEAD + freemix.guest.MAX_MEDIA_JPEG,
+        _ => freemix.protocol.MAX_GUEST_BODY_BYTES,
+    }
+}
+
 /// The answer to a media request that did not come from our own page.
 priv fn guest_media_blocked(req: http.Request, most: u64) -> Option<http.Response> {
     if req.method() != .Post { return .Some(http.Response.wrong_method("POST")) }
@@ -26,7 +37,7 @@ priv fn guest_media_blocked(req: http.Request, most: u64) -> Option<http.Respons
     if std.text.ascii_lower_str(std.text.trim(req.header("Content-Type") ?? "")) != "application/octet-stream" {
         return .Some(guest_json(415, "{\"refusal\":\"Malformed\"}"))
     }
-    if req.body_bytes().len() > freemix.guest.MEDIA_REQUEST_HEAD + most { return .Some(guest_json(413, "{\"refusal\":\"Malformed\"}")) }
+    if req.body_bytes().len() > most { return .Some(guest_json(413, "{\"refusal\":\"Malformed\"}")) }
     .None
 }
 
@@ -79,8 +90,7 @@ priv fn guest_media_route(path: str, req: http.Request) -> http.Response needs {
         return match (try open_guest_link(req)) { .Ok(body) => guest_json(200, body), .Err(refusal) => guest_refusal(refusal) }
     }
     let sound = path == "/v1/guest/media/sound"
-    let most = if sound { freemix.guest.MAX_MEDIA_SAMPLES * 2 } else { freemix.guest.MAX_MEDIA_JPEG }
-    if guest_media_blocked(req, most) is .Some(answer) { return answer }
+    if guest_media_blocked(req, guest_media_most(path)) is .Some(answer) { return answer }
     match (try guest_media_exchange(req, sound)) { .Ok(bytes) => guest_media_bytes(move bytes), .Err(refusal) => guest_refusal(refusal) }
 }
 
@@ -108,7 +118,9 @@ priv layer GuestMediaRoutes(tls: bool): http.App needs { http.App, freemix.guest
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         b.add(.Get, GUEST_AUDIO_PATH, b.len().to_u32())?
-        for path in GUEST_MEDIA_PATHS { b.add(.Post, path, b.len().to_u32())? }
+        for path in GUEST_MEDIA_PATHS {
+            b.add(.Post, path, b.len().to_u32(), http.RoutePolicy { max_body: .Some(guest_media_most(path)) })?
+        }
     }
 
     fn handle(mut req: http.Request) -> http.Response {

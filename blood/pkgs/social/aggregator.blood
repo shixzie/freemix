@@ -162,6 +162,12 @@ priv fn same_key(a: MessageKey, b: MessageKey) -> bool {
         && a.message_id.value == b.message_id.value
 }
 
+@derive(Eq, Hash, Show)
+priv struct MessageOrigin {
+    provider_id: ProviderId
+    account_id: AccountId
+}
+
 /// In-memory aggregation and moderation state.
 pub struct SocialAggregator {
     priv queue_capacity: u64
@@ -171,9 +177,15 @@ pub struct SocialAggregator {
     priv message_order: Vec<MessageKey>
     priv pending: Vec<MessageKey>
     priv blocked_authors: Set<BlockedAuthor>
+    /// What blocked authors called themselves, for the list. Not in the
+    /// document, so a restored desk shows their ids.
+    priv blocked_names: Map<BlockedAuthor, str>
     priv providers: Map<ProviderId, ProviderState>
     priv rate_records: Vec<ProviderRateRecord>
     priv backoff_records: Vec<ProviderBackoffRecord>
+    /// The newest message forgotten per account. Anything up to it was seen,
+    /// so a platform that repeats old messages cannot bring them back.
+    priv floors: Map<MessageOrigin, u64>
 }
 
 pub fn SocialAggregator.new(queue_capacity: u64, policy: ContentPolicy) -> SocialAggregator {
@@ -185,9 +197,11 @@ pub fn SocialAggregator.new(queue_capacity: u64, policy: ContentPolicy) -> Socia
         message_order: Vec.new(),
         pending: Vec.new(),
         blocked_authors: Set.new(),
+        blocked_names: Map.new(),
         providers: Map.new(),
         rate_records: Vec.new(),
         backoff_records: Vec.new(),
+        floors: Map.new(),
     }
 }
 
@@ -285,6 +299,10 @@ pub fn SocialAggregator.ingest(
 ) -> IngestOutcome fails { SocialError } {
     let key = incoming.key()
     if agg.messages.contains(key.clone()) {
+        return IngestOutcome.Duplicate(key)
+    }
+    let origin = MessageOrigin { provider_id: incoming.provider_id.clone(), account_id: incoming.account_id.clone() }
+    if agg.floors.lookup(origin) is .Some(floor) && incoming.created_at.ms <= floor {
         return IngestOutcome.Duplicate(key)
     }
     if agg.cross_provider_dedup is .Some(dedup) {
@@ -392,11 +410,13 @@ pub fn SocialAggregator.block(mut agg: SocialAggregator, key: MessageKey) -> () 
     if !is_pending {
         fail SocialError.MessageNotPending(key.clone())
     }
-    agg.blocked_authors.insert(BlockedAuthor {
+    let author = BlockedAuthor {
         provider_id: key.provider_id.clone(),
         account_id: key.account_id.clone(),
         author_id: message.author_id.clone(),
-    })
+    }
+    agg.blocked_authors.insert(author.clone())
+    agg.blocked_names.insert(author, message.author_name.clone())
     transition_pending(mut agg, key, ModerationState.Blocked)?
 }
 
@@ -407,11 +427,13 @@ pub fn SocialAggregator.unblock_author(
     account_id: AccountId,
     author_id: AuthorId,
 ) -> bool {
-    agg.blocked_authors.remove(BlockedAuthor {
+    let author = BlockedAuthor {
         provider_id: provider_id.clone(),
         account_id: account_id.clone(),
         author_id: author_id.clone(),
-    })
+    }
+    agg.blocked_names.remove(author)
+    agg.blocked_authors.remove(author)
 }
 
 pub fn SocialAggregator.is_author_blocked(

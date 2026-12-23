@@ -17,7 +17,9 @@ async function start(host){
   const t=(en,sp)=>host.language==='es'?sp:en;
   const began=performance.now();
   let key='',flags=0,over=false,tracks=host.tracks,good=began,trip=null,sent=0,counted=began,rate=null;
-  let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6;
+  let source=null,mic=null,heard=null,pcm=[],seen=null,screen=null,quality=.6,turn=0;
+  // The requests that carry sound or a picture now.
+  const carrying={sound:null,picture:null};
   const audio=new AudioContext();
   // Never shown: the camera as it is, and the small copy that is sent.
   const camera=document.createElement('video'),small=document.createElement('canvas'),big=document.createElement('canvas');
@@ -37,9 +39,18 @@ async function start(host){
     pcm=[];
   }
 
+  /// Stops an upload of what may no longer be sent.
+  function withdraw(what){
+    if(carrying[what])carrying[what].abort('withdrawn');
+    carrying[what]=null;
+  }
+
   /// Follows the tracks and the studio's word.
   function apply(){
-    if(source&&(!sendsSound()||heard!==tracks.audio))stopSound();
+    if(!sendsSound()||(heard&&heard!==tracks.audio)){
+      withdraw('sound');
+      if(source)stopSound();
+    }
     if(sendsSound()&&!source){
       try{
         heard=tracks.audio;
@@ -58,6 +69,8 @@ async function start(host){
     }
     const wanted=sendsPicture()?tracks.video:null;
     if(seen!==wanted){
+      withdraw('picture');
+      turn++;
       seen=wanted;
       camera.srcObject=seen?new MediaStream([seen]):null;
       if(seen)camera.play().catch(()=>{});
@@ -85,6 +98,7 @@ async function start(host){
     const body=new Blob([head.buffer,...parts]);
     const cut=new AbortController(),stop=()=>cut.abort(),timer=setTimeout(stop,8000);
     host.signal.addEventListener('abort',stop);
+    if(parts.length)carrying[what]=cut;
     let refusal='Network',data=null;
     try{
       const r=await host.fetch(PATH+what,{method:'POST',headers:{'Content-Type':'application/octet-stream',[KEY]:key},body,signal:cut.signal});
@@ -93,7 +107,9 @@ async function start(host){
     }catch(e){}
     clearTimeout(timer);
     host.signal.removeEventListener('abort',stop);
-    if(over)return null;
+    if(carrying[what]===cut)carrying[what]=null;
+    // Withdrawn here, so the connection is not at fault.
+    if(over||(!data&&cut.signal.reason==='withdrawn'))return null;
     const now=performance.now();
     if(data&&data.byteLength>=16&&data.getUint8(0)===1){
       good=now;
@@ -144,10 +160,11 @@ async function start(host){
 
   async function pictureLoop(){
     for(let seq=1;!over;seq++){
-      const from=performance.now(),of=tracks.video;
+      const from=performance.now(),mine=turn;
       let photo=sendsPicture()?await snap():null;
-      // Sharing may have stopped while the picture was made.
-      if(!sendsPicture()||of!==tracks.video)photo=null;
+      // Sharing may have stopped while the picture was made, and even begun
+      // again. Then this one is from before.
+      if(!sendsPicture()||mine!==turn)photo=null;
       if(photo&&photo.size>131072){quality=Math.max(.2,quality-.1);photo=null;}
       if(over)return;
       const back=await exchange('picture',seq,photo?[photo]:[]);

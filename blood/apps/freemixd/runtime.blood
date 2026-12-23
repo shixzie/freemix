@@ -50,7 +50,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost, freemix.server.PtzHost, SurfaceShow
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue, DataFeeds, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
+        TitlePreviewQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let delay_answers: std.sync.Mutex<freemix.control.LiveDelayReceipts> = delay_receipts(initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
@@ -283,7 +283,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             update_inputs(media, mut core)
             let result = freemix.control.tick_control(mut core, frame, now_ms)
             if (media.with { live => live.ptz_granted }) { ptz_bind_show(core, now_ms) }
-            let failures = tick_feeds(mut core, now_ms)
+            let failures = tick_feeds(mut core, now_ms, SocialDesk.enabled())
+            failures += tick_social(mut core, now_ms)
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
             failures += commit_media_steps(mut core, media, delivered.view_of())
             if replay_return(media, mut core) == .Waiting { failures += 1 }

@@ -20,7 +20,7 @@ test "ptz integration: closing the granted input stops the camera before the nex
     let live = new_media()
     live.ptz_granted = true
     let cfg = ptz_boot(ph_grants(3), freemix.engine.authority_show_view(core.engine), 5)?
-    provide { TestViscaNetwork, std.sys.MemFs, freemix.auth.AuthGate.Memory, TitlePreviewQueue.Off, DataFeeds.Off, DetachedGuestsAndDiscs } {
+    provide { TestViscaNetwork, std.sys.MemFs, freemix.auth.AuthGate.Memory, TitlePreviewQueue.Off, DataFeeds.Off, DetachedLiveDesks } {
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, freemix.playback.LiveClips.Off } {
     provide { freemix.ptz.PtzDesk.Live(cfg), DaemonControlLayer(core, move live) } {
         ptz_bind_show(core, 0)

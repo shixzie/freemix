@@ -1,0 +1,45 @@
+namespace freemixd_main
+
+test "paired media: launch keeps drawing and moderation grants separate" {
+    let args = mounted_options()
+    args.push("--telestrator=4")
+    args.push("--social=/private/chat.json")
+    let options = opt_serve(args)?
+    assert options.telestrator.input == .Some(4) && options.social_file == .Some("/private/chat.json")
+    assert !describe_runtime_options(options).contains("chat.json")
+    for word in ["--dvd=4=/private/film/VIDEO_TS", "--presentation=4=/private/film.pptx", "--guest-voice=4",
+        "--control-surface=/private/chat.json", "--data-feeds=/private/chat.json", "--social=/private/more.json"] {
+        let conflict = args.clone()
+        conflict.push(word.clone())
+        let reason = opt_error(conflict)
+        assert !reason.is_empty() && !reason.contains("/private/")
+    }
+    for word in ["--social=/private/chat.json", "--telestrator=4"] {
+        let unpaired = opt_strings(["serve", "show.freemix", "--port=8123", "--native-media", word.clone()])
+        assert opt_error(unpaired).contains("Admin")
+    }
+}
+
+test "paired media: the two desks admit only their own bounded requests" {
+    let p = draw_project()?
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let tokens = [draw_token("a", 1, .Graphics)].to_vec()
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialInnerApp, freemix.api.TokenAuthenticator.Memory(tokens),
+        SocialDesk.Live(launch), TelestratorDesk.Live(telestrator_seed(draw_launch(), p, 55)) } {
+        SocialDesk.open(20_000, 0)
+        provide { SocialRoutes(true), TelestratorRoutes(true), http.Exchange.FromApp } {
+            let client = http.TestServer.new()?
+            let token = draw_device("a")
+            assert client.call(draw_open("/draw", token)).status == 200
+            assert client.call(draw_open("/social", token)).status == 200
+            for (path, limit) in [(SOCIAL_FORM, SOCIAL_MAX_FORM_BYTES), (SOCIAL_API_ACT, SOCIAL_MAX_FORM_BYTES),
+                (TELESTRATOR_INK, TELESTRATOR_BODY_BYTES), (TELESTRATOR_API, TELESTRATOR_BODY_BYTES)] {
+                let body = Vec.filled(limit + 1, 97u8)
+                let answer = client.call(http.TestReq.post(path).body_bytes(body))
+                assert answer.status == 413 && answer.closed
+            }
+        }
+        SocialDesk.close()
+        TelestratorDesk.close()
+    }
+}

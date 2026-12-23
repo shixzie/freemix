@@ -238,12 +238,13 @@ pub fn Board.apply(mut b: Board, operation: Operation) -> ApplyOutcome fails { M
     }
     let oi: u64 = 0
     while oi < b.operations.len() {
-        let previous = b.operations[oi].clone()
-        if previous.id.value == operation.id.value || previous.sequence == operation.sequence {
-            if previous == operation {
+        // Compared in place: a retained operation can hold a whole stroke.
+        let same_id = b.operations[oi].id.value == operation.id.value
+        if same_id || b.operations[oi].sequence == operation.sequence {
+            if b.operations[oi] == operation {
                 return .Duplicate
             }
-            if previous.id.value == operation.id.value {
+            if same_id {
                 fail ModelError.OperationIdConflict(operation.id)
             }
             fail ModelError.SequenceConflict(operation.sequence)

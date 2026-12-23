@@ -1,0 +1,491 @@
+namespace freemixd_main
+
+// The live moderation desk. One mutex guards it and is never held across I/O,
+// parsing, page rendering or the project authority. The frame thread may take
+// it while it holds the authority lock, never the other way round.
+
+/// Decided messages kept for the page and for duplicate checks.
+priv const SOCIAL_KEEP: u64 = 2_000
+priv const SOCIAL_KEEP_SLACK: u64 = 200
+priv const SOCIAL_TICK_GAP_MS: u64 = 100
+priv const SOCIAL_TITLE_RETRY_MS: u64 = 500
+pub const SOCIAL_PAGE_ROWS: u64 = 25
+/// Data feeds number their batches from 1 and share the receipt names. This
+/// start keeps ours apart and still exact in a JSON number.
+priv const SOCIAL_BATCH_BASE: u64 = 4_503_599_627_370_496
+
+/// One read or one chat connection to run. The worker takes the secret from
+/// the launch, so none passes through here.
+pub struct SocialJob { source: u64, cursor: Option<str>, at: freemix.social.Timestamp }
+
+@derive(Copy, Eq, Show)
+pub enum SocialRefusal { Denied, Malformed, Gone, Conflict, Full, NotHeld, Unavailable }
+
+pub fn SocialRefusal.token(r: SocialRefusal) -> str {
+    match r {
+        .Denied => "denied"
+        .Malformed => "malformed"
+        .Gone => "message_gone"
+        .Conflict => "message_changed"
+        .Full => "rotation_full"
+        .NotHeld => "title_not_held"
+        .Unavailable => "unavailable"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SocialAsk {
+    /// `approve`, `reject`, `block`, `hide`, `unhide`, `feature`, `rotate`,
+    /// `unrotate`, `unblock`, `clear` or `resume_title`.
+    op: str
+    platform: str = ""
+    source: str = ""
+    message: str = ""
+    /// For `unblock` only, in place of `message`.
+    author: str = ""
+}
+
+/// Redacted: codes and counts, never an address, chat name or server text.
+@derive(std.Json)
+pub struct SocialSourceReport {
+    id: str
+    platform: str
+    state: str
+    fault: Option<str>
+    failures: u64
+    next_ms: Option<u64>
+    accepted: u64
+    refused: u64
+}
+
+@derive(std.Json)
+pub struct SocialRow {
+    platform: str
+    source: str
+    message: str
+    author: str
+    handle: Option<str>
+    body: str
+    at_ms: u64
+    hidden: bool
+    on_air: bool
+    in_rotation: bool
+}
+
+@derive(std.Json)
+pub struct SocialBlockedRow { platform: str, source: str, author: str, name: str }
+
+@derive(std.Json)
+pub struct SocialView {
+    sources: Vec<SocialSourceReport>
+    /// `none`, `waiting`, `attached`, `held` or `detached`.
+    title: str
+    offset: u64
+    waiting: u64
+    pending: Vec<SocialRow>
+    approved: Vec<SocialRow>
+    /// Empty for callers that cannot unblock.
+    blocked: Vec<SocialBlockedRow>
+    /// What the caller may do.
+    moderate: bool
+    produce: bool
+}
+
+priv struct SocialFeed { schedule: freemix.social.SocialSchedule, accepted: u64 = 0, refused: u64 = 0 }
+
+priv struct SocialTitleState {
+    slot: FeedSlotState = .Waiting
+    revision: u64 = 0
+    /// The on-air change that the title shows.
+    shown: u64 = 0
+    batches: u64 = 0
+    issued: Option<(u64, u64)> = .None
+    retry_ms: u64 = 0
+    /// Somebody else changed the title first. An operator must take it back.
+    held: bool = false
+}
+
+priv struct SocialState {
+    desk: freemix.social.ModerationDesk
+    feeds: Vec<SocialFeed>
+    title: SocialTitleState = SocialTitleState {}
+    /// Wall and monotonic time at `open`. The desk refuses a clock that goes
+    /// back, so its time is the first plus what has passed on the second.
+    opened: Option<(u64, u64)> = .None
+    stamp: u64 = 0
+    now_ms: u64 = 0
+    closed: bool = false
+}
+
+pub shareable service SocialDesk default SocialDesk.Off {
+    fn enabled() -> bool
+    fn closed() -> bool
+    /// Nothing is read before this.
+    fn open(wall_ms: u64, now_ms: u64)
+    /// A due source: `chat` names one that holds a connection, and `None`
+    /// takes any polled one. Each claim ends in `finish`.
+    fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob>
+    fn stamp(now_ms: u64) -> freemix.social.Timestamp
+    fn connected(source: u64)
+    fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64)
+    fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64)
+    /// Frame thread only.
+    fn tick(now_ms: u64)
+    fn wanted() -> Option<freemix.types.InputId>
+    fn bind(target: Option<FeedTarget>)
+    fn ready(now_ms: u64) -> Option<FeedBatch>
+    fn settle(batch: u64, outcome: FeedOutcome) -> bool
+    fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal }
+    fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal }
+    fn close()
+}
+
+pub layer SocialDesk.Off: SocialDesk {
+    fn enabled() -> bool { false }
+    fn closed() -> bool { true }
+    fn open(wall_ms: u64, now_ms: u64) {}
+    fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> { .None }
+    fn stamp(now_ms: u64) -> freemix.social.Timestamp { freemix.social.Timestamp.new(0) }
+    fn connected(source: u64) {}
+    fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64) {}
+    fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64) {}
+    fn tick(now_ms: u64) {}
+    fn wanted() -> Option<freemix.types.InputId> { .None }
+    fn bind(target: Option<FeedTarget>) {}
+    fn ready(now_ms: u64) -> Option<FeedBatch> { .None }
+    fn settle(batch: u64, outcome: FeedOutcome) -> bool { false }
+    fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal } { fail SocialRefusal.Unavailable }
+    fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {
+        fail SocialRefusal.Unavailable
+    }
+    fn close() {}
+}
+
+/// Graphics decides what goes on a title, so it also decides here. An operator
+/// moderates only. Every other role sees nothing: the queue holds text that
+/// nobody has checked.
+priv fn social_role(role: freemix.protocol.Role) -> freemix.social.Role {
+    match role {
+        .Admin => .Admin
+        .Graphics => .Producer
+        .Operator => .Moderator
+        .Viewer | .Audio | .Replay => .Viewer
+    }
+}
+
+priv fn social_command(ask: SocialAsk) -> Option<freemix.social.DeskCommand> {
+    if ask.op == "clear" { return .Some(.ClearOnAir) }
+    if ask.op == "unblock" {
+        if ask.platform.is_empty() || ask.source.is_empty() || ask.author.is_empty() || ask.author.len() > 512 { return .None }
+        return .Some(.Unblock { provider_id: freemix.social.ProviderId.new(ask.platform)
+            account_id: freemix.social.AccountId.new(ask.source), author_id: freemix.social.AuthorId.new(ask.author) })
+    }
+    if ask.platform.is_empty() || ask.source.is_empty() || ask.message.is_empty() || ask.message.len() > 512 { return .None }
+    let key = freemix.social.MessageKey.new(freemix.social.ProviderId.new(ask.platform), freemix.social.AccountId.new(ask.source),
+        freemix.social.MessageId.new(ask.message))
+    match ask.op {
+        "approve" => .Some(.Approve(key))
+        "reject" => .Some(.Reject { key, reason: "moderator" })
+        "block" => .Some(.Block(key))
+        "hide" => .Some(.Hide(key))
+        "unhide" => .Some(.Unhide(key))
+        "feature" => .Some(.Feature(key))
+        "rotate" => .Some(.AddToRotation(key))
+        "unrotate" => .Some(.RemoveFromRotation(key))
+        _ => .None
+    }
+}
+
+priv fn social_refusal(error: freemix.social.DeskError) -> SocialRefusal {
+    match error {
+        .PermissionDenied { .. } | .UnknownOperator(_) => .Denied
+        .Social(.MessageNotFound(_)) => .Gone
+        .RotationFull { .. } => .Full
+        .ClockRegression { .. } => .Unavailable
+        _ => .Conflict
+    }
+}
+
+priv fn social_rows(rows: Vec<freemix.social.DeskRow>) -> Vec<SocialRow> {
+    let out: Vec<SocialRow> = []
+    for row in rows {
+        out.push(SocialRow {
+            platform: row.message.key.provider_id.as_str(), source: row.message.key.account_id.as_str()
+            message: row.message.key.message_id.as_str(), author: row.message.author_name.clone()
+            handle: row.message.author_handle.clone(), body: row.message.body.clone(), at_ms: row.message.created_at.ms
+            hidden: row.hidden, on_air: row.on_air, in_rotation: row.in_rotation
+        })
+    }
+    out
+}
+
+priv fn social_blocked(rows: Vec<freemix.social.BlockedRow>) -> Vec<SocialBlockedRow> {
+    let out: Vec<SocialBlockedRow> = []
+    for row in rows {
+        out.push(SocialBlockedRow {
+            platform: row.author.provider_id.as_str(), source: row.author.account_id.as_str()
+            author: row.author.author_id.as_str(), name: row.name.clone()
+        })
+    }
+    out
+}
+
+priv fn social_now(mut m: SocialState, now_ms: u64) -> freemix.social.Timestamp {
+    if now_ms > m.now_ms { m.now_ms = now_ms }
+    if m.opened is .Some((wall, mono)) { m.stamp = std.num.max(m.stamp, wall.saturating_add(now_ms.saturating_sub(mono))) }
+    freemix.social.Timestamp.new(m.stamp)
+}
+
+priv fn social_ingest(mut m: SocialState, launch: SocialLaunch, source: u64, read: freemix.social.SocialRead, now_ms: u64) {
+    let now = social_now(mut m, now_ms)
+    let provider = freemix.social.ProviderId.new(launch.sources[source].place.platform())
+    let account = freemix.social.AccountId.new(launch.sources[source].id)
+    if read.cleared { let _ = try m.desk.withdraw_account(provider, account, now) }
+    let messages = read.messages.clone()
+    // Some platforms answer newest first; the queue shows the oldest first.
+    messages.sort_by { (a: freemix.social.IncomingMessage, b: freemix.social.IncomingMessage) -> std.Ordering =>
+        if a.created_at.ms < b.created_at.ms { .Less } else if a.created_at.ms > b.created_at.ms { .Greater } else { .Equal }
+    }
+    for message in messages {
+        match (try m.desk.ingest(message, now)) {
+            .Ok(.Accepted(_)) => m.feeds[source].accepted += 1
+            .Ok(.Duplicate(_)) => {}
+            .Err(_) => m.feeds[source].refused += 1
+        }
+    }
+    for id in read.withdrawn { let _ = try m.desk.withdraw(freemix.social.MessageKey.new(provider, account, id), now) }
+    for author in read.removed_authors { let _ = try m.desk.withdraw_author(provider, account, author, now) }
+    if m.desk.message_count() > SOCIAL_KEEP + SOCIAL_KEEP_SLACK { let _ = m.desk.trim(SOCIAL_KEEP) }
+}
+
+/// The input must be the one first seen and must have every mapped text field.
+priv fn social_bind(link: SocialTitleLink, state: FeedSlotState, target: Option<FeedTarget>) -> (FeedSlotState, u64) {
+    let .Some(found) = target else { return (.Detached, 0) }
+    if found.binding.input != link.input || found.binding.template_uri != link.template_uri { return (.Detached, 0) }
+    let generation = found.binding.generation
+    if state is .Sealed { generation: first } && first != generation { return (.Detached, 0) }
+    let .Some(design) = found.design else { return (.Sealed { generation }, 0) }
+    for field in link.fields {
+        if !(design.fields.any { have => have.0 == field && have.1 == freemix.titles.FieldType.Text }) { return (.Detached, 0) }
+    }
+    (.Attached { generation }, design.revision)
+}
+
+priv fn social_batch(mut m: SocialState, link: SocialTitleLink, generation: u64) -> Option<FeedBatch> {
+    let values = m.desk.on_air_fields(link.mapping) catch { _ => return .None }
+    let fields: Vec<freemix.titles.FieldUpdate> = []
+    for (name, value) in values {
+        let id = std.num.parse_u64(name) catch { _ => return .None }
+        let .Text(text) = value else { return .None }
+        fields.push(freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(id), .Text(text.clone())))
+    }
+    m.title.batches += 1
+    let id = SOCIAL_BATCH_BASE + m.title.batches
+    m.title.issued = .Some((id, m.desk.on_air_generation()))
+    .Some(FeedBatch {
+        id, mapping: "social", stale: false
+        binding: FeedBinding { input: link.input, generation, template_uri: link.template_uri.clone() }
+        command: .SetTitleFields { input: link.input, expected_revision: m.title.revision, fields }
+    })
+}
+
+priv fn social_title_token(launch: SocialLaunch, title: SocialTitleState) -> str {
+    if launch.title is .None { return "none" }
+    match title.slot {
+        .Detached => "detached"
+        .Attached { .. } => if title.held { "held" } else { "attached" }
+        _ => "waiting"
+    }
+}
+
+priv fn social_reports(m: SocialState, launch: SocialLaunch, now_ms: u64) -> Vec<SocialSourceReport> {
+    let out: Vec<SocialSourceReport> = []
+    for i in 0..m.feeds.len() {
+        let feed = m.feeds[i]
+        let fault: Option<str> = match feed.schedule.fault { .Some(f) => .Some(f.code()), .None => .None }
+        out.push(SocialSourceReport {
+            id: launch.sources[i].id.clone(), platform: launch.sources[i].place.platform(), state: feed.schedule.state.token(), fault
+            failures: feed.schedule.failures.to_u64(), next_ms: feed.schedule.next_in(now_ms), accepted: feed.accepted, refused: feed.refused
+        })
+    }
+    out
+}
+
+priv fn social_state(launch: SocialLaunch) -> std.sync.Mutex<SocialState> {
+    let feeds: Vec<SocialFeed> = []
+    for source in launch.sources { feeds.push(SocialFeed { schedule: freemix.social.SocialSchedule.new(source.interval_ms) }) }
+    std.sync.Mutex.new(SocialState { desk: launch.desk.clone(), feeds })
+}
+
+pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
+    let state: std.sync.Mutex<SocialState> = social_state(launch)
+
+    fn enabled() -> bool { true }
+    fn closed() -> bool { state.with { m => m.closed } }
+
+    fn open(wall_ms: u64, now_ms: u64) {
+        state.with { mut m => if m.opened is .None { m.opened = .Some((wall_ms, now_ms)) } }
+    }
+
+    fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> {
+        state.with { mut m =>
+            if m.closed || m.opened is .None { return Option<SocialJob>.None }
+            for i in 0..m.feeds.len() {
+                let mine = match chat { .Some(at) => at == i, .None => !launch.sources[i].place.is_chat() }
+                if !mine || !m.feeds[i].schedule.claim(now_ms) { continue }
+                let at = social_now(mut m, now_ms)
+                return Option<SocialJob>.Some(SocialJob { source: i, cursor: m.feeds[i].schedule.cursor(), at })
+            }
+            Option<SocialJob>.None
+        }
+    }
+
+    fn stamp(now_ms: u64) -> freemix.social.Timestamp { state.with { mut m => social_now(mut m, now_ms) } }
+
+    fn connected(source: u64) { state.with { mut m => m.feeds[source].schedule.connected() } }
+
+    fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64) {
+        state.with { mut m => if !m.closed { social_ingest(mut m, launch, source, read, now_ms) } }
+    }
+
+    fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64) {
+        state.with { mut m =>
+            match result {
+                .Ok(read) => {
+                    if !m.closed { social_ingest(mut m, launch, source, read, now_ms) }
+                    m.feeds[source].schedule.succeed(read.cursor, read.wait_ms, read.ended, now_ms)
+                }
+                .Err(fault) => m.feeds[source].schedule.failed(fault, now_ms)
+            }
+        }
+    }
+
+    fn tick(now_ms: u64) {
+        state.with { mut m =>
+            if !m.closed && m.opened.is_some() && (now_ms >= m.now_ms.saturating_add(SOCIAL_TICK_GAP_MS) || m.stamp == 0) {
+                let now = social_now(mut m, now_ms)
+                let _ = try m.desk.tick(now)
+            }
+        }
+    }
+
+    fn wanted() -> Option<freemix.types.InputId> {
+        let .Some(link) = launch.title else { return .None }
+        let open = state.with { m => !m.closed && m.title.slot is .Waiting | .Sealed { .. } }
+        if open { .Some(link.input) } else { .None }
+    }
+
+    fn bind(target: Option<FeedTarget>) {
+        let .Some(link) = launch.title else { return }
+        state.with { mut m =>
+            if m.title.slot is .Waiting | .Sealed { .. } {
+                let (slot, revision) = social_bind(link, m.title.slot, target)
+                m.title.slot = slot
+                m.title.revision = revision
+            }
+        }
+    }
+
+    fn ready(now_ms: u64) -> Option<FeedBatch> {
+        let .Some(link) = launch.title else { return .None }
+        state.with { mut m =>
+            let .Attached { generation } = m.title.slot else { return Option<FeedBatch>.None }
+            if m.closed || m.title.held || m.title.issued.is_some() || now_ms < m.title.retry_ms ||
+                m.title.shown == m.desk.on_air_generation() { return Option<FeedBatch>.None }
+            social_batch(mut m, link, generation)
+        }
+    }
+
+    fn settle(batch: u64, outcome: FeedOutcome) -> bool {
+        state.with { mut m =>
+            let .Some((id, generation)) = m.title.issued else { return false }
+            if id != batch { return false }
+            m.title.issued = .None
+            match outcome {
+                .Applied { revision } => {
+                    m.title.revision = revision
+                    m.title.shown = generation
+                }
+                .Conflict | .Refused => m.title.held = true
+                .NotSubmitted => m.title.retry_ms = m.now_ms.saturating_add(SOCIAL_TITLE_RETRY_MS)
+                .Detached => m.title.slot = .Detached
+            }
+            true
+        }
+    }
+
+    fn act(caller: freemix.ingress.CallerContext, ask: SocialAsk, now_ms: u64) fails { SocialRefusal } {
+        let role = social_role(caller.role)
+        if role == .Viewer { fail SocialRefusal.Denied }
+        let refused: Option<SocialRefusal> = if ask.op == "resume_title" {
+            state.with { mut m =>
+                if role < freemix.social.Role.Producer { return Option<SocialRefusal>.Some(.Denied) }
+                let .Attached { generation } = m.title.slot else { return Option<SocialRefusal>.Some(.NotHeld) }
+                if !m.title.held { return Option<SocialRefusal>.Some(.NotHeld) }
+                // The next frame binds again and reads the title's revision.
+                m.title.held = false
+                m.title.slot = .Sealed { generation }
+                Option<SocialRefusal>.None
+            }
+        } else {
+            let .Some(command) = social_command(ask) else { fail SocialRefusal.Malformed }
+            let who = freemix.social.OperatorId.new("principal-${caller.principal_id}")
+            state.with { mut m =>
+                if m.closed || m.opened is .None { return Option<SocialRefusal>.Some(.Unavailable) }
+                let now = social_now(mut m, now_ms)
+                match (try m.desk.execute_as(who, role, command, now)) {
+                    .Ok(_) => Option<SocialRefusal>.None
+                    .Err(error) => Option<SocialRefusal>.Some(social_refusal(error))
+                }
+            }
+        }
+        if refused is .Some(why) { fail why }
+    }
+
+    fn view(caller: freemix.ingress.CallerContext, offset: u64, now_ms: u64) -> SocialView fails { SocialRefusal } {
+        let role = social_role(caller.role)
+        if role == .Viewer { fail SocialRefusal.Denied }
+        let produce = role >= freemix.social.Role.Producer
+        let (sources, title, start, waiting, pending, approved, blocked) = state.with { m =>
+            let count = m.desk.pending_len()
+            let from = if offset < count { offset } else { 0 }
+            let barred: Vec<freemix.social.BlockedRow> = if produce { m.desk.blocked_page() } else { [] }
+            (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
+                m.desk.pending_page(from, SOCIAL_PAGE_ROWS), m.desk.approved_page(SOCIAL_PAGE_ROWS), barred)
+        }
+        SocialView {
+            sources, title, offset: start, waiting, pending: social_rows(pending), approved: social_rows(approved)
+            blocked: social_blocked(blocked), moderate: true, produce
+        }
+    }
+
+    fn close() { state.with { mut m => m.closed = true } }
+}
+
+/// Pin the original input generation before a peer can edit the catalogue.
+/// A slow title can finish loading later, under the same generation.
+priv fn bind_social_title(core: freemix.control.ControlCore) needs { SocialDesk } {
+    if SocialDesk.wanted() is .Some(input) {
+        let targets = feed_targets([input], freemix.engine.authority_show_view(core.engine))
+        SocialDesk.bind(if targets.is_empty() { .None } else { .Some(targets[0].clone()) })
+    }
+}
+
+/// Called on each frame with the authority lock held, after `tick_feeds`.
+/// Returns the number of title writes that did not land.
+priv fn tick_social(mut core: freemix.control.ControlCore, now_ms: u64) -> u64
+    needs { SocialDesk, freemix.persistence.ProjectPersistence } {
+    if !SocialDesk.enabled() { return 0 }
+    bind_social_title(core)
+    SocialDesk.tick(now_ms)
+    let .Some(batch) = SocialDesk.ready(now_ms) else { return 0 }
+    let outcome = if !batch.current(freemix.engine.authority_show_view(core.engine)) {
+        FeedOutcome.Detached
+    } else {
+        let result = freemix.control.submit_feed_fields(mut core, batch.binding.input, batch.binding.generation, batch.id, batch.command)
+        batch.outcome(freemix.engine.authority_show_view(core.engine), result)
+    }
+    let settled = SocialDesk.settle(batch.id, outcome)
+    if settled && outcome is .Applied { .. } { 0 } else { 1 }
+}

@@ -95,7 +95,7 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
     -> bool needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, TimedImageQueue } fails { MediaError } {
     let id = row.id
     if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
-    if disc_owned(live.discs, show, id.value) ||
+    if disc_owned(live.discs, show, id.value) || live.telestrator.owner == .Some(ticket) ||
         (live.guests is .Some(g) && (g.inputs.any { voice => !voice.retired && voice.ticket == ticket })) {
         live.roster.owners.push(ticket)
         return false

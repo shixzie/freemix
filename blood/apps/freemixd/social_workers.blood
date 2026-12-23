@@ -1,0 +1,143 @@
+namespace freemixd_main
+
+// The threads that read chats. They hold no lock while they wait.
+
+/// Fork `social_worker` once for each lane below this.
+pub const SOCIAL_LANES: u64 = 6
+/// Two pollers, so that one slow platform does not hold up the rest.
+priv const SOCIAL_POLL_LANES: u64 = 2
+priv const SOCIAL_IDLE_MS: i64 = 100
+priv const SOCIAL_JOIN_MS: u64 = 15_000
+priv const SOCIAL_QUIET_MS: u64 = 60_000
+priv const SOCIAL_DEAD_MS: u64 = 120_000
+/// How soon a held connection notices that the daemon is closing.
+priv const SOCIAL_WAIT_MS: u64 = 500
+
+priv fn social_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn social_deadline(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(ms * 1_000_000) }
+
+/// Runs one polled source if one is due.
+priv fn social_poll_once(launch: SocialLaunch) -> bool needs { SocialDesk, http.Client, std.sys.Clock } {
+    let .Some(job) = SocialDesk.claim(.None, social_ms()) else { return false }
+    let source = launch.sources[job.source]
+    let result: Result<freemix.social.SocialRead, freemix.social.SocialFault> =
+        try freemix.social.read_social(source.place, source.id, source.secret, job.cursor, job.at)
+    SocialDesk.finish(job.source, result, social_ms())
+    true
+}
+
+priv fn social_chat_fault(error: http.WsConnError) -> freemix.social.SocialFault {
+    match error {
+        .Transport(.Timeout { .. }) => .Timeout
+        .Transport(.Tls { .. }) => .Tls
+        .Protocol(.TooLarge { .. }) => .TooLarge
+        .Protocol(.BadUpgrade { status, .. }) => if status == 401 || status == 403 { .Denied } else { .Http { status } }
+        .Protocol(_) => .Malformed
+        _ => .Unreachable
+    }
+}
+
+priv enum SocialHeard { Quiet, Control, Closed, Text(str) }
+
+/// Waits a short time for one event. Hearing nothing is not a fault.
+priv fn social_chat_next(mut conn: http.WsConn) -> SocialHeard
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { http.WsConnError } {
+    let event: Option<http.WsEvent> = try { conn.next_event(social_deadline(SOCIAL_WAIT_MS))? } catch {
+        http.WsConnError.Transport(.Timeout { .. }) => return .Quiet
+        e => fail e
+    }
+    match event {
+        .None | .Some(.Closed(_)) => .Closed
+        .Some(.Message(.Text(text))) => .Text(text.clone())
+        .Some(_) => .Control
+    }
+}
+
+/// Reads one open connection until it fails or the daemon closes.
+priv fn social_chat_read(mut conn: http.WsConn, mut chat: freemix.social.SocialChat, source: SocialSource, at: u64)
+    -> freemix.social.SocialFault
+    needs { SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { http.WsConnError } {
+    for line in chat.hello(source.secret) { conn.send_text(source.place.chat_frame(line), social_deadline(5_000))? }
+    let started = social_ms()
+    let heard = started
+    let asked = false
+    while !SocialDesk.closed() {
+        let now = social_ms()
+        if !chat.joined() && now >= started + SOCIAL_JOIN_MS { return .Timeout }
+        if now >= heard + SOCIAL_DEAD_MS { return .Timeout }
+        if now >= heard + SOCIAL_QUIET_MS && !asked {
+            conn.send_text(source.place.chat_frame("PING :freemix"), social_deadline(5_000))?
+            asked = true
+        }
+        let text: str = ""
+        match social_chat_next(mut conn)? {
+            .Quiet => continue
+            .Closed => return .Unreachable
+            .Control => {}
+            .Text(line) => text = line.clone()
+        }
+        heard = social_ms()
+        asked = false
+        if text.is_empty() { continue }
+        let was = chat.joined()
+        let step = chat.receive(text, SocialDesk.stamp(heard))
+        SocialDesk.take(at, step.read, heard)
+        if !was && chat.joined() { SocialDesk.connected(at) }
+        for reply in step.replies { conn.send_text(source.place.chat_frame(reply), social_deadline(5_000))? }
+        if step.fault is .Some(fault) { return fault }
+    }
+    .Unreachable
+}
+
+priv fn social_chat_once(launch: SocialLaunch, at: u64) -> bool
+    needs { SocialDesk, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(job) = SocialDesk.claim(.Some(at), social_ms()) else { return false }
+    let source = launch.sources[at]
+    let fault: freemix.social.SocialFault = try {
+        let .Some(chat) = freemix.social.SocialChat.open(source.place, source.id, job.at) else { return false }
+        let url = source.place.chat_url() ?? ""
+        // The defaults allow neither cleartext nor a private address.
+        let config = http.WsDialConfig {
+            connect_timeout_ms: freemix.social.SOCIAL_CONNECT_TIMEOUT_MS
+            client: http.WsClientConfig { max_frame_bytes: 65_536, max_message_bytes: 131_072 }
+        }
+        let conn = http.WsConn.connect(url, [], source.place.chat_protocol(), config)?
+        let ended: Result<freemix.social.SocialFault, http.WsConnError> = try social_chat_read(mut conn, mut chat, source, at)
+        http.WsConn.abort(move conn)
+        match ended { .Ok(fault) => fault, .Err(e) => social_chat_fault(e) }
+    } catch { e => social_chat_fault(e) }
+    SocialDesk.finish(at, .Err(fault), social_ms())
+    true
+}
+
+/// The `n`th source that holds a connection.
+priv fn social_chat_source(launch: SocialLaunch, n: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..launch.sources.len() {
+        if !launch.sources[i].place.is_chat() { continue }
+        if seen == n { return .Some(i) }
+        seen += 1
+    }
+    .None
+}
+
+/// Reads until [[SocialDesk.close]]. A lane with nothing to do ends at once.
+/// After closing, a poll in flight may take its whole ten second limit.
+pub fn social_worker(launch: SocialLaunch, lane: u64) needs {
+    SocialDesk, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    provide { http.DnsLookup, http.ClientFetch(freemix.social.social_https_config()) } {
+        if lane < SOCIAL_POLL_LANES {
+            if (launch.sources.any { s => !s.place.is_chat() }) {
+                while !SocialDesk.closed() {
+                    if !social_poll_once(launch) { std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS)) }
+                }
+            }
+        } else if social_chat_source(launch, lane - SOCIAL_POLL_LANES) is .Some(at) {
+            while !SocialDesk.closed() {
+                if !social_chat_once(launch, at) { std.sys.Clock.sleep(std.time.millis(SOCIAL_IDLE_MS)) }
+            }
+        }
+    }
+}

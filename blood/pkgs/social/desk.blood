@@ -35,8 +35,8 @@ pub enum DeskCommand {
 pub fn DeskCommand.required_role(command: DeskCommand) -> Role {
     match command {
         .Approve(_) | .Reject { .. } | .Block(_) | .Hide(_) | .Unhide(_) => .Moderator
-        .Feature(_) | .ClearOnAir | .AddToRotation(_) | .RemoveFromRotation(_) => .Producer
-        .Unblock { .. } | .SetRole { .. } | .RemoveOperator(_) => .Admin
+        .Feature(_) | .ClearOnAir | .AddToRotation(_) | .RemoveFromRotation(_) | .Unblock { .. } => .Producer
+        .SetRole { .. } | .RemoveOperator(_) => .Admin
     }
 }
 
@@ -282,12 +282,41 @@ pub fn ModerationDesk.execute(
 ) -> () fails { DeskError } {
     observe(mut desk, now)?
     let decision: Result<(), DeskError> = try authorize(desk, operator.clone(), command.clone())
+    finish_command(mut desk, operator, command, now, decision)?
+}
+
+/// Like [[ModerationDesk.execute]] for a caller whose role another authority
+/// has already established. The desk's own operator list is not consulted, and
+/// commands that edit that list are refused.
+pub fn ModerationDesk.execute_as(
+    mut desk: ModerationDesk,
+    operator: OperatorId,
+    role: Role,
+    command: DeskCommand,
+    now: Timestamp,
+) -> () fails { DeskError } {
+    observe(mut desk, now)?
+    let decision: Result<(), DeskError> = if command is .SetRole { .. } | .RemoveOperator(_) {
+        .Err(DeskError.UnknownOperator(operator.clone()))
+    } else if role < command.required_role() {
+        .Err(DeskError.PermissionDenied { operator: operator.clone(), role, required: command.required_role() })
+    } else { .Ok(()) }
+    finish_command(mut desk, operator, command, now, decision)?
+}
+
+priv fn finish_command(
+    mut desk: ModerationDesk,
+    operator: OperatorId,
+    command: DeskCommand,
+    now: Timestamp,
+    decision: Result<(), DeskError>,
+) -> () fails { DeskError } {
     match decision {
         .Ok(_) => {}
         .Err(error) => {
             record(mut desk, now, Actor.Operator(operator.clone()),
                 AuditAction.Command(command.clone()), AuditResult.Denied(error.clone()))
-            fail error
+            fail error.clone()
         }
     }
     let applied: Result<(), DeskError> = try apply_command(mut desk, command.clone(), now)
@@ -300,7 +329,7 @@ pub fn ModerationDesk.execute(
         .Err(error) => {
             record(mut desk, now, Actor.Operator(operator.clone()),
                 AuditAction.Command(command.clone()), AuditResult.Failed(error.clone()))
-            fail error
+            fail error.clone()
         }
     }
 }

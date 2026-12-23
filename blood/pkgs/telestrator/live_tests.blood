@@ -1,0 +1,179 @@
+namespace freemix.telestrator
+
+// The live board: writers beside each other, limits, and painting in pieces.
+
+priv fn ink_pen(kind: StrokeKind, rgb: u32) -> InkTool { InkTool { kind, color: ink_color(rgb), width: 60 } }
+
+priv fn ink_grid(at: [(u32, u32)]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (x, y) in at {
+        out.push(x)
+        out.push(y)
+    }
+    out
+}
+
+priv fn ink_band_order(mark: u64, kind: StrokeKind, rgb: u32, y: u32) -> InkOrder {
+    InkOrder { mark, tool: ink_pen(kind, rgb), points: ink_grid([(6_000, y), (59_000, y)]), done: true }
+}
+
+/// Red, green, blue and alpha at a pixel; all 0 when there is no picture.
+priv fn ink_at(ink: LiveInk, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let .Some(data) = ink.pixels() else { return (0, 0, 0, 0) }
+    let at = (y * ink.width() + x) * 4
+    (data[at], data[at + 1], data[at + 2], data[at + 3])
+}
+
+test "live ink: an eraser, an undo and a clear touch only their own writer" {
+    let ink = LiveInk.new(64, 48, 10)
+    let ana = ink.join(1, 0, 0)?
+    let bo = ink.join(2, 0, 0)?
+    assert ana != bo && ink.seats() == 2 && ink.pixels().is_none()
+    assert ink.draw(1, ana, ink_band_order(1, .Line, 0xff0000, 20_000), 10)? == 2
+    assert ink.draw(2, bo, ink_band_order(1, .Line, 0x0000ff, 20_000), 10)? == 2
+    assert ink.advance(20) && !ink.advance(30)
+    let y = 14u64
+    assert ink_at(ink, 32, y) == (0, 0, 255, 255) && ink_at(ink, 32, 40) == (0, 0, 0, 0)
+    // Bo erases Bo's line, and Ana's shows from under it.
+    let rubber = ink_band_order(2, .Eraser, 0, 20_000)
+    rubber.tool.width = 200
+    let _ = ink.draw(2, bo, rubber, 40)?
+    assert ink.advance(50) && ink_at(ink, 32, y) == (255, 0, 0, 255)
+    assert ink.edit(2, bo, .Undo, 60)? && ink.advance(70)
+    assert ink_at(ink, 32, y) == (0, 0, 255, 255)
+    assert ink.edit(1, ana, .Clear, 80)? && ink.advance(90)
+    assert ink_at(ink, 32, y) == (0, 0, 255, 255)
+    assert ink.edit(2, bo, .Undo, 100)? && ink.advance(110) && ink.pixels().is_none()
+    assert ink.edit(1, ana, .Undo, 120)? && ink.advance(130)
+    assert ink_at(ink, 32, y) == (255, 0, 0, 255)
+    // A seat belongs to one person.
+    assert (try ink.edit(2, ana, .Clear, 140)) is .Err(.Gone)
+    assert (try ink.draw(2, ana, ink_band_order(3, .Line, 0, 1), 140)) is .Err(.Gone)
+}
+
+test "live ink: marks in pieces equal whole marks, and repeats change nothing" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let points: Vec<u32> = []
+        for _ in 0..12 { points.push(t.uint_span(0, 65_535).to_u32()) }
+        let tool = InkTool { kind: .Freehand, color: ink_color(0x20c040), width: t.uint_span(1, 120) }
+        let whole = LiveInk.new(40, 30, 1)
+        let parts = LiveInk.new(40, 30, 1)
+        let a = whole.join(1, 0, 0)?
+        let b = parts.join(1, 0, 0)?
+        assert whole.draw(1, a, InkOrder { mark: 1, tool, points: points.clone(), done: true }, 0)? == 6
+        let cut = t.uint_span(1, 5)
+        let first = InkOrder { mark: 1, tool, points: points[0..cut * 2].to_vec() }
+        assert parts.draw(1, b, first, 0)? == cut
+        let _ = parts.advance(1)
+        assert parts.draw(1, b, first, 1)? == cut
+        // The rest overlaps what already arrived.
+        let rest = InkOrder { mark: 1, at: cut - 1, tool, points: points[(cut - 1) * 2..].to_vec(), done: true }
+        assert parts.draw(1, b, rest, 2)? == 6 && parts.draw(1, b, rest, 3)? == 6
+        assert whole.advance(4)
+        let _ = parts.advance(4)
+        assert whole.pixels() == parts.pixels() && whole.marks() == parts.marks()
+        // So does painting everything again.
+        let _ = parts.edit(1, b, .Undo, 5)?
+        let _ = parts.advance(6)
+        assert parts.pixels().is_none() && parts.edit(1, b, .Redo, 7)?
+        assert parts.advance(8) && whole.pixels() == parts.pixels()
+    }
+}
+
+test "live ink: gaps, other tools and points off the picture are refused whole" {
+    let ink = LiveInk.new(64, 48, 1)
+    let seat = ink.join(1, 0, 0)?
+    let pen = ink_pen(.Freehand, 0xffffff)
+    assert ink.draw(1, seat, InkOrder { mark: 1, tool: pen, points: [0, 0, 100, 100] }, 0)? == 2
+    assert (try ink.draw(1, seat, InkOrder { mark: 1, at: 3, tool: pen, points: [1, 1] }, 0)) is .Err(.OutOfOrder)
+    assert (try ink.draw(1, seat, InkOrder { mark: 1, at: 2, tool: ink_pen(.Eraser, 0), points: [1, 1] }, 0)) is .Err(.Invalid)
+    assert (try ink.draw(1, seat, InkOrder { mark: 1, at: 2, tool: pen, points: [1] }, 0)) is .Err(.Invalid)
+    assert (try ink.draw(1, seat, InkOrder { mark: 1, at: 2, tool: pen, points: [65_536, 1] }, 0)) is .Err(.Invalid)
+    assert (try ink.draw(1, seat, InkOrder { mark: 2, tool: ink_pen(.Arrow, 0), points: [1, 1], done: true }, 0)) is .Err(.Invalid)
+    assert (try ink.draw(1, seat, InkOrder { mark: 2, tool: ink_pen(.Text, 0), points: [1, 1, 2, 2], done: true }, 0)) is .Err(.Invalid)
+    // The next mark finishes the first, which then takes nothing more.
+    assert ink.draw(1, seat, InkOrder { mark: 2, tool: pen, points: [5, 5] }, 0)? == 1
+    assert ink.draw(1, seat, InkOrder { mark: 1, at: 2, tool: pen, points: [9, 9] }, 0)? == 3
+    assert ink.marks().len() == 2 && ink.marks()[0].points.len() == 4
+}
+
+test "live ink: short-lived marks and pointers end by themselves" {
+    let ink = LiveInk.new(64, 48, 1)
+    let seat = ink.join(1, 0, 0)?
+    let brief = ink_band_order(1, .Line, 0x00ff00, 20_000)
+    brief.tool.brief = true
+    let _ = ink.draw(1, seat, brief, 100)?
+    ink.point_at(1, seat, 32_000, 60_000, ink_color(0xff0000), 100)?
+    assert ink.advance(110) && ink_at(ink, 32, 14) == (0, 255, 0, 255) && ink_at(ink, 31, 43).3 > 0
+    // Undo leaves it alone.
+    assert !ink.edit(1, seat, .Undo, 120)?
+    let _ = ink.advance(130)
+    assert ink_at(ink, 32, 14) == (0, 255, 0, 255)
+    assert ink.advance(100 + LIVE_POINTER_MS) && ink_at(ink, 31, 43).3 == 0
+    assert !ink.advance(99 + LIVE_BRIEF_MS)
+    assert ink.advance(100 + LIVE_BRIEF_MS) && ink.pixels().is_none() && ink.marks().is_empty()
+}
+
+test "live ink: seats, rates and what a writer keeps are bounded" {
+    let ink = LiveInk.new(64, 48, 1)
+    for _ in 0..LIVE_SEATS_EACH { let _ = ink.join(1, 0, 0)? }
+    assert (try ink.join(1, 0, 0)) is .Err(.Full)
+    for person in 2..=6 { let _ = ink.join(person, 0, 0)? }
+    assert (try ink.join(7, 0, 0)) is .Err(.Full) && ink.seats() == LIVE_WRITERS
+    for _ in 0..6 { let _ = try ink.join(8, 0, 0) }
+    assert (try ink.join(8, 0, 0)) is .Err(.Busy)
+
+    let one = LiveInk.new(64, 48, 1)
+    let seat = one.join(1, 0, 0)?
+    let busy = false
+    for i in 0..200 {
+        if (try one.point_at(1, seat, 1, 1, ink_color(0), 0)) is .Err(.Busy) { busy = true }
+    }
+    assert busy
+    one.point_at(1, seat, 1, 1, ink_color(0), 1_000)?
+    // A patient writer still reaches the limit, and a clear makes room.
+    let now: u64 = 10_000
+    let full = false
+    for mark in 1..=400 {
+        if (try one.draw(1, seat, ink_band_order(mark, .Line, 0xffffff, 100), now)) is .Err(.Full) {
+            full = true
+            break
+        }
+        now += 200
+    }
+    assert full && one.edit(1, seat, .Clear, now + 1_000)?
+    assert one.draw(1, seat, ink_band_order(900, .Line, 0xffffff, 100), now + 2_000)? == 2
+}
+
+test "live ink: pausing ends every seat, and marks outlive their writer" {
+    let ink = LiveInk.new(64, 48, 1)
+    let seat = ink.join(1, 0, 0)?
+    let _ = ink.draw(1, seat, ink_band_order(1, .Line, 0xff0000, 20_000), 0)?
+    assert ink.advance(10)
+    ink.hold(true, 20)
+    assert ink.seats() == 0 && (try ink.join(1, seat, 20)) is .Err(.Paused)
+    assert (try ink.draw(1, seat, ink_band_order(2, .Line, 0, 1), 20)) is .Err(.Paused) && !ink.advance(30)
+    ink.hold(false, 40)
+    assert (try ink.draw(1, seat, ink_band_order(2, .Line, 0, 1), 40)) is .Err(.Gone)
+    let again = ink.join(1, seat, 50)?
+    assert again != seat && ink.edit(1, again, .Undo, 60)? && ink.advance(70) && ink.pixels().is_none()
+    assert ink.edit(1, again, .Redo, 80)? && ink.advance(90)
+    // Silence ends a seat, but not what it drew.
+    let _ = ink.advance(80 + LIVE_SEAT_IDLE_MS)
+    assert ink.seats() == 0 && ink_at(ink, 32, 14) == (255, 0, 0, 255)
+    ink.clear_all()
+    assert ink.advance(90 + LIVE_SEAT_IDLE_MS) && ink.pixels().is_none()
+}
+
+test "live ink: hiding keeps the marks, and large pictures are drawn smaller" {
+    let ink = LiveInk.new(3_840, 2_160, 1)
+    assert ink.width() == 1_920 && ink.height() == 1_080
+    let small = LiveInk.new(64, 48, 1)
+    let seat = small.join(1, 0, 0)?
+    let _ = small.draw(1, seat, ink_band_order(1, .Ellipse, 0xff0000, 20_000), 0)?
+    assert small.advance(1)
+    small.show(false)
+    assert small.advance(2) && small.pixels().is_none() && small.marks().len() == 1
+    small.show(true)
+    assert small.advance(3) && small.pixels().is_some()
+}

@@ -1,0 +1,54 @@
+namespace freemixd_main
+
+// Check the file while the data feed grants still describe the original
+// project. The workers can only claim their first read after we open the desk.
+priv fn serve_social(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
+    freemix.live_source.KitFeeds, MidiSystem,
+    OmtPeers, SrtFeeds, DiscFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
+    std.tasks.Tasks, freemix.process.Processes, DataFeeds, std.sys.TlsRoots, std.sys.Dns,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, KeyFillPictures, freemix.presenter.Presenter, DisplayProbe,
+} {
+    let .Some(path) = options.social_file else {
+        provide { SocialDesk.Off } { return serve_locked(options, delivery) }
+    }
+    let taken = DataFeeds.wanted()
+    let launch = load_social(path, options.bundle, options.keys, taken.view_of()) catch {
+        fault => {
+            std.sys.Stdio.eprintln("freemixd: social: ${fault.message()}")
+            return 1
+        }
+    }
+    let wall = std.sys.Clock.wall().ns
+    if wall <= 0 {
+        std.sys.Stdio.eprintln("freemixd: social messages require a valid wall clock")
+        return 1
+    }
+    provide { SocialDesk.Live(launch) } {
+        SocialDesk.open((wall / 1_000_000).to_u64(), social_ms())
+        scope {
+            let poll_a = fork { social_worker(launch, 0) }
+            let poll_b = fork { social_worker(launch, 1) }
+            let chat_a = fork { social_worker(launch, 2) }
+            let chat_b = fork { social_worker(launch, 3) }
+            let chat_c = fork { social_worker(launch, 4) }
+            let chat_d = fork { social_worker(launch, 5) }
+            let status = serve_locked(options, delivery)
+            SocialDesk.close()
+            // Join every worker even if a prior one failed.
+            let ended = std.tasks.Task.join(move poll_a).is_ok()
+            if std.tasks.Task.join(move poll_b).is_err() { ended = false }
+            if std.tasks.Task.join(move chat_a).is_err() { ended = false }
+            if std.tasks.Task.join(move chat_b).is_err() { ended = false }
+            if std.tasks.Task.join(move chat_c).is_err() { ended = false }
+            if std.tasks.Task.join(move chat_d).is_err() { ended = false }
+            if !ended {
+                std.sys.Stdio.eprintln("freemixd: a social message worker failed")
+                status = 1
+            }
+            status
+        }
+    }
+}

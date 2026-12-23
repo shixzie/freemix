@@ -1,0 +1,310 @@
+namespace freemix.telestrator
+
+// Live painting. A line is filled as one shape, so a wide eraser costs its
+// area and not one disc per pixel of its length. Every painter takes a clip
+// and reports what it touched, so that a new point repaints only its
+// surroundings. Painting a mark in pieces gives the same pixels as painting
+// it at once: each piece adds the same lines in the same order.
+
+/// Pixels of a layer; `x1` and `y1` are not included.
+@derive(Copy, Eq, Show)
+pub struct InkArea {
+    pub x0: u64 = 0
+    pub y0: u64 = 0
+    pub x1: u64 = 0
+    pub y1: u64 = 0
+}
+
+pub fn InkArea.is_empty(a: InkArea) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+/// The smallest area with both in it.
+pub fn InkArea.join(a: InkArea, b: InkArea) -> InkArea {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    InkArea {
+        x0: std.num.min<u64>(a.x0, b.x0), y0: std.num.min<u64>(a.y0, b.y0),
+        x1: std.num.max<u64>(a.x1, b.x1), y1: std.num.max<u64>(a.y1, b.y1),
+    }
+}
+
+pub fn InkArea.meet(a: InkArea, b: InkArea) -> InkArea {
+    let both = InkArea {
+        x0: std.num.max<u64>(a.x0, b.x0), y0: std.num.max<u64>(a.y0, b.y0),
+        x1: std.num.min<u64>(a.x1, b.x1), y1: std.num.min<u64>(a.y1, b.y1),
+    }
+    if both.is_empty() { InkArea {} } else { both }
+}
+
+/// One straight piece between pixel centers.
+@derive(Copy)
+priv struct InkLine { ax: f64, ay: f64, bx: f64, by: f64 }
+
+priv const INK_ELLIPSE_LINES: u64 = 64
+
+priv fn ink_radius(style: StrokeStyle, width: u64, height: u64) -> f64 {
+    let short = std.num.min<u64>(width, height).to_f64()
+    std.f64.max(style.width.to_f64() * short / 2.0, 0.75)
+}
+
+priv fn ink_line_length(l: InkLine) -> f64 {
+    let dx = l.bx - l.ax
+    let dy = l.by - l.ay
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// The lines a mark adds from point `from` on. Shapes use their first and last
+/// point and are always whole.
+priv fn ink_lines(kind: StrokeKind, points: [Point], from: u64, width: u64, height: u64, radius: f64) -> Vec<InkLine> {
+    let out: Vec<InkLine> = []
+    if points.is_empty() || from >= points.len() { return out }
+    let sx = width.to_f64() - 1.0
+    let sy = height.to_f64() - 1.0
+    if kind is .Freehand | .Eraser {
+        // The first point is a dot, also when a line follows it at once.
+        for i in from..points.len() {
+            let before = if i == 0 { 0 } else { i - 1 }
+            out.push(InkLine {
+                ax: points[before].x.to_f64() * sx, ay: points[before].y.to_f64() * sy,
+                bx: points[i].x.to_f64() * sx, by: points[i].y.to_f64() * sy,
+            })
+        }
+        return out
+    }
+    let last = points.len() - 1
+    let whole = InkLine {
+        ax: points[0].x.to_f64() * sx, ay: points[0].y.to_f64() * sy,
+        bx: points[last].x.to_f64() * sx, by: points[last].y.to_f64() * sy,
+    }
+    match kind {
+        .Rectangle => {
+            out.push(InkLine { ax: whole.ax, ay: whole.ay, bx: whole.bx, by: whole.ay })
+            out.push(InkLine { ax: whole.bx, ay: whole.ay, bx: whole.bx, by: whole.by })
+            out.push(InkLine { ax: whole.bx, ay: whole.by, bx: whole.ax, by: whole.by })
+            out.push(InkLine { ax: whole.ax, ay: whole.by, bx: whole.ax, by: whole.ay })
+        }
+        .Ellipse => {
+            let cx = (whole.ax + whole.bx) / 2.0
+            let cy = (whole.ay + whole.by) / 2.0
+            let rx = std.f64.abs(whole.bx - whole.ax) / 2.0
+            let ry = std.f64.abs(whole.by - whole.ay) / 2.0
+            let px = cx + rx
+            let py = cy
+            for i in 1..=INK_ELLIPSE_LINES {
+                let turn = (i % INK_ELLIPSE_LINES).to_f64() * 6.283185307179586 / INK_ELLIPSE_LINES.to_f64()
+                let nx = cx + rx * std.f64.cos(turn)
+                let ny = cy + ry * std.f64.sin(turn)
+                out.push(InkLine { ax: px, ay: py, bx: nx, by: ny })
+                px = nx
+                py = ny
+            }
+        }
+        .Arrow => {
+            out.push(whole)
+            let length = ink_line_length(whole)
+            if length > 0.001 {
+                let head = std.f64.min(length * 0.25, std.f64.max(radius * 8.0, 3.0))
+                let ux = (whole.bx - whole.ax) / length
+                let uy = (whole.by - whole.ay) / length
+                let wing = head * 0.55
+                let mx = whole.bx - ux * head
+                let my = whole.by - uy * head
+                out.push(InkLine { ax: whole.bx, ay: whole.by, bx: mx - uy * wing, by: my + ux * wing })
+                out.push(InkLine { ax: whole.bx, ay: whole.by, bx: mx + uy * wing, by: my - ux * wing })
+            }
+        }
+        _ => out.push(whole),
+    }
+    out
+}
+
+/// First pixel at or right of `v`.
+priv fn ink_from(v: f64) -> u64 {
+    if v <= 0.0 { return 0 }
+    let n = v.to_u64()
+    if n.to_f64() < v { n + 1 } else { n }
+}
+
+/// The pixel after the last one at or left of `v`.
+priv fn ink_to(v: f64) -> u64 { if v < 0.0 { 0 } else { v.to_u64() + 1 } }
+
+priv fn ink_line_area(l: InkLine, radius: f64, width: u64, height: u64) -> InkArea {
+    let r = radius + 0.5
+    InkArea {
+        x0: ink_from(std.f64.min(l.ax, l.bx) - r), y0: ink_from(std.f64.min(l.ay, l.by) - r),
+        x1: std.num.min<u64>(width, ink_to(std.f64.max(l.ax, l.bx) + r)),
+        y1: std.num.min<u64>(height, ink_to(std.f64.max(l.ay, l.by) + r)),
+    }
+}
+
+/// Pixels a mark fills at most. It bounds the time to paint it.
+priv fn ink_cost(kind: StrokeKind, style: StrokeStyle, points: [Point], from: u64, width: u64, height: u64) -> u64 {
+    let radius = ink_radius(style, width, height)
+    let wide = radius * 2.0 + 2.0
+    let total: u64 = 0
+    for line in ink_lines(kind, points, from, width, height, radius) {
+        total += ((ink_line_length(line) + wide) * wide).to_u64()
+    }
+    total
+}
+
+/// Where `low <= slope * s + base <= high`.
+priv fn ink_band(slope: f64, base: f64, low: f64, high: f64) -> Option<(f64, f64)> {
+    if std.f64.abs(slope) < 0.000000001 {
+        return if base >= low && base <= high { .Some((-1000000.0, 1000000.0)) } else { .None }
+    }
+    let a = (low - base) / slope
+    let b = (high - base) / slope
+    .Some((std.f64.min(a, b), std.f64.max(a, b)))
+}
+
+/// The part of row `y` within `r` of the line. The shape is convex, so this is
+/// one span: that of both round ends and of the straight part between them.
+priv fn ink_row(l: InkLine, r: f64, y: f64) -> Option<(f64, f64)> {
+    let low = 1000000.0
+    let high = -1000000.0
+    for (cx, cy) in [(l.ax, l.ay), (l.bx, l.by)] {
+        let d = y - cy
+        let rest = r * r - d * d
+        if rest < 0.0 { continue }
+        let half = std.f64.sqrt(rest)
+        low = std.f64.min(low, cx - half)
+        high = std.f64.max(high, cx + half)
+    }
+    let length = ink_line_length(l)
+    if length > 0.000001 {
+        let ux = (l.bx - l.ax) / length
+        let uy = (l.by - l.ay) / length
+        let rise = y - l.ay
+        if ink_band(ux, rise * uy, 0.0, length) is .Some(along) {
+            if ink_band(-uy, rise * ux, -r, r) is .Some(across) {
+                let first = std.f64.max(along.0, across.0)
+                let last = std.f64.min(along.1, across.1)
+                if first <= last {
+                    low = std.f64.min(low, l.ax + first)
+                    high = std.f64.max(high, l.ax + last)
+                }
+            }
+        }
+    }
+    if low > high { .None } else { .Some((low, high)) }
+}
+
+priv fn ink_distance(l: InkLine, x: f64, y: f64) -> f64 {
+    let dx = l.bx - l.ax
+    let dy = l.by - l.ay
+    let square = dx * dx + dy * dy
+    let t = if square > 0.0 {
+        std.f64.min(1.0, std.f64.max(0.0, ((x - l.ax) * dx + (y - l.ay) * dy) / square))
+    } else { 0.0 }
+    let ex = x - (l.ax + dx * t)
+    let ey = y - (l.ay + dy * t)
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+/// Straight alpha over straight alpha.
+priv fn ink_over(mut layer: RenderLayer, at: u64, color: Color, alpha: u64) {
+    if alpha == 0 { return }
+    if alpha >= 255 {
+        layer.pixels[at] = color.red
+        layer.pixels[at + 1] = color.green
+        layer.pixels[at + 2] = color.blue
+        layer.pixels[at + 3] = 255
+        return
+    }
+    let under = layer.pixels[at + 3].to_u64() * (255 - alpha)
+    // Alpha times 255, so nothing is rounded before the one division.
+    let total = alpha * 255 + under
+    let red = color.red.to_u64() * alpha * 255 + layer.pixels[at].to_u64() * under
+    let green = color.green.to_u64() * alpha * 255 + layer.pixels[at + 1].to_u64() * under
+    let blue = color.blue.to_u64() * alpha * 255 + layer.pixels[at + 2].to_u64() * under
+    layer.pixels[at] = ((red + total / 2) / total).to_u8()
+    layer.pixels[at + 1] = ((green + total / 2) / total).to_u8()
+    layer.pixels[at + 2] = ((blue + total / 2) / total).to_u8()
+    layer.pixels[at + 3] = ((total + 127) / 255).to_u8()
+}
+
+priv fn ink_erase(mut layer: RenderLayer, at: u64, alpha: u64) {
+    let left = (layer.pixels[at + 3].to_u64() * (255 - alpha) + 127) / 255
+    if left == 0 { for i in 0..3 { layer.pixels[at + i] = 0 } }
+    layer.pixels[at + 3] = left.to_u8()
+}
+
+priv fn ink_dab(mut layer: RenderLayer, at: u64, color: Color, erase: bool, alpha: u64) {
+    if erase { ink_erase(mut layer, at, alpha) } else { ink_over(mut layer, at, color, alpha) }
+}
+
+priv fn ink_line(mut layer: RenderLayer, l: InkLine, radius: f64, color: Color, erase: bool, clip: InkArea) {
+    let width = layer.width
+    let area = ink_line_area(l, radius, width, layer.height).meet(clip)
+    if area.is_empty() { return }
+    for y in area.y0..area.y1 {
+        let row = y.to_f64()
+        let .Some(outer) = ink_row(l, radius + 0.5, row) else { continue }
+        let first = std.num.max<u64>(area.x0, ink_from(outer.0))
+        let end = std.num.min<u64>(area.x1, ink_to(outer.1))
+        // Pixels from `solid` to `soft` are covered whole.
+        let solid = end
+        let soft = end
+        if ink_row(l, radius - 0.5, row) is .Some(inner) {
+            solid = std.num.max<u64>(first, ink_from(inner.0))
+            soft = std.num.min<u64>(end, ink_to(inner.1))
+        }
+        let x = first
+        while x < end {
+            let at = (y * width + x) * 4
+            if x >= solid && x < soft {
+                ink_dab(mut layer, at, color, erase, 255)
+            } else {
+                let cover = radius + 0.5 - ink_distance(l, x.to_f64(), row)
+                let alpha = (std.f64.min(1.0, std.f64.max(0.0, cover)) * 255.0 + 0.5).to_u64()
+                ink_dab(mut layer, at, color, erase, alpha)
+            }
+            x += 1
+        }
+    }
+}
+
+/// Paints what point `from` and later ones add. Marks are opaque: overlapping
+/// pieces of one mark must not show.
+priv fn ink_paint(mut layer: RenderLayer, kind: StrokeKind, style: StrokeStyle, points: [Point], from: u64, clip: InkArea) -> InkArea {
+    let width = layer.width
+    let height = layer.height
+    let radius = ink_radius(style, width, height)
+    let touched = InkArea {}
+    for line in ink_lines(kind, points, from, width, height, radius) {
+        ink_line(mut layer, line, radius, style.color, kind is .Eraser, clip)
+        touched = touched.join(ink_line_area(line, radius, width, height).meet(clip))
+    }
+    touched
+}
+
+/// Where `ink_paint` would paint.
+priv fn ink_reach(kind: StrokeKind, style: StrokeStyle, points: [Point], from: u64, width: u64, height: u64) -> InkArea {
+    let radius = ink_radius(style, width, height)
+    let touched = InkArea {}
+    for line in ink_lines(kind, points, from, width, height, radius) {
+        touched = touched.join(ink_line_area(line, radius, width, height))
+    }
+    touched
+}
+
+priv fn ink_wipe(mut layer: RenderLayer, area: InkArea) {
+    let width = layer.width
+    for y in area.y0..area.y1 {
+        for at in (y * width + area.x0) * 4..(y * width + area.x1) * 4 { layer.pixels[at] = 0 }
+    }
+}
+
+/// Lays `top` over `layer`. Both have the same size.
+priv fn ink_stack(mut layer: RenderLayer, top: RenderLayer, area: InkArea) {
+    let width = layer.width
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            let at = (y * width + x) * 4
+            let alpha = top.pixels[at + 3]
+            if alpha == 0 { continue }
+            let color = Color { red: top.pixels[at], green: top.pixels[at + 1], blue: top.pixels[at + 2], alpha: 255 }
+            ink_over(mut layer, at, color, alpha.to_u64())
+        }
+    }
+}

@@ -1,0 +1,424 @@
+namespace freemixd_main
+
+// Live drawing (GX-007) on one input, named at launch. The input is a color or
+// test pattern row of the project, which the drawing replaces with a
+// transparent picture; an operator puts it over the show like any other
+// source. The grant belongs to the generation that was open at startup.
+//
+// `TelestratorDesk` holds the drawing behind one mutex, which is a leaf: the
+// frame thread may take it under the authority and media locks, and nothing
+// else is ever locked while it is held.
+
+priv const TELESTRATOR_OPTION: str = "--telestrator"
+priv const TELESTRATOR_HELP: str = "  --telestrator INPUT            let paired Graphics devices draw on this color or test pattern\n                                input at /draw; Operators show, hide and clear the drawing\n                                (requires --native-media and an Admin token for pairing)\n"
+
+@derive(Copy, Eq)
+priv struct TelestratorLaunch { input: Option<u64> = .None }
+
+priv fn telestrator_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// Takes `--telestrator` out of the arguments.
+priv fn take_telestrator_option(args: Vec<str>) -> (Vec<str>, TelestratorLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let launch = TelestratorLaunch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        if name != TELESTRATOR_OPTION {
+            rest.push(raw)
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        let id = std.num.parse_u64(value) ?? 0
+        if id == 0 || id > std.u32.MAX.to_u64() { fail telestrator_refuse("--telestrator needs the number of one input") }
+        if launch.input.is_some() { fail telestrator_refuse("--telestrator can be used once") }
+        launch.input = .Some(id)
+    }
+    (move rest, launch)
+}
+
+/// After every option is known. Only paired devices have the Graphics role, so
+/// without pairing nobody could draw.
+priv fn check_telestrator_launch(launch: TelestratorLaunch, options: DaemonRuntimeOptions) fails { freemix.daemon_arguments.ArgError } {
+    let .Some(id) = launch.input else { return }
+    if options.native.is_none() { fail telestrator_refuse("--telestrator requires --native-media") }
+    if options.keys.admin.is_none() {
+        fail telestrator_refuse("--telestrator requires --control-listen and an Admin token, to pair Graphics devices")
+    }
+    if options.guests.inputs.contains(id) || options.browser.inputs().contains(id) ||
+        (options.decks.any { deck => deck.input == id }) || (options.discs.grants.any { disc => disc.input == id }) {
+        fail telestrator_refuse("--telestrator requires its own input, separate from guests, browsers, presentations and DVDs")
+    }
+}
+
+// ---------------------------------------------------------------- desk
+
+@derive(Copy, Eq, Show)
+pub enum TelestratorRefusal { Denied, Malformed, SeatOver, OutOfOrder, Busy, Full, Paused, Closed }
+
+pub fn TelestratorRefusal.token(r: TelestratorRefusal) -> str {
+    match r {
+        .Denied => "denied"
+        .Malformed => "malformed"
+        .SeatOver => "seat_over"
+        .OutOfOrder => "out_of_order"
+        .Busy => "busy"
+        .Full => "full"
+        .Paused => "paused"
+        .Closed => "closed"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TelestratorAsk {
+    /// `join`, `leave`, `ink`, `point`, `undo`, `redo` or `clear` for a seat
+    /// of the caller; `clear_all`, `show` or `hide` for the whole drawing.
+    op: str
+    /// From `join`. There it names a seat to return to, or 0.
+    seat: u64 = 0
+    /// For `ink`: the seat's marks are numbered upwards from 1.
+    mark: u64 = 0
+    /// For `ink`: index of the first of `points` within the mark.
+    at: u64 = 0
+    /// `pen`, `line`, `arrow`, `rectangle`, `ellipse` or `eraser`.
+    tool: str = "pen"
+    /// 0xRRGGBB
+    color: u32 = 0
+    /// Thousandths of the picture's shorter side.
+    width: u64 = 8
+    /// The mark disappears by itself.
+    brief: bool = false
+    /// x and y in turn, from 0 to 65535 across and down the picture.
+    points: Vec<u32> = []
+    done: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TelestratorReply {
+    seat: u64
+    /// How many points of the mark have been taken.
+    points: u64
+    version: u64
+}
+
+@derive(std.Json)
+pub struct TelestratorView {
+    /// `live`, `paused` or `closed`.
+    state: str
+    shown: bool
+    /// What the caller may do.
+    draw: bool
+    control: bool
+    width: u64
+    height: u64
+    /// Whether the seat asked about is still held, and its number in `marks`.
+    seated: bool
+    writer: u64
+    seats: u64
+    version: u64
+    /// Only when the drawing is no longer the version the caller has.
+    marks: Option<Vec<freemix.telestrator.InkMark>>
+}
+
+pub enum TelestratorPicture {
+    Same
+    /// Nothing to see.
+    Blank
+    /// Straight RGBA8.
+    Drawn { width: u64, height: u64, data: Vec<u8> }
+}
+
+pub shareable service TelestratorDesk default TelestratorDesk.Off {
+    /// Whether this launch has a drawing input, also after its grant ended.
+    fn enabled() -> bool
+    fn act(caller: freemix.ingress.CallerContext, ask: TelestratorAsk, now_ms: u64) -> TelestratorReply fails { TelestratorRefusal }
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, version: u64, now_ms: u64) -> TelestratorView fails { TelestratorRefusal }
+    /// Frame thread only, once per frame. `whole` asks for the picture even
+    /// when it is still the same one.
+    fn frame(paused: bool, whole: bool, now_ms: u64) -> TelestratorPicture
+    /// The grant ended. Nothing brings it back in this run.
+    fn close()
+}
+
+pub layer TelestratorDesk.Off: TelestratorDesk {
+    fn enabled() -> bool { false }
+    fn act(caller: freemix.ingress.CallerContext, ask: TelestratorAsk, now_ms: u64) -> TelestratorReply fails { TelestratorRefusal } {
+        fail TelestratorRefusal.Closed
+    }
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, version: u64, now_ms: u64) -> TelestratorView fails { TelestratorRefusal } {
+        fail TelestratorRefusal.Closed
+    }
+    fn frame(paused: bool, whole: bool, now_ms: u64) -> TelestratorPicture { .Same }
+    fn close() {}
+}
+
+priv struct TelestratorState {
+    ink: freemix.telestrator.LiveInk
+    closed: bool = false
+}
+
+/// The drawing of one launch. `run` is fresh randomness, so that a page from an
+/// earlier run cannot hold a seat of this one.
+@derive(Copy)
+pub struct TelestratorSeed { width: u64, height: u64, run: u64 }
+
+/// None without the option, for `TelestratorDesk.Live`.
+priv fn telestrator_seed(launch: TelestratorLaunch, project: freemix.model.Project, run: u64) -> Option<TelestratorSeed> {
+    if launch.input.is_none() || run == 0 { return .None }
+    let dims = project.settings.video.dims
+    .Some(TelestratorSeed { width: dims.width, height: dims.height, run })
+}
+
+priv fn telestrator_state(seed: Option<TelestratorSeed>) -> std.sync.Mutex<TelestratorState> {
+    let s = seed ?? TelestratorSeed { width: 1, height: 1, run: 2 }
+    // Seats stay exact in a page's numbers: `run` has at most 53 bits.
+    std.sync.Mutex.new(TelestratorState { ink: freemix.telestrator.LiveInk.new(s.width, s.height, s.run / 2), closed: seed.is_none() })
+}
+
+/// Drawing changes what is on a graphic, like title fields.
+priv fn telestrator_draws(caller: freemix.ingress.CallerContext) -> bool { caller.role.allows_edit() }
+
+/// Showing, hiding and clearing changes what is on air, like taking a title.
+priv fn telestrator_controls(caller: freemix.ingress.CallerContext) -> bool { caller.role.allows_transition() }
+
+priv fn telestrator_refusal(why: freemix.telestrator.InkRefusal) -> TelestratorRefusal {
+    match why {
+        .Paused => .Paused
+        .Full => .Full
+        .Busy => .Busy
+        .Gone => .SeatOver
+        .OutOfOrder => .OutOfOrder
+        .Invalid => .Malformed
+    }
+}
+
+priv fn telestrator_draw(mut ink: freemix.telestrator.LiveInk, person: u64, ask: TelestratorAsk, now_ms: u64) -> TelestratorReply
+    fails { freemix.telestrator.InkRefusal } {
+    let seat = ask.seat
+    let taken: u64 = 0
+    let color = freemix.telestrator.ink_color(ask.color)
+    match ask.op {
+        "join" => seat = ink.join(person, ask.seat, now_ms)?,
+        "leave" => ink.leave(person, seat, now_ms),
+        "ink" => {
+            let .Some(kind) = freemix.telestrator.InkTool.from_token(ask.tool) else { fail freemix.telestrator.InkRefusal.Invalid }
+            taken = ink.draw(person, seat, freemix.telestrator.InkOrder {
+                mark: ask.mark, at: ask.at, points: ask.points.clone(), done: ask.done
+                tool: freemix.telestrator.InkTool { kind, color, width: ask.width, brief: ask.brief }
+            }, now_ms)?
+        }
+        "point" => {
+            if ask.points.len() != 2 { fail freemix.telestrator.InkRefusal.Invalid }
+            ink.point_at(person, seat, ask.points[0], ask.points[1], color, now_ms)?
+        }
+        "undo" => { let _ = ink.edit(person, seat, .Undo, now_ms)? }
+        "redo" => { let _ = ink.edit(person, seat, .Redo, now_ms)? }
+        "clear" => { let _ = ink.edit(person, seat, .Clear, now_ms)? }
+        _ => fail freemix.telestrator.InkRefusal.Invalid,
+    }
+    TelestratorReply { seat, points: taken, version: ink.version() }
+}
+
+priv fn telestrator_act(mut m: TelestratorState, caller: freemix.ingress.CallerContext, ask: TelestratorAsk, now_ms: u64)
+    -> TelestratorReply fails { TelestratorRefusal } {
+    let whole = ask.op == "clear_all" || ask.op == "show" || ask.op == "hide"
+    let allowed = if whole { telestrator_controls(caller) } else { telestrator_draws(caller) }
+    if !allowed { fail TelestratorRefusal.Denied }
+    if m.closed { fail TelestratorRefusal.Closed }
+    if whole {
+        if ask.op == "clear_all" { m.ink.clear_all() } else { m.ink.show(ask.op == "show") }
+        return TelestratorReply { seat: 0, points: 0, version: m.ink.version() }
+    }
+    telestrator_draw(mut m.ink, caller.principal_id, ask, now_ms) catch { why => fail telestrator_refusal(why) }
+}
+
+priv fn telestrator_view(mut m: TelestratorState, caller: freemix.ingress.CallerContext, seat: u64, version: u64, now_ms: u64)
+    -> TelestratorView fails { TelestratorRefusal } {
+    let draw = telestrator_draws(caller)
+    let control = telestrator_controls(caller)
+    if !draw && !control { fail TelestratorRefusal.Denied }
+    let writer = m.ink.writer(caller.principal_id, seat)
+    // Asking keeps a seat, at a price.
+    if writer.is_some() && !m.ink.is_held() {
+        m.ink.touch(caller.principal_id, seat, now_ms) catch { why => fail telestrator_refusal(why) }
+    }
+    let now = m.ink.version()
+    // Without a seat nothing limits how often the marks are read, so a caller
+    // who only controls gets none.
+    let marks: Option<Vec<freemix.telestrator.InkMark>> = if m.closed || writer.is_none() || version == now { .None } else { .Some(m.ink.marks()) }
+    TelestratorView {
+        state: if m.closed { "closed" } else if m.ink.is_held() { "paused" } else { "live" }
+        shown: m.ink.is_shown(), draw, control, width: m.ink.width(), height: m.ink.height()
+        seated: writer.is_some(), writer: writer ?? 0, seats: m.ink.seats(), version: now, marks: move marks
+    }
+}
+
+priv fn telestrator_frame(mut m: TelestratorState, paused: bool, whole: bool, now_ms: u64) -> TelestratorPicture {
+    if m.closed { return .Blank }
+    m.ink.hold(paused, now_ms)
+    if !m.ink.advance(now_ms) && !whole { return .Same }
+    let .Some(data) = m.ink.pixels() else { return .Blank }
+    .Drawn { width: m.ink.width(), height: m.ink.height(), data: move data }
+}
+
+pub layer TelestratorDesk.Live(seed: Option<TelestratorSeed>): TelestratorDesk {
+    let state: std.sync.Mutex<TelestratorState> = telestrator_state(seed)
+
+    fn enabled() -> bool { seed.is_some() }
+
+    fn act(caller: freemix.ingress.CallerContext, ask: TelestratorAsk, now_ms: u64) -> TelestratorReply fails { TelestratorRefusal } {
+        state.with_try { mut m => telestrator_act(mut m, caller, ask, now_ms)? }
+    }
+
+    fn view(caller: freemix.ingress.CallerContext, seat: u64, version: u64, now_ms: u64) -> TelestratorView fails { TelestratorRefusal } {
+        state.with_try { mut m => telestrator_view(mut m, caller, seat, version, now_ms)? }
+    }
+
+    fn frame(paused: bool, whole: bool, now_ms: u64) -> TelestratorPicture {
+        state.with { mut m => telestrator_frame(mut m, paused, whole, now_ms) }
+    }
+
+    fn close() {
+        state.with { mut m =>
+            m.closed = true
+            // Releases every layer.
+            m.ink = freemix.telestrator.LiveInk.new(1, 1, 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- media
+
+/// The media side of the grant. Keep it in `MediaState`.
+priv struct TelestratorFeed {
+    /// None without a grant and after it ended.
+    owner: Option<InputTicket> = .None
+    paused: bool = false
+    fault: Option<str> = .None
+    /// Pictures of the input's video delay, each with its first frame. Only
+    /// changes are kept, so a still drawing costs nothing.
+    waiting: Vec<(u64, freemix.types.RawVideo)> = []
+    delay: u64 = 0
+    /// The slot no longer follows the desk.
+    whole: bool = true
+}
+
+priv const TELESTRATOR_DELAY_BYTES: u64 = 134_217_728
+
+/// Color and test pattern rows only: they have no provider of their own.
+priv fn telestrator_fits(kind: freemix.model.InputKind) -> bool { kind is .Color | .Simulated { .. } }
+
+/// Checks the grant against the loaded show and empties the input's picture.
+/// Needs no service, so it can run before the desk is mounted.
+priv fn prepare_telestrator(launch: TelestratorLaunch, show: freemix.engine.ShowState, project: freemix.model.Project,
+    mut frames: Vec<freemix.render.SourceFrame>) -> TelestratorFeed fails { MediaError } {
+    let .Some(number) = launch.input else { return TelestratorFeed {} }
+    let _ = native_canvas(project)?
+    let id = freemix.types.InputId { value: number }
+    let .Some(row) = project.input(id) else { fail input_error(id, "unknown telestrator input") }
+    let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown telestrator input") }
+    if !telestrator_fits(row.kind) || !(show.inputs[i].source is .Color { .. } | .Bars) {
+        fail input_error(id, "the telestrator needs a color or test pattern input")
+    }
+    if show.inputs[i].lifecycle.closed { fail input_error(id, "open the input before drawing on it") }
+    put_picture(mut frames, number, camera_pixel(project.settings.video, 0))
+    TelestratorFeed { owner: .Some(input_ticket(show.inputs[i])) }
+}
+
+/// Ends the grant once its input is closed, replaced or removed, also when the
+/// number is in use again. Call it before anything new can use the input.
+priv fn retire_telestrator(mut feed: TelestratorFeed, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    needs { TelestratorDesk } {
+    let .Some(ticket) = feed.owner else { return }
+    if owns_input(show, ticket) { return }
+    end_telestrator(mut feed)
+    clear_picture(mut frames, ticket.input.value)
+}
+
+/// Also when draining. Harmless to repeat.
+priv fn end_telestrator(mut feed: TelestratorFeed) needs { TelestratorDesk } {
+    if feed.owner.is_none() { return }
+    TelestratorDesk.close()
+    feed.owner = .None
+    feed.waiting.clear()
+}
+
+priv fn telestrator_picture(move picture: TelestratorPicture, format: freemix.types.VideoFormat) -> Option<freemix.types.RawVideo> {
+    match picture {
+        .Same => .None
+        // One clear pixel, which the renderer scales up.
+        .Blank => .Some(camera_pixel(format, 0))
+        .Drawn { width, height, data } => {
+            let own = format
+            own.dims = freemix.types.VideoDimensions { width, height }
+            own.pixel = .Rgba8
+            .Some(freemix.types.RawVideo { format: own, pts_ns: 0, duration_ns: 0, data: move data })
+        }
+    }
+}
+
+/// Once per show frame, with the other readers. A pause or freeze keeps the
+/// picture on air; a pause also ends everybody's seat.
+priv fn telestrator_tick(mut feed: TelestratorFeed, show: freemix.engine.ShowState, format: freemix.types.VideoFormat,
+    now_ms: u64, mut frames: Vec<freemix.render.SourceFrame>) needs { TelestratorDesk } {
+    retire_telestrator(mut feed, show, mut frames)
+    let .Some(ticket) = feed.owner else { return }
+    let .Some(i) = show.input_index(ticket.input) else { return }
+    let input = show.inputs[i]
+    let id = ticket.input.value
+    feed.paused = !freemix.live_video.acquisition_needed(show, ticket.input)
+    if feed.paused || freezes_slot(show, input) {
+        // Seats and short-lived marks still end during a freeze.
+        let _ = TelestratorDesk.frame(feed.paused, false, now_ms)
+        feed.waiting.clear()
+        feed.whole = true
+        return
+    }
+    let delay = input.video_delay_frames.to_u64()
+    if delay != feed.delay {
+        feed.delay = delay
+        feed.waiting.clear()
+        feed.whole = true
+    }
+    if !(frames.any { f => f.input == id }) { feed.whole = true }
+    let whole = feed.whole
+    feed.whole = false
+    if telestrator_picture(TelestratorDesk.frame(false, whole, now_ms), format) is .Some(picture) {
+        let held = picture.data.len()
+        for (_, waiting) in feed.waiting { held += waiting.data.len() }
+        if delay > 0 && held > TELESTRATOR_DELAY_BYTES {
+            // Skips this change; the next frame brings the picture as it is then.
+            feed.fault = .Some("delay_capacity")
+            feed.whole = true
+        } else {
+            feed.fault = .None
+            feed.waiting.push((show.current_frame.saturating_add(delay), move picture))
+        }
+    }
+    // Only the newest picture that is due.
+    let ready: Option<freemix.types.RawVideo> = .None
+    while !feed.waiting.is_empty() && feed.waiting[0].0 <= show.current_frame {
+        if feed.waiting.try_remove(0) is .Some((_, next)) { ready = .Some(move next) }
+    }
+    if ready.take() is .Some(picture) { put_picture(mut frames, id, move picture) }
+}
+
+/// A row for `MediaStatus.inputs`, while the grant lasts. It names nobody.
+priv fn telestrator_status(feed: TelestratorFeed, mut inputs: Vec<FeedStatus>) {
+    let .Some(ticket) = feed.owner else { return }
+    inputs.push(FeedStatus {
+        input: ticket.input.value, kind: "telestrator", state: if feed.paused { "paused" } else { "playing" }
+        fault: feed.fault.clone(), generation: ticket.generation, buffered: feed.waiting.len()
+    })
+}
