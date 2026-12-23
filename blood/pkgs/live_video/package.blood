@@ -1,0 +1,16 @@
+Package {
+    name: "freemix.live_video"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.switcher" }
+        Dep { name: "freemix.sim" }
+        Dep { name: "freemix.render" }
+        Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.video" }
+        Dep { name: "freemix.color" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+    ]
+}

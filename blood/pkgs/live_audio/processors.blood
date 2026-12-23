@@ -1,0 +1,180 @@
+namespace freemix.live_audio
+
+// Reference states are exactly four little-endian bytes, encoded as six
+// unpadded base64url digits. Reject noncanonical trailing bits.
+priv fn snapshot_bytes(code: str) -> Vec<u8> fails { RenderError } {
+    if code.len() != 6 { fail RenderError.Plugin }
+    let bits: u64 = 0
+    for i in 0..6 {
+        let c = std.text.byte(code, i).to_u64()
+        let digit = if c >= 65 && c <= 90 { c - 65 }
+            else if c >= 97 && c <= 122 { c - 97 + 26 }
+            else if c >= 48 && c <= 57 { c - 48 + 52 }
+            else if c == 45 { 62 }
+            else if c == 95 { 63 }
+            else { fail RenderError.Plugin }
+        bits = bits * 64 + digit
+    }
+    if bits % 16 != 0 { fail RenderError.Plugin }
+    let data: Vec<u8> = []
+    for i in 0..4 { data.push(((bits >> (28 - i * 8)) & 255).to_u8()) }
+    data
+}
+
+priv fn rack(chain: freemix.model.PluginChain) -> Vec<freemix.plugin_api.ReferenceStage> fails { RenderError } {
+    if (try chain.validate()).is_err() { fail RenderError.Plugin }
+    let stages: Vec<freemix.plugin_api.ReferenceStage> = []
+    for entry in chain.slots {
+        let id = freemix.plugin_api.PluginId.new(entry.plugin)
+        if entry.bypassed && !freemix.plugin_api.is_reference_plugin(id) { continue }
+        let slot = freemix.plugin_api.PluginSlot.new(id)
+        if !entry.state_code.is_empty() {
+            slot.snapshot = .Some(freemix.plugin_api.StateSnapshot {
+                plugin_id: id.clone(), version: freemix.plugin_api.StateVersion.new(1),
+                data: snapshot_bytes(entry.state_code)?
+            })
+        }
+        for p in entry.parameters {
+            slot.parameters.push(freemix.plugin_api.PluginParameter { name: p.name.clone(), bits: p.bits })
+        }
+        let processor = try { freemix.plugin_api.resolve_slot(slot)? } catch { _ => fail RenderError.Plugin }
+        stages.push(freemix.plugin_api.ReferenceStage { plugin: id, processor, bypassed: entry.bypassed })
+    }
+    stages
+}
+
+priv struct Band {
+    coeffs: freemix.audio.BiquadCoeffs
+    left: freemix.audio.BiquadState
+    right: freemix.audio.BiquadState
+}
+
+// RBJ shelving filters; the audio package supplies peaking coefficients
+// and the transposed direct form II sample processor for all five bands.
+priv fn coefficients(b: freemix.model.StripEqBand) -> freemix.audio.BiquadCoeffs fails { RenderError } {
+    if b.kind is .Peak {
+        return try {
+            freemix.audio.biquad_peaking(b.frequency_hz.to_f32(), b.q_milli.to_f32() / 1000.0,
+                b.gain_millidb.to_f32() / 1000.0, 48000.0)?
+        } catch { _ => fail RenderError.Dsp }
+    }
+    let a = std.f64.pow(10.0, b.gain_millidb.to_f64() / 40000.0)
+    let w = 6.283185307179586 * b.frequency_hz.to_f64() / 48000.0
+    let sign: f64 = if b.kind is .LowShelf { 1.0 } else { -1.0 }
+    let c = sign * std.f64.cos(w)
+    let beta = std.f64.sqrt(a) * std.f64.sin(w) * 1000.0 / b.q_milli.to_f64()
+    let p = a + 1.0
+    let m = a - 1.0
+    let norm = 1.0 / (p + m * c + beta)
+    freemix.audio.BiquadCoeffs {
+        b0: norm * a * (p - m * c + beta),
+        b1: norm * 2.0 * sign * a * (m - p * c),
+        b2: norm * a * (p - m * c - beta),
+        a1: -norm * 2.0 * sign * (m + p * c),
+        a2: norm * (p + m * c - beta)
+    }
+}
+
+priv struct Processor {
+    delay: freemix.audio.SampleDelay
+    invert: bool
+    hp: freemix.audio.StripDspChain
+    bands: Vec<Band>
+    gate: freemix.audio.StripDspChain
+    expander: freemix.model.StripExpander
+    expansion: f64
+    dynamics: freemix.audio.StripDspChain
+    rack: Vec<freemix.plugin_api.ReferenceStage>
+}
+
+priv fn chain(config: freemix.audio.StripChainConfig) -> freemix.audio.StripDspChain fails { RenderError } {
+    try { freemix.audio.StripDspChain.new(config, 48000)? } catch { _ => fail RenderError.Dsp }
+}
+
+priv fn delay(frames: u64) -> freemix.audio.SampleDelay fails { RenderError } {
+    try { freemix.audio.SampleDelay.new(2, frames)? } catch { _ => fail RenderError.Dsp }
+}
+
+priv fn prepare(d: freemix.model.StripDsp, plugins: freemix.model.PluginChain) -> Processor fails { RenderError } {
+    if (try d.validate()).is_err() { fail RenderError.Dsp }
+    let hp = freemix.audio.strip_chain_default_config()
+    hp.high_pass_enabled = d.high_pass.enabled && !d.bypass
+    hp.high_pass_hz = d.high_pass.frequency_hz.to_u64()
+    let bands: Vec<Band> = []
+    if d.eq.enabled && !d.bypass {
+        for b in d.eq.bands {
+            if !b.enabled || b.gain_millidb == 0 { continue }
+            let zero = freemix.audio.BiquadState { z1: 0.0, z2: 0.0 }
+            bands.push(Band { coeffs: coefficients(b)?, left: zero, right: zero })
+        }
+    }
+    let gate = freemix.audio.strip_chain_default_config()
+    gate.gate = freemix.audio.GateConfig {
+        enabled: d.gate.enabled && !d.bypass, threshold_db_milli: d.gate.threshold_millidb.to_i64(),
+        range_db_milli: d.gate.range_millidb.to_i64(), attack_us: d.gate.attack_us.to_u64(),
+        hold_us: d.gate.hold_us.to_u64(), release_us: d.gate.release_us.to_u64()
+    }
+    let dyn = freemix.audio.strip_chain_default_config()
+    let comp = d.compressor
+    dyn.compressor = freemix.audio.CompressorConfig {
+        enabled: comp.enabled && !d.bypass, threshold_db_milli: comp.threshold_millidb.to_i64(),
+        ratio_milli: comp.ratio_milli.to_u64(), attack_us: comp.attack_us.to_u64(),
+        release_us: comp.release_us.to_u64(), knee_db_milli: comp.knee_millidb.to_i64(),
+        makeup_db_milli: comp.makeup_millidb.to_i64()
+    }
+    dyn.limiter = freemix.audio.LimiterConfig {
+        enabled: d.limiter.enabled && !d.bypass, ceiling_db_milli: d.limiter.ceiling_millidb.to_i64(),
+        release_us: d.limiter.release_us.to_u64()
+    }
+    let frames = if d.delay.enabled && !d.bypass { (d.delay.delay_us.to_u64() * 48 + 500) / 1000 } else { 0 }
+    let expander = d.expander
+    if d.bypass { expander.enabled = false }
+    Processor {
+        delay: delay(frames)?, invert: d.invert_polarity && !d.bypass, hp: chain(hp)?,
+        bands, gate: chain(gate)?, expander, expansion: 1.0, dynamics: chain(dyn)?, rack: rack(plugins)?
+    }
+}
+
+priv fn expand(e: freemix.model.StripExpander, mut block: [f32], gain: f64) -> f64 {
+    let attack = freemix.audio.one_pole_coefficient(e.attack_us.to_u64(), 48000.0)
+    let release = freemix.audio.one_pole_coefficient(e.release_us.to_u64(), 48000.0)
+    let floor = std.f64.pow(10.0, -e.range_millidb.to_f64() / 20000.0)
+    let threshold = std.f64.pow(10.0, e.threshold_millidb.to_f64() / 20000.0)
+    let slope = e.ratio_milli.to_f64() / 1000.0 - 1.0
+    let g = gain
+    for f in 0..block.len() / 2 {
+        let level = std.f32.max(std.f32.abs(block[2*f]), std.f32.abs(block[2*f+1])).to_f64()
+        let target = if level >= threshold { 1.0 } else { std.f64.max(floor, std.f64.pow(level / threshold, slope)) }
+        let k = if target > g { attack } else { release }
+        g += (target - g) * k
+        block[2*f] *= g.to_f32()
+        block[2*f+1] *= g.to_f32()
+    }
+    g
+}
+
+priv fn delayed(mut d: freemix.audio.SampleDelay, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    if d.delay_frames == 0 { return }
+    try { d.process(block, mut scratch)? } catch { _ => fail RenderError.Dsp }
+    for i in 0..block.len() { block[i] = scratch[i] }
+}
+
+priv fn process(mut p: Processor, mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    delayed(mut p.delay, mut block, mut scratch)?
+    if p.invert { freemix.audio.apply_gain_simd(mut block, -1.0) }
+    try {
+        if p.hp.config.high_pass_enabled { let _ = p.hp.process_stereo(mut block)? }
+        for band in mut p.bands {
+            for f in 0..block.len() / 2 {
+                block[2*f] = band.left.process(band.coeffs, block[2*f])
+                block[2*f+1] = band.right.process(band.coeffs, block[2*f+1])
+            }
+        }
+        if p.gate.config.gate.enabled { let _ = p.gate.process_stereo(mut block)? }
+        if p.expander.enabled { p.expansion = expand(p.expander, mut block, p.expansion) }
+        if p.dynamics.config.compressor.enabled || p.dynamics.config.limiter.enabled {
+            let _ = p.dynamics.process_stereo(mut block)?
+        }
+    } catch { _ => fail RenderError.Dsp }
+    if !p.rack.is_empty() { freemix.plugin_api.process_rack(p.rack, mut block) }
+}

@@ -1,0 +1,207 @@
+namespace freemix.live_video
+
+// Switcher positions are already curve-adjusted. Applying the stored
+// curve again here would double-ease automatic fades.
+priv fn fade(mut frame: freemix.types.RawVideo, position: u32) fails { VideoError } {
+    if position == 0 { return }
+    let progress = try {
+        freemix.compositor.FadePosition.compile(position.to_u64(), freemix.switcher.FADE_TO_BLACK_DENOMINATOR.to_u64())?
+    } catch { _ => fail VideoError.InvalidTime }
+    let plan = freemix.compositor.FadeToBlackPlan.new(
+        freemix.compositor.FADE_LIVE, freemix.compositor.FADE_BLACK, progress)
+    let count = frame.format.dims.pixels()
+    freemix.compositor.apply_fade_to_black_opaque(plan, mut frame.data, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn over_black(mut data: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= data.len() {
+        let a = data[i+3]
+        if a != 255 {
+            data[i] = freemix.video.multiply_u8(data[i], a)
+            data[i+1] = freemix.video.multiply_u8(data[i+1], a)
+            data[i+2] = freemix.video.multiply_u8(data[i+2], a)
+            data[i+3] = 255
+        }
+        i += 4
+    }
+}
+
+priv fn bus_source(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    match source {
+        .Input(id) => {
+            let frame = source_frame(mut cache, c, show, project, sources, id, depth)?
+            over_black(mut frame.data)
+            move frame
+        }
+        .Mix(number) => {
+            let .Some(mix) = show.switcher.mix(number) else { fail VideoError.MissingBus }
+            let frame = switched(mut cache, c, show, project, sources, mix, depth + 1)?
+            fade(mut frame, mix.fade_to_black.position)?
+            move frame
+        }
+    }
+}
+
+priv fn transition(kind: freemix.switcher.TransitionKind) -> freemix.compositor.TransitionKind fails { VideoError } {
+    match kind {
+        .Fade => .Fade
+        .AlphaFade => .AlphaFade
+        .Wipe => .Wipe { direction: .LeftToRight, soft_edge: 0 }
+        .VerticalWipe => .Wipe { direction: .TopToBottom, soft_edge: 0 }
+        .Slide => .Slide { direction: .LeftToRight }
+        .VerticalSlide => .Slide { direction: .TopToBottom }
+        .Zoom => .Zoom
+        .Merge => .Merge
+        _ => fail VideoError.UnsupportedTransition(kind)
+    }
+}
+
+priv fn switched(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    visit(mut cache, depth)?
+    let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
+        (bar.kind, bar.from, bar.to, bar.mix_numerator(), bar.mix_denominator())
+    } else if mix.transition is .Some(run) {
+        (run.kind, run.from, run.to, run.mix_numerator(), run.duration_frames)
+    } else {
+        return bus_source(mut cache, c, show, project, sources, mix.program, depth + 1)?
+    }
+    if den == 0 || num > den { fail VideoError.InvalidTime }
+    if num == den { return bus_source(mut cache, c, show, project, sources, to, depth + 1)? }
+    if kind is .Stinger { slot } {
+        let .Some(state) = show.switcher.stinger_slot(slot) else { fail VideoError.UnsupportedTransition(kind) }
+        let .Some(desc) = state.descriptor else { fail VideoError.UnsupportedTransition(kind) }
+        let cut = if mix.transition is .Some(run) { run.cut_point_frames } else { desc.cut_point_frames }
+        let plan = try { freemix.compositor.StingerFramePlan.compile(num, den, cut)? }
+            catch { _ => fail VideoError.InvalidTime }
+        // Resolve only the visible side of the cut. The provider supplies
+        // the media input's frame at the requested clip position.
+        let side = if plan.base() == .Program { from } else { to }
+        let base = bus_source(mut cache, c, show, project, sources, side, depth + 1)?
+        let media = source_frame(mut cache, c, show, project, sources, desc.media_input, depth + 1)?
+        media.data = try { freemix.video.premultiply_rgba8(media.data, c.width.to_u32(), c.height.to_u32())? }
+            catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
+        return try { freemix.compositor.execute_stinger_frame(plan, base, base, media)? }
+            catch { e => fail VideoError.Stinger(e) }
+    }
+    if num == 0 { return bus_source(mut cache, c, show, project, sources, from, depth + 1)? }
+    let effect = transition(kind)?
+    let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
+    let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
+    try {
+        let plan = freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())?
+        freemix.compositor.execute_transition(plan, left, right)?
+    } catch { e => fail VideoError.Transition(e) }
+}
+
+priv fn overlay_motion(
+    c: Canvas, layer: freemix.compositor.LayerSpec, motion: freemix.switcher.OverlayMotion,
+) -> freemix.compositor.LayerSpec fails { VideoError } {
+    let d = motion.denominator.to_u64()
+    let n = motion.numerator.to_u64()
+    if d == 0 || n > d { fail VideoError.InvalidTime }
+    let visible = if motion.entering { n } else { d - n }
+    let w = layer.scale_width
+    let h = layer.scale_height
+    let dx = w - w * visible / d
+    let dy = h - h * visible / d
+    let out = layer
+    match motion.kind {
+        .Slide => { out.translation_x -= dx.to_i64() }
+        .VerticalSlide => { out.translation_y -= dy.to_i64() }
+        .Zoom => {
+            out.scale_width -= dx
+            out.scale_height -= dy
+            out.translation_x += (dx / 2).to_i64()
+            out.translation_y += (dy / 2).to_i64()
+        }
+        .Wipe | .VerticalWipe => {
+            let ww = if motion.kind == .Wipe { c.width * visible / d } else { c.width }
+            let hh = if motion.kind == .VerticalWipe { c.height * visible / d } else { c.height }
+            out.mask = .Some(freemix.compositor.RectMask.new(0, 0, ww, hh))
+        }
+        _ => fail VideoError.UnsupportedOverlay(motion.kind)
+    }
+    out
+}
+
+// Overlay channels are axis-aligned source-over layers. Blend directly
+// into the opaque bus, without clearing a second canvas or retaining all
+// eight input surfaces. Scaling and masks use source-local coordinates.
+@budget(max_heap_allocs: 0)
+priv fn paint_overlay(
+    mut dst: [u8], src: [u8], c: Canvas, layer: freemix.compositor.LayerSpec, alpha: u8,
+) {
+    let w = layer.scale_width
+    let h = layer.scale_height
+    let border = layer.inset_border_width
+    for y in 0..h {
+        let dy = layer.translation_y + y.to_i64()
+        if dy < 0 || dy >= c.height.to_i64() { continue }
+        let sy = y * c.height / h
+        for x in 0..w {
+            let dx = layer.translation_x + x.to_i64()
+            if dx < 0 || dx >= c.width.to_i64() { continue }
+            let sx = x * c.width / w
+            if freemix.compositor.mask_factor(sx, sy, layer.mask) == 0 { continue }
+            let px = if x < border || y < border || x + border >= w || y + border >= h {
+                freemix.compositor.Rgba8.new(255, 255, 255, 255)
+            } else {
+                freemix.compositor.pixel_at(src, (sy * c.width + sx) * 4)
+            }
+            if px.a == 0 { continue }
+            let i = (dy.to_u64() * c.width + dx.to_u64()) * 4
+            if px.a == 255 && alpha == 255 {
+                freemix.compositor.set_pixel_at(mut dst, i, px)
+            } else {
+                let fg = freemix.compositor.with_opacity_premultiplied(freemix.compositor.premultiply_pixel(px), alpha)
+                let bg = freemix.compositor.pixel_at(dst, i)
+                freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, bg))
+            }
+        }
+    }
+}
+
+priv fn overlays(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], move base: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { VideoError } {
+    for ch in show.switcher.overlays {
+        let .Some(id) = ch.source else { continue }
+        if !ch.shows(id) || ch.opacity == 0 { continue }
+        let position: freemix.render.OverlayPosition = match ch.position {
+            .FullFrame => .FullFrame
+            .TopLeft => .TopLeft
+            .TopRight => .TopRight
+            .BottomLeft => .BottomLeft
+            .BottomRight => .BottomRight
+        }
+        let border: freemix.render.OverlayBorder = match ch.border {
+            .None => .None
+            .ThinWhite => .ThinWhite
+            .ThickWhite => .ThickWhite
+        }
+        let (x, y, w, h) = freemix.render.overlay_geometry(c.width, c.height, position)
+        let layer = freemix.compositor.LayerSpec {
+            translation_x: x, translation_y: y, scale_width: w, scale_height: h,
+            inset_border_width: freemix.render.overlay_border_px(border, w, h)
+        }
+        if ch.motion() is .Some(m) {
+            layer = overlay_motion(c, layer, m)?
+            if layer.scale_width == 0 || layer.scale_height == 0 { continue }
+            if layer.mask is .Some(mask) {
+                if mask.width == 0 || mask.height == 0 { continue }
+            }
+        }
+        let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
+        paint_overlay(mut base.data, frame.data, c, layer, ch.opacity)
+    }
+    move base
+}

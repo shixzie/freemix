@@ -1,0 +1,125 @@
+namespace freemix.live_video
+
+priv fn resolve_grade(
+    grading: freemix.model.ProjectGrading, source: freemix.model.GradeSource,
+) -> freemix.color.Grade fails { VideoError } {
+    let v = match source {
+        .Inline { values } => values
+        .Library { id } => {
+            let .Some(entry) = grading.grade(id) else { fail VideoError.InvalidGrade }
+            entry.grade
+        }
+    }
+    try { v.validate()? } catch { _ => fail VideoError.InvalidGrade }
+    // Map the two Kelvin intervals either side of neutral to +/-1000.
+    let span: i64 = if v.temperature_kelvin < 6500 { 4500 } else { 5500 }
+    let temp = (v.temperature_kelvin - 6500) * 1000 / span
+    let grade = freemix.color.Grade.identity()
+    grade.white_balance = freemix.color.WhiteBalance.new(temp.to_i16(), v.tint_milli.to_i16())
+    grade.contrast = freemix.color.Contrast.new((v.contrast_milli - 1000).to_i16(), 5000)
+    grade.saturation_permille = v.saturation_milli.to_u16()
+    grade.exposure_millistops = v.exposure_millistops.to_i16()
+    grade
+}
+
+priv fn new_scene(c: Canvas, color: freemix.compositor.Rgba8) -> freemix.compositor.SceneSpec fails { VideoError } {
+    try { freemix.compositor.SceneSpec.new(c.width, c.height, freemix.compositor.premultiply_pixel(color))? }
+    catch { e => fail VideoError.Composite(e) }
+}
+
+priv fn compose(
+    spec: freemix.compositor.SceneSpec, frames: [freemix.types.RawVideo],
+) -> freemix.types.RawVideo fails { VideoError } {
+    try {
+        let (plan, _) = freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
+        freemix.compositor.compose_cpu(plan, frames)?
+    } catch { e => fail VideoError.Composite(e) }
+}
+
+priv fn opacity(a: u8) -> u64 { (a.to_u64() * 10000 + 127) / 255 }
+
+priv fn layer_spec(
+    c: Canvas, slot: u64, layer: freemix.model.Layer,
+) -> freemix.compositor.LayerSpec fails { VideoError } {
+    let g = layer.geometry
+    let w = c.design.width
+    let h = c.design.height
+    let spec = freemix.compositor.LayerSpec {
+        source_slot: slot, z: layer.z_order.to_i64(),
+        translation_x: g.translation_x.to_i64() * c.width.to_i64() / w.to_i64(),
+        translation_y: g.translation_y.to_i64() * c.height.to_i64() / h.to_i64(),
+        scale_width: std.num.max(1u64, g.width.to_u64() * c.width / w),
+        scale_height: std.num.max(1u64, g.height.to_u64() * c.height / h),
+        rotation: match g.rotation {
+            .Deg0 => .Deg0
+            .Deg90 => .Deg90
+            .Deg180 => .Deg180
+            .Deg270 => .Deg270
+        },
+        rotation_millidegrees: g.tilt_millidegrees.to_i64(),
+        opacity_bp: opacity(layer.opacity)
+    }
+    if layer.crop is .Some(r) {
+        spec.crop = .Some(freemix.compositor.CropRect.new(
+            r.x.to_u64() * c.width / w, r.y.to_u64() * c.height / h,
+            std.num.max(1u64, r.width.to_u64() * c.width / w),
+            std.num.max(1u64, r.height.to_u64() * c.height / h)))
+    }
+    if layer.mask is .Some(r) {
+        spec.mask = .Some(freemix.compositor.RectMask {
+            x: r.x.to_u64() * c.width / w, y: r.y.to_u64() * c.height / h,
+            width: r.width.to_u64() * c.width / w, height: r.height.to_u64() * c.height / h,
+            invert: r.invert
+        })
+    }
+    if !layer.effects.is_empty() { fail VideoError.UnsupportedLayer(layer.id.value) }
+    if layer.key is .Some(key) {
+        let neutral = freemix.model.KeyRefinement {}
+        if key.refinement() != neutral { fail VideoError.UnsupportedLayer(layer.id.value) }
+        spec.key = match key {
+            .Chroma(k) => .Some(.Chroma(freemix.compositor.ChromaKey.new(
+                freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill)))
+            .Luma(k) => .Some(.Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high)))
+            .Fill(_) => fail VideoError.UnsupportedLayer(layer.id.value)
+        }
+    }
+    spec
+}
+
+priv fn scene_frame(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    visit(mut cache, depth)?
+    let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
+    let bg = show.scenes[index].background
+    let scene = new_scene(c, freemix.compositor.Rgba8.new(bg.red, bg.green, bg.blue, bg.alpha))?
+    let frames: Vec<freemix.types.RawVideo> = []
+    for layer in show.scenes[index].layers {
+        if !layer.enabled || layer.opacity == 0 { continue }
+        scene.push_layer(layer_spec(c, frames.len(), layer)?)
+        let f = match layer.source {
+            .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
+            .Scene { id: child } => scene_frame(mut cache, c, show, project, sources, child, depth + 1)?
+        }
+        for item in show.grading.layers {
+            if item.target.scene == id && item.target.layer == layer.id {
+                let grades = freemix.render.GradeSet.new()
+                grades.set_layer(id.value, layer.id.value, resolve_grade(show.grading, item.source)?, 0)
+                f = try { freemix.render.grade_layer_frame(mut cache.grades, grades, id.value, layer.id.value, f)? }
+                    catch { e => fail VideoError.Render(e) }
+                break
+            }
+        }
+        frames.push(move f)
+    }
+    let result = compose(scene, frames)?
+    // The compositor returns premultiplied pixels. Sources and grades
+    // consume straight RGBA, including when this is another scene's layer.
+    if bg.alpha != 255 {
+        result.data = try {
+            freemix.video.unpremultiply_rgba8(result.data, c.width.to_u32(), c.height.to_u32())?
+        } catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
+    }
+    move result
+}

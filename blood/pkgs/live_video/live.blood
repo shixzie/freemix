@@ -1,0 +1,245 @@
+namespace freemix.live_video
+
+@derive(Copy, Eq, Show)
+pub enum Bus { Program, Preview }
+
+@derive(Eq, Show)
+pub enum VideoError {
+    InvalidCanvas
+    InvalidTime
+    MissingBus
+    MissingScene(u64)
+    MissingInput(u64)
+    ProviderRequired(u64)
+    DuplicateFrame(u64)
+    InvalidFrame(u64)
+    UnsupportedTransition(freemix.switcher.TransitionKind)
+    UnsupportedOverlay(freemix.switcher.OverlayTransitionKind)
+    UnsupportedLayer(u64)
+    InvalidGrade
+    GraphLimit
+    Render(freemix.render.RenderError)
+    Composite(freemix.compositor.CompositorError)
+    Transition(freemix.compositor.TransitionError)
+    Stinger(freemix.compositor.StingerRenderError)
+    Encode
+}
+
+/// One cache per loaded show. Replace on project reload (title IDs and
+/// revision numbers are show-local). Provider frames are never retained.
+pub struct Cache {
+    priv titles: freemix.render.TitleRenderCache
+    priv grades: freemix.render.CompiledGradeCache
+    priv bars: Option<freemix.types.RawVideo>
+    priv remaining: u64
+}
+
+pub fn Cache.new() -> Cache {
+    let titles = freemix.render.TitleRenderCache.new()
+    titles.max_entries = 8
+    let grades = freemix.render.CompiledGradeCache.new()
+    grades.max_entries = 16
+    Cache { titles, grades, bars: .None, remaining: 0 }
+}
+
+pub fn Cache.title_hits(c: Cache) -> u64 { c.titles.hits }
+pub fn Cache.grade_reuses(c: Cache) -> u64 { c.grades.reuses }
+
+@derive(Copy)
+priv struct Canvas {
+    width: u64
+    height: u64
+    design: freemix.types.VideoDimensions
+    rate: freemix.types.FrameRate
+    frame: u64
+}
+
+priv fn valid_size(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= 16384 && h <= 16384 && w * h <= 4096 * 2160
+}
+
+/// Sample the main mix exactly at show.current_frame. Supply tightly packed
+/// straight RGBA8 frames, keyed by input ID. Result is opaque RGBA8 with
+/// the show's rational PTS and duration, regardless of provider timestamps.
+pub fn render(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let design = project.settings.video.dims
+    if !valid_size(width, height) || design.width == 0 || design.height == 0 ||
+        design.width > 16384 || design.height > 16384 {
+        fail VideoError.InvalidCanvas
+    }
+    let rate = show.frame_rate
+    let frame = show.current_frame
+    if rate.num == 0 || rate.num > 1_000_000_000 || rate.den == 0 ||
+        frame == 0xffff_ffff_ffff_ffffu64 || frame + 1 > (9_223_372_035u64 * rate.num) / rate.den {
+        fail VideoError.InvalidTime
+    }
+    let c = Canvas { width, height, design, rate, frame }
+    // Bound recursive scene expansion, including acyclic graphs with shared
+    // subtrees. Count visits, not only depth, to bound retained layer buffers.
+    cache.remaining = std.num.min(512u64, 268_435_456u64 / (width * height * 4))
+    cache.titles.max_entries = std.num.min(8u64, 67_108_864u64 / (width * height * 4))
+    if cache.titles.entries.len() > 0 {
+        let d = cache.titles.entries[0].frame.format.dims
+        if d.width != width || d.height != height { cache.titles.entries = [] }
+    }
+    let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
+    let result = match bus {
+        .Preview => {
+            let .Some(source) = mix.preview else { fail VideoError.MissingBus }
+            bus_source(mut cache, c, show, project, sources, source, 0)?
+        }
+        .Program => {
+            let base = switched(mut cache, c, show, project, sources, mix, 0)?
+            let out = overlays(mut cache, c, show, project, sources, move base)?
+            if show.grading.program is .Some(g) {
+                let grades = freemix.render.GradeSet.new()
+                grades.set_program(resolve_grade(show.grading, g)?, 0)
+                out = try { freemix.render.grade_program_frame(mut cache.grades, grades, out)? }
+                    catch { e => fail VideoError.Render(e) }
+            }
+            fade(mut out, mix.fade_to_black.position)?
+            move out
+        }
+    }
+    result.format = freemix.sim.sim_video_format(width, height, rate)
+    result.pts_ns = rate.pts_ns(frame)
+    result.duration_ns = freemix.sim.sim_frame_duration_ns(rate, frame)
+    result.keyframe = true
+    move result
+}
+
+pub fn monitor_png(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus,
+) -> Vec<u8> fails { VideoError } {
+    let frame = render(mut cache, show, project, sources, bus, 320, 180)?
+    let img = image.Image { w: 320, h: 180, pixels: move frame.data }
+    try { image.png_encode(img)? } catch { _ => fail VideoError.Encode }
+}
+
+priv fn visit(mut cache: Cache, depth: u64) fails { VideoError } {
+    if depth >= 32 || cache.remaining == 0 { fail VideoError.GraphLimit }
+    cache.remaining -= 1
+}
+
+priv fn solid(c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
+    let data = Vec.filled(c.width * c.height * 4, a)
+    let i: u64 = 0
+    while i < data.len() {
+        data[i] = r
+        data[i+1] = g
+        data[i+2] = b
+        i += 4
+    }
+    freemix.types.RawVideo {
+        data: move data, format: freemix.sim.sim_video_format(c.width, c.height, c.rate),
+        pts_ns: c.rate.pts_ns(c.frame), duration_ns: freemix.sim.sim_frame_duration_ns(c.rate, c.frame)
+    }
+}
+
+priv fn scaled(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
+    try { freemix.render.scale_frame_to(f, c.width, c.height)? }
+    catch { e => fail VideoError.Render(e) }
+}
+
+priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u64) -> freemix.types.RawVideo fails { VideoError } {
+    // from_project also uses Bars for device kinds unknown to the engine.
+    for item in project.inputs {
+        if item.id.value != id { continue }
+        match item.kind {
+            .Simulated { video: .Solid { red, green, blue, alpha }, .. } => return solid(c, red, green, blue, alpha)
+            .Simulated { .. } => {}
+            _ => fail VideoError.ProviderRequired(id)
+        }
+    }
+    if c.width < 32 || c.height < 8 {
+        let f = try {
+            freemix.sim.sim_render_video_sized(c.frame, c.rate, std.num.max(32u64, c.width), std.num.max(8u64, c.height), id)?
+        } catch { _ => fail VideoError.InvalidCanvas }
+        return scaled(c, f)?
+    }
+    // The reference generator paints static vertical bars, two 32-pixel
+    // counters and a moving white rectangle. Keep just one clean background.
+    // Ask sim for the live counter pixels at its smallest legal resolution.
+    if cache.bars is .Some(bg) {
+        if bg.format.dims.width == c.width && bg.format.dims.height == c.height {
+            let tag = try { freemix.sim.sim_render_video_sized(c.frame, c.rate, 32, 8, id)? }
+                catch { _ => fail VideoError.InvalidCanvas }
+            let frame = bg.clone()
+            for i in 0..128 {
+                frame.data[i] = tag.data[i]
+                frame.data[c.width * 4 + i] = tag.data[128 + i]
+            }
+            let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+            for row in 0..freemix.sim.SIM_MARKER_HEIGHT {
+                let start = ((y + row) * c.width + x) * 4
+                for i in 0..freemix.sim.SIM_MARKER_WIDTH * 4 { frame.data[start+i] = 255 }
+            }
+            return move frame
+        }
+    }
+    let frame = try { freemix.sim.sim_render_video_sized(c.frame, c.rate, c.width, c.height, id)? }
+        catch { _ => fail VideoError.InvalidCanvas }
+    let bg = frame.clone()
+    let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+    let clean_row = if y == 2 { c.height - 1 } else { 2u64 }
+    for row in 0..freemix.sim.SIM_MARKER_HEIGHT {
+        let start = ((y + row) * c.width + x) * 4
+        for i in 0..freemix.sim.SIM_MARKER_WIDTH * 4 {
+            bg.data[start+i] = frame.data[(clean_row * c.width + x) * 4 + i]
+        }
+    }
+    cache.bars = .Some(move bg)
+    move frame
+}
+
+priv fn source_frame(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    visit(mut cache, depth)?
+    let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
+    let provided: Option<u64> = .None
+    for i in 0..sources.len() {
+        if sources[i].input == id.value {
+            if provided is .Some(_) { fail VideoError.DuplicateFrame(id.value) }
+            provided = .Some(i)
+        }
+    }
+    let raw = if provided is .Some(i) {
+        let d = sources[i].frame.format.dims
+        if sources[i].frame.format.pixel != .Rgba8 || !valid_size(d.width, d.height) ||
+            sources[i].frame.data.len() != d.width * d.height * 4 {
+            fail VideoError.InvalidFrame(id.value)
+        }
+        scaled(c, sources[i].frame)?
+    } else {
+        match show.inputs[index].source {
+            .Color { r, g, b, a } => solid(c, r, g, b, a)
+            .Bars => bars(mut cache, c, project, id.value)?
+            .Scene { scene } => scene_frame(mut cache, c, show, project, sources, scene, depth + 1)?
+            .Title => {
+                let .Some(t) = show.title_index(id) else { fail VideoError.ProviderRequired(id.value) }
+                let runtime = show.titles[t].runtime
+                let time = if runtime.phase() == .Hold { runtime.scene_time_ms() } else { runtime.playback.phase_elapsed_ms }
+                let (picture, _) = try {
+                    freemix.render.render_title_cached(mut cache.titles, runtime.scene, time, runtime.phase(), c.width, c.height)?
+                } catch { e => fail VideoError.Render(e) }
+                move picture
+            }
+            _ => fail VideoError.ProviderRequired(id.value)
+        }
+    }
+    for item in show.grading.inputs {
+        if item.input == id {
+            let grades = freemix.render.GradeSet.new()
+            grades.set_input(id.value, resolve_grade(show.grading, item.source)?, 0)
+            return try { freemix.render.grade_input_frame(mut cache.grades, grades, id.value, raw, false)? }
+                catch { e => fail VideoError.Render(e) }
+        }
+    }
+    move raw
+}

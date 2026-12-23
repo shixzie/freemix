@@ -1,0 +1,170 @@
+namespace freemix.live_audio
+
+@budget(max_heap_allocs: 0)
+priv fn synth(mut block: [f32], tone: u64, first: u64) {
+    if tone == 0 {
+        for i in 0..block.len() { block[i] = 0.0 }
+        return
+    }
+    // Integer phase avoids drift over long runs and across missing blocks.
+    let phase = ((first % RATE) * tone) % RATE
+    for f in 0..block.len() / 2 {
+        let v = (0.125 * std.f64.sin(6.283185307179586 * phase.to_f64() / 48000.0)).to_f32()
+        block[f*2] = v
+        block[f*2+1] = v
+        phase = (phase + tone) % RATE
+    }
+}
+
+priv fn observe(m: freemix.audio.MeterState, block: [f32]) -> freemix.audio.MeterState {
+    let peak = freemix.audio.peak_abs_simd(block)
+    let rms = std.f32.sqrt(freemix.audio.sum_squares_simd(block) / block.len().to_f32())
+    m.observed(peak, rms, 0.9, 15)
+}
+
+priv fn check_sources(a: LiveAudio, sources: [SourceBlock], n: u64) -> [u64; 64] fails { RenderError } {
+    if sources.len() > 64 { fail RenderError.Capacity }
+    let indices = [64u64; 64]
+    for i in 0..sources.len() {
+        let input = sources[i].input
+        let k: u64 = 0
+        while k < a.channels.len() && a.channels[k].id != input { k += 1 }
+        if k == a.channels.len() || indices[k] != 64 || sources[i].samples.len() != n {
+            fail RenderError.Source { input }
+        }
+        for v in sources[i].samples {
+            if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE {
+                fail RenderError.Source { input }
+            }
+        }
+        indices[k] = i
+    }
+    indices
+}
+
+priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool fails { RenderError } {
+    if show.frame_rate != a.rate || show.inputs.len() != a.channels.len() { fail RenderError.Topology }
+    check_controls(show)?
+    let solo = false
+    for i in 0..a.channels.len() {
+        if a.channels[i].id != show.inputs[i].id { fail RenderError.Topology }
+        solo = solo || show.inputs[i].strip.soloed || a.channels[i].group_solo
+    }
+    for i in 0..a.channels.len() {
+        let controls = show.inputs[i].strip.dsp
+        if controls != a.channels[i].controls {
+            let d = effective(a.channels[i].dsp, controls)
+            a.channels[i].processor = prepare(d, a.channels[i].plugins)?
+            a.channels[i].controls = controls
+        }
+        let frames = show.inputs[i].strip.delay_samples.to_u64()
+        if frames != a.channels[i].alignment.delay_frames { a.channels[i].alignment = delay(frames)? }
+    }
+    solo
+}
+
+priv fn send(mut mixes: Vec<Mix>, id: freemix.types.InputId, bus: u64, block: [f32], l: f32, r: f32) {
+    for mix in mut mixes {
+        if mix.minus == .Some(id) { continue }
+        freemix.audio.mix_accumulate_stereo_at(block, l, r, mut mix.samples, bus * block.len())
+    }
+}
+
+priv fn route_strip(mut ch: Channel, strip: freemix.engine.EngineStrip, mut block: [f32], mut scratch: [f32],
+    mut mixes: Vec<Mix>, mut monitor: [f32], mode: freemix.model.AudioSoloMode, solo: bool, active: bool) fails { RenderError } {
+    delayed(mut ch.alignment, mut block, mut scratch)?
+    process(mut ch.processor, mut block, mut scratch)?
+    let fader = ch.group_gain * linear(strip.gain_millidb)
+    let (pl, pr) = freemix.audio.pan_coefficients(strip.pan_bp / 10)
+    let (bl, br) = freemix.audio.balance_coefficients(strip.balance_bp / 10)
+    let l = pl * bl * fader
+    let r = pr * br * fader
+    let selected = strip.soloed || ch.group_solo
+    if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
+    if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }
+    if !active || strip.muted || ch.group_mute {
+        ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
+        return
+    }
+    for f in 0..block.len() / 2 {
+        scratch[2*f] = block[2*f] * l
+        scratch[2*f+1] = block[2*f+1] * r
+    }
+    let audible = !solo || selected || !(mode is .InPlace)
+    ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
+    if strip.master_send && audible {
+        send(mut mixes, ch.id, 0, scratch, 1.0, 1.0)
+    }
+    for j in 0..strip.aux_sends.len() {
+        let s = strip.aux_sends[j]
+        if !s.enabled { continue }
+        let g = linear(s.level_millidb)
+        if s.pre_fader { send(mut mixes, ch.id, j+1, block, g, g) }
+        else { send(mut mixes, ch.id, j+1, scratch, g, g) }
+    }
+}
+
+priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix.audio.BusReturnRoute],
+    gains: [f32; 8], mut block: [f32], mut scratch: [f32]) fails { RenderError } {
+    let n = block.len()
+    for bus in order {
+        let k = bus.index()
+        let base = k * n
+        for i in 0..n { block[i] = mix.samples[base+i] }
+        process(mut mix.processors[k], mut block, mut scratch)?
+        if gains[k] != 1.0 { freemix.audio.apply_gain_simd(mut block, gains[k]) }
+        for i in 0..n { mix.samples[base+i] = block[i] }
+        for route in routes {
+            if route.from == bus {
+                freemix.audio.mix_accumulate_stereo_at(block, 1.0, 1.0, mut mix.samples, route.to.index() * n)
+            }
+        }
+    }
+}
+
+/// One video tick. Supplied blocks override generators; missing physical
+/// sources provide silence. Reject malformed blocks before touching history.
+/// Call master(), aux(), monitor() and output() for zero-copy stereo views.
+pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock]) -> RenderReport fails { RenderError } {
+    let frames = a.next_frames()
+    let n = frames * 2
+    let indices = check_sources(a, sources, n)?
+    let solo = sync_controls(mut a, show)?
+    let gains = a.gains
+    gains[0] = if show.master_muted { 0.0 } else { freemix.audio.db_to_linear(show.master_gain_millidb) }
+    for bus in show.buses {
+        let k = bus.bus.value - 1
+        gains[k] *= if bus.muted { 0.0 } else { freemix.audio.db_to_linear(bus.gain_millidb) }
+    }
+    for mix in mut a.mixes {
+        for i in 0..n * 8 { mix.samples[i] = 0.0 }
+    }
+    for i in 0..n { a.monitor[i] = 0.0 }
+    for k in 0..a.channels.len() {
+        if indices[k] == 64 {
+            synth(mut a.block[0..n], a.channels[k].tone, a.position)
+        } else {
+            for i in 0..n { a.block[i] = sources[indices[k]].samples[i] }
+        }
+        let active = !a.afv || !show.inputs[k].strip.follow_video
+            || (!show.switcher.mixes.is_empty() && show.switcher.mixes[0].program == .Input(a.channels[k].id))
+        route_strip(mut a.channels[k], show.inputs[k].strip, mut a.block[0..n], mut a.scratch[0..n],
+            mut a.mixes, mut a.monitor[0..n], a.solo, solo, active)?
+    }
+    for mix in mut a.mixes {
+        finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n])?
+    }
+    for k in 0..8 {
+        a.meters[k] = observe(a.meters[k], a.mixes[0].samples[k*n..(k+1)*n])
+    }
+    if !solo || a.solo is .InPlace {
+        for i in 0..n { a.monitor[i] = a.mixes[0].samples[i] }
+    }
+    freemix.audio.apply_gain_simd(mut a.monitor[0..n], a.monitor_gain)
+    try { a.loudness.push_interleaved(a.mixes[0].samples[0..n], 2, RATE)? } catch { _ => fail RenderError.Loudness }
+    let first_sample = a.position
+    a.position += frames
+    a.remainder = (a.remainder + RATE * a.rate.den) % a.rate.num
+    a.length = n
+    RenderReport { first_sample, frames, master: a.meters[0], loudness: a.loudness.take_reading() }
+}

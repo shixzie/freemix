@@ -1,0 +1,207 @@
+namespace freemix.devices
+
+test "read only CoreGraphics active displays" {
+    if !std.os.macos() { return }
+    provide { Displays } {
+        let ds = displays()?
+        for d in ds { assert d.width > 0 && d.height > 0 }
+    }
+}
+
+test "read only AVFoundation list does not open an input" {
+    if !std.os.macos() { return }
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let ds = av_list()?
+        for d in ds { assert d.key.len() > 0 }
+    }
+}
+
+priv fn video() -> Format {
+    .Video { mode: VideoMode { width: 64, height: 32, fps: 10 }, frames: 3 }
+}
+
+priv fn audio() -> Format {
+    .Audio { rate: 48000, channels: 2, samples: 960 }
+}
+
+test "lavfi raw video has three complete changing RGB frames" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let args = base()
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "testsrc=size=64x32:rate=10")
+        output(mut args, video())
+        let data = run_capture(args, byte_count(.Camera, video())?)?
+        assert data.len() == 18432
+        let changed = false
+        for i in 0..6144 {
+            if data[i] != data[i + 6144] { changed = true }
+        }
+        assert changed
+    }
+}
+
+test "lavfi sine resamples to 960 non silent signed stereo sample frames" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let args = base()
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "sine=frequency=880:sample_rate=44100")
+        output(mut args, audio())
+        let data = run_capture(args, byte_count(.Microphone, audio())?)?
+        assert data.len() == 3840
+        let negative = 0u64
+        let positive = 0u64
+        for i in 0..960 {
+            let p = i * 4
+            assert data[p] == data[p + 2] && data[p + 1] == data[p + 3]
+            if data[p + 1] >= 128 { negative += 1 }
+            if data[p + 1] > 0 && data[p + 1] < 128 { positive += 1 }
+        }
+        assert negative > 400 && positive > 400
+    }
+}
+
+test "lavfi end of stream rejects partial batches" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let args = base()
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "testsrc=size=64x32:rate=10:duration=0.1")
+        output(mut args, video())
+        let short = try {
+            let _ = run_capture(args, 18432)?
+            false
+        } catch { DeviceError.ShortRead => true, _ => false }
+        assert short
+    }
+}
+
+priv fn listing() -> str {
+    "[AVFoundation indev @ x] AVFoundation video devices:\n[AVFoundation indev @ x] [2] Test  [uid:abc:123] [serial:unused]\n[AVFoundation indev @ x] [3] Capture screen 0\n[AVFoundation indev @ x] AVFoundation audio devices:\n[AVFoundation indev @ x] [0] Mic  [uid:usb-mic]\n[AVFoundation indev @ x] [1] BlackHole 2ch\n"
+}
+
+test "avfoundation selects uid and separates loopback, mic, display and camera" {
+    let devices = parse_av(listing())?
+    assert devices.len() == 4
+    let camera = resolve(devices, .Camera, "av:video:uid:abc:123")?
+    assert camera.label == "Test"
+    let plan = negotiate(camera, video())?
+    assert plan.args.contains("-video_device_id") && plan.args.contains("uid:abc:123")
+    assert plan.args.contains("none:none") && !plan.args.contains("-audio_device_id")
+    let mic = resolve(devices, .Microphone, "av:audio:uid:usb-mic")?
+    let pcm = negotiate(mic, audio())?
+    assert pcm.args.contains("-audio_device_id") && !pcm.args.contains("-video_device_id")
+    let loopback = resolve(devices, .SystemAudio, "av:audio:BlackHole 2ch")?
+    assert negotiate(loopback, audio())?.args.contains("none:BlackHole 2ch")
+    let screen = Device { backend: .CoreGraphics, kind: .Screen, key: "cg:test", label: "Display 1", source: "Capture screen 0" }
+    check_av(screen, devices)?
+    assert negotiate(screen, video())?.args.contains("Capture screen 0:none")
+    assert (try check_av(screen, [])).is_err()
+    assert (try resolve(devices, .Microphone, loopback.key)).is_err()
+}
+
+test "legacy AVFoundation cannot select a default, partial name, ambiguous name or ordinal" {
+    let cam = Device { backend: .AvFoundation, kind: .Camera, key: "legacy", label: "Cam", source: "Cam" }
+    let more = Device { backend: .AvFoundation, kind: .Camera, key: "other", label: "Camera", source: "Camera" }
+    assert (try check_av(cam, [cam.clone(), more.clone()])).is_err()
+    assert (try resolve([cam.clone(), cam.clone()], .Camera, "legacy")).is_err()
+    for source in ["default", "none", "42", "2foo", "-1", "+1", "cam:mic", "Capture screen 0", "a\nb"] {
+        let bad = cam.clone()
+        bad.source = source.clone()
+        assert (try negotiate(bad, video())).is_err()
+    }
+    assert (try parse_av("AVFoundation video devices:")).is_err()
+}
+
+test "V4L2 bus key survives node renumbering and ignores metadata nodes" {
+    let info = "Card type : USB Capture\nBus info : usb-2.3\nDevice Caps : 0x1\n  Video Capture\n  Streaming\n[0]: 'YUYV'\nSize: Discrete 640x480\nInterval: Discrete 0.033s (30.000 fps)\nSize: Discrete 1280x720\nInterval: Discrete 0.017s (60.000 fps)\n"
+    let .Some(first) = camera_node("/dev/video0", info)? else {
+        assert false
+        return
+    }
+    let .Some(next) = camera_node("/dev/video4", info)? else {
+        assert false
+        return
+    }
+    assert first.modes.len() == 2
+    let moved = resolve([next.clone()], .Camera, first.key)?
+    let plan = negotiate(moved, .Video { mode: VideoMode { width: 1280, height: 720, fps: 30 }, frames: 1 })?
+    assert plan.args.contains("/dev/video4") && plan.args.contains("60")
+    assert plan.byte_count == 2764800
+    assert camera_node("/dev/video1", "Capabilities : 0x1\nVideo Capture\nDevice Caps : 0x2\nMetadata Capture\n")? is .None
+    assert (try camera_node("/dev/video1/../bad", info)).is_err()
+    assert has_driver(" D  video4linux2,v4l2   Video4Linux2", "v4l2")
+    assert !has_driver(" E  pulse    audio output", "pulse")
+}
+
+test "PulseAudio inventory excludes defaults and separates sink monitors" {
+    let text = "4\talsa_input.usb-1\tPipeWire\ts16le\n8\talsa_output.pci.monitor\tPipeWire\ts16le\n9\tdefault\tPipeWire\ts16le\n10\t@DEFAULT_SOURCE@\tPulse\ts16le\n"
+    let system = pulse_sources(text, .SystemAudio)?
+    let inputs = pulse_sources(text, .Microphone)?
+    assert system.len() == 1 && inputs.len() == 1
+    assert negotiate(system[0], audio())?.args.contains("alsa_output.pci.monitor")
+    assert negotiate(inputs[0], audio())?.args.contains("alsa_input.usb-1")
+    assert (try negotiate(inputs[0], video())).is_err()
+}
+
+test "xrandr monitors map local display offsets only" {
+    let text = "Monitors: 2\n 0: +*eDP-1 1920/300x1080/170+0+0  eDP-1\n 1: +DP-1 1280/330x720/190+1920+0  DP-1\n"
+    let ds = monitors(":0.0", text)?
+    let d = resolve(ds, .Screen, "x11::0.0:DP-1")?
+    let plan = negotiate(d, video())?
+    assert plan.args.contains(":0.0+1920,0") && plan.args.contains("1280x720")
+    assert (try monitors("remote:0", text)).is_err()
+    assert (try monitors(":0", "Monitors: 1")).is_err()
+}
+
+test "bounded media rejects excess and invalid shapes before discovery" {
+    assert (try byte_count(.Screen, audio())).is_err()
+    assert (try byte_count(.Microphone, video())).is_err()
+    assert (try byte_count(.Camera, .Video { mode: VideoMode { width: 4096, height: 4096, fps: 1 }, frames: 1 })).is_err()
+    assert (try byte_count(.SystemAudio, .Audio { rate: 96000, channels: 2, samples: 192001 })).is_err()
+    assert (try byte_count(.Camera, .Video { mode: VideoMode { width: 8, height: 8, fps: 0 }, frames: 1 })).is_err()
+    assert classify("Permission denied", .ProbeFailed) == .Denied
+    assert classify("No such device", .CaptureFailed) == .Lost
+    assert classify("Device or resource busy", .CaptureFailed) == .Busy
+    assert classify("Unknown input format: 'pulse'", .ProbeFailed) == .MissingDriver
+}
+
+test "capture without an explicit key fails before exercising process authority" {
+    provide { Displays, std.sys.Process.Test, std.sys.Env.Empty } {
+        let rejected = try {
+            let _ = capture(.Camera, "", video())?
+            false
+        } catch { DeviceError.InvalidSelection => true, _ => false }
+        assert rejected
+        assert (try capture(.Screen, "  ", video())).is_err()
+        assert (try capture(.Microphone, "", audio())).is_err()
+        assert (try capture(.SystemAudio, "", audio())).is_err()
+    }
+}
+
+test "lavfi producer exceeding the pipe budget is killed" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let args = base()
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "testsrc=size=64x32:rate=10")
+        output(mut args, video())
+        let refused = try {
+            let _ = invoke("ffmpeg", args, 512, 4000)?
+            false
+        } catch { DeviceError.Overflow => true, _ => false }
+        assert refused
+    }
+}
+
+test "lavfi stalled beyond the deadline reports timeout" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let args = base()
+        args.push("-re")
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "testsrc=size=64x32:rate=1")
+        output(mut args, video())
+        let refused = try {
+            let _ = invoke("ffmpeg", args, 65536, 100)?
+            false
+        } catch { DeviceError.TimedOut => true, _ => false }
+        assert refused
+    }
+}

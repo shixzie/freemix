@@ -1,0 +1,172 @@
+namespace freemix.devices
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in line.split(" ") {
+        if s.len() > 0 { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn pulse_name(name: str) -> bool {
+    if !valid_text(name) || name == "default" || decimal(name) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+// Works with native PulseAudio and pipewire-pulse. A monitor is a distinct
+// selection; never substitute a microphone for a missing sink monitor.
+priv fn pulse_sources(text: str, kind: Kind) -> Vec<Device> fails { DeviceError } {
+    let out: Vec<Device> = []
+    for line in text.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let fields = line.split("\t")
+        if fields.len() < 3 || !decimal(fields[0]) { fail DeviceError.MalformedInventory }
+        let name = fields[1].clone()
+        if !pulse_name(name) { continue }
+        let device_kind: Kind = if name.ends_with(".monitor") { .SystemAudio } else { .Microphone }
+        if kind != device_kind { continue }
+        out.push(Device { backend: .Pulse, kind, key: "pulse:${name}", label: name.clone(), source: name })
+    }
+    out
+}
+
+priv fn node_path(s: str) -> bool {
+    s.starts_with("/dev/video") && decimal(s[10..])
+}
+
+priv fn parse_modes(text: str) -> Vec<VideoMode> fails { DeviceError } {
+    let modes: Vec<VideoMode> = []
+    let w = 0u64
+    let h = 0u64
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("Size:") || line.starts_with("[") {
+            w = 0
+            h = 0
+            if line.starts_with("Size: Discrete ") {
+                let parts = line[15..].clone().split("x")
+                if parts.len() == 2 {
+                    w = std.num.parse_u64(parts[0]) ?? 0
+                    h = std.num.parse_u64(parts[1]) ?? 0
+                }
+            }
+        }
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || !line.starts_with("Interval: Discrete ") { continue }
+        let parts = line.split("(")
+        if parts.len() != 2 { continue }
+        let rate = std.num.parse_f64(parts[1].split(" ")[0]) ?? 0.0
+        if !(rate >= 1.0 && rate <= 240.0) { continue }
+        let mode = VideoMode { width: w, height: h, fps: (rate + 0.5).to_u64() }
+        if !modes.contains(mode) {
+            if modes.len() >= 256 { fail DeviceError.Overflow }
+            modes.push(mode)
+        }
+    }
+    modes
+}
+
+// Inspect the node capabilities (not the aggregate capabilities of the
+// entire card, which include metadata-only siblings).
+priv fn camera_node(path: str, report: str) -> Option<Device> fails { DeviceError } {
+    if !node_path(path) { fail DeviceError.InvalidSelection }
+    let card = ""
+    let bus = ""
+    let capture = false
+    let in_caps = false
+    for raw in report.split("\n") {
+        let line = raw.trim()
+        if line.contains(":") {
+            in_caps = line.starts_with("Device Caps")
+            let split = std.text.find(line, ":") ?? line.len()
+            if line.starts_with("Card type") { card = line[split + 1..].trim() }
+            if line.starts_with("Bus info") { bus = line[split + 1..].trim() }
+        } else if in_caps && (line == "Video Capture" || line == "Video Capture Multiplanar") {
+            capture = true
+        }
+    }
+    if !capture { return .None }
+    if !valid_text(card) || !valid_text(bus) || bus.contains("#") { fail DeviceError.MalformedInventory }
+    .Some(Device {
+        backend: .V4l2, kind: .Camera, key: "v4l2:${bus}#${card}", label: card,
+        source: path.clone(), modes: parse_modes(report)?
+    })
+}
+
+priv fn cameras() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    let listing = query("v4l2-ctl", ["--list-devices"])?
+    let out: Vec<Device> = []
+    let paths: Vec<str> = []
+    for line in listing.split("\n") {
+        let path = line.trim()
+        if !node_path(path) || paths.contains(path) { continue }
+        if paths.len() >= 32 { fail DeviceError.Overflow }
+        paths.push(path.clone())
+        let report = query("v4l2-ctl", ["--device", path.clone(), "--all", "--list-formats-ext"])?
+        if camera_node(path, report)? is .Some(d) { out.push(d) }
+    }
+    out
+}
+
+priv fn local_display(display: str) -> bool {
+    if !display.starts_with(":") { return false }
+    let parts = display[1..].clone().split(".")
+    parts.len() > 0 && parts.len() <= 2 && decimal(parts[0]) && (parts.len() == 1 || decimal(parts[1]))
+}
+
+priv fn monitors(display: str, report: str) -> Vec<Device> fails { DeviceError } {
+    if !local_display(display) { fail DeviceError.Unsupported }
+    let out: Vec<Device> = []
+    let count = 0u64
+    if !report.starts_with("Monitors: ") { fail DeviceError.MalformedInventory }
+    for line in report.split("\n") {
+        if line.starts_with("Monitors: ") {
+            count = std.num.parse_u64(line[10..]) ?? 999
+            continue
+        }
+        if line.trim().len() == 0 { continue }
+        let parts = words(line)
+        if parts.len() < 4 { fail DeviceError.MalformedInventory }
+        let coords = parts[2].split("+")
+        if coords.len() != 3 || !decimal(coords[1]) || !decimal(coords[2]) { fail DeviceError.Unsupported }
+        let size = coords[0].split("x")
+        if size.len() != 2 { fail DeviceError.MalformedInventory }
+        let w = std.num.parse_u64(size[0].split("/")[0]) ?? 0
+        let h = std.num.parse_u64(size[1].split("/")[0]) ?? 0
+        let port = parts[3].clone()
+        if w == 0 || h == 0 || w > 16384 || h > 16384 || !valid_text(port) { fail DeviceError.MalformedInventory }
+        out.push(Device {
+            backend: .X11, kind: .Screen, key: "x11:${display}:${port}", label: port,
+            width: w, height: h, source: "${display}+${coords[1]},${coords[2]}"
+        })
+    }
+    if count != out.len() { fail DeviceError.MalformedInventory }
+    out
+}
+
+priv fn linux_devices(kind: Kind) -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    match kind {
+        .Camera => cameras()?
+        .Screen => {
+            if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { fail DeviceError.Unsupported }
+            let display = std.sys.Env.var("DISPLAY") ?? ""
+            if !local_display(display) { fail DeviceError.Unsupported }
+            monitors(display, query("xrandr", ["--display", display.clone(), "--listactivemonitors"])?)?
+        }
+        _ => pulse_sources(query("pactl", ["list", "short", "sources"])?, kind)?
+    }
+}
+
+priv fn has_driver(report: str, name: str) -> bool {
+    for raw in report.split("\n") {
+        let fields = words(raw)
+        if fields.len() >= 2 && (fields[0] == "D" || fields[0] == "DE") {
+            if fields[1].split(",").contains(name) { return true }
+        }
+    }
+    false
+}

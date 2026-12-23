@@ -1,0 +1,91 @@
+namespace freemix.devices
+
+// No window titles, content streams, authorization requests or screenshots.
+pub extern service Displays {
+    @target(os: "macos")
+    priv fn active(capacity: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetActiveDisplayList";
+    @target(os: "macos")
+    priv fn width(id: u32) -> u64 = "CGDisplayPixelsWide";
+    @target(os: "macos")
+    priv fn height(id: u32) -> u64 = "CGDisplayPixelsHigh";
+    @target(os: "macos")
+    priv fn vendor(id: u32) -> u32 = "CGDisplayVendorNumber";
+    @target(os: "macos")
+    priv fn model(id: u32) -> u32 = "CGDisplayModelNumber";
+    @target(os: "macos")
+    priv fn serial(id: u32) -> u32 = "CGDisplaySerialNumber";
+}
+
+pub fn displays() -> Vec<Device> needs { Displays } fails { DeviceError } {
+    if !std.os.macos() { fail DeviceError.Unsupported }
+    let ids: [u32; 32] = [0u32; 32]
+    let count = 0u32
+    if Displays.active(32, mut ids, mut count) != 0 { fail DeviceError.ProbeFailed }
+    if count >= 32 { fail DeviceError.Overflow }
+    let devices: Vec<Device> = []
+    for i in 0..count.to_u64() {
+        let id = ids[i]
+        let vendor = Displays.vendor(id)
+        let model = Displays.model(id)
+        let serial = Displays.serial(id)
+        let w = Displays.width(id)
+        let h = Displays.height(id)
+        if id == 0 || w == 0 || h == 0 { fail DeviceError.Lost }
+        let key = if serial == 0 { "cg:${vendor}:${model}:session:${id}" } else { "cg:${vendor}:${model}:${serial}" }
+        devices.push(Device {
+            backend: .CoreGraphics, kind: .Screen, key, label: "Display ${i + 1}",
+            source: "Capture screen ${i}", width: w, height: h
+        })
+    }
+    devices
+}
+
+priv fn parse_av(text: str) -> Vec<Device> fails { DeviceError } {
+    let video = false
+    let audio = false
+    let devices: Vec<Device> = []
+    for raw in text.split("\n") {
+        if !raw.starts_with("[AVFoundation") { continue }
+        let end = std.text.find(raw, "] ") ?? raw.len()
+        if end >= raw.len() { continue }
+        let line = raw[end + 2..]
+        if line == "AVFoundation video devices:" {
+            video = true
+            continue
+        }
+        if line == "AVFoundation audio devices:" {
+            audio = true
+            continue
+        }
+        if !video || !line.starts_with("[") { continue }
+        let stop = std.text.find(line, "] ") ?? line.len()
+        if stop >= line.len() || !decimal(line[1..stop]) { fail DeviceError.MalformedInventory }
+        let entry = line[stop + 2..].clone()
+        let fields = entry.split("  [uid:")
+        let name = fields[0].clone()
+        let source = name.clone()
+        if fields.len() == 1 && name.starts_with("uid:") { fail DeviceError.MalformedInventory }
+        if fields.len() > 1 {
+            let uid = fields[1].split("]")
+            if fields.len() != 2 || uid.len() < 2 || !valid_text(uid[0]) { fail DeviceError.MalformedInventory }
+            source = "uid:${uid[0]}"
+        }
+        if !valid_text(name) { fail DeviceError.MalformedInventory }
+        let screen = fields.len() == 1 && name.starts_with("Capture screen ") && decimal(name[15..])
+        let loopback = name.starts_with("BlackHole ") || name == "Soundflower (2ch)" || name == "Soundflower (64ch)"
+        let kind: Kind = if audio && loopback { .SystemAudio } else if audio { .Microphone } else if screen { .Screen } else { .Camera }
+        let key = if audio { "av:audio:${source}" } else { "av:video:${source}" }
+        devices.push(Device { backend: .AvFoundation, kind, key, label: name, source })
+    }
+    if !video || !audio { fail classify(text, .MalformedInventory) }
+    devices
+}
+
+// FFmpeg exits nonzero even on successful list-only enumeration. Both
+// section headers are required before treating it as a successful probe.
+priv fn av_list() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""]
+    let out = invoke("ffmpeg", args, 262144, 8000)?
+    if !(out.status is .Code(_)) { fail DeviceError.ProbeFailed }
+    parse_av(std.text.from_utf8_lossy(out.stderr.view_of()))?
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "freemix.live_audio"
+    deps: [
+        Dep { name: "freemix.audio", caps: [.Fs] }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.plugin_api" }
+        Dep { name: "freemix.switcher" }
+        Dep { name: "freemix.types" }
+    ]
+}

@@ -1,0 +1,252 @@
+namespace freemix.live_video
+
+priv fn test_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    show
+}
+
+test "timed fade and held manual vertical wipe sample both sides without switching preview" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(1))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, a, b, 30)
+    run.elapsed_frames = 15
+    show.switcher.mixes[0].transition = .Some(run)
+    let half = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert half.data[0] == 100 && half.data[1] == 20 && half.data[3] == 255
+    show.switcher.mixes[0].transition = .None
+    let bar = freemix.switcher.TBarState.new(.VerticalWipe, a, b)
+    bar.position = 5000
+    show.switcher.mixes[0].t_bar = .Some(bar)
+    let wipe = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert wipe.data[0] == 200 && wipe.data[16 * 64 * 4] == 0
+    let preview = render(mut cache, show, project, [], .Preview, 64, 32)?
+    assert preview.data[16 * 64 * 4] == 200
+}
+
+test "keyed provider validates layout and uses fresh pixels and show time" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.inputs[0].source = .Device { stable_key: "capture" }
+    show.current_frame = 30
+    let refused = try {
+        let _ = render(mut cache, show, project, [], .Program, 64, 32)?
+        false
+    } catch { VideoError.ProviderRequired(1) => true, _ => false }
+    assert refused
+    let external = freemix.types.RawVideo {
+        data: [10u8, 20u8, 30u8, 255u8].to_vec(),
+        format: freemix.sim.sim_video_format(1, 1, freemix.types.FPS_30),
+        pts_ns: 12, duration_ns: 1
+    }
+    let frames = [freemix.render.SourceFrame.new(1, external)].to_vec()
+    let result = render(mut cache, show, project, frames, .Program, 64, 32)?
+    assert result.data[4096] == 10 && result.pts_ns == 1_000_000_000
+    frames[0].frame.data[0] = 100
+    assert render(mut cache, show, project, frames, .Program, 64, 32)?.data[0] == 100
+    let duplicate = [frames[0].clone(), frames[0].clone()].to_vec()
+    assert (try render(mut cache, show, project, duplicate, .Program, 64, 32)).is_err()
+    frames[0].frame.data = []
+    assert (try render(mut cache, show, project, frames, .Program, 64, 32)).is_err()
+}
+
+test "overlay opacity and placement precede program fade to black" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    show.switcher.overlays[0].position = .TopLeft
+    show.switcher.overlays[0].opacity = 128
+    let inside: u64 = (4 * 64 + 4) * 4
+    let frame = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert frame.data[inside+1] == 100 && frame.data[0] == 0
+    show.switcher.mixes[0].fade_to_black.position = 32768
+    let faded = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert faded.data[inside+1] == 50
+    show.switcher.mixes[0].fade_to_black.position = 65535
+    let black = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert black.data[inside+1] == 0 && black.data[inside+3] == 255
+    assert render(mut cache, show, project, [], .Preview, 64, 32)?.data[inside] == 200
+}
+
+test "nested scene scales authored geometry and rejects recursive inputs" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    let first = freemix.types.SceneId { value: 1 }
+    let second = freemix.types.SceneId { value: 2 }
+    show.inputs[0].source = .Scene { scene: first }
+    let outer = freemix.model.Layer { source: .Scene { id: second } }
+    let inner = freemix.model.Layer {
+        source: .Input { id: freemix.switcher.input(3) },
+        geometry: freemix.model.LayerGeometry { translation_x: 960, width: 960 }
+    }
+    show.scenes.push(freemix.model.Scene { id: first, layers: [outer].to_vec() })
+    show.scenes.push(freemix.model.Scene { id: second, layers: [inner].to_vec() })
+    let result = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert result.data[1] == 0 && result.data[32 * 4 + 1] == 200
+    show.scenes[1].layers[0].source = .Scene { id: first }
+    assert (try render(mut cache, show, project, [], .Program, 64, 32)).is_err()
+}
+
+test "program grade compiles once, affects only program and follows live edits" {
+    let cache = Cache.new()
+    let show = test_show()
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    let project = freemix.model.Project {}
+    show.grading.program = .Some(.Inline { values: freemix.model.GradeValues { saturation_milli: 0 } })
+    let gray = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert gray.data[0] == gray.data[1] && gray.data[0] > 0
+    let again = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert again.data == gray.data && cache.grade_reuses() == 1
+    assert render(mut cache, show, project, [], .Preview, 64, 32)?.data[0] == 200
+    show.grading.program = .None
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data[0] == 200
+}
+
+test "monitor PNG decodes to animated sim pixels over a short burst" {
+    let cache = Cache.new()
+    let show = freemix.engine.ShowState.demo()
+    let project = freemix.model.Project {}
+    for i in 0..8 {
+        show.current_frame = i
+        let bytes = monitor_png(mut cache, show, project, [], .Program)?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w == 320 && decoded.h == 180
+        let expected = freemix.sim.sim_render_video_sized(i, show.frame_rate, 320, 180, 1)?
+        assert decoded.pixels == expected.data
+        assert freemix.sim.sim_decode_frame_index(expected) == .Some(i)
+    }
+}
+
+test "stinger media is composited from frame zero over the correct side of the cut" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.inputs[2].source = .Color { r: 0, g: 200, b: 0, a: 128 }
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: freemix.switcher.input(3), preload: true, cut_point_frames: 5,
+        audio_policy: .Muted, missing_media_fallback: .KeepProgram
+    })
+    let run = freemix.switcher.TransitionRun.for_stinger(1,
+        .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 10, 5)
+    show.switcher.mixes[0].transition = .Some(run)
+    let start = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert start.data[0] == 0 && start.data[1] == 100
+    run.elapsed_frames = 5
+    show.switcher.mixes[0].transition = .Some(run)
+    let cut = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert cut.data[0] == 100 && cut.data[1] == 120
+}
+
+test "title intro, hold and outro sample phase-local time and reuse unchanged raster" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let shape = freemix.titles.ShapeStyle {
+        kind: .Rectangle, fill: freemix.titles.COLOR_WHITE, stroke: freemix.titles.COLOR_TRANSPARENT,
+        stroke_width_px: 0, corner_radius_px: 0
+    }
+    let element = freemix.titles.ElementId.new(1)
+    let box = freemix.titles.Element.new_shape(element, "tag", freemix.titles.Bounds.new(4, 4, 20, 20), shape)
+    let track = freemix.titles.AnimationTrack.fade(element, 0, 255, 1000, .Linear)
+    let template = freemix.titles.TitleTemplate {
+        id: freemix.titles.TemplateId.new(1), name: "tag", width: 64, height: 32,
+        background: freemix.titles.COLOR_TRANSPARENT, fields: [], elements: [box].to_vec(),
+        animation: freemix.titles.TitleAnimation {
+            in_duration_ms: 1000, out_duration_ms: 1000, stagger_ms: 0, tracks: [track].to_vec()
+        }
+    }
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    runtime.take_air()
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Title
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .Some(1) })
+    show.switcher.overlays[0].take(id)
+    let p: u64 = (10 * 64 + 10) * 4
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 0
+    let _ = show.titles[0].runtime.advance(1000)
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 255
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 255
+    assert cache.title_hits() == 1
+    show.titles[0].runtime.off_air()
+    let _ = show.titles[0].runtime.advance(500)
+    let mid = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert mid.data[p] > 100 && mid.data[p] < 150
+}
+
+test "monitor burst stays within simulated monitor cadence" {
+    provide { std.sys.Clock.Live } {
+        let cache = Cache.new()
+        let show = freemix.engine.ShowState.demo()
+        show.switcher.overlays[0].take(freemix.switcher.input(3))
+        show.switcher.overlays[0].position = .BottomRight
+        show.switcher.overlays[0].border = .ThinWhite
+        let project = freemix.model.Project {}
+        let start = std.sys.Clock.now()
+        for i in 0..12 {
+            show.current_frame = i
+            let png = monitor_png(mut cache, show, project, [], .Program)?
+            assert png.len() > 32
+        }
+        let elapsed = std.sys.Clock.now() - start
+        assert elapsed < 12 * freemix.render.SIMULATED_MONITOR_INTERVAL_MS * 1_000_000
+    }
+}
+
+test "motion overlays reveal by source coordinates, stacking channels in numeric order" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    show.switcher.overlays[0].take(freemix.switcher.input(2))
+    show.switcher.overlays[1].transition = .Wipe
+    show.switcher.overlays[1].duration_frames = 2
+    show.switcher.overlays[1].position = .TopLeft
+    show.switcher.overlays[1].request_take(freemix.switcher.input(3))
+    let _ = show.switcher.overlays[1].advance()
+    let frame = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert frame.data[(4 * 64 + 4) * 4] == 40
+    assert frame.data[(4 * 64 + 18) * 4] == 200
+    let _ = show.switcher.overlays[1].advance()
+    let full = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert full.data[(4 * 64 + 18) * 4] == 40
+    assert full.data[(4 * 64 + 32) * 4] == 200
+}
+
+test "cached sim matches reference across wraps, source changes and resolution switches" {
+    let cache = Cache.new()
+    let show = freemix.engine.ShowState.demo()
+    let project = freemix.model.Project {}
+    show.inputs[1].source = .Bars
+    show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    for width in [32u64, 127u64, 320u64] {
+        for frame in [17u64, 19u64, 40u64, 0x100000002u64] {
+            show.current_frame = frame
+            for id in 1..=2 {
+                let bus: Bus = if id == 1 { .Program } else { .Preview }
+                let actual = render(mut cache, show, project, [], bus, width, 8)?
+                let expected = freemix.sim.sim_render_video_sized(frame, show.frame_rate, width, 8, id)?
+                assert actual == expected
+            }
+        }
+    }
+}
+
+test "project solid generator resolves engine bars and nonsimulated project sources require providers" {
+    let cache = Cache.new()
+    let show = freemix.engine.ShowState.demo()
+    let project = freemix.model.Project {}
+    project.inputs.push(freemix.model.Input { kind: .Simulated {
+        video: .Solid { red: 75, green: 120, blue: 235, alpha: 255 },
+        audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {}
+    } })
+    let frame = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert frame.data[0] == 75 && frame.data[1] == 120 && frame.data[2] == 235
+    project.inputs[0].kind = .Image { config: freemix.model.ImageInputConfig {} }
+    assert (try render(mut cache, show, project, [], .Program, 64, 32)).is_err()
+}

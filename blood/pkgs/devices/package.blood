@@ -1,0 +1,14 @@
+Package {
+    name: "freemix.devices"
+    ffi: Ffi {
+        symbols: [
+            "CGGetActiveDisplayList"
+            "CGDisplayPixelsWide"
+            "CGDisplayPixelsHigh"
+            "CGDisplayVendorNumber"
+            "CGDisplayModelNumber"
+            "CGDisplaySerialNumber"
+        ]
+        macos: Link { frameworks: ["CoreGraphics"] }
+    }
+}

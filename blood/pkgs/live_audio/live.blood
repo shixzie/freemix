@@ -1,0 +1,312 @@
+namespace freemix.live_audio
+
+pub const RATE: u64 = 48_000
+pub const MAX_FRAMES: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum RenderError {
+    Rate
+    Capacity
+    Topology
+    Routing
+    Controls
+    Plugin
+    Dsp
+    Loudness
+    Source { input: freemix.types.InputId }
+}
+
+/// Exactly next_frames() stereo frames at 48 kHz; no implicit resampling.
+pub struct SourceBlock {
+    pub input: freemix.types.InputId
+    pub samples: Vec<f32>
+}
+
+@derive(Copy, Show)
+pub struct RenderReport {
+    pub first_sample: u64
+    pub frames: u64
+    pub master: freemix.audio.MeterState
+    pub loudness: freemix.audio.LoudnessReading
+}
+
+priv struct Channel {
+    id: freemix.types.InputId
+    tone: u64
+    group_gain: f32
+    group_mute: bool
+    group_solo: bool
+    dsp: freemix.model.StripDsp
+    plugins: freemix.model.PluginChain
+    controls: freemix.engine.EngineStripDsp
+    processor: Processor
+    alignment: freemix.audio.SampleDelay
+    meter: freemix.audio.MeterState
+}
+
+priv struct Mix {
+    minus: Option<freemix.types.InputId>
+    samples: Vec<f32>
+    processors: Vec<Processor>
+}
+
+priv struct Destination {
+    id: freemix.types.OutputId
+    bus: u64
+    mix: u64
+}
+
+/// Prepare once per project/topology. Reuse for successive show updates.
+/// All audio views refer to the last successful render and borrow the owner.
+pub struct LiveAudio {
+    rate: freemix.types.FrameRate
+    remainder: u64
+    position: u64
+    length: u64
+    channels: Vec<Channel>
+    mixes: Vec<Mix>
+    destinations: Vec<Destination>
+    order: Vec<freemix.audio.MixBus>
+    routes: Vec<freemix.audio.BusReturnRoute>
+    gains: [f32; 8]
+    meters: [freemix.audio.MeterState; 8]
+    loudness: freemix.audio.LoudnessMeter
+    solo: freemix.model.AudioSoloMode
+    afv: bool
+    monitor_gain: f32
+    monitor: Vec<f32>
+    block: Vec<f32>
+    scratch: Vec<f32>
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { xs.push(0.0) }
+    xs
+}
+
+// Persisted model gains and aux sends reach +24 dB. The engine's live
+// fader commands are limited to +12 dB by the reducer.
+priv fn linear(db: i64) -> f32 {
+    if db > 12000 { std.f32.pow(10.0, db.to_f32() / 20000.0) }
+    else { freemix.audio.db_to_linear(db) }
+}
+
+priv fn make_mix(p: freemix.model.Project, n: u64, minus: Option<freemix.types.InputId>) -> Mix fails { RenderError } {
+    let processors: Vec<Processor> = Vec.with_capacity(8)
+    processors.push(prepare(p.master_audio_dsp, p.master_audio_plugins)?)
+    for bus in p.aux_buses.buses { processors.push(prepare(bus.dsp, freemix.model.PluginChain {})?) }
+    Mix { minus, samples: zeros(n * 8), processors }
+}
+
+// The engine bridge initializes DSP to its default even for saved racks.
+// Only overlay non-default live records, retaining the project's detailed
+// band, envelope, ratio and time settings.
+priv fn effective(saved: freemix.model.StripDsp, live: freemix.engine.EngineStripDsp) -> freemix.model.StripDsp {
+    let d = saved.clone()
+    if live == freemix.engine.EngineStripDsp.default() { return d }
+    d.bypass = live.bypass
+    d.delay.enabled = live.delay_us > 0
+    d.delay.delay_us = live.delay_us
+    d.invert_polarity = live.invert_polarity
+    d.high_pass.enabled = live.high_pass_enabled
+    d.high_pass.frequency_hz = live.high_pass_hz
+    d.eq.enabled = live.eq_enabled
+    d.gate.enabled = live.gate_enabled
+    d.gate.threshold_millidb = live.gate_threshold_millidb
+    d.compressor.enabled = live.compressor_enabled
+    d.limiter.enabled = live.limiter_enabled
+    d.limiter.ceiling_millidb = live.limiter_ceiling_millidb
+    d
+}
+
+priv fn make_channel(p: freemix.model.Project, row: freemix.engine.ShowInput) -> Channel fails { RenderError } {
+    let tone: u64 = 0
+    for input in p.inputs {
+        if input.id == row.id && input.kind is .Simulated { audio, .. } {
+            if (try audio.validate(RATE)).is_err() { fail RenderError.Controls }
+            if audio is .Sine { frequency_hz } { tone = frequency_hz.to_u64() }
+        }
+    }
+    let dsp = freemix.model.StripDsp {}
+    let plugins = freemix.model.PluginChain {}
+    let group: Option<u64> = .None
+    for s in p.input_audio_strips {
+        if s.input != row.id { continue }
+        if (try s.plugins.validate()).is_err() { fail RenderError.Plugin }
+        if (try s.dsp.validate()).is_err() { fail RenderError.Dsp }
+        dsp = s.dsp.clone()
+        plugins = s.plugins.clone()
+        group = s.group
+    }
+    let group_gain: f32 = 1.0
+    let group_mute = false
+    let group_solo = false
+    let depth: u64 = 0
+    while group is .Some(g) {
+        if g == 0 || g > 4 || depth >= 4 { fail RenderError.Routing }
+        group_gain *= linear(p.audio_groups.groups[g-1].gain)
+        group_mute = group_mute || p.audio_groups.groups[g-1].muted
+        group_solo = group_solo || p.audio_groups.groups[g-1].soloed
+        group = p.audio_groups.groups[g-1].parent
+        depth += 1
+    }
+    let controls = row.strip.dsp
+    let processor = prepare(effective(dsp, controls), plugins)?
+    Channel {
+        id: row.id, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
+        alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
+    }
+}
+
+priv fn bus_index(id: freemix.types.BusId) -> u64 fails { RenderError } {
+    if id.value < 1 || id.value > 8 { fail RenderError.Routing }
+    id.value - 1
+}
+
+priv fn check_controls(show: freemix.engine.ShowState) fails { RenderError } {
+    if show.inputs.len() > 64 || show.buses.len() > 8 { fail RenderError.Capacity }
+    if show.master_gain_millidb < -96000 || show.master_gain_millidb > 12000 { fail RenderError.Controls }
+    for row in show.inputs {
+        if row.strip.gain_millidb < -96000 || row.strip.gain_millidb > 24000
+            || row.strip.pan_bp < -10000 || row.strip.pan_bp > 10000
+            || row.strip.balance_bp < -10000 || row.strip.balance_bp > 10000
+            || row.strip.delay_samples > 48000 || row.strip.aux_sends.len() > 7
+            || !row.strip.dsp.validate() { fail RenderError.Controls }
+        for s in row.strip.aux_sends { if !s.validate() { fail RenderError.Controls } }
+    }
+    for i in 0..show.buses.len() {
+        if show.buses[i].gain_millidb < -96000 || show.buses[i].gain_millidb > 12000 { fail RenderError.Controls }
+        let _ = bus_index(show.buses[i].bus)?
+        for j in 0..i {
+            if show.buses[i].bus == show.buses[j].bus { fail RenderError.Routing }
+        }
+    }
+}
+
+priv fn validate_routes(p: freemix.model.Project) fails { RenderError } {
+    let ids = [false; 8]
+    for bus in p.audio_buses {
+        let index = bus_index(bus.id)?
+        if ids[index] { fail RenderError.Routing }
+        ids[index] = true
+    }
+    for i in 0..p.outputs.len() {
+        for j in 0..i {
+            if p.outputs[i].id == p.outputs[j].id { fail RenderError.Routing }
+        }
+    }
+    for i in 0..p.output_aux_buses.len() {
+        let id = p.output_aux_buses[i].output
+        let found = false
+        for o in p.outputs { if id == o.id { found = true } }
+        if !found { fail RenderError.Routing }
+        for j in 0..i {
+            if p.output_aux_buses[j].output == id { fail RenderError.Routing }
+        }
+    }
+    for a in p.output_mix_minus {
+        let found = false
+        for o in p.outputs { if a.output == o.id { found = true } }
+        if !found { fail RenderError.Routing }
+    }
+}
+
+/// Bus IDs 1..8 denote Master, A..G. Explicit output aux assignments take
+/// precedence over the output's audio_source. Distinct excluded inputs get
+/// separate DSP histories, so nonlinear stages never hear the excluded strip.
+pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -> LiveAudio fails { RenderError } {
+    let rate = show.frame_rate
+    if rate.num == 0 || rate.den == 0 || rate.num > 1_000_000_000 || rate.den > 1_000_000_000
+        || RATE * rate.den < rate.num || RATE * rate.den > MAX_FRAMES * rate.num { fail RenderError.Rate }
+    let n = ((RATE * rate.den + rate.num - 1) / rate.num) * 2
+    if p.inputs.len() > 256 || p.input_audio_strips.len() > 256 || p.outputs.len() > 32
+        || p.output_mix_minus.len() > 32 || p.output_aux_buses.len() > 32 || p.audio_buses.len() > 8
+        || p.aux_buses.buses.len() != 7 || p.audio_groups.groups.len() != 4 { fail RenderError.Capacity }
+    check_controls(show)?
+    validate_routes(p)?
+    let channels: Vec<Channel> = Vec.with_capacity(show.inputs.len())
+    for row in show.inputs {
+        for ch in channels { if ch.id == row.id { fail RenderError.Topology } }
+        channels.push(make_channel(p, row)?)
+    }
+    let graph = freemix.audio.BusReturnGraph.new()
+    for bus in p.audio_buses {
+        let from = freemix.audio.MixBus.from_index(bus_index(bus.id)?)
+        if bus.sends.len() > 7 { fail RenderError.Capacity }
+        for send in bus.sends {
+            let to = freemix.audio.MixBus.from_index(bus_index(send.destination)?)
+            let route = freemix.audio.BusReturnRoute { from, to, enabled: true, level_millidb: 0 }
+            if (try graph.set_route(route)).is_err() { fail RenderError.Routing }
+        }
+    }
+    let .Some(order) = graph.topological_order() else { fail RenderError.Routing }
+    let mixes: Vec<Mix> = []
+    mixes.push(make_mix(p, n, .None)?)
+    let destinations: Vec<Destination> = []
+    for output in p.outputs {
+        let bus = bus_index(output.audio_source)?
+        for a in p.output_aux_buses {
+            if a.output == output.id {
+                let number: u64 = a.bus
+                bus = number
+            }
+        }
+        let minus: Option<freemix.types.InputId> = .None
+        for a in p.output_mix_minus {
+            if a.output == output.id {
+                if minus is .Some(_) { fail RenderError.Routing }
+                minus = .Some(a.input)
+            }
+        }
+        let mix: u64 = 0
+        while mix < mixes.len() && mixes[mix].minus != minus { mix += 1 }
+        if mix == mixes.len() {
+            let found = false
+            for ch in channels { if minus == .Some(ch.id) { found = true } }
+            if !found { fail RenderError.Routing }
+            mixes.push(make_mix(p, n, minus)?)
+        }
+        destinations.push(Destination { id: output.id, bus, mix })
+    }
+    let gains = [1.0f32; 8]
+    for i in 0..7 {
+        gains[i+1] = if p.aux_buses.buses[i].muted { 0.0 } else { linear(p.aux_buses.buses[i].gain) }
+    }
+    let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
+    LiveAudio {
+        rate, remainder: 0, position: 0, length: 0, channels, mixes, destinations, order,
+        routes: graph.routes(), gains, meters: [freemix.audio.MeterState.new(); 8], loudness,
+        solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
+        monitor_gain: if p.audio_monitor_output.muted { 0.0 } else { linear(p.audio_monitor_output.gain) },
+        monitor: zeros(n), block: zeros(n), scratch: zeros(n)
+    }
+}
+
+pub fn LiveAudio.next_frames(a: LiveAudio) -> u64 { (a.remainder + RATE * a.rate.den) / a.rate.num }
+
+pub fn LiveAudio.master(a: LiveAudio) -> [f32] { a.mixes[0].samples[0..a.length] }
+
+pub fn LiveAudio.monitor(a: LiveAudio) -> [f32] { a.monitor[0..a.length] }
+
+/// One-based aux number 1..7.
+pub fn LiveAudio.aux(a: LiveAudio, bus: u64) -> Option<[f32]> {
+    if bus == 0 || bus > 7 { return .None }
+    .Some(a.mixes[0].samples[bus * a.length..(bus + 1) * a.length])
+}
+
+pub fn LiveAudio.output(a: LiveAudio, id: freemix.types.OutputId) -> Option<[f32]> {
+    for d in a.destinations {
+        if d.id == id { return .Some(a.mixes[d.mix].samples[d.bus * a.length..(d.bus + 1) * a.length]) }
+    }
+    .None
+}
+
+pub fn LiveAudio.bus_meter(a: LiveAudio, bus: freemix.audio.MixBus) -> freemix.audio.MeterState {
+    a.meters[bus.index()]
+}
+
+pub fn LiveAudio.strip_meter(a: LiveAudio, input: freemix.types.InputId) -> Option<freemix.audio.MeterState> {
+    for ch in a.channels { if ch.id == input { return .Some(ch.meter) } }
+    .None
+}

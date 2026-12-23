@@ -1,0 +1,126 @@
+namespace freemix.devices
+
+@derive(Copy, Eq, Show)
+pub enum Backend { AvFoundation, CoreGraphics, V4l2, Pulse, X11 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Camera, Microphone, Screen, SystemAudio }
+
+// Failures deliberately do not carry subprocess output, argv or device names.
+@derive(Copy, Eq, Show)
+pub enum DeviceError {
+    Unsupported
+    MissingTool
+    MissingDriver
+    Denied
+    TimedOut
+    Busy
+    Lost
+    Ambiguous
+    InvalidSelection
+    InvalidFormat
+    Overflow
+    MalformedInventory
+    ProbeFailed
+    CaptureFailed
+    ShortRead
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoMode {
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+}
+
+/// Keys and labels contain local metadata. Show only to the local operator.
+/// An empty modes list means that the native modes are unknown.
+pub struct Device {
+    pub backend: Backend
+    pub kind: Kind
+    pub key: str
+    pub label: str
+    pub modes: Vec<VideoMode> = []
+    pub width: u64 = 0
+    pub height: u64 = 0
+    priv source: str
+}
+
+pub fn resolve(devices: Vec<Device>, kind: Kind, key: str) -> Device fails { DeviceError } {
+    if key.trim().len() == 0 { fail DeviceError.InvalidSelection }
+    let found: Option<Device> = .None
+    for d in devices {
+        if d.kind == kind && d.key == key {
+            if found is .Some(_) { fail DeviceError.Ambiguous }
+            found = .Some(d.clone())
+        }
+    }
+    let .Some(d) = found else { fail DeviceError.Lost }
+    d
+}
+
+priv fn valid_text(s: str) -> bool {
+    if s.len() == 0 || s.len() > 512 || s != s.trim() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn decimal(s: str) -> bool {
+    if s.len() == 0 || s.len() > 8 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn classify(reason: str, fallback: DeviceError) -> DeviceError {
+    if reason.contains("Permission denied") || reason.contains("Operation not permitted") ||
+        reason.contains("not authorized") || reason.contains("Access denied") { return .Denied }
+    if reason.contains("Device or resource busy") { return .Busy }
+    if reason.contains("No such device") || reason.contains("No such file or directory") ||
+        reason.contains("device not found") || reason.contains("Invalid device index") ||
+        reason.contains("disconnected") || reason.contains("capture device with unique ID") ||
+        reason.contains("Invalid video device index") || reason.contains("Invalid audio device index") { return .Lost }
+    if reason.contains("Unknown input format") || reason.contains("Input format not found") { return .MissingDriver }
+    if reason.contains("not supported by the device") || reason.contains("Invalid frame size") { return .InvalidFormat }
+    fallback
+}
+
+// Keep FFREPORT, loader variables and remote PulseAudio redirects out of
+// children. Use the same environment for probe and acquisition.
+priv fn invoke(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> std.sys.BytesOutput
+    needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["HOME", "XDG_RUNTIME_DIR", "XAUTHORITY", "TMPDIR"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+    let result: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail DeviceError.TimedOut }
+            if kind is .Denied { fail DeviceError.Denied }
+            if kind is .NotFound { fail DeviceError.MissingTool }
+            fail DeviceError.ProbeFailed
+        }
+    }
+    if result.timed_out { fail DeviceError.TimedOut }
+    if result.truncated { fail DeviceError.Overflow }
+    result
+}
+
+priv fn query(tool: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    let out = invoke(tool, args, 262144, 4000)?
+    if out.status != std.sys.Exit.Code(0) {
+        fail classify(std.text.from_utf8_lossy(out.stderr.view_of()), .ProbeFailed)
+    }
+    std.text.from_utf8_lossy(out.stdout.view_of())
+}

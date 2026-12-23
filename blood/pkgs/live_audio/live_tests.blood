@@ -1,0 +1,215 @@
+namespace freemix.live_audio
+
+priv fn tiny() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FrameRate { num: 12000, den: 1 }
+    show
+}
+
+priv fn constant(id: u64, v: f32) -> SourceBlock {
+    SourceBlock { input: freemix.types.InputId { value: id }, samples: [v; 8].to_vec() }
+}
+
+priv fn tone_project() -> freemix.model.Project {
+    let p = freemix.model.Project {}
+    p.inputs.push(freemix.model.Input {
+        kind: .Simulated { video: .Bars, audio: .Sine { frequency_hz: 1000 }, video_format: freemix.model.SimulatedVideoFormat {} }
+    })
+    p
+}
+
+test "fractional frames carry exact phase and persistent loudness across blocks" {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    let a = LiveAudio.new(tone_project(), show)?
+    let total: u64 = 0
+    let measured = false
+    for _ in 0..15 {
+        let n = a.next_frames()
+        let r = a.render(show, [])?
+        assert r.first_sample == total
+        assert r.frames == n
+        assert a.master().len() == n * 2
+        assert r.master.peak > 0.05
+        assert r.loudness.true_peak_dbtp is .Some(_)
+        if r.loudness.integrated_lufs is .Some(_) { measured = true }
+        let (l, _) = freemix.audio.pan_coefficients(0)
+        let expected = std.f64.sin(6.283185307179586 * (total % 48).to_f64() / 48.0).to_f32() * 0.125 * l
+        assert std.f32.abs(a.master()[0] - expected) < 0.00001
+        total += n
+    }
+    assert total == 24024
+    assert measured
+}
+
+test "bad source refuses atomically; explicit silence overrides the configured tone" {
+    let show = tiny()
+    let a = LiveAudio.new(tone_project(), show)?
+    let bad = constant(1, 0.0)
+    bad.samples[0] = std.f32.from_bits(0x7fc00000)
+    assert (try a.render(show, [bad])).is_err()
+    assert (try a.render(show, [constant(7, 0.1)])).is_err()
+    assert (try a.render(show, [constant(1, 0.1), constant(1, 0.2)])).is_err()
+    let short = SourceBlock { input: show.inputs[0].id, samples: [] }
+    assert (try a.render(show, [short])).is_err()
+    let r = a.render(show, [constant(1, 0.0)])?
+    assert r.first_sample == 0
+    assert r.master.peak == 0.0
+    let next = a.render(show, [])?
+    assert next.master.peak > 0.0
+}
+
+test "pre and post sends, master fader, monitor and mute update without rebuilding" {
+    let show = tiny()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    show.inputs[0].strip.aux_sends[1] = freemix.engine.EngineStripSend { enabled: true, level_millidb: -6000 }
+    show.inputs[0].strip.gain_millidb = -6000
+    show.master_gain_millidb = -6000
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    let (l, _) = freemix.audio.pan_coefficients(0)
+    let g = freemix.audio.db_to_linear(-6000)
+    assert std.f32.abs(a.master()[0] - l*g*g) < 0.00001
+    assert a.monitor()[0] == a.master()[0]
+    assert a.aux(1) is .Some(pre) && pre[0] == 1.0
+    assert a.aux(2) is .Some(post) && std.f32.abs(post[0] - l*g*g) < 0.00001
+    assert a.aux(8) is .None
+    assert a.bus_meter(.A).peak == 1.0
+    show.master_muted = true
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert a.master()[0] == 0.0
+    assert a.aux(1) is .Some(x) && x[0] == 1.0
+    show.inputs[0].strip.muted = true
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert a.aux(1) is .Some(y) && y[0] == 0.0
+}
+
+test "mix minus precedes delayed aux return and master plugin" {
+    let show = tiny()
+    for i in 0..2 {
+        show.inputs[i].strip.master_send = false
+        show.inputs[i].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    }
+    let p = freemix.model.Project {}
+    p.audio_buses.push(freemix.model.AudioBus {
+        id: freemix.types.BusId { value: 2 }, sends: [freemix.model.BusSend {}].to_vec()
+    })
+    p.aux_buses.buses[0].dsp.delay = freemix.model.StripDelay { enabled: true, delay_us: 83 }
+    p.master_audio_plugins.slots.push(freemix.model.PluginSlot { plugin: "freemix.reference.polarity" })
+    p.outputs.push(freemix.model.Output {})
+    p.output_mix_minus.push(freemix.model.OutputMixMinus {})
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(2, 0.25), constant(1, 0.5)])?
+    assert a.master()[0] == 0.0
+    let _ = a.render(show, [])?
+    assert a.master()[0] == -0.75
+    assert a.output(p.outputs[0].id) is .Some(out) && out[0] == -0.25
+    p.audio_buses.push(freemix.model.AudioBus {
+        sends: [freemix.model.BusSend { destination: freemix.types.BusId { value: 2 } }].to_vec()
+    })
+    assert (try LiveAudio.new(p, show)).is_err()
+}
+
+test "saved strip DSP, alignment delay, parameter trim and live bypass" {
+    let show = tiny()
+    show.inputs[0].strip.delay_samples = 5
+    let p = freemix.model.Project {}
+    let strip = freemix.model.InputAudioStrip {}
+    strip.dsp.invert_polarity = true
+    strip.plugins.slots.push(freemix.model.PluginSlot {
+        plugin: "freemix.reference.trim", state_code: "AAAAAA",
+        parameters: [freemix.model.PluginParam { name: "gain_millidb", bits: std.f32.to_bits(-6000.0) }].to_vec()
+    })
+    p.input_audio_strips.push(strip)
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert a.master()[0] == 0.0
+    let _ = a.render(show, [constant(1, 1.0)])?
+    let (l, _) = freemix.audio.pan_coefficients(0)
+    assert a.master()[0] == 0.0
+    assert std.f32.abs(a.master()[2] + l * freemix.audio.db_to_linear(-6000)) < 0.00001
+    show.inputs[0].strip.dsp.bypass = true
+    let _ = a.render(show, [])?
+    assert a.master()[0] > 0.0
+    assert a.strip_meter(show.inputs[0].id) is .Some(m) && m.peak_hold > 0.0
+}
+
+test "nested group gain and solo, aux output override and live bus mute" {
+    let show = tiny()
+    show.inputs[1].strip.aux_sends[6] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    show.buses.push(freemix.engine.ShowBus { bus: freemix.types.BusId { value: 8 }, name: "G" })
+    let p = freemix.model.Project {}
+    p.outputs.push(freemix.model.Output {})
+    p.output_aux_buses.push(freemix.model.OutputAuxAssignment { bus: freemix.model.AuxBusNumber(7) })
+    p.input_audio_strips.push(freemix.model.InputAudioStrip { group: .Some(1) })
+    p.audio_groups.groups[0].parent = .Some(2)
+    p.audio_groups.groups[1].gain = freemix.model.InputGainMilliDb(-6000)
+    p.audio_groups.groups[1].soloed = true
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.25)])?
+    assert std.f32.abs(a.master()[0] - freemix.audio.db_to_linear(-6000)) < 0.0001
+    assert a.output(p.outputs[0].id) is .Some(feed) && feed[0] == 0.25
+    show.buses[1].muted = true
+    let _ = a.render(show, [constant(2, 0.25)])?
+    assert a.output(p.outputs[0].id) is .Some(silent) && silent[0] == 0.0
+    p.audio_groups.groups[1].parent = .Some(1)
+    assert (try LiveAudio.new(p, show)).is_err()
+}
+
+test "PFL and follow video respond to switcher and strip edits" {
+    let show = tiny()
+    show.inputs[1].strip.soloed = true
+    show.inputs[1].strip.balance_bp = 10000
+    let p = freemix.model.Project {}
+    p.audio_solo_mode = .Pfl
+    p.automix.enabled = true
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert std.f32.abs(a.master()[0] - 0.5) < 0.00001
+    assert a.monitor()[0] == 0.25
+    show.switcher.mixes[0].program = .Input(show.inputs[1].id)
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert a.master()[0] == 0.0
+    assert std.f32.abs(a.master()[1] - 0.25) < 0.00001
+}
+
+test "stereo EQ history continues through silence and dynamics limit loud material" {
+    let p = freemix.model.Project {}
+    p.master_audio_dsp.eq.enabled = true
+    for band in mut p.master_audio_dsp.eq.bands { band.gain_millidb = 3000 }
+    p.master_audio_dsp.high_pass.enabled = true
+    p.master_audio_dsp.gate.enabled = true
+    p.master_audio_dsp.expander.enabled = true
+    p.master_audio_dsp.compressor.enabled = true
+    p.master_audio_dsp.limiter.enabled = true
+    p.master_audio_dsp.limiter.ceiling_millidb = -6000
+    let show = tiny()
+    let a = LiveAudio.new(p, show)?
+    let pulse = constant(1, 0.0)
+    pulse.samples[0] = 8.0
+    let r = a.render(show, [pulse])?
+    assert r.master.peak > 0.0 && r.master.peak < 0.502
+    let _ = a.render(show, [])?
+    assert a.master()[0] != 0.0
+    assert a.master()[1] == 0.0
+}
+
+test "reject invalid rate, active foreign plugins and malformed snapshots" {
+    let show = tiny()
+    show.frame_rate.den = 0
+    let p = freemix.model.Project {}
+    assert (try LiveAudio.new(p, show)).is_err()
+    show.frame_rate.den = 1
+    p.master_audio_plugins.slots.push(freemix.model.PluginSlot { plugin: "external" })
+    assert (try LiveAudio.new(p, show)).is_err()
+    p.master_audio_plugins.slots[0].bypassed = true
+    let _ = LiveAudio.new(p, show)?
+    p.master_audio_plugins.slots[0] = freemix.model.PluginSlot {
+        plugin: "freemix.reference.softclip", state_code: "AAAAAB"
+    }
+    assert (try LiveAudio.new(p, show)).is_err()
+    p.master_audio_plugins.slots[0].state_code = "AAAAAA"
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 8.0)])?
+    assert std.f32.abs(a.master()[0] - 1.0) < 0.00001
+}
