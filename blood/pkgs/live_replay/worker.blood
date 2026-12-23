@@ -22,6 +22,12 @@ priv struct Worker {
     retry_ns: u64 = 0
     skipped: u64 = 0
     published_ns: u64 = 0
+    player_a: ReplayPlayer = ReplayPlayer {}
+    player_b: ReplayPlayer = ReplayPlayer {}
+    last_event: u64 = 0
+    /// Events whose newest media is still being written.
+    closing: Vec<freemix.replay.EventId> = []
+    jobs: Vec<JobNote>
     stale: bool = true
 }
 
@@ -39,7 +45,7 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker needs { std.sys.Fs, std.sys.
         config: c.clone(), store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
         decks: freemix.replay.ReplayDecks.new(first, first, start_ns), marks: freemix.replay.ReplayMarks.new(), sequences
-        rate: TickRate { num: c.fps_num, den: c.fps_den }
+        rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json")
     }
 }
 
@@ -128,28 +134,77 @@ priv fn play_decks(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         play_deck(mut w, .A, count, t == due)
         play_deck(mut w, .B, count, t == due)
         let live = w.store.live_edge_ns() ?? w.start_ns
+        let a_plays = plays_on(w.decks.a)
+        let b_plays = plays_on(w.decks.b)
         // Linked decks move together.
         freemix.replay.ReplayDecks.advance(mut w.decks, .A, elapsed, live)
         if !w.decks.linked { freemix.replay.ReplayDecks.advance(mut w.decks, .B, elapsed, live) }
         w.a.expect_ns = w.decks.a.cursor_ns
         w.b.expect_ns = w.decks.b.cursor_ns
+        settle_ends(mut w, a_plays && w.decks.a.transport == .Paused, b_plays && w.decks.b.transport == .Paused)
     }
     w.tick = due
 }
 
-priv fn note_library(w: Worker) needs { ReplayFeed } {
+/// Drops events from `closing` once every file they use is finished.
+priv fn check_closing(mut w: Worker) {
+    let left: Vec<freemix.replay.EventId> = []
+    for id in w.closing {
+        let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, id) else { continue }
+        let done = true
+        for angle in event.angles {
+            for s in freemix.replay.RollingSegmentCatalog.coverage(w.store.state.catalog, angle, event.timeline).segments {
+                if freemix.replay.RollingSegmentCatalog.segment(w.store.state.catalog, s) is .Some(m) {
+                    if m.state != .Closed { done = false }
+                }
+            }
+        }
+        if !done { left.push(id) }
+    }
+    if left.len() != w.closing.len() { w.stale = true }
+    w.closing = left
+}
+
+priv fn source_infos(w: Worker) -> Vec<ReplaySourceInfo> {
+    let out: Vec<ReplaySourceInfo> = []
+    for camera in w.config.store.cameras {
+        let info = ReplaySourceInfo { camera }
+        for s in w.store.state.catalog.segments {
+            if s.camera_id != camera { continue }
+            info.segments += 1
+            info.bytes += s.bytes
+            info.first_ns = .Some(std.num.min<i64>(info.first_ns ?? s.start_pts_ns, s.start_pts_ns))
+        }
+        if info.segments > 0 {
+            if freemix.replay.SourceTimeline.latest(w.store.timeline, camera) is .Some(o) { info.last_ns = .Some(o.synchronized_at_ns) }
+        }
+        out.push(info)
+    }
+    out
+}
+
+priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     let exports: Vec<ReplayExportInfo> = []
     for j in w.store.state.exports.jobs {
-        exports.push(ReplayExportInfo { job: j.id, path: j.output_path.clone(), state: j.state.clone(), progress: j.progress() })
+        let info = ReplayExportInfo { job: j.id, path: j.output_path.clone(), state: j.state.clone(), progress: j.progress() }
+        for n in w.jobs { if n.job == j.id.value { info.reel = .Some(freemix.replay.ReelId { value: n.reel }) } }
+        if j.state == .Completed {
+            if (try std.sys.Fs.stat(j.output_path)) is .Ok(s) { info.bytes = .Some(s.len) }
+        }
+        exports.push(move info)
     }
+    let incomplete = w.mount.state.events_missing_media.clone()
+    for id in w.closing { incomplete.push(id) }
     ReplayFeed.publish_library(ReplayLibrary {
         events: w.store.state.events.events.clone(), reels: w.store.state.reels.clone(), exports
+        lists: w.store.state.events.lists.clone(), list_overrides: w.store.state.events.overrides.clone(), incomplete
     })
 }
 
-priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed } {
+priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed, std.sys.Fs } {
     if !force && now_ns < w.published_ns + 100_000_000 { return }
     w.published_ns = now_ns
+    if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {
         note_library(w)
         w.stale = false
@@ -157,6 +212,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed 
     ReplayFeed.publish(ReplayView {
         store: .Some(w.store.status()), mount: .Some(w.mount.clone()), live_edge_ns: w.store.live_edge_ns()
         decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved, skipped_ticks: w.skipped
+        player_a: w.player_a.clone(), player_b: w.player_b.clone(), sources: source_infos(w)
     })
 }
 

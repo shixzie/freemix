@@ -1,0 +1,260 @@
+namespace freemix.live_replay
+
+// Playlists, live recall and linking on top of `freemix.replay.ReplayDecks`.
+
+priv fn is_replay_speed(permille: i64) -> bool {
+    permille == 250 || permille == 500 || permille == 750 || permille == 1000
+}
+
+priv fn deck_player(w: Worker, deck: freemix.replay.ReplayChannelId) -> ReplayPlayer {
+    if deck == .A { w.player_a.clone() } else { w.player_b.clone() }
+}
+
+priv fn set_player(mut w: Worker, deck: freemix.replay.ReplayChannelId, move p: ReplayPlayer) {
+    if deck == .A { w.player_a = move p } else { w.player_b = move p }
+}
+
+/// Moves one deck, whether or not it is linked, and starts its sound and picture afresh.
+priv fn set_channel(mut w: Worker, deck: freemix.replay.ReplayChannelId, c: freemix.replay.ReplayChannel) {
+    if deck == .A {
+        w.decks.a = c
+        w.a = Player {}
+    } else {
+        w.decks.b = c
+        w.b = Player {}
+    }
+}
+
+/// The deck, and the other one while they are linked.
+priv fn deck_targets(w: Worker, deck: freemix.replay.ReplayChannelId) -> Vec<freemix.replay.ReplayChannelId> {
+    if w.decks.linked { [deck, freemix.replay.ReplayChannelId.other(deck)] } else { [deck] }
+}
+
+priv fn rearm(mut w: Worker, deck: freemix.replay.ReplayChannelId) {
+    for d in deck_targets(w, deck) {
+        let p = deck_player(w, d)
+        p.ended = false
+        set_player(mut w, d, move p)
+    }
+}
+
+priv fn index_of(items: Vec<ReplayPlaylistItem>, event: freemix.replay.EventId) -> Option<u64> {
+    for i in 0..items.len() { if items[i].event == event { return .Some(i) } }
+    .None
+}
+
+/// Notes that a deck now shows this event.
+priv fn note_cue(mut w: Worker, deck: freemix.replay.ReplayChannelId, event: freemix.replay.EventId) {
+    let p = deck_player(w, deck)
+    p.playlist_index = index_of(p.playlist, event)
+    p.live = false
+    p.recall = .None
+    p.ended = false
+    set_player(mut w, deck, move p)
+}
+
+priv fn cue_angle(
+    mut w: Worker, deck: freemix.replay.ReplayChannelId, id: freemix.replay.EventId, angle: Option<freemix.replay.CameraId>,
+) -> ReplayDone needs { ReplayFeed } fails { LiveReplayError } {
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, id) else {
+        fail LiveReplayError.Refused { detail: "there is no event ${id.value}" }
+    }
+    if angle is .Some(a) {
+        if !event.has_angle(a) { refuse("event ${id.value} has no angle ${a.value}")? }
+    }
+    for d in deck_targets(w, deck) {
+        let c = freemix.replay.ReplayDecks.channel(w.decks, d)
+        let used = cued(c) is .Some(_) || deck_player(w, d).live
+        let own = c.angle
+        freemix.replay.ReplayChannel.cue_event(mut c, event)
+        if d == deck { c.angle = angle ?? event.preferred_angle } else if used && event.has_angle(own) { c.angle = own }
+        set_channel(mut w, d, c)
+        note_cue(mut w, d, id)
+        ReplayFeed.clear(d)
+    }
+    .Done
+}
+
+/// Returns a deck to where it was before `ShowLive`. False if there is nothing to return to.
+priv fn return_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId) -> bool needs { ReplayFeed } {
+    let p = deck_player(w, deck)
+    let .Some(r) = p.recall else { return false }
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, r.event) else { return false }
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    let angle = if event.has_angle(c.angle) { c.angle } else { r.angle }
+    freemix.replay.ReplayChannel.cue_event(mut c, event)
+    c.mode = .Recorded { event_id: r.event, timeline: r.timeline }
+    c.angle = angle
+    c.cursor_ns = r.cursor_ns
+    set_channel(mut w, deck, c)
+    p.live = false
+    p.recall = .None
+    p.ended = false
+    set_player(mut w, deck, move p)
+    ReplayFeed.clear(deck)
+    true
+}
+
+priv fn leave_live(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
+    for d in deck_targets(w, deck) { let _ = return_deck(mut w, d) }
+}
+
+priv fn show_live(mut w: Worker, deck: freemix.replay.ReplayChannelId, live: bool) -> ReplayDone
+    needs { ReplayFeed } fails { LiveReplayError } {
+    if !live {
+        leave_live(mut w, deck)
+        if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("the deck has no event to return to")? }
+        return .Done
+    }
+    for d in deck_targets(w, deck) {
+        let c = freemix.replay.ReplayDecks.channel(w.decks, d)
+        let p = deck_player(w, d)
+        if cued(c) is .Some((event, timeline)) {
+            p.recall = .Some(ReplayRecall { event, timeline, angle: c.angle, cursor_ns: c.cursor_ns })
+        }
+        p.live = true
+        p.ended = false
+        set_player(mut w, d, move p)
+        freemix.replay.ReplayChannel.go_live(mut c, w.store.live_edge_ns() ?? w.start_ns)
+        set_channel(mut w, d, c)
+        ReplayFeed.clear(d)
+    }
+    .Done
+}
+
+/// A removed event is nothing to return to.
+priv fn forget_recall(mut w: Worker, event: freemix.replay.EventId) {
+    if w.player_a.recall is .Some(r) { if r.event == event { w.player_a.recall = .None } }
+    if w.player_b.recall is .Some(r) { if r.event == event { w.player_b.recall = .None } }
+}
+
+priv fn link_from(mut w: Worker, deck: freemix.replay.ReplayChannelId) needs { ReplayFeed } {
+    let other = freemix.replay.ReplayChannelId.other(deck)
+    let from = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    let to = freemix.replay.ReplayDecks.channel(w.decks, other)
+    freemix.replay.ReplayDecks.set_linked(mut w.decks, true)
+    let .Some((id, _)) = cued(from) else { return }
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, id) else { return }
+    let used = cued(to) is .Some(_) || deck_player(w, other).live
+    let c = from
+    c.id = other
+    c.audio = to.audio
+    c.auto_return = to.auto_return
+    if used && event.has_angle(to.angle) { c.angle = to.angle }
+    set_channel(mut w, other, c)
+    note_cue(mut w, other, id)
+    let p = deck_player(w, other)
+    p.permille = deck_player(w, deck).permille
+    set_player(mut w, other, move p)
+    ReplayFeed.clear(other)
+}
+
+priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem>) -> ReplayDone
+    fails { LiveReplayError } {
+    if items.len() > REPLAY_MAX_PLAYLIST { refuse("a playlist holds at most ${REPLAY_MAX_PLAYLIST} entries")? }
+    for x in items { if !is_replay_speed(x.permille) { refuse("playlist speed must be 25, 50, 75 or 100 percent")? } }
+    let p = deck_player(w, deck)
+    p.playlist = items.clone()
+    p.playlist_index = .None
+    if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .Some((event, _)) { p.playlist_index = index_of(items, event) }
+    set_player(mut w, deck, move p)
+    .Done
+}
+
+priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId) -> ReplayDone
+    fails { LiveReplayError } {
+    let entries = match (try freemix.replay.EventDatabase.list_playback(w.store.state.events, list)) {
+        .Ok(x) => x,
+        .Err(_) => fail LiveReplayError.Refused { detail: "there is no event list ${list.value}" },
+    }
+    let items: Vec<ReplayPlaylistItem> = []
+    for e in entries {
+        // Lists allow any speed, playlists only these four.
+        let rate = e.speed.permille
+        let permille: i64 = if rate <= 375 { 250 } else if rate <= 625 { 500 } else if rate <= 875 { 750 } else { 1000 }
+        items.push(ReplayPlaylistItem {
+            event: e.event, angle: .Some(e.angle), permille, marks: if e.timeline_overridden { .Some(e.timeline) } else { .None }
+        })
+    }
+    set_playlist(mut w, deck, items)?
+}
+
+/// The nearest entry whose event still exists, before or after the current one.
+priv fn next_entry(w: Worker, deck: freemix.replay.ReplayChannelId, forward: bool) -> Option<u64> {
+    let p = deck_player(w, deck)
+    let at: Option<u64> = p.playlist_index
+    let found: Option<u64> = .None
+    for i in 0..p.playlist.len() {
+        if freemix.replay.EventDatabase.event(w.store.state.events, p.playlist[i].event) is .None { continue }
+        if forward {
+            let after = if at is .Some(x) { i > x } else { true }
+            if after && found is .None { found = .Some(i) }
+        } else {
+            let before = if at is .Some(x) { i < x } else { true }
+            if before { found = .Some(i) }
+        }
+    }
+    found
+}
+
+/// Cues one deck, linked or not, on a playlist entry.
+priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u64, playing: bool) {
+    let p = deck_player(w, deck)
+    let item = p.playlist[index]
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, item.event) else { return }
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    freemix.replay.ReplayChannel.cue_event(mut c, event)
+    if item.angle is .Some(a) { if event.has_angle(a) { c.angle = a } }
+    if item.marks is .Some(m) {
+        if event.timeline.intersection(m) is .Some(range) {
+            c.mode = .Recorded { event_id: item.event, timeline: range }
+            c.cursor_ns = range.start_ns
+        }
+    }
+    if playing { freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille: item.permille }) }
+    set_channel(mut w, deck, c)
+    note_cue(mut w, deck, item.event)
+    let now = deck_player(w, deck)
+    // An event may be listed more than once.
+    now.playlist_index = .Some(index)
+    now.permille = item.permille
+    set_player(mut w, deck, move now)
+}
+
+priv fn step_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, forward: bool) -> ReplayDone
+    needs { ReplayFeed } fails { LiveReplayError } {
+    let .Some(index) = next_entry(w, deck, forward) else {
+        fail LiveReplayError.Refused { detail: "the playlist has no other event in that direction" }
+    }
+    cue_entry(mut w, deck, index, plays_on(freemix.replay.ReplayDecks.channel(w.decks, deck)))
+    ReplayFeed.clear(deck)
+    .Done
+}
+
+/// Playing forwards at a replay speed, so that reaching the end moves on in the playlist.
+priv fn plays_on(c: freemix.replay.ReplayChannel) -> bool {
+    cued(c) is .Some(_) && c.transport == .Playing && is_replay_speed(c.rate.permille)
+}
+
+/// Moves decks that just reached the end of their event to the next playlist entry. Linked decks
+/// that end together move on only if both can.
+priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
+    let next_a: Option<u64> = if a { next_entry_playing(w, .A) } else { .None }
+    let next_b: Option<u64> = if b { next_entry_playing(w, .B) } else { .None }
+    if w.decks.linked && a && b && (next_a is .None || next_b is .None) {
+        next_a = .None
+        next_b = .None
+    }
+    if a {
+        if next_a is .Some(i) { cue_entry(mut w, .A, i, true) } else { w.player_a.ended = true }
+    }
+    if b {
+        if next_b is .Some(i) { cue_entry(mut w, .B, i, true) } else { w.player_b.ended = true }
+    }
+}
+
+/// An event cued from outside the playlist does not lead into it.
+priv fn next_entry_playing(w: Worker, deck: freemix.replay.ReplayChannelId) -> Option<u64> {
+    if deck_player(w, deck).playlist_index is .None { return .None }
+    next_entry(w, deck, true)
+}

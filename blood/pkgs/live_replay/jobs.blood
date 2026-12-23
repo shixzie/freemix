@@ -1,0 +1,36 @@
+namespace freemix.live_replay
+
+// `freemix.replay` jobs do not say which reel they came from, so that is kept beside the store.
+
+priv const JOBS_VERSION: u64 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct JobNote { job: u64, reel: u64 }
+
+@derive(Eq, Show, std.Json)
+priv struct JobBook { version: u64, jobs: Vec<JobNote> }
+
+/// The notes only label exports in a list, so a missing or damaged file is an empty one.
+priv fn read_jobs(path: str) -> Vec<JobNote> needs { std.sys.Fs } {
+    try {
+        let book = std.json.decode<JobBook>(std.sys.Fs.read_regular_bounded(path, 65_536)?.to_str()?)?
+        if book.version == JOBS_VERSION { book.jobs.clone() } else { [] }
+    } catch { _ => [] }
+}
+
+/// Durably notes a job before it is queued. A note without a job is dropped with the next one.
+priv fn note_job(mut w: Worker, job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId)
+    needs { std.sys.Fs } fails { LiveReplayError } {
+    let jobs: Vec<JobNote> = []
+    for n in w.jobs {
+        let id = freemix.replay.ExportJobId { value: n.job }
+        if id != job && freemix.replay.RecordExportQueue.job(w.store.state.exports, id) is .Some(_) { jobs.push(n) }
+    }
+    jobs.push(JobNote { job: job.value, reel: reel.value })
+    let text = std.json.encode<JobBook>(JobBook { version: JOBS_VERSION, jobs: jobs.clone() })
+    let path = "${w.config.store.dir}/jobs.json"
+    if (try std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)) is .Err(e) {
+        fail LiveReplayError.Refused { detail: "the export could not be saved: ${e.kind}" }
+    }
+    w.jobs = jobs
+}

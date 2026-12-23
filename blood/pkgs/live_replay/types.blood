@@ -1,6 +1,15 @@
 namespace freemix.live_replay
 
 pub const REPLAY_MAX_REPLIES: u64 = 256
+/// Most frames one jog moves a deck either way.
+pub const REPLAY_MAX_JOG: i64 = 600
+/// Most entries a deck's playlist holds.
+pub const REPLAY_MAX_PLAYLIST: u64 = 16
+/// What one protocol status can list. Actions made for clients are refused beyond these.
+pub const REPLAY_CLIENT_EVENTS: u64 = 64
+pub const REPLAY_CLIENT_REELS: u64 = 8
+pub const REPLAY_CLIENT_EXPORTS: u64 = 8
+pub const REPLAY_CLIENT_CLIPS: u64 = 256
 
 @derive(Eq, Show)
 pub struct LiveReplayConfig {
@@ -80,6 +89,77 @@ pub enum ReplayAction {
     /// Writes a new .mp4 or .mkv at this absolute path below `export_dir`.
     Export { reel: freemix.replay.ReelId, path: str }
     CancelExport { job: freemix.replay.ExportJobId }
+
+    /// Marks the newest time all running cameras have, whatever the decks show.
+    MarkLive { out: bool }
+    /// `SaveMarked` for every camera that has all of it, which then clears the marks. Without a name
+    /// the event is called `Event N`. Refused at `REPLAY_CLIENT_EVENTS` events.
+    CaptureMarks { name: Option<str> }
+    /// The same for the last seconds, called `Last N s`.
+    CaptureLast { seconds: u64 }
+    RenameEvent { event: freemix.replay.EventId, name: str }
+    /// Cues with an angle of the event. A linked deck keeps its own angle if the event has it.
+    CueAngle { deck: freemix.replay.ReplayChannelId, event: freemix.replay.EventId, angle: Option<freemix.replay.CameraId> }
+    /// Like `GoLive`, but remembers the event and position. `live: false`, `Play` and `Jog` go back.
+    ShowLive { deck: freemix.replay.ReplayChannelId, live: bool }
+    /// Links the decks and moves the other one to this deck's event, position and speed.
+    LinkFrom { deck: freemix.replay.ReplayChannelId }
+    /// Replaces what the deck plays next each time an event played to its end. Lost at a restart.
+    SetPlaylist { deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem> }
+    PlaylistFromList { deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId }
+    /// Cues the next or previous playlist entry that still exists, playing if the deck was.
+    StepPlaylist { deck: freemix.replay.ReplayChannelId, forward: bool }
+    /// `ProtectReel` within `REPLAY_CLIENT_REELS` and `REPLAY_CLIENT_CLIPS`.
+    SetReel { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline }
+    /// `Export` with a job ID that no listed export has, within `REPLAY_CLIENT_EXPORTS`.
+    ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str }
+    /// Drops a finished export from the list. Its file stays.
+    ForgetExport { job: freemix.replay.ExportJobId }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayPlaylistItem {
+    pub event: freemix.replay.EventId
+    /// Nothing, or an angle the event does not have, plays the preferred one.
+    pub angle: Option<freemix.replay.CameraId> = .None
+    /// 250, 500, 750 or 1000.
+    pub permille: i64 = 1000
+    /// Plays only this part of the event.
+    pub marks: Option<freemix.replay.TimelineRange> = .None
+}
+
+/// Where a deck was before `ShowLive`.
+@derive(Copy, Eq, Show)
+pub struct ReplayRecall {
+    pub event: freemix.replay.EventId
+    pub timeline: freemix.replay.TimelineRange
+    pub angle: freemix.replay.CameraId
+    pub cursor_ns: i64
+}
+
+/// What a deck knows besides its `ReplayChannel`.
+@derive(Eq, Show)
+pub struct ReplayPlayer {
+    pub playlist: Vec<ReplayPlaylistItem> = []
+    /// The entry the deck is on.
+    pub playlist_index: Option<u64> = .None
+    /// Last chosen speed out of 250, 500, 750 and 1000.
+    pub permille: i64 = 1000
+    /// Told to show its live angle. False for a deck that was never used.
+    pub live: bool = false
+    pub recall: Option<ReplayRecall> = .None
+    /// Played to the end with nothing left in the playlist, and not moved since.
+    pub ended: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplaySourceInfo {
+    pub camera: freemix.replay.CameraId
+    pub segments: u64 = 0
+    pub bytes: u64 = 0
+    pub first_ns: Option<i64> = .None
+    /// Time of the newest frame.
+    pub last_ns: Option<i64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -187,6 +267,9 @@ pub struct ReplayView {
     pub unsaved: bool = false
     /// Deck ticks skipped because the worker was late.
     pub skipped_ticks: u64 = 0
+    pub player_a: ReplayPlayer = ReplayPlayer {}
+    pub player_b: ReplayPlayer = ReplayPlayer {}
+    pub sources: Vec<ReplaySourceInfo> = []
 }
 
 @derive(Eq, Show)
@@ -212,6 +295,10 @@ pub struct ReplayLibrary {
     pub events: Vec<freemix.replay.ReplayEvent> = []
     pub reels: Vec<freemix.replay.NamedReel> = []
     pub exports: Vec<ReplayExportInfo> = []
+    pub lists: Vec<freemix.replay.EventList> = []
+    pub list_overrides: Vec<freemix.replay.ListOverrideEntry> = []
+    /// Events with media that is missing or still in a file being written.
+    pub incomplete: Vec<freemix.replay.EventId> = []
 }
 
 @derive(Eq, Show)
@@ -220,6 +307,10 @@ pub struct ReplayExportInfo {
     pub path: str
     pub state: freemix.replay.RecordExportState
     pub progress: freemix.replay.RecordExportProgress
+    /// Nothing for exports from before this was recorded.
+    pub reel: Option<freemix.replay.ReelId> = .None
+    /// Size of a completed file.
+    pub bytes: Option<u64> = .None
 }
 
 priv fn bad_live_config(detail: str) fails { LiveReplayError } {

@@ -1,0 +1,360 @@
+namespace freemix.live_replay
+
+priv fn wid(n: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: n } }
+
+priv fn wiring(dir: str) -> ReplayWiring {
+    let settings = freemix.protocol.ReplaySettings.default()
+    settings.sources = [wid(1), wid(2)]
+    settings.storage_root = .Some("${dir}/replay")
+    ReplayWiring { settings, decks: [wid(11), wid(12)], fps_num: 10, fps_den: 1, export_dir: "${dir}/out" }
+}
+
+priv fn server_id() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }
+}
+
+/// Lets the worker do what was submitted and collects its answer.
+priv fn settled(mut w: Worker, ticket: u64) -> ReplayAnswer
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    while ReplayFeed.next() is .Some(item) { take_item(mut w, item, 0) }
+    ReplayDesk.answer(ticket)
+}
+
+priv fn tell(mut w: Worker, op: freemix.protocol.ReplayOperation) -> ReplayAnswer
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    match (try submit_replay(wiring("/t"), op)) { .Ok(t) => settled(mut w, t), .Err(e) => .Failed(e) }
+}
+
+priv fn tell_reel(mut w: Worker, dir: str, op: freemix.protocol.ReelOperation) -> ReplayAnswer
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    match (try submit_reel(wiring(dir), op)) { .Ok(t) => settled(mut w, t), .Err(e) => .Failed(e) }
+}
+
+priv fn refused(a: ReplayAnswer) -> bool { a is .Failed(.Refused { .. }) || a is .Failed(.BadPath { .. }) }
+
+/// The status after the worker reported, having passed the protocol's own checks and size limit.
+priv fn status_now(mut w: Worker) -> freemix.protocol.ReplayStatusMessage
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs } fails { freemix.protocol.WireError } {
+    report_view(mut w, 0, true)
+    let s = replay_status(wiring("/t"), server_id(), 7, .Some("r1"), .None)
+    let line = freemix.protocol.encode_server_line(.ReplayStatus(s.clone()))?
+    // Only the invented label may look like a path.
+    if line.contains("/t/") { fail freemix.protocol.WireError.InvalidField { field: "root", value: "leaked" } }
+    s
+}
+
+priv fn reels_now(dir: str) -> freemix.protocol.ReelStatusMessage needs { ReplayDesk } fails { freemix.protocol.WireError } {
+    let s = reel_status(wiring(dir), server_id(), 8, .None)
+    let line = freemix.protocol.encode_server_line(.ReelStatus(s.clone()))?
+    if line.contains("${dir}/") { fail freemix.protocol.WireError.InvalidField { field: "destination", value: "leaked" } }
+    s
+}
+
+priv fn wire_clip(event: u32, angle: u64, percent: u8, dissolve: u32) -> freemix.protocol.ReelClip {
+    freemix.protocol.ReelClip {
+        event, angle: wid(angle), trim_in_frames: 2, trim_out_frames: 1, speed_percent: percent, reverse: false, dissolve_frames: dissolve
+    }
+}
+
+priv fn wire_spec(id: u64, clips: Vec<freemix.protocol.ReelClip>) -> freemix.protocol.ReelSpec {
+    freemix.protocol.ReelSpec { id, name: "best ${id}", clips: clips.clone(), music: .None }
+}
+
+test "clients capture, rename and delete events in frames" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let empty = status_now(mut w)?
+            assert empty.live_frame == .None && empty.players.len() == 2 && !empty.players[0].live && empty.request_id == .Some("r1")
+            assert empty.recorded.len() == 2 && empty.recorded[0].segments == 0
+            assert refused(tell(mut w, .MarkIn))
+            feed(mut w, 0, 10)
+            assert tell(mut w, .MarkIn) == .Done(.Done)
+            assert refused(tell(mut w, .CaptureMarks { name: .None }))
+            feed(mut w, 10, 10)
+            assert tell(mut w, .MarkOut) == .Done(.Done)
+            let marked = status_now(mut w)?
+            assert marked.mark_in == .Some(10) && marked.mark_out == .Some(20) && marked.live_frame == .Some(19)
+            assert marked.recorded[1].last_frame == .Some(19) && marked.recorded[1].first_frame == .Some(0) && marked.recorded[1].bytes > 0
+            assert marked.settings.storage_root == .None && marked.feed == .Recorded
+
+            assert tell(mut w, .CaptureMarks { name: .None }) == .Done(.Event(freemix.replay.EventId { value: 1 }))
+            let caught = status_now(mut w)?
+            assert caught.mark_in == .None && caught.mark_out == .None
+            let e = caught.events[0].clone()
+            assert e.name == "Event 1" && e.in_frame == 10 && e.out_frame == 20 && e.angles == [wid(1), wid(2)]
+            // Its last file is still being written.
+            assert !e.complete
+            assert refused(tell(mut w, .CaptureLast { seconds: 5 })) && refused(tell(mut w, .CaptureLast { seconds: 7 }))
+            feed(mut w, 20, 40)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) == .Done(.Event(freemix.replay.EventId { value: 2 }))
+            let two = status_now(mut w)?
+            assert two.events[0].complete && two.events[1].name == "Last 5 s" && two.events[1].in_frame == 10 && two.events[1].out_frame == 60
+
+            assert tell(mut w, .RenameEvent { event: 1, name: "goal" }) == .Done(.Done)
+            assert refused(tell(mut w, .RenameEvent { event: 9, name: "goal" })) && refused(tell(mut w, .RenameEvent { event: 1, name: " " }))
+            assert tell(mut w, .DeleteEvent { event: 2 }) == .Done(.Done)
+            assert refused(tell(mut w, .DeleteEvent { event: 2 }))
+            // A deleted event's ID stays unused, so nothing that named it changes meaning.
+            assert tell(mut w, .CaptureLast { seconds: 5 }) == .Done(.Event(freemix.replay.EventId { value: 3 }))
+            let last = status_now(mut w)?
+            assert last.events.len() == 2 && last.events[0].name == "goal" && last.events[1].id == 3
+
+            assert refused(tell(mut w, .Configure { settings: freemix.protocol.ReplaySettings.default() }))
+            assert refused(tell(mut w, .Return { input: wid(11), to: wid(1) }))
+            for n in 0..62 { assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_)) }
+            assert refused(tell(mut w, .CaptureLast { seconds: 5 }))
+            assert status_now(mut w)?.events.len() == 64
+            stop_worker(mut w)?
+            assert mount_worker(c)?.store.state.events.events[0].name == "goal"
+        }
+    }
+}
+
+test "clients drive linked decks, live angles and playlists" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            // Events 1 and 2 are frames 10 to 60; event 3 is frames 20 to 24.
+            for _ in 0..2 { assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_)) }
+            let short = freemix.replay.TimelineRange { start_ns: 2_000_000_000, end_ns: 2_400_000_000 }
+            let _ = save_event(mut w, "short", short, [])?
+            let a = wid(11)
+            let b = wid(12)
+            assert refused(tell(mut w, .Play { input: a, speed: .Full })) && refused(tell(mut w, .Cue { input: wid(1), event: 1, angle: .None }))
+            assert refused(tell(mut w, .Cue { input: a, event: 1, angle: .Some(wid(5)) })) && refused(tell(mut w, .Cue { input: a, event: 8, angle: .None }))
+            assert tell(mut w, .Cue { input: a, event: 1, angle: .Some(wid(2)) }) == .Done(.Done)
+            assert tell(mut w, .Step { input: a, frames: 5 }) == .Done(.Done)
+            assert refused(tell(mut w, .Step { input: a, frames: 601 })) && refused(tell(mut w, .Step { input: a, frames: -2147483648 }))
+            let p = status_now(mut w)?.players[0].clone()
+            assert p.event == .Some(1) && p.angle == .Some(wid(2)) && p.frame == .Some(15) && !p.playing && p.linked == .None
+
+            // Linking brings B along, and both move.
+            assert refused(tell(mut w, .Link { input: a, linked: .Some(a) }))
+            assert tell(mut w, .Link { input: a, linked: .Some(b) }) == .Done(.Done)
+            assert tell(mut w, .Angle { input: b, angle: wid(1) }) == .Done(.Done)
+            assert tell(mut w, .Play { input: b, speed: .Half }) == .Done(.Done)
+            for n in 1..5 { play_decks(mut w, n * FRAME) }
+            let both = status_now(mut w)?.players
+            for x in both { assert x.playing && x.speed == .Half && x.frame == .Some(17) && x.rate_milli == 0 && !x.shuttling }
+            assert both[0].linked == .Some(b) && both[1].linked == .Some(a) && both[0].angle == .Some(wid(2)) && both[1].angle == .Some(wid(1))
+
+            // Live and back to the same place.
+            assert tell(mut w, .Live { input: a, live: true }) == .Done(.Done)
+            assert ReplayDesk.take(.A) is .None
+            let live = status_now(mut w)?.players[0].clone()
+            assert live.live && live.event == .Some(1) && live.frame == .Some(59) && !live.playing
+            assert tell(mut w, .Angle { input: a, angle: wid(1) }) == .Done(.Done)
+            assert tell(mut w, .Live { input: a, live: false }) == .Done(.Done)
+            let back = status_now(mut w)?.players[0].clone()
+            assert !back.live && back.frame == .Some(17) && back.angle == .Some(wid(1)) && !back.playing
+            assert tell(mut w, .Link { input: a, linked: .None }) == .Done(.Done)
+            assert refused(tell(mut w, .DeleteEvent { event: 1 }))
+
+            // The playlist skips a deleted event, moves on by itself and then stops.
+            let entry = freemix.protocol.ReplayPlaylistEntry { event: 3, angle: .Some(wid(2)), speed: .Full }
+            let gone = freemix.protocol.ReplayPlaylistEntry { event: 2, angle: .None, speed: .Quarter }
+            assert tell(mut w, .PlaylistSet { input: a, entries: [entry, gone, entry] }) == .Done(.Done)
+            assert tell(mut w, .DeleteEvent { event: 2 }) == .Done(.Done)
+            assert tell(mut w, .PlaylistNext { input: a }) == .Done(.Done)
+            assert refused(tell(mut w, .PlaylistPrev { input: a }))
+            assert tell(mut w, .Play { input: a, speed: .Full }) == .Done(.Done)
+            for n in 5..8 { play_decks(mut w, n * FRAME) }
+            assert status_now(mut w)?.players[0].playlist_index == .Some(0)
+            play_decks(mut w, 8 * FRAME)
+            let moved = status_now(mut w)?.players[0].clone()
+            assert moved.playlist_index == .Some(2) && moved.playing && moved.frame == .Some(20) && moved.angle == .Some(wid(2))
+            assert ReplayDesk.take(.A) is .Some(_)
+            for n in 9..14 { play_decks(mut w, n * FRAME) }
+            // The sound of the second entry follows the first without a hole.
+            if ReplayDesk.take(.A) is .Some(o) { assert o.audio[0] == 0.25 && o.audio[9600 * 3] == 0.25 } else { assert false }
+            let done = status_now(mut w)?.players[0].clone()
+            assert !done.playing && done.frame == .Some(23) && w.player_a.ended
+            assert refused(tell(mut w, .PlaylistNext { input: a })) && tell(mut w, .PlaylistPrev { input: a }) == .Done(.Done)
+            assert !w.player_a.ended
+
+            let list = freemix.replay.ListId { value: 4 }
+            let third = freemix.replay.EventId { value: 3 }
+            freemix.replay.EventDatabase.add_list(mut w.store.state.events, freemix.replay.EventList { id: list, name: "goals", events: [third] })?
+            freemix.replay.EventDatabase.set_list_override(mut w.store.state.events, list, third, freemix.replay.EventListOverride {
+                angle: .None, marks: .Some(freemix.replay.TimelineRange { start_ns: 2_100_000_000, end_ns: 2_300_000_000 })
+                speed: .Some(freemix.replay.PlaybackRate { permille: 500 })
+            })?
+            assert refused(tell(mut w, .PlaylistFromList { input: b, list: 5 }))
+            assert tell(mut w, .PlaylistFromList { input: b, list: 4 }) == .Done(.Done)
+            assert tell(mut w, .PlaylistNext { input: b }) == .Done(.Done)
+            let s = status_now(mut w)?
+            assert s.players[1].frame == .Some(21) && s.players[1].playlist[0].speed == .Half
+            assert s.lists[0].entries[0].marks == .Some(freemix.protocol.ReplayMarks { in_frame: 21, out_frame: 23 })
+        }
+    }
+}
+
+test "clients set reels and control exports by their own job IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            let spec = wire_spec(5, [wire_clip(1, 1, 100, 0), wire_clip(1, 2, 50, 4)])
+            assert tell_reel(mut w, "/t", .Set { spec: spec.clone() }) == .Done(.Reel(freemix.replay.ReelId { value: 5 }))
+            let s = reels_now("/t")?
+            // 47 frames, then 47 at half speed, less the dissolve.
+            assert s.reels.len() == 1 && s.reels[0].spec == spec && s.reels[0].total_frames == .Some(47 + 94 - 4) && s.reels[0].error == .None
+            assert tell(mut w, .DeleteEvent { event: 1 }) == .Failed(.ReelInUse { reel: freemix.replay.ReelId { value: 5 } })
+
+            let music = spec.clone()
+            music.music = .Some(freemix.protocol.ReelMusic { path: "/m.wav", level_percent: 50, duck_percent: 50 })
+            assert refused(tell_reel(mut w, "/t", .Set { spec: music })) && refused(tell_reel(mut w, "/t", .Set { spec: wire_spec(0, spec.clips) }))
+            assert refused(tell_reel(mut w, "/t", .Set { spec: wire_spec(6, [wire_clip(1, 3, 100, 0)]) }))
+            assert refused(tell_reel(mut w, "/t", .Set { spec: wire_spec(6, [wire_clip(9, 1, 100, 0)]) }))
+            assert refused(tell_reel(mut w, "/t", .Set { spec: wire_spec(6, []) }))
+
+            for bad in ["/exports/", "/exports/../a.mp4", "/exports/a/b.mp4", "/exports/.a.mp4", "/t/out/a.mp4", "a.mp4", "/exports/a.mov", "/exports/a\\b.mp4", "/exports/a\n.mp4"] {
+                assert refused(tell_reel(mut w, "/t", .Export { job: 40, reel: 5, destination: bad.clone() }))
+            }
+            let job = freemix.replay.ExportJobId { value: 40 }
+            assert tell_reel(mut w, "/t", .Export { job: 40, reel: 5, destination: "/exports/a.mp4" }) == .Done(.Export(job))
+            assert refused(tell_reel(mut w, "/t", .Export { job: 40, reel: 5, destination: "/exports/b.mp4" }))
+            assert refused(tell_reel(mut w, "/t", .Export { job: 41, reel: 5, destination: "/exports/a.mp4" }))
+            assert refused(tell_reel(mut w, "/t", .Export { job: 41, reel: 6, destination: "/exports/b.mp4" }))
+            for n in 1..8 { assert tell_reel(mut w, "/t", .Export { job: n, reel: 5, destination: "/exports/${n}.mkv" }) is .Done(.Export(_)) }
+            assert refused(tell_reel(mut w, "/t", .Export { job: 9, reel: 5, destination: "/exports/9.mkv" }))
+            assert refused(tell_reel(mut w, "/t", .ForgetExport { job: 40 }))
+            assert tell_reel(mut w, "/t", .CancelExport { job: 40 }) == .Done(.Done) && refused(tell_reel(mut w, "/t", .CancelExport { job: 40 }))
+            let x = reels_now("/t")?.exports
+            assert x.len() == 8 && x[7].job == 40 && x[7].state == .Cancelled && x[7].reel == 5 && x[7].destination == "/exports/a.mp4"
+            assert x[0].job == 7 && x[0].state == .Queued && x[0].total_frames == .Some(137)
+
+            // No encoder here, so the next one fails; the client is not told how in detail.
+            let _ = export_some(mut w)
+            report_view(mut w, 0, true)
+            let failed = reels_now("/t")?.exports[7].clone()
+            assert failed.failure is .Some(_) || reels_now("/t")?.exports[6].failure is .Some(_)
+            assert tell_reel(mut w, "/t", .ForgetExport { job: 40 }) == .Done(.Done)
+            assert tell_reel(mut w, "/t", .Delete { reel: 5 }) == .Done(.Done) && refused(tell_reel(mut w, "/t", .Delete { reel: 5 }))
+            stop_worker(mut w)?
+
+            // The reel of a job is known after a restart, even when the reel is gone.
+            let again = mount_worker(c)?
+            report_view(mut again, 0, true)
+            let kept = reels_now("/t")?.exports
+            assert kept.len() == 7
+            for k in kept { assert k.reel == 5 }
+        }
+    }
+}
+
+test "the largest library still fits one protocol line" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        let w = wiring("/t")
+        let big = 18_446_744_073_709_551_615u64
+        let angles: Vec<freemix.replay.CameraId> = []
+        w.settings.sources = []
+        for n in 0..8 {
+            angles.push(cam(big - n))
+            w.settings.sources.push(wid(big - n))
+        }
+        let library = ReplayLibrary {}
+        let quotes = std.bytes.Bytes.new()
+        for _ in 0..64 { quotes.push_byte('"') }
+        let name = quotes.to_str()?
+        for n in 0..100 {
+            library.events.push(freemix.replay.ReplayEvent {
+                id: freemix.replay.EventId { value: 4_294_967_295 - n }, name: name.clone()
+                timeline: freemix.replay.TimelineRange { start_ns: 2_999_999_000_000_000_000, end_ns: 3_000_000_000_000_000_000 }
+                angles: angles.clone(), preferred_angle: angles[0], tags: [], note: "", folders: []
+            })
+        }
+        for n in 1..65 {
+            let events: Vec<freemix.replay.EventId> = []
+            for i in 0..100 { events.push(library.events[i].id) }
+            library.lists.push(freemix.replay.EventList { id: freemix.replay.ListId { value: n }, name: name.clone(), events })
+        }
+        for n in 0..8 {
+            let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(10, 1)?)
+            for i in 0..32 {
+                freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
+                    id: freemix.replay.HighlightId { value: i + 1 }, event_id: library.events[i].id, angle: angles[0]
+                    trim_in_nanos: 21_600_000_000_000, trim_out_nanos: 21_600_000_000_000, speed: freemix.replay.REEL_SPEED_REAL_TIME
+                    reverse: false, transition_in: if i == 0 { .Cut } else { .Dissolve { frames: 600 } }, program_audio: true
+                })?
+            }
+            library.reels.push(freemix.replay.NamedReel { id: freemix.replay.ReelId { value: big - n }, name: name.clone(), timeline: r })
+        }
+        for n in 0..32 {
+            library.exports.push(ReplayExportInfo {
+                job: freemix.replay.ExportJobId { value: n + 1 }, path: "/t/out/${n}.mp4"
+                state: if n % 4 == 0 { .Queued } else { .Failed(.Sink { detail: "ffmpeg: /t/out/${n}.mp4: failed" }) }
+                progress: freemix.replay.RecordExportProgress { completed_frames: 0, total_frames: 1 }
+            })
+        }
+        ReplayFeed.publish_library(move library)
+        let s = replay_status(w, server_id(), big, .Some("bad id"), .None)
+        assert freemix.protocol.encode_server_line(.ReplayStatus(s.clone()))?.len() > 30_000
+        assert s.events.len() == 64 && s.events[63].id == 4_294_967_196 && s.lists.len() > 0 && s.request_id == .None
+        let t = reel_status(w, server_id(), big, .None)
+        let line = freemix.protocol.encode_server_line(.ReelStatus(t.clone()))?
+        assert !line.contains("/t/") && t.reels.len() == 8 && t.exports.len() == 8
+        for x in t.exports { assert x.state == .Queued && x.reel == 0 }
+        assert t.reels[0].error == .Some("the trims of clip 1 leave nothing")
+    }
+}
+
+test "errors for clients never tell a path" {
+    let io = freemix.replay_io.ReplayIoError.Io { operation: "write", path: "/secret/x", kind: .NotFound }
+    let all: Vec<LiveReplayError> = [
+        .Store { error: io.clone() }, .Edge { detail: "/secret/edge.json: gone" }, .InvalidConfig { detail: "/secret" }, .Busy, .NotRunning
+        .Unsaved { done: .Done, detail: "/secret/x" }, .Refused { detail: store_text(io) }, .Refused { detail: "" }, .BadPath { detail: "already exists" }
+    ]
+    for e in all {
+        let text = replay_error_text(e)
+        assert !text.contains("secret") && freemix.protocol.reel_error_is_valid(text)
+    }
+    let long = std.bytes.Bytes.new()
+    for _ in 0..300 { long.push_str("é\n") }
+    assert freemix.protocol.reel_error_is_valid(wire_text(long.to_str()?))
+    provide { std.sys.MemFs } {
+        for path in ["/secret/none/a.mp4", "/other/a.mp4"] {
+            if (try check_export_path("/secret", path)) is .Err(e) { assert !replay_error_text(e).contains("secret") } else { assert false }
+        }
+    }
+}
+
+test "a client's export writes the file and reports its size" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fmwire")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/out")?
+        let c = test_config(dir)
+        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
+            if (try freemix.live_sink.Sinks.probe()) is .Err(_) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                return
+            }
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            assert tell_reel(mut w, dir, .Set { spec: wire_spec(3, [wire_clip(1, 1, 100, 0)]) }) is .Done(.Reel(_))
+            assert tell_reel(mut w, dir, .Export { job: 77, reel: 3, destination: "/exports/goal.mp4" }) is .Done(.Export(_))
+            for _ in 0..20_000 {
+                let _ = export_some(mut w)
+                if !has_export(w) { break }
+            }
+            report_view(mut w, 0, true)
+            let x = reels_now(dir)?.exports[0].clone()
+            assert x.job == 77 && x.reel == 3 && x.state == .Completed && x.failure == .None && x.completed_frames == 47
+            assert x.bytes == .Some(std.sys.Fs.stat("${dir}/out/goal.mp4")?.len)
+            assert refused(tell_reel(mut w, dir, .Export { job: 78, reel: 3, destination: "/exports/goal.mp4" }))
+            assert tell_reel(mut w, dir, .ForgetExport { job: 77 }) == .Done(.Done)
+            assert std.sys.Fs.exists("${dir}/out/goal.mp4")? && reels_now(dir)?.exports.len() == 0
+            stop_worker(mut w)?
+        }
+    } }
+}
