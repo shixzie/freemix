@@ -22,6 +22,9 @@ Package {
             "labelWithString:", "setStringValue:", "setTextColor:", "setFont:", "setAlignment:",
             "setDrawsBackground:", "setLineBreakMode:", "addSubview:", "setFrame:",
             "initWithFrame:", "dataWithBytes:length:", "initWithData:", "setImage:", "setImageScaling:",
+            "miniaturize:", "toggleFullScreen:", "hide:", "isHidden", "occlusionState",
+            "NSDictionary", "dictionary", "bitmapImageRepForCachingDisplayInRect:",
+            "cacheDisplayInRect:toBitmapImageRep:", "representationUsingType:properties:", "writeToFile:atomically:",
         ]
         macos: Link { frameworks: ["AppKit", "Foundation"] }
     }

@@ -2,13 +2,33 @@ namespace freemix.desktop
 
 @derive(Copy, Eq, Show)
 priv enum Action {
-    Idle, Quit, Refresh, Clear, Previous, Next, Speed,
-    Select(u64), Cut, Fade, Overlay(u8)
+    Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
+    Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8)
 }
 
 @derive(Copy, Eq, Show)
 priv enum Command {
-    Poll, Preview(u64), Cut(u64), Fade(u32), Overlay(u8, Option<u64>)
+    Preview(u64), Cut(u64), Mix(u64, u32), Black, Record(bool), Stream(bool), Overlay(u8, Option<u64>)
+}
+
+// Effects understood by POST /api/switch/transition.
+priv const STYLES: [str; 6] = ["fade", "wipe", "slide", "zoom", "cube", "merge"]
+
+priv const STYLE_NAMES: [str; 6] = ["FADE", "WIPE", "SLIDE", "ZOOM", "CUBE", "MERGE"]
+
+priv fn describe(command: Command) -> str {
+    match command {
+        .Preview(id) => "Preview ${id}",
+        .Cut(_) => "Cut",
+        .Mix(style, ms) => "${STYLE_NAMES[style]} ${ms} ms",
+        .Black => "Fade to black",
+        .Record(on) => if on { "Start recording" } else { "Stop recording" },
+        .Stream(on) => if on { "Start stream" } else { "Stop stream" },
+        .Overlay(channel, source) => match source {
+            .Some(id) => "Overlay ${channel} with input ${id}",
+            .None => "Overlay ${channel} off",
+        },
+    }
 }
 
 priv struct Endpoint {
@@ -16,7 +36,11 @@ priv struct Endpoint {
     priv token: Option<str>
 }
 
-priv struct Notice { priv message: str }
+// Refused is a definitive daemon answer; Unsent never reached it; Unknown may have run.
+@derive(Copy, Eq, Show)
+priv enum Fate { Refused, Unsent, Unknown }
+
+priv struct Notice { priv message: str, priv fate: Fate = .Unknown, priv status: u16 = 0 }
 
 priv fn request(endpoint: Endpoint, path: str, body: Option<str>) -> http.ClientRequest fails { Notice } {
     let url = if endpoint.base.ends_with("/") {
@@ -35,79 +59,174 @@ priv fn request(endpoint: Endpoint, path: str, body: Option<str>) -> http.Client
         .Some(token) => try {
             timed.with_bearer(token)?
         } catch {
-            _ => fail Notice { message: "Invalid bearer token" },
+            _ => fail Notice { message: "Invalid bearer token", fate: .Unsent },
         },
+    }
+}
+
+priv fn failure(error: http.ClientError) -> Notice {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } => Notice { message: "Daemon unreachable", fate: .Unsent },
+            .Tls { .. } => Notice { message: "TLS connection failed", fate: .Unsent },
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } =>
+                Notice { message: "Invalid daemon address", fate: .Unsent },
+            .Timeout { phase } => if phase == .Connect {
+                Notice { message: "Daemon did not accept the connection", fate: .Unsent }
+            } else { Notice { message: "Daemon did not reply in time" } },
+            _ => Notice { message: "Connection dropped" },
+        },
+        .Response { .. } => Notice { message: "Unreadable daemon response" },
     }
 }
 
 priv fn execute(endpoint: Endpoint, path: str, body: Option<str>) -> http.ClientResponse
     needs { http.Client } fails { Notice } {
     let req = request(endpoint, path, body)?
-    let reply = try { http.Client.execute(req)? } catch {
-        _ => fail Notice { message: "Daemon unreachable or request timed out" },
-    }
+    let reply = try { http.Client.execute(req)? } catch { error => fail failure(error) }
     if !reply.is_ok() {
         let message = match reply.status {
             401 => "Authentication failed · check the bearer token",
-            403 => "Access denied · check operator permissions",
-            409 => "Show changed · review the current tally",
+            403 => "This token has no permission",
             code => "Daemon returned HTTP ${code}",
         }
-        fail Notice { message }
+        // Only a client error proves that the command did not run.
+        let fate = if reply.status >= 400 && reply.status < 500 { Fate.Refused } else { Fate.Unknown }
+        fail Notice { message, fate, status: reply.status }
     }
     reply
 }
 
-priv fn issue(endpoint: Endpoint, command: Command) needs { http.Client } fails { Notice } {
+// Returns the committed revision. FadeToBlack has only the text compatibility route,
+// which reports success without one.
+priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.Client } fails { Notice } {
     let (path, body) = match command {
-        .Poll => return,
+        .Black => {
+            let reply = execute(endpoint, "/api?Function=FadeToBlack", .None)?
+            let text = reply.text() ?? ""
+            if text.trim() != "OK" { fail Notice { message: "Daemon refused the function", fate: .Refused } }
+            return .None
+        },
         .Preview(input) => ("/api/switch/preview", std.json.encode(freemix.api.ApiPreviewRequest { input })),
         .Cut(rev) => ("/api/switch/cut", std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(rev) })),
-        .Fade(ms) => ("/api/switch/transition", std.json.encode(freemix.api.ApiTransitionRequest {
-            kind: "fade", duration_ms: .Some(ms),
+        .Mix(style, ms) => ("/api/switch/transition", std.json.encode(freemix.api.ApiTransitionRequest {
+            kind: STYLES[style], duration_ms: .Some(ms),
         })),
+        .Record(on) => (if on { "/api/record/start" } else { "/api/record/stop" },
+            std.json.encode(freemix.api.ApiRecorderRequest {})),
+        .Stream(on) => (if on { "/api/stream/start" } else { "/api/stream/stop" },
+            std.json.encode(freemix.api.ApiStreamRequest {})),
         .Overlay(channel, source) => ("/api/overlays", std.json.encode(freemix.api.ApiOverlaySetRequest {
             channel, source, active: source is .Some(_),
         })),
     }
-    let reply = execute(endpoint, path, .Some(body))?
+    let reply = try { execute(endpoint, path, .Some(body))? } catch {
+        error => {
+            if error.status != 409 { fail error }
+            let message = match command {
+                .Cut(_) => "Show changed · check Preview and cut again",
+                .Preview(_) => "Input is already on Program or not available",
+                .Record(on) => if on { "No recorder is available or it is already running" } else { "Recorder is not running" },
+                .Stream(on) => if on { "No stream target is available or it is already live" } else { "Stream is not running" },
+                _ => "Not possible in the current show state",
+            }
+            fail Notice { message, fate: .Refused, status: 409 }
+        }
+    }
     let ack = try { reply.json<freemix.api.ApiCommandAck>()? } catch {
         _ => fail Notice { message: "Missing command acknowledgement" },
     }
-    if !ack.accepted { fail Notice { message: "Command rejected" } }
+    if !ack.accepted { fail Notice { message: "Command rejected", fate: .Refused } }
+    .Some(ack.revision)
 }
 
-priv fn poll(endpoint: Endpoint) -> freemix.api.ApiStatusView needs { http.Client } fails { Notice } {
-    let reply = execute(endpoint, "/api/status", .None)?
-    try { reply.json<freemix.api.ApiStatusView>()? } catch {
-        _ => fail Notice { message: "Incompatible status response" },
+// A write is never retried: losing its acknowledgement does not tell us whether
+// the daemon applied it. The operator sees that distinction.
+priv struct Outcome {
+    priv command: Command
+    priv accepted: bool
+    priv revision: Option<u64> = .None
+    priv fate: Fate = .Refused
+    priv detail: str = ""
+    priv ms: u64 = 0
+}
+
+priv fn perform(endpoint: Endpoint, command: Command) -> Outcome needs { http.Client, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    match (try issue(endpoint, command)) {
+        .Ok(revision) => Outcome {
+            command, accepted: true, revision, ms: (std.sys.Clock.now() - began) / 1_000_000,
+        },
+        .Err(e) => Outcome { command, accepted: false, fate: e.fate, detail: e.message.clone() },
     }
 }
 
-// The receiver consumes one update before requesting another. A write is never retried:
-// loss of its acknowledgement does not tell us whether the daemon applied the command.
-priv struct Update {
-    priv status: Option<freemix.api.ApiStatusView>
-    priv error: str
-    priv connection: str
+priv struct Probe {
+    priv status: Option<freemix.api.ApiStatusView> = .None
+    priv role: str = ""
+    priv error: str = ""
+    priv denied: bool = false
 }
 
-priv fn exchange(endpoint: Endpoint, command: Command) -> Update needs { http.Client } {
-    let error = match (try issue(endpoint, command)) {
-        .Ok(_) => "",
-        .Err(e) => "${e.message} · verify tally before retry",
+priv fn poll(endpoint: Endpoint, identify: bool) -> Probe needs { http.Client } {
+    let reply = match (try execute(endpoint, "/api/status", .None)) {
+        .Ok(value) => value,
+        .Err(e) => return Probe { error: e.message.clone(), denied: e.status == 401 || e.status == 403 },
     }
-    match (try poll(endpoint)) {
-        .Ok(status) => Update { status: .Some(status), error, connection: "" },
-        .Err(e) => Update { status: .None, error, connection: e.message.clone() },
+    let status = try { reply.json<freemix.api.ApiStatusView>()? } catch {
+        _ => return Probe { error: "Incompatible status response" },
     }
+    let role = ""
+    if identify {
+        if (try execute(endpoint, "/v1/whoami", .None)) is .Ok(who) {
+            if (try who.json<freemix.api.ApiWhoAmI>()) is .Ok(me) { role = me.role.clone() }
+        }
+    }
+    Probe { status: .Some(status), role }
 }
 
-priv fn control_worker(endpoint: Endpoint, commands: std.sync.Channel<Command>, replies: std.sync.Channel<Update>)
-    needs { http.Client } {
-    while (try commands.recv()) is .Ok(item) {
-        let update = exchange(endpoint, item)
-        if replies.try_send(move update) is .Err(_) { return }
+@derive(Copy, Eq, Show, std.Json)
+priv struct InputLevel {
+    pub input: u64
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub muted: bool
+}
+
+@derive(Show, std.Json)
+priv struct Levels {
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub momentary_lufs: Option<f64> = .None
+    pub inputs: Vec<InputLevel> = []
+    pub error: Option<str> = .None
+}
+
+priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
+    let .Ok(reply) = (try execute(endpoint, "/api/audio/meters", .None)) else { return .None }
+    let .Ok(value) = (try reply.json<Levels>()) else { return .None }
+    if value.error is .Some(_) { return .None }
+    .Some(value)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Job { Status(bool), Send(Command), Monitor(bool), Audio }
+
+priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8> }, Audio(Option<Levels>) }
+
+// Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
+priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
+    needs { http.Client, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(job) {
+        let reply = match job {
+            .Status(identify) => Reply.Status(poll(endpoint, identify)),
+            .Send(command) => Reply.Done(perform(endpoint, command)),
+            .Monitor(program) => Reply.Monitor {
+                program, png: monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" }),
+            },
+            .Audio => Reply.Audio(levels(endpoint)),
+        }
+        if replies.try_send(move reply) is .Err(_) { return }
     }
 }
 
@@ -131,17 +250,4 @@ priv fn monitor(endpoint: Endpoint, path: str) -> Vec<u8> needs { http.Client } 
     let .Ok(reply) = (try execute(endpoint, path, .None)) else { return [] }
     if !valid_png(reply.bytes()) { return [] }
     reply.bytes().to_vec()
-}
-
-priv struct Pair { priv preview: Vec<u8>, priv program: Vec<u8> }
-
-priv fn monitor_worker(endpoint: Endpoint, requests: std.sync.Channel<u64>, frames: std.sync.Channel<Pair>)
-    needs { http.Client } {
-    while (try requests.recv()) is .Ok(_) {
-        let pair = Pair {
-            preview: monitor(endpoint, "/api/monitor/preview"),
-            program: monitor(endpoint, "/api/monitor/program"),
-        }
-        if frames.try_send(move pair) is .Err(_) { return }
-    }
 }

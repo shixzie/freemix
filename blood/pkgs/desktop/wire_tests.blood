@@ -48,11 +48,22 @@ test "ClientFetch transports the authenticated status request over a real localh
         let endpoint = Endpoint { base: "http://127.0.0.1:${port}", token: .Some("desk-test") }
         scope {
             let server = fork { serve_status(listener) }
-            let result = exchange(endpoint, .Poll)
+            let result = poll(endpoint, false)
             let served = server.join_ok()
             assert served
             assert result.status == .Some(fixture(2))
             assert http.ClientFetchCtrl.open_body_count() == 0
         }
+    }
+}
+
+test "a closed port is reported as not sent" {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(cfg) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        let outcome = perform(Endpoint { base: "http://127.0.0.1:${port}", token: .None }, .Cut(1))
+        assert !outcome.accepted && outcome.fate == .Unsent
     }
 }

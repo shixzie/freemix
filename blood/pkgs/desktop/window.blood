@@ -1,7 +1,7 @@
 namespace freemix.desktop
 
 @derive(Copy, Eq, Show)
-pub enum DesktopError { Unsupported, MainThreadRequired, WindowUnavailable, DiagnosticFailed }
+pub enum DesktopError { Unsupported, MainThreadRequired, WindowUnavailable, DiagnosticFailed, NotLive, SnapshotFailed }
 
 priv fn ns(value: str) -> Obj needs { AppKit } {
     let obj = AppKit.alloc(AppKit.string_class())
@@ -9,13 +9,13 @@ priv fn ns(value: str) -> Obj needs { AppKit } {
     AppKit.autorelease(AppKit.string(obj, bytes.view_of(), value.len, 4))
 }
 
-priv fn make_window() -> Obj needs { AppKit } fails { DesktopError } {
-    let rect = Rect { x: 0.0, y: 0.0, w: 1080.0, h: 680.0 }
+priv fn make_window(size: Size) -> Obj needs { AppKit } fails { DesktopError } {
+    let rect = Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }
     let .Some(win) = AppKit.window(AppKit.alloc(AppKit.window_class()), rect, 15, 2, false) else {
         fail DesktopError.WindowUnavailable
     }
     AppKit.release_on_close(win, false)
-    AppKit.minimum(win, Size { w: 800.0, h: 520.0 })
+    AppKit.minimum(win, Size { w: 800.0, h: 560.0 })
     AppKit.title(win, ns("FreeMix Studio"))
     AppKit.background(win, AppKit.color(AppKit.color_class(), 0.055, 0.066, 0.09, 1.0))
     win
@@ -30,6 +30,8 @@ priv struct Cell { priv back: Obj, priv title: Obj, priv sub: Obj }
 
 priv struct Surface {
     priv cells: Vec<Cell>
+    priv bars: Vec<Obj>
+    priv backdrop: Obj
     priv preview: Obj
     priv program: Obj
 }
@@ -50,14 +52,25 @@ priv fn image_view(root: Obj) -> Obj needs { AppKit } {
     view
 }
 
-priv fn surface(root: Obj, count: u64) -> Surface needs { AppKit } {
+priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppKit } {
     let cells: Vec<Cell> = []
-    for _ in 0..count {
-        let back = label(root)
-        AppKit.fill(back, true)
+    let backdrop = filled(root)
+    AppKit.background(backdrop, rgb(CANVAS))
+    // Views added later draw on top: put each tally border below its monitor panel.
+    let borders = [filled(root), filled(root)]
+    for i in 0..tiles.len() {
+        let back = if i == 1 { borders[0] } else if i == 4 { borders[1] } else { filled(root) }
         cells.push(Cell { back, title: label(root), sub: label(root) })
     }
-    Surface { cells, preview: image_view(root), program: image_view(root) }
+    let bars: Vec<Obj> = []
+    for _ in 0..count { bars.push(filled(root)) }
+    Surface { cells, bars, backdrop, preview: image_view(root), program: image_view(root) }
+}
+
+priv fn filled(root: Obj) -> Obj needs { AppKit } {
+    let view = label(root)
+    AppKit.fill(view, true)
+    view
 }
 
 priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs { AppKit } {
@@ -67,10 +80,12 @@ priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs {
     AppKit.text(view, ns(text))
 }
 
-priv fn paint(canvas: Surface, tiles: Vec<Tile>) needs { AppKit } {
+// Only touch views whose contents changed. `before` is empty on the first paint.
+priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>) needs { AppKit } {
     for i in 0..tiles.len() {
-        let cell = canvas.cells[i]
         let item = tiles[i]
+        if i < before.len() && same(before[i], item) { continue }
+        let cell = canvas.cells[i]
         let r = item.rect
         AppKit.frame(cell.back, r)
         AppKit.background(cell.back, rgb(item.bg))
@@ -81,10 +96,20 @@ priv fn paint(canvas: Surface, tiles: Vec<Tile>) needs { AppKit } {
             item.title, item.ink, item.size)
         if item.subtitle.len > 0 {
             caption(cell.sub, box_at(r.x + 2.0, mid - 20.0, r.w - 4.0, 15.0), item.subtitle, item.ink, 10.0)
+        } else {
+            AppKit.text(cell.sub, ns(""))
         }
     }
+    AppKit.frame(canvas.backdrop, AppKit.bounds(root))
     AppKit.frame(canvas.preview, tiles[0].rect)
-    AppKit.frame(canvas.program, tiles[2].rect)
+    AppKit.frame(canvas.program, tiles[3].rect)
+}
+
+priv fn paint_bars(canvas: Surface, bars: Vec<Bar>) needs { AppKit } {
+    for i in 0..bars.len() {
+        AppKit.frame(canvas.bars[i], bars[i].rect)
+        AppKit.background(canvas.bars[i], rgb(bars[i].color))
+    }
 }
 
 priv fn install(view: Obj, bytes: [u8]) -> bool needs { AppKit } {
@@ -114,27 +139,28 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     let pool = AppKit.pool()
     defer AppKit.drain(pool)
     let _ = AppKit.shared(AppKit.app_class())
-    let win = make_window()?
+    let win = make_window(Size { w: 1180.0, h: 760.0 })?
     defer AppKit.release(win)
     defer AppKit.close(win)
     let root = AppKit.content(win)
     let desk = Desk {}
     let initial = layout(desk, AppKit.bounds(root))
-    let canvas = surface(root, initial.len())
-    paint(canvas, initial)
-    AppKit.resize(win, Size { w: 900.0, h: 550.0 })
+    let canvas = surface(root, initial, 18)
+    paint(root, canvas, [], initial)
+    AppKit.resize(win, Size { w: 900.0, h: 600.0 })
     let bounds = AppKit.bounds(root)
     let tiles = layout(desk, bounds)
-    paint(canvas, tiles)
+    paint(root, canvas, initial, tiles)
+    paint_bars(canvas, meter_bars(desk, bounds))
     let monitor_bounds = AppKit.bounds(canvas.program)
-    if monitor_bounds.w != tiles[2].rect.w || monitor_bounds.h != tiles[2].rect.h {
+    if monitor_bounds.w != tiles[3].rect.w || monitor_bounds.h != tiles[3].rect.h {
         fail DesktopError.DiagnosticFailed
     }
-    if AppKit.visible(win) || bounds.w != 900.0 || bounds.h != 550.0 {
+    if AppKit.visible(win) || bounds.w != 900.0 || bounds.h != 600.0 {
         fail DesktopError.DiagnosticFailed
     }
     let cls = AppKit.event_class()
-    let point = Point { x: 50.0, y: 240.0 }
+    let point = Point { x: 50.0, y: 230.0 }
     let number = AppKit.number(win)
     let .Some(mouse) = AppKit.click(cls, 1, point, 0, 0.0, number, .None, 1, 1, 1.0) else {
         fail DesktopError.DiagnosticFailed
@@ -143,7 +169,17 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     let .Some(press) = AppKit.press(cls, 10, point, 0, 0.0, number, .None, key, key, false, 3) else {
         fail DesktopError.DiagnosticFailed
     }
-    if event_action(win, mouse, tiles) != .Cut || event_action(win, press, tiles) != .Fade {
+    if event_action(win, mouse, tiles) != .Cut || event_action(win, press, tiles) != .Mix {
         fail DesktopError.DiagnosticFailed
     }
+}
+
+// Render the real view tree to a PNG without ordering the window on screen.
+priv fn capture(win: Obj, path: str) -> bool needs { AppKit } {
+    let root = AppKit.content(win)
+    let area = AppKit.bounds(root)
+    let .Some(rep) = AppKit.bitmap(root, area) else { return false }
+    AppKit.cache(root, area, rep)
+    let .Some(data) = AppKit.encode(rep, 4, AppKit.dictionary(AppKit.dictionary_class())) else { return false }
+    AppKit.save(data, ns(path), true)
 }

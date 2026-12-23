@@ -146,4 +146,27 @@ pub extern service AppKit {
     priv fn image(view: Obj, image: Option<Obj>);
     @objc("setImageScaling:")
     priv fn scale(view: Obj, mode: u64);
+    @objc("miniaturize:")
+    priv fn minimize(win: Obj, sender: Option<Obj>);
+    @objc("toggleFullScreen:")
+    priv fn full_screen(win: Obj, sender: Option<Obj>);
+    @objc("hide:")
+    priv fn hide(app: Obj, sender: Option<Obj>);
+    @objc("isHidden")
+    priv fn hidden(app: Obj) -> bool;
+    @objc("occlusionState")
+    priv fn occlusion(win: Obj) -> u64;
+    // Snapshot rendering.
+    @objc_class("NSDictionary")
+    priv fn dictionary_class() -> Obj;
+    @objc("dictionary")
+    priv fn dictionary(cls: Obj) -> Obj;
+    @objc("bitmapImageRepForCachingDisplayInRect:")
+    priv fn bitmap(view: Obj, move rect: Rect) -> Option<Obj>;
+    @objc("cacheDisplayInRect:toBitmapImageRep:")
+    priv fn cache(view: Obj, move rect: Rect, rep: Obj);
+    @objc("representationUsingType:properties:")
+    priv fn encode(rep: Obj, kind: u64, properties: Obj) -> Option<Obj>;
+    @objc("writeToFile:atomically:")
+    priv fn save(data: Obj, path: Obj, atomic: bool) -> bool;
 }

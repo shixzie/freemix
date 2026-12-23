@@ -1,14 +1,39 @@
 namespace freemix.desktop
 
+@derive(Copy, Eq, Show)
+priv enum Tone { Quiet, Good, Warn, Bad }
+
+// The last snapshot stays on screen while offline, but only an online desk is armed.
 priv struct Desk {
     priv status: Option<freemix.api.ApiStatusView> = .None
-    priv error: str = ""
-    priv connection: str = "Connecting to freemixd…"
+    priv online: bool = false
+    priv denied: bool = false
+    priv link: str = ""
+    priv attempts: u64 = 0
+    priv retry_at: u64 = 0
+    priv lost_at: u64 = 0
+    priv role: str = ""
+    priv note: str = ""
+    priv tone: Tone = .Quiet
     priv page: u64 = 0
     priv speed: u32 = 500
-    priv pending: bool = false
+    priv style: u64 = 0
+    priv pending: Option<Command> = .None
+    priv follow: Option<Action> = .None
+    priv receipt: Option<u64> = .None
+    priv sent_at: u64 = 0
+    priv frames: u64 = 0
+    priv confirm: Option<Action> = .None
+    priv confirm_until: u64 = 0
+    priv now: u64 = 0
     priv preview_image: bool = false
     priv program_image: bool = false
+    priv levels: Option<Levels> = .None
+}
+
+priv fn say(mut desk: Desk, tone: Tone, text: str) {
+    desk.tone = tone
+    desk.note = text.clone()
 }
 
 priv fn last_page(desk: Desk) -> u64 {
@@ -19,79 +44,217 @@ priv fn last_page(desk: Desk) -> u64 {
     0
 }
 
-priv fn accept(mut desk: Desk, move update: Update) {
-    let Update { status, error, connection } = move update
+priv fn can_control(desk: Desk) -> bool { desk.online && desk.role != "viewer" }
+
+// 0.5, 1, 2, 4, then every 5 seconds. A rejected token goes straight to the slow rate.
+priv fn retry_delay(attempts: u64, denied: bool) -> u64 {
+    if denied { return 5_000_000_000 }
+    match attempts {
+        0 | 1 => 500_000_000,
+        2 => 1_000_000_000,
+        3 => 2_000_000_000,
+        4 => 4_000_000_000,
+        _ => 5_000_000_000,
+    }
+}
+
+// `sending` keeps a command pending until its own result and a later snapshot arrive.
+priv fn accept(mut desk: Desk, move probe: Probe, now: u64, sending: bool) {
+    let Probe { status, role, error, denied } = move probe
+    if status is .None {
+        if desk.online { desk.lost_at = now }
+        if desk.follow is .Some(_) { say(mut desk, .Warn, "Connection lost · queued command cancelled") }
+        desk.online = false
+        desk.denied = denied
+        desk.link = move error
+        desk.role = ""
+        desk.attempts += 1
+        desk.retry_at = now + retry_delay(desk.attempts, denied)
+        if !sending { desk.pending = .None }
+        desk.follow = .None
+        desk.confirm = .None
+        desk.levels = .None
+        return
+    }
     desk.status = move status
-    desk.connection = move connection
-    if error.len > 0 { desk.error = move error }
-    desk.pending = false
+    if role.len > 0 { desk.role = move role }
+    if !desk.online && desk.lost_at > 0 {
+        // Do not cover an unresolved command outcome with good news.
+        if desk.tone == .Quiet || desk.tone == .Good {
+            say(mut desk, .Good, "Reconnected after ${(now - desk.lost_at) / 1_000_000_000} s")
+        }
+        desk.lost_at = 0
+    }
+    desk.online = true
+    desk.denied = false
+    desk.attempts = 0
+    desk.link = ""
+    if !sending { desk.pending = .None }
     let last = last_page(desk)
     if desk.page > last { desk.page = last }
 }
 
+priv fn conclude(mut desk: Desk, outcome: Outcome) {
+    let name = describe(outcome.command)
+    desk.receipt = outcome.revision
+    if outcome.accepted {
+        let rev = match outcome.revision { .Some(n) => "   ·   rev ${n}", .None => "" }
+        say(mut desk, .Good, "${name} accepted${rev}   ·   ${outcome.ms} ms")
+        return
+    }
+    match outcome.fate {
+        .Refused => say(mut desk, .Warn, "${name} refused   ·   ${outcome.detail}"),
+        .Unsent => say(mut desk, .Bad, "${name} not sent   ·   ${outcome.detail}"),
+        .Unknown => say(mut desk, .Bad, "${name} UNCONFIRMED   ·   ${outcome.detail}   ·   check tally before repeating"),
+    }
+}
+
+// Runs a key pressed while Preview was changing. It is valid only if our own
+// selection is the latest edit; otherwise the operator chose from an old picture.
+priv fn follow_up(mut desk: Desk) -> Option<Command> {
+    let .Some(action) = desk.follow else { return .None }
+    desk.follow = .None
+    let .Some(status) = desk.status else { return .None }
+    if desk.receipt != .Some(status.revision) {
+        if desk.receipt is .Some(_) { say(mut desk, .Warn, "Show changed · queued command cancelled") }
+        return .None
+    }
+    next_command(mut desk, action)
+}
+
+// Starting or stopping an output takes two deliberate presses.
+priv fn confirmed(mut desk: Desk, action: Action, prompt: str) -> bool {
+    if desk.confirm == .Some(action) && desk.now < desk.confirm_until {
+        desk.confirm = .None
+        return true
+    }
+    desk.confirm = .Some(action)
+    desk.confirm_until = desk.now + 3_000_000_000
+    say(mut desk, .Warn, prompt)
+    false
+}
+
 priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
     match action {
-        .Previous => if desk.page > 0 { desk.page -= 1 },
-        .Next => if desk.page < last_page(desk) { desk.page += 1 },
-        .Speed => desk.speed = match desk.speed { 250 => 500, 500 => 1000, 1000 => 2000, _ => 250 },
-        .Clear => desk.error = "",
-        .Refresh => return .Some(.Poll),
-        _ => (),
+        .Previous => {
+            if desk.page > 0 { desk.page -= 1 }
+            return .None
+        },
+        .Next => {
+            if desk.page < last_page(desk) { desk.page += 1 }
+            return .None
+        },
+        .Speed => {
+            desk.speed = match desk.speed { 250 => 500, 500 => 1000, 1000 => 2000, _ => 250 }
+            return .None
+        },
+        .Style => {
+            desk.style = (desk.style + 1) % 6
+            return .None
+        },
+        .Clear => {
+            say(mut desk, .Quiet, "")
+            desk.confirm = .None
+            desk.follow = .None
+            return .None
+        },
+        .Select(_) | .Cut | .Mix | .Black | .Record | .Stream | .Overlay(_) => (),
+        _ => return .None,
     }
-    if desk.pending { return .None }
+    if !desk.online {
+        say(mut desk, .Bad, "Not sent   ·   daemon is offline")
+        return .None
+    }
+    if !can_control(desk) {
+        say(mut desk, .Warn, "Not sent   ·   this token is view-only")
+        return .None
+    }
+    if desk.pending is .Some(current) {
+        if current is .Preview(_) {
+            desk.follow = .Some(action)
+        } else {
+            say(mut desk, .Warn, "Ignored   ·   still sending ${describe(current)}")
+        }
+        return .None
+    }
     let .Some(status) = desk.status else { return .None }
-    match action {
+    let command = match action {
         .Select(slot) if slot < 8 => {
             let index = desk.page * 8 + slot
             if index >= status.inputs.len() { return .None }
             let item = status.inputs[index]
-            if item.closed || item.offline is .Some(_) { return .None }
-            .Some(.Preview(item.id))
+            if item.closed || item.offline is .Some(_) {
+                let text = "${item.name} is offline"
+                say(mut desk, .Warn, text)
+                return .None
+            }
+            Command.Preview(item.id)
         },
-        .Cut => .Some(.Cut(status.revision)),
-        .Fade => .Some(.Fade(desk.speed)),
+        .Cut => Command.Cut(status.revision),
+        .Mix => Command.Mix(desk.style, desk.speed),
+        .Black => Command.Black,
+        .Record => {
+            let on = !status.recording_active
+            let verb = if on { "start" } else { "stop" }
+            if !confirmed(mut desk, action, "Press again to ${verb} recording") { return .None }
+            Command.Record(on)
+        },
+        .Stream => {
+            let on = !status.streaming_active
+            let verb = if on { "start" } else { "stop" }
+            if !confirmed(mut desk, action, "Press again to ${verb} the stream") { return .None }
+            Command.Stream(on)
+        },
         .Overlay(channel) => {
+            let found: Option<Command> = .None
             for overlay in status.overlays {
                 if overlay.channel == channel {
-                    if overlay.active { return .Some(.Overlay(channel, .None)) }
-                    if status.desired_preview > 0 {
-                        return .Some(.Overlay(channel, .Some(status.desired_preview)))
+                    if overlay.active { found = .Some(.Overlay(channel, .None)) }
+                    else if status.desired_preview > 0 {
+                        found = .Some(.Overlay(channel, .Some(status.desired_preview)))
                     }
                 }
             }
-            .None
+            let .Some(value) = found else { return .None }
+            value
         },
-        _ => .None,
+        _ => return .None,
     }
+    desk.pending = .Some(command)
+    desk.sent_at = desk.now
+    desk.receipt = .None
+    desk.confirm = .None
+    .Some(command)
 }
 
 // macOS virtual key codes. Do not translate a key repeat into multiple live takes.
 priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
     if repeated { return .Idle }
     if flags & 0x100000 != 0 {
-        if code == 12 || code == 13 { return .Quit }
-        return .Idle
+        if flags & 0x40000 != 0 { return if code == 3 { Action.FullScreen } else { Action.Idle } }
+        return match code { 12 | 13 => .Quit, 46 => .Minimize, 4 => .Hide, _ => .Idle }
     }
     if flags & 0xc0000 != 0 { return .Idle }
     let slot: u64 = match code {
-        18 => 0, 19 => 1, 20 => 2, 21 => 3, 23 => 4, 22 => 5, 26 => 6, 28 => 7,
+        18 | 83 => 0, 19 | 84 => 1, 20 | 85 => 2, 21 | 86 => 3,
+        23 | 87 => 4, 22 | 88 => 5, 26 | 89 => 6, 28 | 91 => 7,
         _ => 8,
     }
     if flags & 0x20000 != 0 {
         if slot < 8 { return .Overlay((slot + 1).to_u8()) }
-        return .Idle
+        return match code { 15 => .Record, 1 => .Stream, _ => .Idle }
     }
     if slot < 8 { return .Select(slot) }
     match code {
-        49 => .Cut, 3 => .Fade, 2 => .Speed, 15 => .Refresh, 53 => .Clear,
-        123 => .Previous, 124 => .Next,
+        49 => .Cut, 3 | 36 | 76 => .Mix, 17 => .Style, 2 => .Speed, 11 => .Black,
+        15 => .Refresh, 53 => .Clear, 123 => .Previous, 124 => .Next,
         _ => .Idle,
     }
 }
 
 priv fn input_name(status: freemix.api.ApiStatusView, id: u64) -> str {
     for input in status.inputs {
-        if input.id == id { return "${id}   ${input.name}" }
+        if input.id == id { return input.name.clone() }
     }
     if id == 0 { "No source" } else { "Input ${id}" }
 }
@@ -101,14 +264,25 @@ priv fn bus_name(desk: Desk, program: bool) -> str {
     let live = if program { status.realized_program } else { status.realized_preview }
     let target = if program { status.desired_program } else { status.desired_preview }
     let name = input_name(status, live)
-    if live == target { name } else { "${name}   →   ${target}" }
+    if live == target { name } else { "${name}   →   ${input_name(status, target)}" }
+}
+
+priv fn seconds_left(until: u64, now: u64) -> u64 {
+    if until <= now { 0 } else { (until - now + 999_999_999) / 1_000_000_000 }
 }
 
 priv fn operating(desk: Desk) -> str {
-    let .Some(status) = desk.status else { return desk.connection.clone() }
-    let rec = if status.recording_active { "   ● REC" } else { "" }
-    let stream = if status.streaming_active { "   ● STREAM" } else { "" }
-    let black = if status.fade_to_black_active { "   BLACK" } else { "" }
-    let busy = if desk.pending { "   Sending…" } else { "" }
-    "${status.show_name}    /    rev ${status.revision}${rec}${stream}${black}${busy}"
+    if !desk.online {
+        if desk.link.len == 0 { return "Connecting to freemixd…" }
+        let left = seconds_left(desk.retry_at, desk.now)
+        let next = if left == 0 { "retrying now" } else { "retry in ${left} s" }
+        return "OFFLINE   ·   ${desk.link}   ·   ${next}"
+    }
+    let .Some(status) = desk.status else { return "" }
+    let view = if desk.role == "viewer" { "   ·   VIEW ONLY" } else { "" }
+    let den = if status.frame_rate_den > 0 { status.frame_rate_den } else { 1 }
+    let cents = status.frame_rate_num * 100 / den
+    let part = cents % 100
+    let zero = if part < 10 { "0" } else { "" }
+    "${status.show_name}   ·   rev ${status.revision}   ·   ${cents / 100}.${zero}${part} fps${view}"
 }

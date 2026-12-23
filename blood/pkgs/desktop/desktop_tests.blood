@@ -39,83 +39,189 @@ priv fn pixel() -> Vec<u8> {
      162, 11, 0, 3, 246, 1, 145, 221, 181, 10, 161, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
 }
 
-test "offscreen AppKit loop receives authenticated snapshots and both PNGs and joins workers" {
+priv fn ack(revision: u64) -> freemix.api.ApiCommandAck {
+    freemix.api.ApiCommandAck { accepted: true, id: "ok", revision, scheduled_frame: .None }
+}
+
+priv fn online(count: u64) -> Desk {
+    Desk { status: .Some(fixture(count)), online: true, role: "operator", now: 1 }
+}
+
+priv fn silence() -> Levels {
+    Levels { peak_dbfs: -20.0, rms_dbfs: -26.0, inputs: [InputLevel { input: 41, peak_dbfs: -30.0, rms_dbfs: -36.0, muted: false }] }
+}
+
+test "offscreen AppKit loop shows authenticated monitors and meters, sends one take and joins workers" {
     if std.os.target_os() == 1u8 {
         provide { AppKit, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
             http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(10))
+            http.ClientStubCtrl.on_json(.Get, "/api/audio/meters", 200, silence())
+            http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack(74))
             http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/preview"), 200, pixel())
             http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/program"), 200, pixel())
-            session(test_endpoint(), true)?
-            let requests = http.ClientStubCtrl.requests()
-            assert requests.len() >= 3
-            for req in requests {
+            let desk = session(test_endpoint(), Size { w: 900.0, h: 600.0 }, true, Trial { script: [.Cut], hold: 300_000_000 }, "")?
+            assert desk.frames >= 2
+            assert desk.online && desk.preview_image && desk.program_image
+            assert desk.tone == .Good && desk.note.starts_with("Cut accepted   ·   rev 74")
+            let cuts = 0u64
+            for req in http.ClientStubCtrl.requests() {
                 assert req.headers.get("Authorization") == .Some("Bearer desk-test")
+                if req.method == .Post { cuts += 1 }
             }
+            assert cuts == 1
         }
     }
 }
 
-test "bank uses real input ids and disarms closed inputs repeated takes and expired snapshots" {
-    let desk = Desk { status: .Some(fixture(9)) }
-    assert next_command(mut desk, shortcut(18, 0, false)) == .Some(.Preview(41))
+test "bank uses real input ids and disarms closed inputs repeats viewers and offline desks" {
+    let desk = online(9)
     assert next_command(mut desk, shortcut(20, 0, false)) is .None
-    assert next_command(mut desk, shortcut(49, 0, true)) is .None
+    assert desk.note == "Camera 3 is offline"
+    assert shortcut(49, 0, true) == .Idle
+    assert next_command(mut desk, shortcut(83, 0, false)) == .Some(.Preview(41))
+    desk.pending = .None
     assert next_command(mut desk, shortcut(49, 0, false)) == .Some(.Cut(73))
+    assert next_command(mut desk, .Cut) is .None && desk.follow is .None
+    desk.pending = .None
     assert next_command(mut desk, shortcut(18, 0x20000, false)) == .Some(.Overlay(1, .Some(42)))
+    desk.pending = .None
     assert next_command(mut desk, shortcut(19, 0x20000, false)) == .Some(.Overlay(2, .None))
+    desk.pending = .None
     let _ = next_command(mut desk, .Speed)
-    assert next_command(mut desk, .Fade) == .Some(.Fade(1000))
+    let _ = next_command(mut desk, .Style)
+    assert next_command(mut desk, shortcut(3, 0, false)) == .Some(.Mix(1, 1000))
+    desk.pending = .None
     let _ = next_command(mut desk, .Next)
     assert next_command(mut desk, .Select(0)) == .Some(.Preview(49))
+    desk.pending = .None
     assert next_command(mut desk, .Select(1)) is .None
-    desk.pending = true
-    assert next_command(mut desk, .Cut) is .None
-    accept(mut desk, Update { status: .None, connection: "offline", error: "uncertain" })
-    assert desk.page == 0 && next_command(mut desk, .Cut) is .None
-    accept(mut desk, Update { status: .Some(fixture(2)), connection: "", error: "" })
-    assert desk.error == "uncertain"
-    let _ = next_command(mut desk, .Clear)
-    assert desk.error == ""
+    desk.role = "viewer"
+    assert next_command(mut desk, .Cut) is .None && desk.note.contains("view-only")
+    desk.role = "operator"
+    desk.online = false
+    assert next_command(mut desk, .Cut) is .None && desk.note.contains("offline")
 }
 
-test "layout preserves hit targets and distinct program and preview tally across sizes" {
-    let desk = Desk { status: .Some(fixture(8)) }
-    for width in 800..805 {
-        let area = box_at(0.0, 0.0, width.to_f64(), 520.0)
-        let tiles = layout(desk, area)
-        for item in tiles {
-            let r = item.rect
-            assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= area.w && r.y + r.h <= area.h
-            assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
-            if item.action == .Select(0) { assert item.ink == RED }
-            if item.action == .Select(1) { assert item.ink == GREEN }
+test "outputs need a second press before the prompt expires" {
+    let desk = online(2)
+    assert next_command(mut desk, shortcut(15, 0x20000, false)) is .None
+    assert desk.note == "Press again to stop recording"
+    assert next_command(mut desk, .Record) == .Some(.Record(false))
+    desk.pending = .None
+    assert next_command(mut desk, shortcut(1, 0x20000, false)) is .None
+    desk.now = 4_000_000_000
+    assert next_command(mut desk, .Stream) is .None
+    assert next_command(mut desk, .Stream) == .Some(.Stream(true))
+}
+
+test "a take typed during preview selection runs only on our own revision" {
+    let desk = online(4)
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+    assert next_command(mut desk, .Cut) is .None && desk.follow == .Some(.Cut)
+    // A snapshot during the request neither settles it nor releases the take.
+    accept(mut desk, Probe { status: .Some(fixture(4)) }, 5, true)
+    assert desk.pending == .Some(.Preview(44)) && desk.follow == .Some(.Cut)
+    conclude(mut desk, Outcome { command: .Preview(44), accepted: true, revision: .Some(74) })
+    let next = fixture(4)
+    next.revision = 74
+    accept(mut desk, Probe { status: .Some(next.clone()) }, 6, false)
+    assert follow_up(mut desk) == .Some(.Cut(74))
+    // Someone else edits the show between our acknowledgement and the snapshot.
+    desk.pending = .None
+    assert next_command(mut desk, .Select(3)) is .Some(_)
+    let _ = next_command(mut desk, .Mix)
+    conclude(mut desk, Outcome { command: .Preview(44), accepted: true, revision: .Some(75) })
+    next.revision = 76
+    accept(mut desk, Probe { status: .Some(next) }, 7, false)
+    assert follow_up(mut desk) is .None && desk.note.contains("queued command cancelled")
+    // A refused selection must not release the take either.
+    let _ = next_command(mut desk, .Select(3))
+    let _ = next_command(mut desk, .Cut)
+    conclude(mut desk, Outcome { command: .Preview(44), accepted: false, detail: "no" })
+    desk.pending = .None
+    assert follow_up(mut desk) is .None && desk.note == "Preview 44 refused   ·   no"
+}
+
+test "loss keeps the last snapshot disarmed, backs off and reports recovery" {
+    let desk = online(9)
+    desk.page = 1
+    let now = 10_000_000_000u64
+    accept(mut desk, Probe { error: "Daemon unreachable" }, now, false)
+    assert !desk.online && desk.status is .Some(_) && desk.page == 1
+    assert desk.retry_at == now + 500_000_000
+    for _ in 0..8 { accept(mut desk, Probe { error: "Daemon unreachable" }, now, false) }
+    assert desk.retry_at == now + 5_000_000_000
+    desk.now = now + 1
+    assert operating(desk) == "OFFLINE   ·   Daemon unreachable   ·   retry in 5 s"
+    accept(mut desk, Probe { status: .Some(fixture(2)), role: "operator" }, now + 7_000_000_000, false)
+    assert desk.online && desk.page == 0 && desk.attempts == 0
+    assert desk.note == "Reconnected after 7 s"
+    // Recovery must not hide a command whose result is unknown.
+    conclude(mut desk, Outcome { command: .Cut(73), accepted: false, fate: .Unknown, detail: "late" })
+    accept(mut desk, Probe { error: "x" }, now + 8_000_000_000, false)
+    accept(mut desk, Probe { status: .Some(fixture(2)) }, now + 9_000_000_000, false)
+    assert desk.note.starts_with("Cut UNCONFIRMED")
+    accept(mut desk, Probe { error: "bad token", denied: true }, now, false)
+    assert desk.retry_at == now + 5_000_000_000
+}
+
+test "layout keeps hit targets inside the window at every size with a constant tile count" {
+    let desk = online(8)
+    let count = layout(desk, box_at(0.0, 0.0, 800.0, 560.0)).len()
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 803.0, h: 601.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1400.0 }] {
+        let area = box_at(0.0, 0.0, size.w, size.h)
+        for state in 0..2 {
+            desk.online = state == 0
+            let tiles = layout(desk, area)
+            assert tiles.len() == count
+            assert tiles[0].rect.h > 100.0
+            for item in tiles {
+                let r = item.rect
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= area.w + 0.01 && r.y + r.h <= area.h
+                assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+                if state == 0 && item.action == .Select(0) { assert item.ink == RED }
+                if state == 0 && item.action == .Select(1) { assert item.ink == GREEN }
+            }
+            assert meter_bars(desk, area).len() == 18
         }
     }
+    desk.levels = .Some(silence())
+    let bars = meter_bars(desk, box_at(0.0, 0.0, 1036.0, 700.0))
+    assert bars[1].rect.w > 666.0 && bars[1].rect.w < 667.0
+    assert bars[3].rect.w * 2.0 == bars[2].rect.w && bars[5].rect.w == 0.0
 }
 
-test "transport sends the ControlApi wire requests with bearer and revision and refuses invalid replies" {
-    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+test "transport sends the ControlApi wire requests and classifies every outcome" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
         let endpoint = test_endpoint()
-        let ack = freemix.api.ApiCommandAck { accepted: true, id: "ok", revision: 74, scheduled_frame: .None }
-        http.ClientStubCtrl.on_json(.Post, "/api/switch/preview", 200, ack)
-        http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack)
-        http.ClientStubCtrl.on_json(.Post, "/api/switch/transition", 200, ack)
-        http.ClientStubCtrl.on_json(.Post, "/api/overlays", 200, ack)
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/preview", 200, ack(74))
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack(75))
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/transition", 200, ack(76))
+        http.ClientStubCtrl.on_json(.Post, "/api/overlays", 200, ack(77))
+        http.ClientStubCtrl.on_post("/api/record/start", 409, "{}")
+        http.ClientStubCtrl.on_post("/api/record/stop", 503, "{}")
+        http.ClientStubCtrl.on_post("/api/stream/stop", 200, "{}")
+        http.ClientStubCtrl.on_error(.Post, .Exact("/api/stream/start"), .Connect { detail: "refused" })
         http.ClientStubCtrl.on_get("/api/status", 401, "private response")
-        issue(endpoint, .Preview(41))?
-        issue(endpoint, .Cut(73))?
-        issue(endpoint, .Fade(250))?
-        issue(endpoint, .Overlay(1, .Some(42)))?
-        issue(endpoint, .Overlay(1, .None))?
-        let update = exchange(endpoint, .Poll)
-        assert update.status is .None && update.connection.starts_with("Authentication failed")
+        assert issue(endpoint, .Preview(41))? == .Some(74)
+        assert issue(endpoint, .Cut(73))? == .Some(75)
+        assert issue(endpoint, .Mix(1, 250))? == .Some(76)
+        assert issue(endpoint, .Overlay(1, .Some(42)))? == .Some(77)
+        assert issue(endpoint, .Overlay(1, .None))? == .Some(77)
+        let refused = perform(endpoint, .Record(true))
+        assert refused.fate == .Refused && refused.detail.contains("recorder")
+        assert perform(endpoint, .Record(false)).fate == .Unknown
+        assert perform(endpoint, .Stream(false)).fate == .Unknown
+        assert perform(endpoint, .Stream(true)).fate == .Unsent
+        let probe = poll(endpoint, true)
+        assert probe.status is .None && probe.denied && probe.error.starts_with("Authentication failed")
         let requests = http.ClientStubCtrl.requests()
-        assert requests.len() == 6
         for req in requests {
             assert req.headers.get("Authorization") == .Some("Bearer desk-test")
             assert req.timeout.total_ms == 1500
         }
         assert requests[1].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(73) }) }
+        assert requests[2].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiTransitionRequest { kind: "wipe", duration_ms: .Some(250) }) }
         assert requests[4].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiOverlaySetRequest { channel: 1, active: false }) }
     }
 }
