@@ -1,0 +1,27 @@
+namespace freemix.server
+
+/// Browser sessions served at once, beside the raw control sessions.
+pub const MAX_WEB_SESSIONS: u64 = 16
+
+/// Pictures are never relayed to browsers.
+priv fn web_receives(message: freemix.protocol.ServerMessage) -> bool {
+    !(message is .MonitorFrame(_) | .InputThumbnail(_) | .MultiviewFrame(_))
+}
+
+/// A script's verbs cannot be redacted reliably, so a browser learns that a
+/// script changed and its name, never its source. An event that cannot be
+/// decoded is withheld the same way.
+priv fn web_event_batch(batch: freemix.protocol.DurableEventBatch) -> freemix.protocol.DurableEventBatch {
+    let out = batch.clone()
+    for event in mut out.events {
+        if event.event_type != "script_changed" { continue }
+        event.payload = match (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) {
+            .Ok(.ScriptChanged { script, script_name, .. }) => std.json.encode(
+                freemix.protocol.EventPayload.ScriptChanged {
+                    script, script_name: script_name.clone(), source: freemix.protocol.HIDDEN_SCRIPT_SOURCE.clone(),
+                }),
+            _ => "{}",
+        }
+    }
+    out
+}

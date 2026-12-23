@@ -284,6 +284,26 @@ pub fn admit_session(
     }
 }
 
+/// Admission through the browser gateway. The capacity answer comes after
+/// authentication, so an unknown token never learns how busy the gateway is.
+pub fn admit_web_session(
+    mut core: ServerCore,
+    grant: Option<RoleGrant>,
+    now_ms: u64,
+) -> SessionAdmission fails { AdmissionError } {
+    let live: u64 = 0
+    for session in core.sessions {
+        if session.web && session.state != .Closed { live += 1 }
+    }
+    if grant.is_some() && live >= MAX_WEB_SESSIONS {
+        core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+        fail AdmissionError.Busy { detail: "web session capacity reached", retryable: true }
+    }
+    let admission = admit_session(mut core, grant, now_ms)?
+    if find_session_index(core, admission.session_id) is .Some(index) { core.sessions[index].web = true }
+    admission
+}
+
 pub fn disconnect_session(
     mut core: ServerCore,
     session_id: u64,
@@ -374,7 +394,13 @@ pub fn enqueue_server_message_at(
     if message is .MultiviewFrame(f) && f.parts > 1 { return .InvalidMessage }
     if message is .MonitorFrame(f) && f.parts > 1 { return .InvalidMessage }
     let kind = classify_server_message(message)
-    let encoded: Result<str, freemix.protocol.WireError> = try freemix.protocol.encode_server_line(message)
+    let web = index < core.sessions.len() && core.sessions[index].web
+    if web && !web_receives(message) { return .TelemetryDropped }
+    let encoded: Result<str, freemix.protocol.WireError> = if web && message is .DurableEventBatch(batch) {
+        try freemix.protocol.encode_server_line(.DurableEventBatch(web_event_batch(batch)))
+    } else {
+        try freemix.protocol.encode_server_line(message)
+    }
     match encoded {
         .Err(_) => .InvalidMessage,
         .Ok(line) => enqueue_encoded_at(mut core, index, kind, line),
@@ -475,6 +501,16 @@ pub fn enqueue_command_result(
     }
 }
 
+/// Why a session that is already gone ended, while the bounded log has it.
+/// A transport that polls after `tick` still has to tell a revoked session,
+/// whose buffered bytes it must discard, from an expired one.
+priv fn recorded_close(core: ServerCore, session_id: u64) -> Option<CloseReason> {
+    for event in core.recent_closes {
+        if event.session_id == session_id { return .Some(event.reason) }
+    }
+    .None
+}
+
 pub fn take_outbound(mut core: ServerCore, session_id: u64) -> OutboundBatch {
     match find_session_index(core, session_id) {
         .None => OutboundBatch {
@@ -482,7 +518,7 @@ pub fn take_outbound(mut core: ServerCore, session_id: u64) -> OutboundBatch {
             state: .Closed,
             lines: [],
             closed: true,
-            close_reason: Option.None,
+            close_reason: recorded_close(core, session_id),
         },
         .Some(index) => {
             let lines = core.sessions[index].outbound.drain()

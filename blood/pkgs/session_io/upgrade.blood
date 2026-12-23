@@ -1,0 +1,153 @@
+namespace freemix.session_io
+
+/// How the listener is reached. Derive `tls` from the listener itself, never
+/// from a forwarded header. IP literals and localhost are always allowed.
+@derive(Eq, Show)
+pub struct WebOrigin {
+    pub hosts: Vec<str> = []
+    pub tls: bool = false
+}
+
+/// An authorized upgrade. Answer 101 with exactly these headers, then pass
+/// `ticket` to `SessionIo.adopt` or `SessionIo.attach`.
+@derive(Eq, Show)
+pub struct WebSocketAccept {
+    pub ticket: u64
+    pub headers: Vec<freemix.api.GatewayHeader>
+}
+
+@derive(Eq, Show)
+pub struct WebSocketRefusal {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<freemix.api.GatewayHeader>
+}
+
+/// Bytes for the client. Close the stream once they are sent if `finished`.
+@derive(Eq, Show)
+pub struct WebSocketOutput {
+    pub bytes: Vec<u8>
+    pub finished: bool
+}
+
+priv fn header_text(headers: Vec<freemix.api.GatewayHeader>) -> str {
+    let out = ""
+    for h in headers { out.push("${h.name}: ${h.value}\r\n") }
+    out
+}
+
+/// The complete response head, for hosts that write HTTP themselves.
+pub fn WebSocketAccept.raw(accept: WebSocketAccept) -> str {
+    "HTTP/1.1 101 Switching Protocols\r\n${header_text(accept.headers)}\r\n"
+}
+
+/// The complete response, for hosts that write HTTP themselves.
+pub fn WebSocketRefusal.raw(refusal: WebSocketRefusal) -> str {
+    freemix.api.gateway_empty_response("${refusal.status} ${refusal.reason}", header_text(refusal.headers))
+}
+
+priv fn header(name: str, value: str) -> freemix.api.GatewayHeader {
+    freemix.api.GatewayHeader { name: name.clone(), value: value.clone() }
+}
+
+priv fn refusal(status: u16, reason: str) -> WebSocketRefusal {
+    WebSocketRefusal { status, reason: reason.clone(), headers: [] }
+}
+
+/// The request head of a parsed `http.Request`, keeping repeated headers,
+/// which `Request.header` hides. None unless it is an HTTP/1.1 upgrade.
+pub fn websocket_request(req: http.Request) -> Option<freemix.api.GatewayRequest> {
+    if !req.head.is_upgrade() || req.head.method != .Get { return .None }
+    let .Ok(target) = (try std.bytes.to_str(req.rx.view_span(req.head.target))) else { return .None }
+    let .Ok(lines) = (try std.bytes.to_str(req.rx.view_span(req.head.headers))) else { return .None }
+    freemix.api.parse_gateway_request("GET ${target} HTTP/1.1\r\n${lines}\r\n")
+}
+
+priv fn header_count(request: freemix.api.GatewayRequest, name: str) -> u64 {
+    let n: u64 = 0
+    for h in request.headers { if h.name == name { n += 1 } }
+    n
+}
+
+/// The members of a comma-separated header, across all of its lines.
+priv fn header_list(request: freemix.api.GatewayRequest, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in request.headers {
+        if h.name != name { continue }
+        for part in std.text.split(h.value, ",") {
+            let member = std.text.trim(part)
+            if member.len() > 0 { out.push(member) }
+        }
+    }
+    out
+}
+
+priv fn lists(members: Vec<str>, word: str) -> bool {
+    for m in members { if std.text.eq_ignore_ascii_case(m, word) { return true } }
+    false
+}
+
+priv struct Offer {
+    accept: str
+    token: str
+}
+
+/// Every check that needs no session: host, RFC 6455 handshake, origin and
+/// the shape of the credential, in that order.
+priv fn check_upgrade(request: freemix.api.GatewayRequest, origin: WebOrigin) -> Offer fails { WebSocketRefusal } {
+    let host = freemix.api.gateway_header(request, "host") ?? ""
+    if !freemix.server.web_host_allowed(host, origin.hosts) { fail refusal(421, "Misdirected Request") }
+    if request.path != freemix.api.CONTROL_PATH { fail refusal(404, "Not Found") }
+    if request.method != "GET" {
+        fail WebSocketRefusal { status: 405, reason: "Method Not Allowed", headers: [header("Allow", "GET")] }
+    }
+    if !lists(header_list(request, "upgrade"), "websocket") || !lists(header_list(request, "connection"), "upgrade") {
+        fail WebSocketRefusal { status: 426, reason: "Upgrade Required",
+            headers: [header("Upgrade", "websocket"), header("Connection", "Upgrade")] }
+    }
+    if freemix.api.gateway_header(request, "sec-websocket-version") != .Some("13") {
+        fail WebSocketRefusal { status: 426, reason: "Upgrade Required",
+            headers: [header("Upgrade", "websocket"), header("Connection", "Upgrade"), header("Sec-WebSocket-Version", "13")] }
+    }
+    let accept = http.websocket_accept_key(freemix.api.gateway_header(request, "sec-websocket-key") ?? "")
+    let offered = header_list(request, "sec-websocket-protocol")
+    let selected: u64 = 0
+    for p in offered { if p == freemix.server.WEB_CONTROL_SUBPROTOCOL { selected += 1 } }
+    if accept.len() == 0 || selected != 1 || header_count(request, "authorization") > 1 {
+        fail refusal(400, "Bad Request")
+    }
+    let presented = freemix.server.presented_web_token(freemix.api.gateway_header(request, "authorization"), offered)
+    // A browser always names its origin, so the credential that only
+    // browsers need is worthless without a matching one.
+    let browser = !(presented is .Header { .. })
+    let from: Option<str> = if header_count(request, "origin") > 1 { .Some("") }
+        else { freemix.api.gateway_header(request, "origin") }
+    if !freemix.server.web_same_origin(.Some(host), from, origin.tls, browser) { fail refusal(403, "Forbidden") }
+    match presented {
+        .Header { token } | .Subprotocol { token } => Offer { accept, token: token.clone() },
+        .Malformed | .Missing => fail unauthorized(),
+    }
+}
+
+priv fn unauthorized() -> WebSocketRefusal {
+    WebSocketRefusal { status: 401, reason: "Unauthorized", headers: [header("WWW-Authenticate", "Bearer")] }
+}
+
+priv fn admission_refusal(error: freemix.server.AdmissionError) -> WebSocketRefusal {
+    match error {
+        .Unauthorized { .. } => unauthorized(),
+        .Busy { .. } | .RateLimited { .. } => WebSocketRefusal {
+            status: 503, reason: "Service Unavailable", headers: [header("Retry-After", "1")],
+        },
+    }
+}
+
+// Never echo the credential: only the control subprotocol is selected, and
+// no extension is ever negotiated.
+priv fn accept_headers(accept: str) -> Vec<freemix.api.GatewayHeader> {
+    [
+        header("Upgrade", "websocket"), header("Connection", "Upgrade"),
+        header("Sec-WebSocket-Accept", accept),
+        header("Sec-WebSocket-Protocol", freemix.server.WEB_CONTROL_SUBPROTOCOL),
+    ].to_vec()
+}

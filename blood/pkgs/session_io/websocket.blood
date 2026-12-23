@@ -1,0 +1,434 @@
+namespace freemix.session_io
+
+/// One message carries one control record, with or without its newline.
+priv const MAX_MESSAGE: u64 = freemix.protocol.MAX_LINE_BYTES
+/// The largest frame, header included. A full buffer always holds one, so
+/// refusing to read more can never stall the parser.
+priv const MAX_BUFFERED: u64 = MAX_MESSAGE + 14
+priv const RECORDS_PER_POLL: u64 = 8
+priv const FRAMES_PER_POLL: u64 = 64
+/// Output encoded ahead of the transport. The rest waits as records.
+priv const SEND_AHEAD: u64 = 65_536
+/// Longest stall of unsent output, and longest wait for the peer's Close.
+priv const PATIENCE_MS: u64 = 5_000
+
+priv const CLOSE_NORMAL: u16 = 1000
+priv const CLOSE_AWAY: u16 = 1001
+priv const CLOSE_PROTOCOL: u16 = 1002
+priv const CLOSE_UNSUPPORTED: u16 = 1003
+priv const CLOSE_BAD_TEXT: u16 = 1007
+priv const CLOSE_POLICY: u16 = 1008
+priv const CLOSE_TOO_BIG: u16 = 1009
+priv const CLOSE_INTERNAL: u16 = 1011
+priv const CLOSE_RETRY: u16 = 1013
+
+@derive(Copy)
+priv struct Farewell {
+    code: u16
+    reason: freemix.server.CloseReason
+}
+
+/// The server side of one RFC 6455 connection. It never touches a socket.
+priv struct WebSocket {
+    link: ControlLink
+    rx: std.bytes.Bytes
+    /// Fragments of the unfinished text message, unmasked.
+    message: std.bytes.Bytes
+    fragmented: bool = false
+    /// Records not encoded yet, from `next` on.
+    records: Vec<str>
+    next: u64 = 0
+    /// Whole encoded frames, of which `sent` bytes were handed over.
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    /// Only the newest unanswered ping needs an answer.
+    pong: Option<Vec<u8>> = .None
+    farewell: Option<Farewell> = .None
+    farewell_queued: bool = false
+    /// When the first of the unsent bytes, or our Close, started waiting.
+    waiting_since: u64 = 0
+    peer_closed: bool = false
+    /// The stream is beyond a clean close.
+    dead: bool = false
+}
+
+priv fn new_websocket(move link: ControlLink, now: u64) -> WebSocket {
+    WebSocket {
+        link: move link, rx: std.bytes.Bytes.new(), message: std.bytes.Bytes.new(),
+        records: [], tx: std.bytes.Bytes.new(), waiting_since: now,
+    }
+}
+
+priv fn WebSocket.closing(ws: WebSocket) -> bool { ws.dead || ws.farewell is .Some(_) }
+
+priv fn WebSocket.room(ws: WebSocket) -> u64 {
+    if ws.dead { 0 } else { MAX_BUFFERED.saturating_sub(ws.rx.len()) }
+}
+
+priv fn WebSocket.unsent(ws: WebSocket) -> u64 { ws.tx.len() - ws.sent }
+
+/// Whether to close the transport now.
+priv fn WebSocket.finished(ws: WebSocket) -> bool {
+    ws.dead || (ws.farewell_queued && ws.peer_closed && ws.unsent() == 0)
+}
+
+/// Ends the session, once. Records already pulled are still delivered only
+/// when `deliver` is set.
+priv fn WebSocket.end(mut ws: WebSocket, code: u16, reason: freemix.server.CloseReason, deliver: bool)
+    needs { freemix.server.SessionServer } {
+    if ws.link.session is .Some(id) { let _ = freemix.server.SessionServer.disconnect(id, reason) }
+    ws.link.session = .None
+    ws.link.reason = reason
+    if ws.farewell is .Some(_) { return }
+    ws.farewell = .Some(Farewell { code, reason })
+    ws.message.clear()
+    if !deliver {
+        ws.records.clear()
+        ws.next = 0
+    }
+}
+
+/// A refused device gets no byte that was still waiting here. When a frame
+/// is already partly out, not even a Close can follow it.
+priv fn WebSocket.revoke(mut ws: WebSocket) needs { freemix.server.SessionServer } {
+    if ws.unsent() > 0 && ws.sent > 0 { ws.dead = true }
+    ws.tx.clear()
+    ws.sent = 0
+    ws.farewell = .None
+    ws.farewell_queued = false
+    ws.pong = .None
+    ws.end(CLOSE_POLICY, .Revoked, false)
+}
+
+priv fn close_code(reason: freemix.server.CloseReason) -> u16 {
+    match reason {
+        .ClientDisconnect => CLOSE_NORMAL,
+        .ServerShutdown => CLOSE_AWAY,
+        .AuthorityProtocolError => CLOSE_INTERNAL,
+        .SlowClient | .DurableOverflow => CLOSE_RETRY,
+        .HeartbeatTimeout | .HandshakeTimeout | .HandshakeRejected | .HandshakeRequired
+        | .ProtocolErrors | .Revoked => CLOSE_POLICY,
+    }
+}
+
+// The decoder reports a short length written long and bad text alike.
+priv fn minimal_length(rx: [u8]) -> bool {
+    let n = rx[1] & 0x7f
+    if n == 126 { return rx[2] != 0 || rx[3] >= 126 }
+    if n == 127 {
+        for i in 2..8 { if rx[i] != 0 { return rx[2] < 0x80 } }
+        return false
+    }
+    true
+}
+
+priv enum Step {
+    Wait
+    Frame(http.WsFrame)
+    Fail(u16)
+}
+
+/// Takes one frame off the buffer. Checks what the decoder leaves to its
+/// caller: masking, fragment order and the size of the whole message.
+priv fn WebSocket.next_frame(mut ws: WebSocket) -> Step {
+    if ws.rx.len() < 2 { return .Wait }
+    let first = ws.rx.byte(0)
+    let opcode = first & 0x0f
+    let control = opcode >= 8
+    if (first & 0x70) != 0 || (ws.rx.byte(1) & 0x80) == 0 { return .Fail(CLOSE_PROTOCOL) }
+    if opcode == http.WS_OPCODE_BINARY { return .Fail(CLOSE_UNSUPPORTED) }
+    if !control && (opcode == http.WS_OPCODE_CONTINUATION) != ws.fragmented { return .Fail(CLOSE_PROTOCOL) }
+    let limit = if control { 125 } else { MAX_MESSAGE - ws.message.len() }
+    let (step, used): (Step, u64) = match http.ws_decode_frame(ws.rx.view_of(), limit) {
+        .Incomplete => (.Wait, 0),
+        .TooLarge { .. } => (.Fail(CLOSE_TOO_BIG), 0),
+        .Malformed => {
+            let text = first == (0x80 | http.WS_OPCODE_TEXT) && minimal_length(ws.rx.view_of())
+            (.Fail(if text { CLOSE_BAD_TEXT } else { CLOSE_PROTOCOL }), 0)
+        }
+        .Frame { frame, consumed } => (.Frame(frame), consumed),
+    }
+    if used > 0 { ws.rx.consume(used) }
+    move step
+}
+
+priv fn WebSocket.submit(mut ws: WebSocket, now: u64) needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+    let .Ok(line) = (try ws.message.to_str()) else {
+        ws.end(CLOSE_BAD_TEXT, .ProtocolErrors, false)
+        return
+    }
+    ws.message.clear()
+    if !std.text.ends_with(line, "\n") { line.push("\n") }
+    if line.len() > MAX_MESSAGE {
+        ws.end(CLOSE_TOO_BIG, .ProtocolErrors, false)
+        return
+    }
+    if ws.link.session is .Some(id) { let _ = freemix.server.SessionServer.submit_client_line(id, line, now) }
+}
+
+/// Runs the commands waiting in the buffer, within one poll's share.
+priv fn WebSocket.receive(mut ws: WebSocket, now: u64) needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+    let submitted: u64 = 0
+    for _ in 0..FRAMES_PER_POLL {
+        if ws.dead || ws.peer_closed || submitted >= RECORDS_PER_POLL { return }
+        match ws.next_frame() {
+            .Wait => return,
+            .Fail(code) => {
+                // Once our Close is out there is nothing left to say.
+                if ws.farewell is .Some(_) { ws.dead = true }
+                ws.end(code, .ProtocolErrors, false)
+                // The rest cannot be framed, so do not wait for a Close.
+                ws.rx.clear()
+                ws.peer_closed = true
+            }
+            .Frame(frame) => {
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    ws.peer_closed = true
+                    ws.rx.clear()
+                    ws.end(CLOSE_NORMAL, .ClientDisconnect, false)
+                } else if ws.farewell is .Some(_) {
+                    // Only the peer's Close still matters.
+                    if frame.opcode < 8 { ws.fragmented = !frame.fin }
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    ws.pong = .Some(frame.payload.clone())
+                } else if frame.opcode != http.WS_OPCODE_PONG {
+                    ws.message.push_bytes(frame.payload)
+                    ws.fragmented = !frame.fin
+                    if frame.fin {
+                        submitted += 1
+                        ws.submit(now)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects what the session owes this client. The session's own bounded,
+/// coalescing queue holds everything while the client is behind.
+priv fn WebSocket.publish(mut ws: WebSocket, now: u64, mut cache: PageCache)
+    needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+    if ws.dead { return }
+    if ws.link.session is .Some(id) {
+        let ending = match freemix.server.SessionServer.session_info(id) {
+            .Some(info) => info.state is .Draining,
+            .None => true,
+        }
+        if ending || (ws.records.is_empty() && ws.unsent() == 0) {
+            if !pull(mut ws.link, mut ws.records, now, mut cache) {
+                let reason = ws.link.reason
+                if reason is .Revoked { ws.revoke() } else { ws.end(close_code(reason), reason, false) }
+            } else if ws.link.session is .None {
+                let reason = ws.link.reason
+                ws.end(close_code(reason), reason, true)
+            }
+        }
+    }
+    ws.fill(now)
+    if (ws.unsent() > 0 || ws.farewell_queued) && now.saturating_sub(ws.waiting_since) >= PATIENCE_MS {
+        ws.end(CLOSE_RETRY, .SlowClient, false)
+        ws.dead = true
+    }
+}
+
+/// Encodes the next batch once the last one is out. Control frames go first.
+priv fn WebSocket.fill(mut ws: WebSocket, now: u64) {
+    if ws.unsent() > 0 || ws.farewell_queued { return }
+    ws.tx.clear()
+    ws.sent = 0
+    if ws.pong is .Some(payload) {
+        http.ws_encode_frame_into(mut ws.tx, true, http.WS_OPCODE_PONG, payload, .None)
+        ws.pong = .None
+    }
+    while ws.next < ws.records.len() && ws.tx.len() < SEND_AHEAD {
+        let line = std.mem.replace(mut ws.records[ws.next], "")
+        let end = if std.text.ends_with(line, "\n") { line.len() - 1 } else { line.len() }
+        http.ws_encode_frame_into(mut ws.tx, true, http.WS_OPCODE_TEXT, line[0..end], .None)
+        ws.next += 1
+    }
+    if ws.next >= ws.records.len() {
+        ws.records.clear()
+        ws.next = 0
+        if ws.farewell is .Some(last) {
+            let body = std.bytes.Bytes.new()
+            body.push_u16_be(last.code)
+            body.push_str(last.reason.token())
+            http.ws_encode_frame_into(mut ws.tx, true, http.WS_OPCODE_CLOSE, body.view_of(), .None)
+            ws.farewell_queued = true
+        }
+    }
+    if ws.tx.len() > 0 { ws.waiting_since = now }
+}
+
+/// The transport accepted `n` more bytes.
+priv fn WebSocket.advance(mut ws: WebSocket, n: u64, now: u64) {
+    if n == 0 { return }
+    ws.sent = std.num.min(ws.tx.len(), ws.sent + n)
+    ws.waiting_since = now
+    if ws.unsent() == 0 {
+        ws.tx.clear()
+        ws.sent = 0
+        ws.fill(now)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Carrier {
+    /// The 101 response is still on its way.
+    Pending
+    Socket(i32)
+    Host
+}
+
+priv struct WebPeer {
+    ticket: u64
+    started: u64
+    carrier: Carrier
+    socket: WebSocket
+}
+
+priv fn upgrade_web(
+    mut s: LoopState, request: freemix.api.GatewayRequest, origin: WebOrigin, now: u64,
+) -> WebSocketAccept needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } fails { WebSocketRefusal } {
+    let offer = check_upgrade(request, origin)?
+    let link = match (try open_link(offer.token, true, now)) {
+        .Ok(value) => value,
+        .Err(error) => fail admission_refusal(error),
+    }
+    if s.stopped {
+        if link.session is .Some(id) { let _ = freemix.server.SessionServer.disconnect(id, .ServerShutdown) }
+        fail admission_refusal(.Busy { detail: "", retryable: true })
+    }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    s.webs.push(WebPeer { ticket, started: now, carrier: .Pending, socket: new_websocket(move link, now) })
+    WebSocketAccept { ticket, headers: accept_headers(offer.accept) }
+}
+
+priv fn find_web(s: LoopState, ticket: u64) -> Option<u64> {
+    for i in 0..s.webs.len() { if s.webs[i].ticket == ticket { return .Some(i) } }
+    .None
+}
+
+priv fn start_web(mut s: LoopState, ticket: u64, raw: Option<i32>, early: [u8], now: u64) -> bool
+    needs { freemix.server.SessionServer } {
+    let .Some(i) = find_web(s, ticket) else { return false }
+    if s.webs[i].carrier != .Pending || early.len() > s.webs[i].socket.room() { return false }
+    s.webs[i].carrier = match raw { .Some(fd) => .Socket(fd), .None => .Host }
+    s.webs[i].started = now
+    s.webs[i].socket.rx.push_bytes(early)
+    true
+}
+
+priv fn feed_web(mut s: LoopState, ticket: u64, bytes: [u8]) -> Option<u64> {
+    let .Some(i) = find_web(s, ticket) else { return .None }
+    if s.webs[i].carrier != .Host || s.webs[i].socket.dead { return .None }
+    if bytes.len() > s.webs[i].socket.room() {
+        s.webs[i].socket.dead = true
+        return .None
+    }
+    s.webs[i].socket.rx.push_bytes(bytes)
+    .Some(s.webs[i].socket.room())
+}
+
+priv fn take_web(mut s: LoopState, ticket: u64, max: u64, now: u64) -> WebSocketOutput
+    needs { freemix.server.SessionServer } {
+    let gone = WebSocketOutput { bytes: [], finished: true }
+    let .Some(i) = find_web(s, ticket) else { return gone }
+    if s.webs[i].carrier != .Host { return gone }
+    let bytes: Vec<u8> = []
+    if !s.webs[i].socket.dead {
+        let from = s.webs[i].socket.sent
+        let n = std.num.min(max, s.webs[i].socket.unsent())
+        bytes = s.webs[i].socket.tx.view_range(from, from + n).to_vec()
+        s.webs[i].socket.advance(n, now)
+    }
+    let finished = s.webs[i].socket.finished()
+    if finished { abandon_web(mut s, ticket) }
+    WebSocketOutput { bytes: move bytes, finished }
+}
+
+priv fn abandon_web(mut s: LoopState, ticket: u64) needs { freemix.server.SessionServer } {
+    let .Some(i) = find_web(s, ticket) else { return }
+    // An adopted socket belongs to this loop, not to the caller.
+    if s.webs[i].carrier is .Socket(_) { return }
+    if s.webs.try_remove(i) is .Some(web) { end_session(web, .ClientDisconnect) }
+}
+
+priv fn end_session(web: WebPeer, reason: freemix.server.CloseReason) needs { freemix.server.SessionServer } {
+    if web.socket.link.session is .Some(id) { let _ = freemix.server.SessionServer.disconnect(id, reason) }
+}
+
+priv fn release_web(web: WebPeer, reason: freemix.server.CloseReason)
+    needs { std.sys.Net, freemix.server.SessionServer } {
+    end_session(web, reason)
+    if web.carrier is .Socket(raw) { close_socket(raw) }
+}
+
+/// One attempt to say goodbye as the daemon stops.
+priv fn farewell(mut web: WebPeer) needs { std.sys.Net, freemix.server.SessionServer } {
+    if web.carrier is .Socket(raw) && web.socket.unsent() == 0 && !web.socket.closing() {
+        web.socket.end(CLOSE_AWAY, .ServerShutdown, false)
+        web.socket.fill(0)
+        let _ = send_web(raw, web.socket)
+    }
+}
+
+priv fn send_web(raw: i32, ws: WebSocket) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.send_from(fd, ws.tx, ws.sent)
+    let _ = std.os.into_raw(move fd)
+    progress(result)
+}
+
+priv fn receive_web(mut web: WebPeer, now: u64)
+    needs { std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority } {
+    match web.carrier {
+        .Pending => {
+            if now.saturating_sub(web.started) >= PATIENCE_MS { web.socket.dead = true }
+            return
+        }
+        .Socket(raw) => {
+            let room = std.num.min(web.socket.room(), 16_384)
+            if room > 0 && !web.socket.peer_closed && read_socket(raw, mut web.socket.rx, room) is .None {
+                web.socket.dead = true
+            }
+        }
+        .Host => (),
+    }
+    web.socket.receive(now)
+}
+
+priv fn publish_webs(mut s: LoopState, now: u64, mut cache: PageCache)
+    needs { std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority } {
+    let kept: Vec<WebPeer> = []
+    while s.webs.try_remove(0) is .Some(web) {
+        if web.carrier != .Pending { web.socket.publish(now, mut cache) }
+        if web.carrier is .Socket(raw) {
+            for _ in 0..4 {
+                if web.socket.dead || web.socket.unsent() == 0 { break }
+                let .Some(n) = send_web(raw, web.socket) else {
+                    web.socket.dead = true
+                    break
+                }
+                if n == 0 { break }
+                web.socket.advance(n, now)
+            }
+        }
+        // A host learns the end of its stream from `take`; forget it if it
+        // does not ask. Adopted and pending ones end here.
+        let over = if web.carrier is .Host { web.socket.dead && now.saturating_sub(web.socket.waiting_since) >= 2 * PATIENCE_MS }
+            else { web.socket.finished() }
+        if over { release_web(web, web.socket.link.reason) } else { kept.push(web) }
+    }
+    s.webs = kept
+}
+
+/// A slow browser keeps only the newest sample of each kind in its session
+/// queue, so there is no need to skip it here.
+priv fn offer_webs(s: LoopState, message: freemix.protocol.ServerMessage, now: u64)
+    needs { freemix.server.SessionServer } {
+    for web in s.webs {
+        if !web.socket.closing() { offer_status(web.socket.link, message, now) }
+    }
+}

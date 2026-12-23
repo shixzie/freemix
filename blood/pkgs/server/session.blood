@@ -80,6 +80,8 @@ pub struct ServerSession {
     pub outbound: OutboundQueue,
     pub command_limiter: ratelimit.Limiter,
     pub picture_limiter: ratelimit.Limiter,
+    /// Admitted through the browser gateway, which some requests refuse.
+    pub web: bool = false,
 }
 
 /// Read-only snapshot of one live session for transports and tests.
@@ -106,6 +108,7 @@ pub struct SessionInfo {
     pub queued_messages: u64,
     pub queued_bytes: u64,
     pub overflowed_durable: bool,
+    pub web: bool = false,
 }
 
 pub fn ServerSession.info(session: ServerSession) -> SessionInfo {
@@ -131,6 +134,7 @@ pub fn ServerSession.info(session: ServerSession) -> SessionInfo {
         queued_messages: session.outbound.count,
         queued_bytes: session.outbound.bytes,
         overflowed_durable: session.overflowed_durable,
+        web: session.web,
     }
 }
 

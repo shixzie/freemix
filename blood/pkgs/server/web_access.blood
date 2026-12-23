@@ -71,7 +71,7 @@ priv fn admit_web_access(
 ) -> Option<SubmitOutcome> {
     if charge_request(mut core, index, request.request_id, now_ms) is .Some(outcome) { return .Some(outcome) }
     let is_admin = core.sessions[index].role == .Some(freemix.protocol.Role.Admin)
-    match web_access_refusal(false, is_admin) {
+    match web_access_refusal(core.sessions[index].web, is_admin) {
         .Some(refusal) => .Some(refuse_web_access(mut core, index, request.request_id, refusal, now_ms)),
         .None => .None,
     }
@@ -149,6 +149,23 @@ priv fn session_connect_managed(
     now_ms: u64,
 ) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
     let admission = session_connect(state, token, now_ms)?
+    confirm_token(state, token, admission)?
+}
+
+priv fn session_connect_web_managed(
+    state: std.sync.Mutex<ServerCore>,
+    token: str,
+    now_ms: u64,
+) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
+    let admission = session_connect_web(state, token, now_ms)?
+    confirm_token(state, token, admission)?
+}
+
+priv fn confirm_token(
+    state: std.sync.Mutex<ServerCore>,
+    token: str,
+    admission: SessionAdmission,
+) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
     if RolePolicy.resolve(token) is .None {
         let _ = session_disconnect(state, admission.session_id, .Revoked)
         fail AdmissionError.Unauthorized { detail: "token was revoked" }
@@ -165,6 +182,10 @@ pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
 
     fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
         session_connect_managed(state, token, now_ms)?
+    }
+
+    fn connect_web(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect_web_managed(state, token, now_ms)?
     }
 
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {

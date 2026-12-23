@@ -11,7 +11,7 @@ pub struct Ports {
 
 @derive(Copy, Eq, Show)
 pub struct Config {
-    pub ports: Ports
+    pub ports: Ports = Ports {}
     /// All local processes can act as this caller over vMix TCP. HTTP
     /// instead authenticates each request using Authorization: Bearer.
     pub trusted_vmix: Option<freemix.ingress.CallerContext> = .None
@@ -37,18 +37,48 @@ pub layer BearerRoles: freemix.server.RolePolicy needs { freemix.api.TokenAuthen
     }
 }
 
+priv fn offer_status(link: ControlLink, message: freemix.protocol.ServerMessage, now: u64)
+    needs { freemix.server.SessionServer } {
+    // Never ahead of the handshake.
+    if link.cursor is .None { return }
+    if link.session is .Some(id) { let _ = freemix.server.SessionServer.enqueue_message(id, message, now) }
+}
+
 /// The host marks SessionServer ready and supplies monotonic milliseconds.
 /// Use defer SessionIo.close() in the scope that successfully opens it.
 /// poll_once returns the number of remaining sockets across all listeners.
 /// Control clients send `Bearer <token>\n` (1–256 graphic ASCII bytes)
 /// before their normal protocol handshake. No extra success line is sent.
 /// Status exposes GET /health and /ready; vMix HTTP exposes GET /api/.
+///
+/// WebSocket control sessions arrive from the host's own HTTP listener:
+/// `upgrade` authorizes the request and admits the session, then exactly one
+/// of `adopt` (a detached cleartext socket, driven by poll_once) or `attach`
+/// (any other byte stream, such as TLS, driven by the host through `feed`
+/// and `take`) starts it. A ticket nobody starts expires after five seconds.
+/// They need no TCP listener, and `open` need not have been called.
 pub service SessionIo {
     fn open() -> Ports fails { OpenError }
     fn poll_once(now_ms: u64) -> u64
     /// Volatile status only, for caught-up control sessions. The next poll
     /// checks revocations before flushing any queued bytes.
     fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64)
+    fn upgrade(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept
+        fails { WebSocketRefusal }
+    /// Takes the socket in every case, closing it if the ticket is unknown.
+    /// `early` is whatever the client sent behind its upgrade request.
+    fn adopt(ticket: u64, move socket: std.os.Fd, early: [u8], now_ms: u64) -> bool
+    /// False when the ticket is unknown: the host closes its stream.
+    fn attach(ticket: u64, early: [u8], now_ms: u64) -> bool
+    /// Delivers bytes read from an attached stream, and returns how many more
+    /// fit. Never pass more than the last answer; an empty slice asks again.
+    /// None means that the session is over.
+    fn feed(ticket: u64, bytes: [u8]) -> Option<u64>
+    /// Hands over at most `max` bytes to send. Ask only once the previous
+    /// ones are written: untaken output is how a stalled client is noticed.
+    fn take(ticket: u64, max: u64, now_ms: u64) -> WebSocketOutput
+    /// The transport failed or ended, before or after it was started.
+    fn abandon(ticket: u64)
     fn close()
 }
 
@@ -74,19 +104,53 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
         }
         state.with { s =>
             for peer in s.peers {
-                if peer.closing || peer.cursor is .None || !peer.tx.is_empty() { continue }
-                if peer.session is .Some(id) {
-                    let _ = freemix.server.SessionServer.enqueue_message(id, message, now_ms)
-                }
+                if peer.closing || !peer.tx.is_empty() { continue }
+                if peer.link is .Some(link) { offer_status(link, message, now_ms) }
             }
+            offer_webs(s, message, now_ms)
         }
+    }
+
+    fn upgrade(request: freemix.api.GatewayRequest, origin: WebOrigin, now_ms: u64) -> WebSocketAccept
+        fails { WebSocketRefusal } {
+        state.with_try { mut s => upgrade_web(mut s, request, origin, now_ms)? }
+    }
+
+    fn adopt(ticket: u64, move socket: std.os.Fd, early: [u8], now_ms: u64) -> bool {
+        // One blocking read would stop every session.
+        let ready = try std.sys.Net.set_nonblocking(socket, true)
+        let raw = std.os.into_raw(move socket)
+        let started = ready.is_ok() && state.with { mut s => start_web(mut s, ticket, .Some(raw), early, now_ms) }
+        if !started { close_socket(raw) }
+        started
+    }
+
+    fn attach(ticket: u64, early: [u8], now_ms: u64) -> bool {
+        state.with { mut s => start_web(mut s, ticket, .None, early, now_ms) }
+    }
+
+    fn feed(ticket: u64, bytes: [u8]) -> Option<u64> {
+        state.with { mut s => feed_web(mut s, ticket, bytes) }
+    }
+
+    fn take(ticket: u64, max: u64, now_ms: u64) -> WebSocketOutput {
+        state.with { mut s => take_web(mut s, ticket, max, now_ms) }
+    }
+
+    fn abandon(ticket: u64) {
+        state.with { mut s => abandon_web(mut s, ticket) }
     }
 
     fn close() {
         state.with { mut s =>
             close_listeners(mut s)
+            s.stopped = true
             while s.peers.try_remove(0) is .Some(peer) {
                 release(peer, .ServerShutdown)
+            }
+            while s.webs.try_remove(0) is .Some(web) {
+                farewell(mut web)
+                release_web(web, .ServerShutdown)
             }
         }
     }
@@ -106,6 +170,9 @@ priv struct LoopState {
     listeners: Vec<Listener>
     peers: Vec<Peer>
     sequence: u64
+    webs: Vec<WebPeer> = []
+    next_ticket: u64 = 1
+    stopped: bool = false
 }
 
 priv fn empty_loop() -> LoopState {
@@ -142,6 +209,7 @@ priv fn open_all(mut s: LoopState, config: Config) -> Ports needs { std.sys.Net 
         let vmix_http = mount(mut s, .Http, p.vmix_http)?
         let status_http = mount(mut s, .Status, p.status_http)?
         s.ports = Ports { control, vmix_tcp, vmix_http, status_http }
+        s.stopped = false
         s.ports
     } catch {
         error => {
@@ -153,7 +221,7 @@ priv fn open_all(mut s: LoopState, config: Config) -> Ports needs { std.sys.Net 
 
 priv fn release(peer: Peer, reason: freemix.server.CloseReason)
     needs { std.sys.Net, freemix.server.SessionServer } {
-    if peer.session is .Some(id) {
+    if link_session(peer.link) is .Some(id) {
         let _ = freemix.server.SessionServer.disconnect(id, reason)
     }
     close_socket(peer.raw)
@@ -163,7 +231,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority,
     freemix.api.TokenAuthenticator,
 } {
-    if s.listeners.len() == 0 { return 0 }
+    if s.listeners.len() == 0 && s.webs.len() == 0 { return 0 }
     for listener in s.listeners {
         for _ in 0..4 {
             let .Some(raw) = accept_socket(listener.raw) else { break }
@@ -174,7 +242,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
             }
         }
     }
-    if s.ports.control is .Some(_) {
+    if s.ports.control is .Some(_) || s.webs.len() > 0 {
         let _ = freemix.server.SessionServer.tick(now)
     }
     // Process all commands before broadcasting so earlier readers see
@@ -184,6 +252,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
             peer.drop_now = true
         }
     }
+    for web in mut s.webs { receive_web(mut web, now) }
     let kept: Vec<Peer> = []
     let cache = PageCache { after: 0, page: .None }
     while s.peers.try_remove(0) is .Some(peer) {
@@ -194,5 +263,6 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
         }
     }
     s.peers = kept
-    s.peers.len()
+    publish_webs(mut s, now, mut cache)
+    s.peers.len() + s.webs.len()
 }

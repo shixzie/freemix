@@ -9,6 +9,15 @@ priv fn session_connect(
     state.with_try { mut core => admit_session(mut core, grant, now_ms)? }
 }
 
+priv fn session_connect_web(
+    state: std.sync.Mutex<ServerCore>,
+    token: str,
+    now_ms: u64,
+) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
+    let grant = RolePolicy.resolve(token)
+    state.with_try { mut core => admit_web_session(mut core, grant, now_ms)? }
+}
+
 priv fn session_submit_line(
     state: std.sync.Mutex<ServerCore>,
     session_id: u64,
@@ -107,6 +116,9 @@ priv fn core_mutex_from(core: ServerCore) -> std.sync.Mutex<ServerCore> {
 /// serialize access with a mutex and call `Authority`/`RolePolicy`.
 pub service SessionServer default SessionServer.Memory {
     fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError }
+    /// `connect` for the browser gateway, with its own bound on live sessions
+    /// and without the requests that only raw control sessions may make.
+    fn connect_web(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError }
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport
     fn tick(now_ms: u64) -> TickReport
     fn session_count() -> u64
@@ -139,6 +151,10 @@ pub layer SessionServer.Memory: SessionServer needs { freemix.ingress.Authority,
 
     fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
         session_connect(state, token, now_ms)?
+    }
+
+    fn connect_web(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect_web(state, token, now_ms)?
     }
 
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
@@ -217,6 +233,10 @@ pub layer SessionServer.MemoryWith(core: ServerCore): SessionServer needs { free
 
     fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
         session_connect(state, token, now_ms)?
+    }
+
+    fn connect_web(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect_web(state, token, now_ms)?
     }
 
     fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {

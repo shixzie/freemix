@@ -1,0 +1,141 @@
+namespace freemix.session_io
+
+/// One authenticated control session, whatever carries its records. TCP
+/// and WebSocket peers share admission, revocation and event replay here.
+priv struct ControlLink {
+    /// None once the server has closed the session.
+    session: Option<u64>
+    cursor: Option<freemix.protocol.ResumeCursor>
+    reason: freemix.server.CloseReason
+}
+
+priv fn link_session(link: Option<ControlLink>) -> Option<u64> {
+    match link { .Some(l) => l.session, .None => .None }
+}
+
+/// The token must satisfy both the socket's authority and the session
+/// server's policy, for the same principal and role.
+priv fn open_link(token: str, web: bool, now: u64) -> ControlLink
+    needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } fails { freemix.server.AdmissionError } {
+    let denied = freemix.server.AdmissionError.Unauthorized { detail: "bearer token refused" }
+    if token.len() == 0 || token.len() > 256 { fail denied }
+    for i in 0..token.len() {
+        let b = std.text.byte(token, i)
+        if b < 33 || b > 126 { fail denied }
+    }
+    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { fail denied }
+    let grant = if web { freemix.server.SessionServer.connect_web(token, now)? }
+        else { freemix.server.SessionServer.connect(token, now)? }
+    if grant.principal_id != caller.principal_id
+        || freemix.server.clamp_role(grant.max_role, caller.role) != grant.max_role {
+        let _ = freemix.server.SessionServer.disconnect(grant.session_id, .Revoked)
+        fail denied
+    }
+    ControlLink { session: .Some(grant.session_id), cursor: .None, reason: .ClientDisconnect }
+}
+
+// Seed once from the actual handshake and replay records. The session's
+// current_revision may already include later pipelined command results.
+priv fn seed_cursor(mut link: ControlLink, lines: Vec<str>) -> bool {
+    for line in lines {
+        // Results of commands pipelined behind the handshake have their own
+        // envelope and do not move the cursor.
+        if std.text.starts_with(line, "{\"kind\":\"command_result\",") { continue }
+        let .Ok(message) = (try freemix.protocol.decode_server_line(line)) else { return false }
+        match message {
+            .HandshakeResponse(response) => {
+                match response.outcome {
+                    .Resume { cursor } => link.cursor = .Some(cursor.clone()),
+                    .Snapshot { .. } => link.cursor = .Some(freemix.protocol.ResumeCursor {
+                        server: response.server.clone(), revision: response.current_revision,
+                    }),
+                    .Rejected { .. } => (),
+                }
+            }
+            .DurableEventBatch(batch) => {
+                let .Some(previous) = link.cursor.clone() else { return false }
+                if batch.cursor.server != previous.server
+                    || batch.cursor.revision != previous.revision.saturating_add(1) { return false }
+                link.cursor = .Some(batch.cursor.clone())
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn drain(mut link: ControlLink, id: u64, mut out: Vec<str>) -> bool needs { freemix.server.SessionServer } {
+    let batch = freemix.server.SessionServer.take_outbound(id)
+    // A revoked device gets nothing more, not even bytes already buffered here.
+    if batch.close_reason == .Some(freemix.server.CloseReason.Revoked) {
+        link.reason = .Revoked
+        return false
+    }
+    if batch.closed {
+        link.session = .None
+        if batch.close_reason is .Some(reason) { link.reason = reason }
+    }
+    if link.cursor is .None && !seed_cursor(mut link, batch.lines) {
+        link.reason = .AuthorityProtocolError
+        return false
+    }
+    for line in batch.lines { out.push(line.clone()) }
+    true
+}
+
+// Peers are normally caught up together. Share the page for a common
+// cursor within this poll, keeping only one bounded page at a time.
+priv struct PageCache {
+    after: u64
+    page: Option<freemix.ingress.EventPage>
+}
+
+/// Appends every record due to this session. False discards the peer with
+/// `link.reason`; a session the server ended normally leaves `link.session`
+/// empty, and its last records are still delivered.
+priv fn pull(mut link: ControlLink, mut out: Vec<str>, now: u64, mut cache: PageCache) -> bool
+    needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+    let .Some(id) = link.session else { return true }
+    if !drain(mut link, id, mut out) { return false }
+    if link.session is .None { return true }
+    let .Some(cursor) = link.cursor.clone() else { return true }
+    if cache.page is .None || cache.after != cursor.revision {
+        let .Ok(fetched) = (try freemix.ingress.Authority.events_page(cursor.revision, 16)) else {
+            link.reason = .AuthorityProtocolError
+            return false
+        }
+        cache.page = .Some(fetched)
+        cache.after = cursor.revision
+    }
+    let .Some(page) = cache.page else { return false }
+    // Disconnect on retention gaps. Reconnecting lets the authority select
+    // a fresh snapshot without exposing a discontinuous stream.
+    if page.available_from_revision > cursor.revision.saturating_add(1)
+        || page.latest_revision < cursor.revision {
+        link.reason = .DurableOverflow
+        return false
+    }
+    let revision = cursor.revision
+    for batch in page.batches {
+        if batch.cursor.server != cursor.server || batch.cursor.revision != revision.saturating_add(1)
+            || batch.cursor.revision > page.latest_revision {
+            link.reason = .AuthorityProtocolError
+            return false
+        }
+        let report = freemix.server.SessionServer.enqueue_message(
+            id, freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()), now,
+        )
+        if report.status != .Queued {
+            link.reason = .DurableOverflow
+            return false
+        }
+        revision = batch.cursor.revision
+        link.cursor = .Some(batch.cursor.clone())
+    }
+    if revision == cursor.revision {
+        if revision == page.latest_revision { return true }
+        link.reason = .DurableOverflow
+        return false
+    }
+    drain(mut link, id, mut out)
+}

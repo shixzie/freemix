@@ -1,0 +1,53 @@
+namespace freemix.server
+
+test "websocket session: browsers get no pictures, script sources, script edits or device management" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, NoMediaHost } {
+        for web in [false, true] {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+            core.sessions[0].web = web
+            let _ = take_outbound(mut core, id)
+            let picture = wall_frame("pic", 1, .Multiview)?
+            assert dispatch_managed_line(mut core, id, picture, 1).outcome
+                == .Refused { code: if web { "unsupported" } else { "unavailable" } }
+            let access = freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+                request_id: "w1", action: .Status,
+            }))?
+            assert dispatch_managed_line(mut core, id, access, 1).outcome
+                == .Refused { code: if web { freemix.protocol.WebAccessRefusal.WebSession.token() } else { "unavailable" } }
+            let edit = test_command("script")
+            edit.payload = .SetScript { script: 1, spec: freemix.protocol.ScriptSpec { name: "a", source: "cut" }, position: .None }
+            let line = freemix.protocol.encode_client_line(.Command(edit))?
+            assert dispatch_managed_line(mut core, id, line, 1).authority_invoked == !web
+            let _ = take_outbound(mut core, id)
+
+            let batch = freemix.protocol.DurableEventBatch {
+                cursor: freemix.protocol.ResumeCursor { server: test_server_identity(), revision: 8 },
+                events: [freemix.protocol.DurableEvent {
+                    sequence: 0, event_type: "script_changed",
+                    payload: std.json.encode(freemix.protocol.EventPayload.ScriptChanged {
+                        script: 1, script_name: "intro", source: "secret verbs",
+                    }),
+                }],
+            }
+            assert enqueue_message(mut core, id, .DurableEventBatch(batch), 2).status == .Queued
+            let sent = take_outbound(mut core, id).lines[0].clone()
+            assert sent.contains("intro") && sent.contains("secret verbs") == !web
+        }
+    }
+}
+
+test "websocket session: admission is capped apart from raw sessions and a close is remembered" {
+    let config = ServerConfig { max_sessions: 24, max_pending_handshakes: 24, ..test_config() }
+    let core = ready_core(config)?
+    let grant = Option<RoleGrant>.Some(RoleGrant.new(7, .Viewer))
+    for _ in 0..MAX_WEB_SESSIONS { let _ = admit_web_session(mut core, grant, 0)? }
+    assert (try admit_web_session(mut core, grant, 0)) is .Err(.Busy { .. })
+    assert (try admit_web_session(mut core, .None, 0)) is .Err(.Unauthorized { .. })
+    let raw = admit_session(mut core, grant, 0)?.session_id
+    assert !core.sessions[16].web
+    assert revoke_principal(mut core, 7) == 17
+    assert tick(mut core, 1).remaining == 0
+    let gone = take_outbound(mut core, raw)
+    assert gone.closed && gone.close_reason == .Some(.Revoked)
+}

@@ -96,6 +96,9 @@ priv fn dispatch_multiview_frame(
     if charge_request(mut core, index, id, now_ms) is .Some(refusal) {
         return dispatch_report(core, session_id, refusal, false)
     }
+    if core.sessions[index].web {
+        return media_refusal(mut core, index, session_id, id, "unsupported", "pictures need a raw control session", now_ms)
+    }
     let .Some(server) = core.sessions[index].server.clone() else {
         return media_refusal(mut core, index, session_id, id, "session_invalid", "missing server identity", now_ms)
     }

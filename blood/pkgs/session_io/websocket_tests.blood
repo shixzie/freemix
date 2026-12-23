@@ -1,0 +1,490 @@
+namespace freemix.session_io
+
+/// A socket made of two byte queues. It takes few bytes at a time and
+/// refuses every other write, like a congested connection.
+priv shareable service Wire {
+    fn give(bytes: [u8])
+    fn taken() -> Vec<u8>
+    fn closed() -> bool
+    fn read(mut into: std.bytes.Bytes, max: u64) -> u64
+    fn write(bytes: [u8]) -> u64
+    fn shut()
+}
+
+priv struct WireState {
+    inbound: std.bytes.Bytes
+    outbound: std.bytes.Bytes
+    turn: u64
+    closed: bool
+}
+
+priv layer QueueWire: Wire {
+    let state: std.sync.Mutex<WireState> = std.sync.Mutex.new(WireState {
+        inbound: std.bytes.Bytes.new(), outbound: std.bytes.Bytes.new(), turn: 0, closed: false,
+    })
+    fn give(bytes: [u8]) { state.with { mut s => s.inbound.push_bytes(bytes) } }
+    fn taken() -> Vec<u8> {
+        state.with { mut s =>
+            let out = s.outbound.view_of().to_vec()
+            s.outbound.clear()
+            out
+        }
+    }
+    fn closed() -> bool { state.with { s => s.closed } }
+    fn read(mut into: std.bytes.Bytes, max: u64) -> u64 {
+        let got = state.with { mut s =>
+            let n = std.num.min(max, s.inbound.len())
+            let out = s.inbound.view_range(0, n).to_vec()
+            s.inbound.consume(n)
+            out
+        }
+        into.push_bytes(got)
+        got.len()
+    }
+    fn write(bytes: [u8]) -> u64 {
+        state.with { mut s =>
+            s.turn += 1
+            let n = if s.turn % 2 == 0 { 0 } else { std.num.min(bytes.len(), 700) }
+            s.outbound.push_bytes(bytes[0..n])
+            n
+        }
+    }
+    fn shut() { state.with { mut s => s.closed = true } }
+}
+
+priv fn blocked() -> std.sys.IoError { std.sys.IoError { kind: .WouldBlock, path: "" } }
+priv fn refused() -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "" } }
+
+priv layer WireNet: std.sys.Net needs { Wire } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail refused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail refused() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail refused() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail refused() }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = Wire.write(tx.view_range(from, tx.len()))
+        if n == 0 { fail blocked() }
+        n
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail refused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let n = Wire.read(mut into, max)
+        if n == 0 { fail blocked() }
+        n
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail refused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail refused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail refused() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        Wire.shut()
+    }
+}
+
+priv bundle WebRig = { QueueWire, WireNet, std.sys.MemFs, freemix.control.ControlMemoryRig }
+
+priv const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+
+priv fn desk() -> WebOrigin { WebOrigin { hosts: ["desk.local"].to_vec(), tls: true } }
+
+priv fn credential(token: str) -> str {
+    "freemix.bearer.${freemix.server.web_base64url_encode(std.bytes.of_str(token).view_of())}"
+}
+
+priv fn browser_head(token: str, origin: str) -> str {
+    "GET /v1/control HTTP/1.1\r\nHost: desk.local:8443\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: ${KEY}\r\nSec-WebSocket-Version: 13\r\nOrigin: ${origin}\r\nSec-WebSocket-Protocol: freemix.control.v1, ${credential(token)}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+}
+
+priv fn offer(head: str, now: u64) -> Result<WebSocketAccept, WebSocketRefusal> needs { SessionIo } {
+    let .Some(request) = freemix.api.parse_gateway_request(head) else { return .Err(refusal(0, "unparsed")) }
+    try SessionIo.upgrade(request, desk(), now)
+}
+
+priv fn started(token: str, now: u64) -> u64 needs { SessionIo } {
+    match offer(browser_head(token, "https://desk.local:8443"), now) {
+        .Ok(accept) => if SessionIo.attach(accept.ticket, "", now) { accept.ticket } else { 0 },
+        .Err(_) => 0,
+    }
+}
+
+priv fn client_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(fin, opcode, payload, .Some([9u8, 80, 171, 254])).view_of().to_vec()
+}
+
+priv fn text_frame(line: str) -> Vec<u8> { client_frame(true, 1, std.bytes.of_str(line).view_of()) }
+
+priv struct Heard {
+    texts: Vec<str> = []
+    pongs: Vec<Vec<u8>> = []
+    close: Option<u16> = .None
+    finished: bool = false
+}
+
+/// Everything here must be a whole, unmasked, unfragmented server frame.
+priv fn parse(bytes: Vec<u8>) -> Heard needs { std.test.Asserts } {
+    let out = Heard {}
+    let at: u64 = 0
+    while at < bytes.len() {
+        match http.ws_decode_frame(bytes.view_of()[at..bytes.len()], 70_000) {
+            .Frame { frame, consumed } => {
+                assert frame.fin && !frame.masked && out.close is .None
+                match frame.opcode {
+                    1 => out.texts.push(std.text.from_utf8_slice(frame.payload) ?? ""),
+                    10 => out.pongs.push(frame.payload.clone()),
+                    8 => out.close = .Some((frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()),
+                    _ => assert false,
+                }
+                at += consumed
+            }
+            _ => {
+                assert false
+                return out
+            }
+        }
+    }
+    out
+}
+
+priv fn listen(ticket: u64, now: u64) -> Heard needs { SessionIo, std.test.Asserts } {
+    let bytes: Vec<u8> = []
+    let finished = false
+    for _ in 0..40 {
+        let _ = SessionIo.poll_once(now)
+        let out = SessionIo.take(ticket, 100_000, now)
+        bytes.push_bytes(out.bytes)
+        if out.finished {
+            finished = true
+            break
+        }
+    }
+    let heard = parse(bytes)
+    heard.finished = finished
+    heard
+}
+
+priv fn server_text(text: str) -> freemix.protocol.ServerMessage fails { freemix.protocol.WireError } {
+    freemix.protocol.decode_server_line("${text}\n")?
+}
+
+priv fn cut_line(id: str) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
+        payload: .Cut, expected_revision: .None, deadline_ms: .None,
+    }))?
+}
+
+priv fn lan_status(viewers: u8) -> freemix.protocol.ServerMessage {
+    .LiveLanStatus(freemix.protocol.LiveLanStatus {
+        state: .Live, url: "http://127.0.0.1:1234/", viewers, egress_kbps: 0,
+    })
+}
+
+test "websocket session: upgrades check host, handshake, origin and credential before admission" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let good = browser_head("viewer", "https://desk.local:8443")
+        let bearer = std.text.replace(good, "Origin: https://desk.local:8443\r\n", "Authorization: Bearer viewer\r\n")
+        let line = "Sec-WebSocket-Protocol: freemix.control.v1, "
+        for (head, status) in [
+            (std.text.replace(good, "Host: desk.local", "Host: evil.example"), 421u16),
+            (std.text.replace(good, "Host: desk.local:8443\r\n", ""), 421),
+            (std.text.replace(good, "/v1/control", "/other"), 404),
+            (std.text.replace(good, "GET ", "POST "), 405),
+            (std.text.replace(good, "Upgrade: WebSocket", "Upgrade: h2c"), 426),
+            (std.text.replace(good, "keep-alive, Upgrade", "keep-alive"), 426),
+            (std.text.replace(good, "Version: 13", "Version: 8"), 426),
+            (std.text.replace(good, KEY, "c2hvcnQ="), 400),
+            (std.text.replace(good, "Sec-WebSocket-Version", "Sec-WebSocket-Key: ${KEY}\r\nSec-WebSocket-Version"), 400),
+            (std.text.replace(good, "freemix.control.v1, ", ""), 400),
+            (browser_head("viewer", "http://desk.local:8443"), 403),
+            (browser_head("viewer", "https://desk.local"), 403),
+            (browser_head("viewer", "null"), 403),
+            (std.text.replace(good, "Origin: https://desk.local:8443\r\n", ""), 403),
+            (std.text.replace(good, "Origin:", "Origin: https://desk.local:8443\r\nOrigin:"), 403),
+            (browser_head("nobody", "https://desk.local:8443"), 401),
+            (std.text.replace(good, line, "${line}${credential("viewer")}, "), 401),
+            // A wrong header loses even beside a correct subprotocol.
+            (std.text.replace(good, "Origin:", "Authorization: Bearer nobody\r\nOrigin:"), 401),
+            (std.text.replace(good, "Origin:", "Authorization: Bearer viewer\r\nAuthorization: Bearer viewer\r\nOrigin:"), 400),
+        ] {
+            match offer(head, 0) {
+                .Ok(_) => assert false,
+                .Err(no) => assert no.status == status,
+            }
+        }
+        assert freemix.server.SessionServer.session_count() == 0
+        let .Ok(accept) = offer(good, 0) else { assert false; return }
+        let raw = accept.raw()
+        assert raw == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: freemix.control.v1\r\n\r\n"
+        assert offer(bearer, 0) is .Ok(_)
+        // Nobody started them, so they expire.
+        assert SessionIo.poll_once(4_999) == 2
+        assert SessionIo.poll_once(5_000) == 0
+        assert freemix.server.SessionServer.session_count() == 0
+        assert !SessionIo.attach(accept.ticket, "", 5_001)
+    }
+}
+
+priv layer UpgradeProbe: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/v1/control", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(found) = websocket_request(req) else { return http.Response.status(400) }
+        http.Response.text(200, "${found.path} ${header_count(found, "x-twice")} ${header_list(found, "connection").len()}")
+    }
+}
+
+test "websocket session: a parsed http request keeps its repeated headers" {
+    provide { UpgradeProbe } {
+        provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let req = http.TestReq.get("/v1/control?x=1").header("Upgrade", "websocket").header("Connection", "keep-alive, Upgrade")
+                .header("X-Twice", "a").header("X-Twice", "b")
+            assert server.call(req).body_text()? == "/v1/control 2 2"
+            assert server.call(http.TestReq.get("/v1/control")).status == 400
+        }
+    }
+}
+
+test "websocket session: records, commands, fragments, pings, fan-out, status and resume" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let viewer = started("viewer", 0)
+        let greeting = text_frame(hello(.None)?)
+        // The slowest possible arrival, one byte in each read.
+        for b in greeting { assert SessionIo.feed(viewer, [b]) is .Some(_) }
+        SessionIo.publish_status(lan_status(1), 1)
+        let first = listen(viewer, 1).texts
+        assert first.len() == 2 && !first[0].contains("\n")
+        assert server_text(first[0])? is .HandshakeResponse(r) && r.granted_role == .Viewer
+        assert server_text(first[1])? is .Snapshot(_)
+
+        let operator = started("operator", 1)
+        let cut = std.bytes.of_str(cut_line("cut1")?)
+        let burst = greeting.clone()
+        // Control frames may arrive between the fragments of a message, and
+        // only the newest ping needs an answer.
+        burst.push_bytes(client_frame(false, 1, cut.view_of()[0..5]))
+        burst.push_bytes(client_frame(true, 9, "old"))
+        burst.push_bytes(client_frame(false, 0, ""))
+        burst.push_bytes(client_frame(true, 9, "new"))
+        burst.push_bytes(client_frame(true, 10, "ignored"))
+        burst.push_bytes(client_frame(true, 0, cut.view_of()[5..cut.len() - 1]))
+        assert SessionIo.feed(operator, burst) is .Some(_)
+        let own = listen(operator, 2)
+        assert own.pongs == [std.bytes.of_str("new")].to_vec() && own.close is .None
+        assert own.texts.len() == 4 && own.texts[2].contains("command_result")
+        assert freemix.ingress.Authority.snapshot()?.revision == 1
+        assert server_text(own.texts[3])? is .DurableEventBatch(_)
+        assert listen(viewer, 2).texts == [own.texts[3].clone()].to_vec()
+
+        // A viewer's command reaches the same authorization as over TCP.
+        assert SessionIo.feed(viewer, text_frame(cut_line("cut2")?)) is .Some(_)
+        let denied = listen(viewer, 3).texts
+        assert denied.len() == 1 && denied[0].contains("command_result") && denied[0].contains("Rejected")
+        assert freemix.ingress.Authority.snapshot()?.revision == 1
+
+        let latest = lan_status(3)
+        SessionIo.publish_status(lan_status(2), 3)
+        SessionIo.publish_status(latest, 3)
+        let status = listen(viewer, 3).texts
+        assert status.len() == 1 && server_text(status[0])? == latest
+
+        let again = started("viewer", 4)
+        let resume = hello(.Some(freemix.protocol.ResumeCursor {
+            server: freemix.control.ControlConfig.default_server(), revision: 0,
+        }))?
+        assert SessionIo.feed(again, text_frame(resume)) is .Some(_)
+        let replay = listen(again, 4).texts
+        assert replay.len() == 2 && replay[1] == own.texts[3]
+
+        assert SessionIo.feed(again, client_frame(true, 8, [3u8, 232])) is .Some(_)
+        let bye = listen(again, 5)
+        assert bye.close == .Some(1000) && bye.finished && bye.texts.is_empty()
+        SessionIo.abandon(operator)
+        assert freemix.server.SessionServer.session_count() == 1
+        // Heartbeats come from the session, and silence ends it.
+        assert server_text(listen(viewer, 5_100).texts[0])? is .Heartbeat(_)
+        let expired = listen(viewer, 15_200)
+        assert expired.close == .Some(1008)
+        assert freemix.server.SessionServer.session_count() == 0
+        SessionIo.close()
+        assert SessionIo.poll_once(15_300) == 0
+        assert offer(browser_head("viewer", "https://desk.local:8443"), 15_300) is .Err(no) && no.status == 503
+    }
+}
+
+test "websocket session: violations close with the right code and run nothing" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let cut = std.bytes.of_str(cut_line("cut1")?)
+        let half = client_frame(false, 1, "{")
+        let nested = half.clone()
+        nested.push_bytes(client_frame(true, 1, "{"))
+        let split = client_frame(false, 1, [0xe2u8, 0x82])
+        split.push_bytes(client_frame(true, 0, "x"))
+        let big = client_frame(false, 1, std.bytes.Bytes.zeroed(40_000).view_of())
+        big.push_bytes(client_frame(true, 0, std.bytes.Bytes.zeroed(30_000).view_of())[0..8])
+        let now: u64 = 0
+        for (bytes, code) in [
+            (http.ws_encode_frame(true, 1, cut.view_of(), .None).view_of().to_vec(), 1002u16),
+            (client_frame(true, 0, "x"), 1002),
+            (nested, 1002),
+            (client_frame(true, 3, "x"), 1002),
+            (client_frame(false, 9, "x"), 1002),
+            (client_frame(true, 9, std.bytes.Bytes.zeroed(126).view_of()), 1002),
+            (client_frame(true, 8, "x"), 1002),
+            ([0xc1u8, 0x81, 0, 0, 0, 0, 65].to_vec(), 1002),
+            ([0x81u8, 0xfe, 0, 1, 0, 0, 0, 0, 65].to_vec(), 1002),
+            (client_frame(true, 2, "x"), 1003),
+            (client_frame(true, 1, [0xffu8]), 1007),
+            (split.clone(), 1007),
+            ([0x81u8, 0xff, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0].to_vec(), 1009),
+            (big, 1009),
+            // A valid frame, but not a handshake.
+            (text_frame(cut_line("cut1")?), 1008),
+        ] {
+            now += 100
+            let ticket = started("operator", now)
+            assert SessionIo.feed(ticket, bytes) is .Some(_)
+            let heard = listen(ticket, now)
+            assert heard.close == .Some(code)
+            // The stream is only lost when the frames themselves are bad.
+            assert heard.finished == !(code == 1008 || bytes == split)
+            SessionIo.abandon(ticket)
+            assert freemix.server.SessionServer.session_count() == 0
+        }
+        assert freemix.ingress.Authority.snapshot()?.revision == 0
+        // A record as long as the buffer allows still gets an answer.
+        let ticket = started("operator", now + 100)
+        let full = std.bytes.Bytes.new()
+        full.resize(MAX_MESSAGE - 1, 'x')
+        let frame = client_frame(true, 1, full.view_of())
+        assert SessionIo.feed(ticket, frame) == .Some(MAX_BUFFERED - frame.len())
+        assert listen(ticket, now + 100).texts[0].contains("error")
+        assert SessionIo.feed(ticket, std.bytes.Bytes.zeroed(MAX_BUFFERED + 1).view_of()) is .None
+    }
+}
+
+test "websocket session: a stalled client is bounded, coalesced and dropped" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let slow = started("viewer", 0)
+        assert SessionIo.feed(slow, text_frame(hello(.None)?)) is .Some(_)
+        let _ = SessionIo.poll_once(1)
+        for n in 0..500 {
+            SessionIo.publish_status(lan_status((n % 32).to_u8()), 2)
+            let _ = SessionIo.poll_once(2)
+        }
+        let .Some(info) = freemix.server.SessionServer.session_info(1) else { assert false; return }
+        assert info.queued_messages == 1
+        // Progress, however small, keeps the connection.
+        assert SessionIo.take(slow, 10, 4_000).bytes.len() == 10
+        let _ = SessionIo.poll_once(8_000)
+        assert freemix.server.SessionServer.session_count() == 1
+        let _ = SessionIo.poll_once(9_000)
+        assert freemix.server.SessionServer.session_count() == 0
+        let end = SessionIo.take(slow, 1_000, 9_001)
+        assert end.finished && end.bytes.is_empty()
+        assert SessionIo.feed(slow, "") is .None
+    }
+}
+
+priv layer Revoker: freemix.server.WebAccessManager {
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer {
+        freemix.server.WebAccessAnswer { refusal: .None, gateway: .None, revoked_principal: .Some(7) }
+    }
+}
+
+priv fn staff() -> Vec<freemix.api.TokenBinding> {
+    let all = bindings()
+    all.push(freemix.api.TokenBinding { token: "admin",
+        caller: freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Admin } })
+    all
+}
+
+test "websocket session: revocation discards buffered output, and capacity is bounded after authentication" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(staff()), BearerRoles, Revoker, freemix.server.NoMediaHost } {
+        provide { freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()), SessionIo.Live(Config {}) } {
+            let _ = freemix.server.SessionServer.mark_ready()?
+            let admin = freemix.server.SessionServer.connect("admin", 0)?.session_id
+            let ask = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+                client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+            }))?
+            let _ = freemix.server.SessionServer.submit_client_line(admin, ask, 0)
+            let whole = started("viewer", 0)
+            let partial = started("operator", 0)
+            for t in [whole, partial] { assert SessionIo.feed(t, text_frame(hello(.None)?)) is .Some(_) }
+            let _ = SessionIo.poll_once(1)
+            assert SessionIo.take(partial, 5, 1).bytes.len() == 5
+            let revoke = freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+                request_id: "r", action: .Status,
+            }))?
+            let _ = freemix.server.SessionServer.submit_client_line(admin, revoke, 2)
+            let cut_off = SessionIo.take(partial, 0, 2)
+            assert cut_off.bytes.is_empty()
+            // `poll_once` ticks first, which forgets the revoked sessions.
+            let told = listen(whole, 2)
+            assert told.texts.is_empty() && told.close == .Some(1008)
+            let silent = listen(partial, 2)
+            assert silent.finished && silent.close is .None && silent.texts.is_empty()
+            SessionIo.abandon(whole)
+            assert freemix.server.SessionServer.session_count() == 1
+
+            for i in 0..16 {
+                let now = 100 + i * 100
+                let t = started("viewer", now)
+                assert t != 0 && SessionIo.feed(t, text_frame(hello(.None)?)) is .Some(_)
+                assert listen(t, now).texts.len() == 2
+            }
+            assert offer(browser_head("viewer", "https://desk.local:8443"), 1_800) is .Err(full) && full.status == 503
+            assert offer(browser_head("nobody", "https://desk.local:8443"), 1_800) is .Err(denied) && denied.status == 401
+            // Raw control sessions keep their own room.
+            let raw = freemix.server.SessionServer.connect("viewer", 1_900)?
+            assert freemix.server.SessionServer.session_info(raw.session_id) is .Some(info) && !info.web
+        }
+    }
+}
+
+test "websocket session: an adopted socket survives partial writes, early bytes and a clean close" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let .Ok(accept) = offer(browser_head("operator", "https://desk.local:8443"), 0) else { assert false; return }
+        let early = text_frame(hello(.None)?)
+        assert SessionIo.adopt(accept.ticket, std.os.from_raw(91), early[0..20], 0)
+        Wire.give(early[20..early.len()])
+        for i in 0..20 { Wire.give(text_frame(cut_line("cut${i}")?)) }
+        for _ in 0..200 { let _ = SessionIo.poll_once(1) }
+        let heard = parse(Wire.taken())
+        assert heard.texts.len() == 42 && heard.close is .None
+        assert freemix.ingress.Authority.snapshot()?.revision == 20
+        let revision: u64 = 0
+        for text in heard.texts {
+            if !text.contains("command_result") && server_text(text)? is .DurableEventBatch(b) {
+                revision += 1
+                assert b.cursor.revision == revision
+            }
+        }
+        assert revision == 20 && !Wire.closed()
+        Wire.give(client_frame(true, 8, [3u8, 233]))
+        for _ in 0..4 { let _ = SessionIo.poll_once(2) }
+        assert parse(Wire.taken()).close == .Some(1000) && Wire.closed()
+        assert freemix.server.SessionServer.session_count() == 0
+        // An unknown ticket still takes ownership of the descriptor.
+        assert !SessionIo.adopt(77, std.os.from_raw(92), "", 3)
+    }
+}
