@@ -62,6 +62,9 @@ pub struct BrowserGrant {
     pub hosts: Vec<str> = []
     /// Lets the page reach this machine and the local network.
     pub allow_private: bool = false
+    /// Accepts a helper that asks about connections and not about requests.
+    /// It cannot be combined with `allow_private`.
+    pub connections: bool = false
     /// Per navigation, and again every minute after it.
     pub network: NetworkLimits = NetworkLimits {
         max_requests_per_navigation: 1024, max_response_bytes: 268_435_456, max_redirects: 8
@@ -86,6 +89,23 @@ priv fn grant_policy(grant: BrowserGrant) -> NetworkPolicy fails { NetworkPolicy
     NetworkPolicy.new(navigation, hosts)
 }
 
+/// Whether approval by connection may reach `host`. The host never sees the
+/// requests on such a connection, so names used inside networks are refused
+/// even when they resolve to a public address.
+priv fn connection_host(host: UrlHost) -> bool {
+    if host.ip() is .Some(ip) { return !is_private_ip(ip) }
+    let name = trim_trailing_dots(ascii_lower(host.text()))
+    if is_private_host(name) { return false }
+    for end in [".internal", ".intranet", ".private", ".corp", ".home", ".lan", ".localdomain", ".arpa", ".test", ".onion"] {
+        if name.ends_with(end) { return false }
+    }
+    true
+}
+
+priv fn connection_url(url: NormalizedUrl) -> bool {
+    match url.host() { .Some(host) => connection_host(host), .None => false }
+}
+
 priv fn picture_bytes(config: SurfaceConfig) -> u64 { config.dimensions.width * config.dimensions.height * 4 }
 
 priv fn check_grant(grant: BrowserGrant, limits: BrowserLimits) -> NetworkPolicy fails { BrowserIsolateError } {
@@ -102,6 +122,10 @@ priv fn check_grant(grant: BrowserGrant, limits: BrowserLimits) -> NetworkPolicy
     let policy = grant_policy(grant) catch { _ => fail BrowserIsolateError.Policy { input } }
     let url = policy.check(grant.url) catch { _ => fail BrowserIsolateError.Policy { input } }
     if !web_document(url) { fail BrowserIsolateError.Policy { input } }
+    if grant.connections {
+        if grant.allow_private { fail BrowserIsolateError.InvalidGrant { input, reason: "connections with private" } }
+        if !connection_url(url) { fail BrowserIsolateError.Policy { input } }
+    }
     check_look(policy, grant.config, limits, input)?
     policy
 }
@@ -133,6 +157,7 @@ priv struct BrowserPage {
     solid: bool = false
     refresh: bool = false
     lan: bool = false
+    connections: bool = false
     zoom: u16 = 100
 }
 
@@ -184,7 +209,7 @@ pub fn BrowserLaunch.set_page_address(mut launch: BrowserLaunch, input: u64, ful
     fail BrowserIsolateError.Unknown { input }
 }
 
-pub const BROWSER_OPTION_HELP: str = "  --browser-helper FILE          absolute path of a FreeMix browser helper to run for browser inputs\n  --allow-browser ID=URL         show this http or https page as input ID, without credentials or a query\n  --browser-page-file ID=FILE    private file (mode 0600) with the whole address, for a page whose\n                                query or fragment holds a secret\n  --browser-options ID=LIST      any of audio, interactive, opaque, refresh, private and zoom=25..500\n                                (private lets the page reach this machine and the local network)\n  --browser-allow-host ID=HOST   another host the page may use, or *.example.com (repeatable)\n  --browser-css ID=FILE          custom CSS for the page\n"
+pub const BROWSER_OPTION_HELP: str = "  --browser-helper FILE          absolute path of a FreeMix browser helper to run for browser inputs\n  --allow-browser ID=URL         show this http or https page as input ID, without credentials or a query\n  --browser-page-file ID=FILE    private file (mode 0600) with the whole address, for a page whose\n                                query or fragment holds a secret\n  --browser-options ID=LIST      any of audio, interactive, opaque, refresh, private, connections and\n                                zoom=25..500\n                                (private lets the page reach this machine and the local network)\n                                connections accepts a weaker helper, such as the WebKit one in\n                                freemix-capture-node: FreeMix still approves the address of every\n                                document, redirect and frame, but approves scripts, images, media,\n                                fetches and WebSockets only by origin, once per connection, and\n                                does not see later requests on it. Not with private. Without this\n                                option such a helper is refused\n  --browser-allow-host ID=HOST   another host the page may use, or *.example.com (repeatable)\n  --browser-css ID=FILE          custom CSS for the page\n"
 
 pub fn is_browser_option(name: str) -> bool {
     name == "--browser-helper" || name == "--allow-browser" || name == "--browser-options" || name == "--browser-page-file" ||
@@ -211,15 +236,17 @@ priv fn page_options(mut page: BrowserPage, list: str) fails { BrowserOptionErro
             "opaque" => page.solid = true,
             "refresh" => page.refresh = true,
             "private" => page.lan = true,
+            "connections" => page.connections = true,
             _ => {
                 let percent = parse_u16_opt(strip_prefix_opt(word, "zoom=") ?? "") ?? 0
                 if (try Zoom.new(percent)).is_err() {
-                    bad_option("--browser-options takes audio, interactive, opaque, refresh, private and zoom=25..500")?
+                    bad_option("--browser-options takes audio, interactive, opaque, refresh, private, connections and zoom=25..500")?
                 }
                 page.zoom = percent
             }
         }
     }
+    if page.connections && page.lan { bad_option("--browser-options cannot combine connections with private")? }
 }
 
 /// One `is_browser_option` with its value, which no error repeats.
@@ -291,6 +318,7 @@ priv fn page_grant(page: BrowserPage, size: freemix.types.VideoDimensions, rate:
     }
     BrowserGrant {
         input, url: if page.secret is .Some(full) { full.clone() } else { page.url.clone() }, config, rate, audio: page.audio, hosts: page.hosts.clone(), allow_private: page.lan,
+        connections: page.connections,
     }
 }
 

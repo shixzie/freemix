@@ -3,7 +3,8 @@ namespace freemix_capture_node
 // Thin composition root for `freemix-capture-node`: parse process arguments,
 // provide the deterministic IoRig + TelemetryRig layers, dispatch through the
 // library, and print diagnostics with the captured exit status. `relay` and
-// `relay-sources` use real devices and the studio's relay port instead.
+// `relay-sources` use real devices and the studio's relay port instead. With
+// the one argument freemixd gives a browser helper, it becomes that helper.
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let argv = std.os.args()
@@ -12,6 +13,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
     while i < argv.len() {
         args.push(argv[i].clone())
         i += 1u64
+    }
+    if std.os.target() is .MacOs {
+        if webkit_helper_asked(args) {
+            // Raw memory is allowed here only for the engine's callbacks.
+            return provide { std.Unsafe } {
+                provide { std.os.Libc, WebkitSys } { provide { WebkitRig } { webkit_helper_main() } }
+            }
+        }
     }
     match (try freemix.capture_node.parse_relay_host(args)) {
         .Ok(.None) => ()
@@ -56,7 +65,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .None => {
             if outcome.output.len() > 0u64 {
                 let text = if help {
-                    "${outcome.output}\n\n${freemix.capture_node.RELAY_HOST_HELP}\n"
+                    "${outcome.output}\n\n${freemix.capture_node.RELAY_HOST_HELP}\n\n${WEBKIT_HELPER_HELP}\n"
                 } else if outcome.output.ends_with("\n") {
                     outcome.output.clone()
                 } else {

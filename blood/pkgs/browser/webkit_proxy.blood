@@ -1,0 +1,464 @@
+namespace freemix.browser
+
+// The approval boundary. WebKit is given one SOCKS5 proxy, which is this code,
+// and no way around it. A connection is accepted, named and resolved here, and
+// then waits. Only the host's verdict opens a socket to the outside, and only
+// to an address that the question listed. TLS stays between WebKit and the
+// server, so for https the question names the origin and not the path. Later
+// requests on an open connection are not seen here at all.
+//
+// The proxy listens on this machine, where other programs could find it. Each
+// launch therefore draws a password that only the engine is given.
+
+pub enum WebkitLookup {
+    Pending
+    Done { addresses: Vec<std.sys.IpAddr> }
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebkitDial { Pending, Open, Failed }
+
+/// Sockets and names. No call waits. Handles are the layer's own numbers.
+pub service WebkitNet {
+    /// The next connection WebKit has opened to the proxy.
+    fn accept() -> Option<u64>
+    fn resolve(host: str) -> Option<u64>
+    fn resolved(lookup: u64) -> WebkitLookup
+    /// Ends a lookup, finished or not.
+    fn forget(lookup: u64)
+    fn dial(address: std.sys.IpAddr, port: u16) -> Option<u64>
+    fn dialed(socket: u64) -> WebkitDial
+    fn read(socket: u64, mut into: [u8]) -> freemix.process.Transfer
+    fn write(socket: u64, bytes: [u8]) -> freemix.process.Transfer
+    /// Tells the peer that no more bytes follow.
+    fn finish(socket: u64)
+    fn close(socket: u64)
+}
+
+priv const WEBKIT_TUNNELS: u64 = 64
+priv const WEBKIT_PIPE_BYTES: u64 = 65_536
+priv const WEBKIT_HEAD_BYTES: u64 = 16_384
+/// From accepting a connection until it is open to the outside.
+priv const WEBKIT_OPEN_MS: u64 = 20_000
+/// A caller that has not shown the password holds its place only this long.
+priv const WEBKIT_PROVE_MS: u64 = 2_000
+priv const WEBKIT_SPENT_BYTES: u64 = 65_536
+/// Never dialled. Loading it shows that WebKit really uses the proxy.
+pub const WEBKIT_PROBE_HOST: str = "freemix-probe.example"
+
+pub const WEBKIT_PROXY_USER: str = "freemix"
+
+/// A new password: 256 random bits in hexadecimal.
+priv fn webkit_secret() -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch { _ => return .None }
+    if raw.len() != 32 { return .None }
+    let digits = b"0123456789abcdef"
+    let out: Vec<u8> = []
+    for b in raw {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Compares without stopping at the first difference.
+priv fn same_secret(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let off: u8 = 0
+    for i in 0..a.len() { off = off | (a[i] ^ b[i]) }
+    off == 0
+}
+
+@derive(Eq, Show)
+priv enum SocksProof { More, Wrong, Right { used: u64 } }
+
+/// The user name and password message of RFC 1929.
+priv fn socks_proof(b: [u8], secret: str) -> SocksProof {
+    if b.len() < 2 { return .More }
+    let user = b[1].to_u64()
+    if b[0] != 1 { return .Wrong }
+    if b.len() < 3 + user { return .More }
+    let end = 3 + user + b[2 + user].to_u64()
+    if b.len() < end { return .More }
+    let name = same_secret(b[2..2 + user], std.bytes.of_str(WEBKIT_PROXY_USER))
+    let pass = same_secret(b[3 + user..end], std.bytes.of_str(secret))
+    if name && pass { .Right { used: end } } else { .Wrong }
+}
+
+@derive(Eq)
+priv enum SocksAsk {
+    More
+    Refused
+    Ask { host: str, address: Option<std.sys.IpAddr>, port: u16, used: u64 }
+}
+
+/// A SOCKS5 CONNECT request. Anything else, such as UDP, is refused.
+priv fn socks_ask(b: [u8]) -> SocksAsk {
+    if b.len() < 5 { return .More }
+    if b[0] != 5 || b[1] != 1 || b[2] != 0 { return .Refused }
+    let size: u64 = match b[3] {
+        1 => 4,
+        3 => 1 + b[4].to_u64(),
+        4 => 16,
+        _ => return .Refused,
+    }
+    let end = 4 + size
+    if b.len() < end + 2 { return .More }
+    let port = (b[end].to_u16() << 8) | b[end + 1].to_u16()
+    if port == 0 { return .Refused }
+    if b[3] == 1 {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([b[4], b[5], b[6], b[7]]))
+        return .Ask { host: ip.text(), address: .Some(ip), port, used: end + 2 }
+    }
+    if b[3] == 4 {
+        let octets: [u8; 16] = [0u8; 16]
+        for i in 0..16 { octets[i] = b[4 + i] }
+        let ip = std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets(octets))
+        return .Ask { host: "[${ip.text()}]", address: .Some(ip), port, used: end + 2 }
+    }
+    let name = std.text.from_utf8_slice(b[5..end]) catch { _ => return .Refused }
+    let host = UrlHost.parse(name) catch { _ => return .Refused }
+    .Ask { host: host.text(), address: host.ip(), port, used: end + 2 }
+}
+
+@derive(Eq, Show)
+priv enum PeekedScheme { More, Refused, Scheme(str) }
+
+/// Tells TLS, plain HTTP and a plain WebSocket apart by their first bytes.
+priv fn peek_scheme(b: [u8]) -> PeekedScheme {
+    if b.is_empty() { return .More }
+    if b[0] == 0x16 {
+        if b.len() < 2 { return .More }
+        return if b[1] == 3 { .Scheme("https") } else { .Refused }
+    }
+    if b[0] < 'A' || b[0] > 'Z' { return .Refused }
+    let end = b.find(0, b.len(), b"\r\n\r\n")
+    if end == b.len() { return if b.len() >= WEBKIT_HEAD_BYTES { .Refused } else { .More } }
+    let head = ascii_lower(std.text.from_utf8_lossy(b[0..end]))
+    if head.contains("\r\nupgrade:") { .Scheme(if head.contains("websocket") { "ws" } else { return .Refused }) } else { .Scheme("http") }
+}
+
+priv fn origin_url(scheme: str, host: str, port: u16) -> str {
+    let usual: u16 = if scheme == "https" { 443 } else { 80 }
+    if port == usual { "${scheme}://${host}/" } else { "${scheme}://${host}:${port}/" }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TunnelPhase { Greeting, Proof, Request, Peek, Resolving, Asking, Dialing, Open }
+
+priv struct Tunnel {
+    engine: u64
+    phase: TunnelPhase = .Greeting
+    opened_ms: u64
+    host: str = ""
+    port: u16 = 0
+    url: str = ""
+    addresses: Vec<std.sys.IpAddr> = []
+    lookup: Option<u64> = .None
+    /// The question this tunnel waits on, and later the id its bytes count for.
+    ask: u64 = 0
+    next: u64 = 0
+    remote: Option<u64> = .None
+    to_remote: Vec<u8> = []
+    to_engine: Vec<u8> = []
+    engine_ended: bool = false
+    remote_ended: bool = false
+    engine_told: bool = false
+    remote_told: bool = false
+    spent: u64 = 0
+}
+
+/// What the helper must pass on to the host.
+@derive(Eq)
+priv enum ProxyNote {
+    Ask { id: u64, url: str, addresses: Vec<std.sys.IpAddr> }
+    Spent { id: u64, bytes: u64 }
+}
+
+priv struct WebkitProxy {
+    secret: str
+    tunnels: Vec<Tunnel> = []
+    /// Response bytes the host still allows. Nothing before its first verdict.
+    left: u64 = 0
+    /// While true every connection is refused, and only noted.
+    probing: bool = true
+    probed: bool = false
+    notes: Vec<ProxyNote> = []
+    scratch: Vec<u8> = Vec.zeroed_u8(WEBKIT_PIPE_BYTES)
+}
+
+priv fn close_tunnel(t: Tunnel, mut notes: Vec<ProxyNote>) needs { WebkitNet } {
+    WebkitNet.close(t.engine)
+    if t.remote is .Some(remote) { WebkitNet.close(remote) }
+    if t.lookup is .Some(lookup) { WebkitNet.forget(lookup) }
+    if t.spent > 0 { notes.push(ProxyNote.Spent { id: t.ask, bytes: t.spent }) }
+}
+
+/// Drops every connection, as a new page or a spent budget requires.
+priv fn proxy_reset(mut p: WebkitProxy) needs { WebkitNet } {
+    for i in 0..p.tunnels.len() { close_tunnel(p.tunnels[i], mut p.notes) }
+    p.tunnels.clear()
+}
+
+/// Reads at most what fits in `into`. False means the connection broke.
+priv fn tunnel_read(socket: u64, mut into: Vec<u8>, mut scratch: Vec<u8>, mut ended: bool) -> u64 needs { WebkitNet } {
+    if ended || into.len() >= WEBKIT_PIPE_BYTES { return 0 }
+    let room = WEBKIT_PIPE_BYTES - into.len()
+    match WebkitNet.read(socket, mut scratch[0..room]) {
+        .Moved { bytes } => {
+            into.push_bytes(scratch[0..bytes])
+            bytes
+        }
+        .Blocked => 0,
+        .Closed => {
+            ended = true
+            0
+        }
+    }
+}
+
+/// False once the reader is gone.
+priv fn tunnel_write(socket: u64, mut from: Vec<u8>) -> bool needs { WebkitNet } {
+    if from.is_empty() { return true }
+    match WebkitNet.write(socket, from) {
+        .Moved { bytes } => from.consume(bytes),
+        .Blocked => (),
+        .Closed => return false,
+    }
+    true
+}
+
+priv fn dial_next(mut t: Tunnel) -> bool needs { WebkitNet } {
+    while t.next < t.addresses.len() {
+        let address = t.addresses[t.next]
+        t.next += 1
+        if WebkitNet.dial(address, t.port) is .Some(socket) {
+            t.remote = .Some(socket)
+            t.phase = .Dialing
+            return true
+        }
+    }
+    false
+}
+
+priv fn tunnel_ask(mut t: Tunnel, mut notes: Vec<ProxyNote>, mut ids: u64) {
+    ids += 1
+    t.ask = ids
+    t.phase = .Asking
+    notes.push(ProxyNote.Ask { id: ids, url: t.url.clone(), addresses: t.addresses.clone() })
+}
+
+/// Reads the SOCKS greeting and request and the first bytes to send. WebKit
+/// hears "connected" before the question is asked, because only then does it
+/// reveal whether it speaks TLS. Those bytes stay here until the verdict.
+priv fn tunnel_open(mut t: Tunnel, secret: str, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>, mut ids: u64) -> bool
+    needs { WebkitNet } {
+    if t.phase == .Greeting {
+        if t.to_remote.len() < 2 { return true }
+        let n = t.to_remote[1].to_u64()
+        if t.to_remote[0] != 5 || n == 0 { return false }
+        if t.to_remote.len() < 2 + n { return true }
+        // Method two, a password, must be on offer. No other is accepted.
+        let offered = false
+        for i in 2..2 + n { if t.to_remote[i] == 2 { offered = true } }
+        if !offered { return false }
+        t.to_remote.consume(2 + n)
+        t.to_engine.push_bytes(b"\x05\x02")
+        t.phase = .Proof
+    }
+    if t.phase == .Proof {
+        match socks_proof(t.to_remote, secret) {
+            .More => return true,
+            .Wrong => return false,
+            .Right { used } => {
+                t.to_remote.consume(used)
+                t.to_engine.push_bytes(b"\x01\x00")
+                t.phase = .Request
+            }
+        }
+    }
+    if t.phase == .Request {
+        match socks_ask(t.to_remote) {
+            .More => return t.to_remote.len() < 512,
+            .Refused => return false,
+            .Ask { host, address, port, used } => {
+                if probing {
+                    if host == WEBKIT_PROBE_HOST { probed = true }
+                    return false
+                }
+                // Refused before its name is looked up.
+                let asked = UrlHost.parse(host) catch { _ => return false }
+                if !connection_host(asked) { return false }
+                t.host = host.clone()
+                t.port = port
+                if address is .Some(ip) { t.addresses = [ip] }
+                t.to_remote.consume(used)
+                t.to_engine.push_bytes(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                t.phase = .Peek
+            }
+        }
+    }
+    if t.phase == .Peek {
+        match peek_scheme(t.to_remote) {
+            .More => return !t.engine_ended,
+            .Refused => return false,
+            .Scheme(scheme) => {
+                t.url = origin_url(scheme, t.host, t.port)
+                if t.addresses.is_empty() {
+                    t.lookup = WebkitNet.resolve(t.host)
+                    if t.lookup.is_none() { return false }
+                    t.phase = .Resolving
+                } else { tunnel_ask(mut t, mut notes, mut ids) }
+            }
+        }
+    }
+    true
+}
+
+/// One private answer refuses the name, as it does at the host.
+priv fn public_addresses(addresses: Vec<std.sys.IpAddr>) -> bool {
+    for ip in addresses { if is_private_ip(ip) { return false } }
+    !addresses.is_empty()
+}
+
+/// Moves one connection along. False ends it.
+priv fn tunnel_step(mut t: Tunnel, secret: str, mut p_left: u64, probing: bool, mut probed: bool, mut notes: Vec<ProxyNote>,
+    mut scratch: Vec<u8>, mut ids: u64, now_ms: u64) -> bool needs { WebkitNet } {
+    let age = now_ms.saturating_sub(t.opened_ms)
+    if t.phase != .Open && age >= WEBKIT_OPEN_MS { return false }
+    if (t.phase == .Greeting || t.phase == .Proof) && age >= WEBKIT_PROVE_MS { return false }
+    match t.phase {
+        .Greeting | .Proof | .Request | .Peek => {
+            let _ = tunnel_read(t.engine, mut t.to_remote, mut scratch, mut t.engine_ended)
+            if !tunnel_open(mut t, secret, probing, mut probed, mut notes, mut ids) { return false }
+            if t.engine_ended && t.phase != .Resolving && t.phase != .Asking { return false }
+        }
+        .Resolving => {
+            let .Some(lookup) = t.lookup else { return false }
+            match WebkitNet.resolved(lookup) {
+                .Pending => (),
+                .Failed => return false,
+                .Done { addresses } => {
+                    WebkitNet.forget(lookup)
+                    t.lookup = .None
+                    if !public_addresses(addresses) { return false }
+                    for i in 0..std.num.min<u64>(addresses.len(), MAX_ASK_ADDRESSES) { t.addresses.push(addresses[i]) }
+                    tunnel_ask(mut t, mut notes, mut ids)
+                }
+            }
+        }
+        .Asking => (),
+        .Dialing => {
+            let .Some(remote) = t.remote else { return false }
+            match WebkitNet.dialed(remote) {
+                .Pending => (),
+                .Open => t.phase = .Open,
+                .Failed => {
+                    WebkitNet.close(remote)
+                    t.remote = .None
+                    if !dial_next(mut t) { return false }
+                }
+            }
+        }
+        .Open => {
+            let .Some(remote) = t.remote else { return false }
+            let _ = tunnel_read(t.engine, mut t.to_remote, mut scratch, mut t.engine_ended)
+            if !tunnel_write(remote, mut t.to_remote) { return false }
+            let got = tunnel_read(remote, mut t.to_engine, mut scratch, mut t.remote_ended)
+            // Over budget: these bytes are not passed on.
+            if got > p_left { return false }
+            p_left -= got
+            t.spent += got
+            if t.spent >= WEBKIT_SPENT_BYTES {
+                notes.push(ProxyNote.Spent { id: t.ask, bytes: t.spent })
+                t.spent = 0
+            }
+            if t.engine_ended && t.to_remote.is_empty() && !t.remote_told {
+                WebkitNet.finish(remote)
+                t.remote_told = true
+            }
+        }
+    }
+    if !tunnel_write(t.engine, mut t.to_engine) { return false }
+    if t.remote_ended && t.to_engine.is_empty() && !t.engine_told {
+        WebkitNet.finish(t.engine)
+        t.engine_told = true
+    }
+    !(t.remote_told && t.engine_told)
+}
+
+priv fn proxy_step(mut p: WebkitProxy, mut ids: u64, now_ms: u64) needs { WebkitNet } {
+    while p.tunnels.len() < WEBKIT_TUNNELS {
+        let .Some(engine) = WebkitNet.accept() else { break }
+        p.tunnels.push(Tunnel { engine, opened_ms: now_ms })
+    }
+    let i: u64 = 0
+    while i < p.tunnels.len() {
+        let probed = p.probed
+        let secret = p.secret.clone()
+        let alive = tunnel_step(mut p.tunnels[i], secret, mut p.left, p.probing, mut probed, mut p.notes, mut p.scratch, mut ids, now_ms)
+        p.probed = probed
+        if alive {
+            i += 1
+            continue
+        }
+        close_tunnel(p.tunnels[i], mut p.notes)
+        let _ = p.tunnels.try_remove(i)
+    }
+}
+
+/// Applies a verdict. False when no connection waits on `id`.
+priv fn proxy_verdict(mut p: WebkitProxy, id: u64, allowed: bool) -> bool needs { WebkitNet } {
+    for i in 0..p.tunnels.len() {
+        if p.tunnels[i].phase != .Asking || p.tunnels[i].ask != id { continue }
+        if !allowed || !dial_next(mut p.tunnels[i]) {
+            close_tunnel(p.tunnels[i], mut p.notes)
+            let _ = p.tunnels.try_remove(i)
+        }
+        return true
+    }
+    false
+}
+
+/// The host's own count, less what it has not heard of yet.
+priv fn proxy_allow(mut p: WebkitProxy, left: u64) {
+    let unheard = 0u64
+    for t in p.tunnels { unheard += t.spent }
+    for note in p.notes { if note is .Spent { bytes, .. } { unheard += bytes } }
+    p.left = left.saturating_sub(unheard)
+}
+
+/// Hosts that the system may reach without asking a proxy. They are refused
+/// both here, as documents, and in the engine's own content rules.
+priv fn webkit_direct_host(host: UrlHost) -> bool {
+    match host {
+        .Domain(name) => {
+            let bare = trim_trailing_dots(ascii_lower(name))
+            bare == "localhost" || bare.ends_with(".localhost")
+        }
+        .Ipv4(ip) => {
+            let o = ip.octets()
+            o[0] == 0 || o[0] == 127 || (o[0] == 169 && o[1] == 254)
+        }
+        .Ipv6(ip) => {
+            // ::, ::1, IPv4-mapped forms and link-local.
+            let o = ip.octets()
+            (o[0] == 0 && o[1] == 0) || (o[0] == 0xFE && o[1] & 0xC0 == 0x80)
+        }
+    }
+}
+
+/// WebKit content rules that block `webkit_direct_host` for every resource.
+pub fn webkit_content_rules() -> str {
+    let hosts = [
+        "localhost[.]?[:/]", "[^/:]*[.]localhost[.]?[:/]", "0[.]", "127[.]", "169[.]254[.]", "\\\\[0?:", "\\\\[fe[89ab]",
+    ]
+    let out = "["
+    for i in 0..hosts.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"trigger\":{\"url-filter\":\"^[a-z]+://([^/]*@)?${hosts[i]}\"},\"action\":{\"type\":\"block\"}}")
+    }
+    out.push("]")
+    out
+}

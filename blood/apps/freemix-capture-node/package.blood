@@ -2,10 +2,54 @@ Package {
     name: "freemix-capture-node"
     entry: "freemix_capture_node.main"
     ffi: Ffi {
-        symbols: ["CGPreflightScreenCaptureAccess"]
-        macos: Link { frameworks: ["CoreGraphics"] }
+        symbols: [
+            "CGPreflightScreenCaptureAccess", "pthread_main_np", "dlopen", "dlsym", "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop", "objc_retain", "objc_release", "objc_getClass", "sel_registerName",
+            "objc_allocateClassPair", "class_addMethod", "objc_registerClassPair", "class_createInstance",
+            "object_getIndexedIvars", "calloc", "free", "memcpy", "_Block_copy", "_Block_release",
+            "CGEventCreateScrollWheelEvent2", "CGEventCreateMouseEvent", "CGEventSetLocation", "CGMainDisplayID",
+            "CGDisplayBounds", "CFRelease", "CGColorSpaceCreateWithName", "CGBitmapContextCreate",
+            "CGContextSetBlendMode", "CGContextClearRect", "CGContextDrawImage", "CGBitmapContextGetData", "socket",
+            "bind", "listen", "getsockname", "accept", "connect", "setsockopt", "getsockopt", "read", "write",
+            "shutdown", "close", "DNSServiceGetAddrInfo", "DNSServiceRefSockFD", "DNSServiceProcessResult",
+            "DNSServiceRefDeallocate", "_NSConcreteGlobalBlock", "freemix_webkit_action", "freemix_webkit_response",
+            "freemix_webkit_started", "freemix_webkit_committed", "freemix_webkit_finished", "freemix_webkit_failed",
+            "freemix_webkit_gone", "freemix_webkit_capture", "freemix_webkit_place", "freemix_webkit_yes",
+            "freemix_webkit_done", "freemix_webkit_address", "alloc", "init", "autorelease", "respondsToSelector:",
+            "initWithBytes:length:encoding:", "lengthOfBytesUsingEncoding:", "getCString:maxLength:encoding:",
+            "arrayWithObject:", "count", "numberWithDouble:", "dateWithTimeIntervalSinceNow:", "processInfo",
+            "systemUptime", "globallyUniqueString", "defaultManager", "temporaryDirectory",
+            "URLByAppendingPathComponent:isDirectory:",
+            "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", "removeItemAtURL:error:",
+            "URLWithString:", "requestWithURL:", "absoluteString", "sharedApplication", "setActivationPolicy:",
+            "finishLaunching", "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:",
+            "initWithContentRect:styleMask:backing:defer:", "setReleasedWhenClosed:", "setOpaque:", "clearColor",
+            "setBackgroundColor:", "setHasShadow:", "setIgnoresMouseEvents:", "setCanHide:", "setCollectionBehavior:",
+            "setContentView:", "setContentSize:", "orderFrontRegardless", "windowNumber", "makeFirstResponder:",
+            "nonPersistentDataStore", "isPersistent", "setProxyConfigurations:", "proxyConfigurations",
+            "setWebsiteDataStore:", "defaultWebpagePreferences", "setLockdownModeEnabled:", "isLockdownModeEnabled",
+            "preferences", "setJavaScriptCanOpenWindowsAutomatically:",
+            "setMediaTypesRequiringUserActionForPlayback:", "setAllowsAirPlayForMediaPlayback:",
+            "userContentController", "initWithSource:injectionTime:forMainFrameOnly:", "defaultClientWorld",
+            "initWithSource:injectionTime:forMainFrameOnly:inContentWorld:", "addUserScript:", "removeAllUserScripts",
+            "evaluateJavaScript:inFrame:inContentWorld:completionHandler:", "storeWithURL:",
+            "compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:", "addContentRuleList:",
+            "initWithFrame:configuration:", "setNavigationDelegate:", "setUIDelegate:", "_setDrawsBackground:",
+            "_setWindowOcclusionDetectionEnabled:", "_setPageMuted:", "setPageZoom:", "loadRequest:",
+            "loadHTMLString:baseURL:", "stopLoading", "setSnapshotWidth:",
+            "takeSnapshotWithConfiguration:completionHandler:", "request", "URL", "targetFrame", "isMainFrame",
+            "shouldPerformDownload", "response", "isForMainFrame", "canShowMIMEType", "statusCode",
+            "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            "eventWithCGEvent:", "mouseMoved:", "mouseDown:", "mouseUp:", "mouseDragged:", "rightMouseDown:",
+            "rightMouseUp:", "rightMouseDragged:", "otherMouseDown:", "otherMouseUp:", "scrollWheel:", "keyDown:",
+            "keyUp:", "flagsChanged:", "insertText:replacementRange:", "CGImageForProposedRect:context:hints:",
+            "@indirect",
+        ]
+        macos: Link { frameworks: ["CoreGraphics", "CoreFoundation", "Foundation"] }
     }
     deps: [
+        Dep { name: "freemix.browser", allow_ffi: true }
         Dep { name: "freemix.capture_node" }
         Dep { name: "freemix.io" }
         Dep { name: "freemix.observability" }

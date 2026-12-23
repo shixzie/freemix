@@ -1,0 +1,18 @@
+namespace freemix_capture_node
+
+test "webkit component: only the host's exact argument turns the node into a browser helper" {
+    assert webkit_helper_asked(["--freemix-browser-protocol=1"])
+    let others: Vec<Vec<str>> = [
+        [], ["help"], ["--freemix-browser-protocol=2"], ["--freemix-browser-protocol"],
+        ["--freemix-browser-protocol=1", "https://overlay.example/"], ["relay", "--freemix-browser-protocol=1"],
+    ]
+    for args in others { assert !webkit_helper_asked(args) }
+    assert WEBKIT_HELPER_HELP.contains("ID=connections") && !WEBKIT_HELPER_HELP.contains("--freemix-browser-protocol")
+}
+
+test "webkit component: page pixels count down from the top and window points up from the bottom" {
+    let k = KitState { mail: std.ffi.MutPtr.null(), height: 1080.0 }
+    let top = kit_spot(k, 0, 0)
+    let low = kit_spot(k, 1919, 1079)
+    assert top.x == 0.0 && top.y == 1080.0 && low.x == 1919.0 && low.y == 1.0
+}

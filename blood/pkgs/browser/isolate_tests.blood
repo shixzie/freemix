@@ -495,3 +495,81 @@ test "browser isolate: malformed, oversized and unattested helpers are stopped b
     straight_rgba(mut clear, true, true, false)
     assert clear == [0, 0, 0, 0]
 }
+
+test "browser isolate: approval by connection needs its own option, and matches only a helper that says so" {
+    let launch = BrowserLaunch.new()
+    browser_option(mut launch, "--allow-browser", "7=https://overlay.example/live")?
+    browser_option(mut launch, "--allow-browser", "8=https://overlay.example/other")?
+    browser_option(mut launch, "--browser-options", "7=interactive,connections")?
+    // It holds for the one input that names it.
+    assert launch.pages[0].connections && !launch.pages[1].connections
+    for list in ["8=connections,private", "8=private,connections"] {
+        let copy = launch.clone()
+        assert (try browser_option(mut copy, "--browser-options", list)).is_err()
+    }
+    assert BROWSER_OPTION_HELP.contains("connections accepts a weaker helper")
+    // Bits: 31 asks by request, 61 by connection, 63 claims both.
+    let cases: Vec<(bool, u64, Option<BrowserFault>)> = [
+        (false, 31, .None), (true, 61, .None), (false, 61, .Some(.Approval)), (true, 31, .Some(.Approval)),
+        (false, 63, .Some(.Approval)), (true, 63, .Some(.Approval)), (true, 29, .Some(.Unsandboxed)), (true, 60, .Some(.Unsandboxed)),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+            let grant = test_grant(7)
+            grant.connections = case.0
+            let b = test_isolates(grant)?
+            turns(mut b, 0)
+            say_ready(1, case.1)
+            turns(mut b, 10)
+            assert b.status(7)?.fault == case.2
+            let sent = heard_records(1)
+            assert sent.is_empty() == case.2.is_some()
+            if case.2.is_none() { assert std.bytes.load_u32_le(sent[0].body, 20) == (if case.0 { 15 } else { 7 }) }
+            assert b.shutdown()
+        }
+    }
+    assert BrowserFault.Approval.token() == "approval_mode"
+}
+
+test "browser isolate: approval by connection never reaches a private or internal network" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let grant = test_grant(7)
+        grant.connections = true
+        grant.hosts = ["*.cdn.example", "nas.corp", "printer.local"]
+        let b = test_isolates(grant)?
+        let other = test_grant(8)
+        other.connections = true
+        other.allow_private = true
+        assert refusal((try b.admit(other))) is .Some(.InvalidGrant { .. })
+        other.allow_private = false
+        for url in ["http://192.168.1.4/", "https://nas.corp/", "https://desk.internal./", "http://localhost/"] {
+            other.url = url.clone()
+            assert refusal((try b.admit(other))) == .Some(.Policy { input: 8 })
+        }
+        turns(mut b, 0)
+        say_ready(1, 61)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_ask(1, 0, "https://overlay.example/live", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(2, 3, "https://a.cdn.example/", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(3, 3, "wss://a.cdn.example/", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(4, 3, "https://a.cdn.example/", ["10.0.0.8"])?)
+        HelperDesk.say(1, test_ask(5, 3, "https://nas.corp/", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(6, 3, "https://printer.local/", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(7, 3, "https://evil.example/", ["93.184.216.34"])?)
+        for _ in 0..40 { turns(mut b, 20) }
+        assert verdicts(1) == [true, true, true, false, false, false, false].to_vec()
+        assert b.shutdown()
+    }
+    // Without the option a connection question is refused, whoever asks it.
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = test_isolates(test_grant(7))?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_ask(1, 0, "https://overlay.example/live", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(2, 3, "https://a.cdn.example/", ["93.184.216.34"])?)
+        for _ in 0..40 { turns(mut b, 20) }
+        assert verdicts(1) == [true, false].to_vec()
+        assert b.shutdown()
+    }
+}

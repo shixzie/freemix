@@ -10,6 +10,11 @@ namespace freemix.browser
 // keep all page state private to this one process, and hold every network
 // request, including each redirect hop and WebSocket, until the host answers
 // its Ask. It may then connect only to the addresses that Ask listed.
+//
+// A helper whose engine cannot hold single requests says ASK_CONNECTION instead
+// of ASK. It holds every document, redirect and frame as above, but asks about
+// anything else once per connection, by origin. The host takes such a helper
+// only for an input that was launched with the `connections` option.
 
 pub const BROWSER_WIRE_VERSION: u32 = 1
 pub const BROWSER_WIRE_ARGUMENT: str = "--freemix-browser-protocol=1"
@@ -24,7 +29,8 @@ pub const BROWSER_IN_FRAME: u32 = 2
 /// Sequence u64, pts_ns i64, rate u32 (48000), channels u32 (2), then f32 pairs.
 /// Pictures and sound share one clock.
 pub const BROWSER_IN_AUDIO: u32 = 3
-/// Id u64, purpose u32 (0 document, 1 redirect of the document, 2 resource),
+/// Id u64, purpose u32 (0 document, 1 redirect of the document, 2 resource,
+/// 3 connection, whose URL is only an origin and whose requests stay unseen),
 /// URL length u32, address count u32, URL, then 17-byte addresses: 4 or 6 and
 /// 16 octets, of which IPv4 uses the first four and leaves the rest zero.
 pub const BROWSER_IN_ASK: u32 = 4
@@ -36,7 +42,8 @@ pub const BROWSER_IN_LOAD: u32 = 6
 pub const BROWSER_IN_PONG: u32 = 7
 
 /// Host to helper. Width, height, rate num, rate den, zoom percent and flags
-/// (1 transparent, 2 audio, 4 interactive) as u32, profile u64, then CSS.
+/// (1 transparent, 2 audio, 4 interactive, 8 approval by connection is
+/// accepted) as u32, profile u64, then CSS.
 pub const BROWSER_OUT_CONFIGURE: u32 = 1
 /// The URL. Records of earlier generations are stale from here on.
 pub const BROWSER_OUT_NAVIGATE: u32 = 2
@@ -50,12 +57,15 @@ pub const BROWSER_OUT_PING: u32 = 5
 /// On air u32, and a zero u32. A hidden page keeps playing.
 pub const BROWSER_OUT_ACTIVE: u32 = 6
 
-/// What Ready attests. The host refuses a helper without the first two.
+/// What Ready attests. The host refuses a helper without the first, and one
+/// whose way of asking is not exactly the one that was granted.
 pub const BROWSER_CAN_SANDBOX: u32 = 1
 pub const BROWSER_CAN_ASK: u32 = 2
 pub const BROWSER_CAN_ALPHA: u32 = 4
 pub const BROWSER_CAN_AUDIO: u32 = 8
 pub const BROWSER_CAN_INTERACT: u32 = 16
+/// Weaker than ASK, and never claimed together with it.
+pub const BROWSER_CAN_ASK_CONNECTION: u32 = 32
 
 priv const FRAME_TRAILER: u64 = 32
 priv const AUDIO_HEAD: u64 = 24
@@ -149,7 +159,7 @@ priv fn wire_ask(body: [u8]) -> WireAsk fails { BrowserFault } {
     let purpose = wire_u32(mut r)?
     let url_len = wire_u32(mut r)?.to_u64()
     let count = wire_u32(mut r)?.to_u64()
-    if purpose > 2 || count > MAX_ASK_ADDRESSES || url_len == 0 || r.remaining() != url_len + count * 17 {
+    if purpose > 3 || count > MAX_ASK_ADDRESSES || url_len == 0 || r.remaining() != url_len + count * 17 {
         fail BrowserFault.Protocol
     }
     let .Some(text) = r.take(url_len) else { fail BrowserFault.Protocol }

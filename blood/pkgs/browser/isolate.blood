@@ -29,6 +29,8 @@ pub enum BrowserFault {
     Handshake
     /// The helper did not attest its sandbox and request checks.
     Unsandboxed
+    /// It asks by request or by connection, and the input was granted the other.
+    Approval
     Unresponsive
     Backlog
 }
@@ -37,6 +39,7 @@ pub fn BrowserFault.token(fault: BrowserFault) -> str {
     match fault {
         .Changed => "helper_changed", .Launch => "launch", .Transport => "transport", .Exited => "exited",
         .Protocol => "protocol", .Handshake => "handshake", .Unsandboxed => "unsandboxed",
+        .Approval => "approval_mode",
         .Unresponsive => "stalled", .Backlog => "backlog",
     }
 }
@@ -247,6 +250,7 @@ priv fn send_config(mut s: Isolate) fails { BrowserFault } {
     if c.transparent_background { flags |= 1 }
     if s.grant.audio { flags |= 2 }
     if c.interaction == .Enabled { flags |= 4 }
+    if s.grant.connections { flags |= 8 }
     body.push_u32_le(flags)
     // One process, one profile: the input's own number.
     body.push_u64_le(s.grant.input)
@@ -301,6 +305,7 @@ priv fn judge(mut s: Isolate, ask: WireAsk) -> bool {
                 next
             }
             _ => {
+                if ask.purpose == 3 && !s.grant.connections { return false }
                 let guarded = match chain {
                     .Some(document) => document.current().scheme() == "https",
                     .None => return false,
@@ -312,6 +317,7 @@ priv fn judge(mut s: Isolate, ask: WireAsk) -> bool {
             }
         }
         if ask.purpose < 2 && !web_document(url) { return false }
+        if s.grant.connections && !connection_url(url) { return false }
         // A name must arrive resolved, or its addresses could not be checked.
         if ask.addresses.is_empty() { return false }
         let _ = s.policy.check_resolved(url.as_str(), ask.addresses)?
@@ -393,7 +399,9 @@ priv fn take_ready(mut s: Isolate, body: [u8], now_ms: u64) fails { BrowserFault
     let r = std.bytes.Reader.new(body)
     if s.ready || wire_u32(mut r)? != BROWSER_WIRE_VERSION { fail BrowserFault.Handshake }
     let can = wire_u32(mut r)?
-    if can & BROWSER_CAN_SANDBOX == 0 || can & BROWSER_CAN_ASK == 0 { fail BrowserFault.Unsandboxed }
+    let asks = can & (BROWSER_CAN_ASK | BROWSER_CAN_ASK_CONNECTION)
+    if can & BROWSER_CAN_SANDBOX == 0 || asks == 0 { fail BrowserFault.Unsandboxed }
+    if asks != (if s.grant.connections { BROWSER_CAN_ASK_CONNECTION } else { BROWSER_CAN_ASK }) { fail BrowserFault.Approval }
     if (s.grant.config.transparent_background && can & BROWSER_CAN_ALPHA == 0) ||
         (s.grant.audio && can & BROWSER_CAN_AUDIO == 0) ||
         (s.grant.config.interaction == .Enabled && can & BROWSER_CAN_INTERACT == 0) { fail BrowserFault.Handshake }

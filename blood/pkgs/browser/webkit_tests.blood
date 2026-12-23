@@ -1,0 +1,720 @@
+namespace freemix.browser
+
+@derive(Copy, Eq)
+priv struct Decision { ticket: u64, allow: bool }
+
+priv struct SceneSocket {
+    incoming: Vec<u8> = []
+    ended: bool = false
+    written: Vec<u8> = []
+    finished: bool = false
+    closed: bool = false
+    address: str = ""
+    dial: WebkitDial = .Open
+}
+
+priv struct SceneState {
+    secret: str = ""
+    looks: u64 = 0
+    now_ns: u64 = 1_000_000_000
+    events: Vec<WebkitEvent> = []
+    decisions: Vec<Decision> = []
+    loads: Vec<str> = []
+    shows: u64 = 0
+    pages: u64 = 0
+    shots: u64 = 0
+    stops: u64 = 0
+    inputs: Vec<WebkitInput> = []
+    to_helper: Vec<u8> = []
+    closed: bool = false
+    from_helper: Vec<u8> = []
+    jammed: bool = false
+    waiting: Vec<u64> = []
+    /// Handle n is `sockets[n - 1]`.
+    sockets: Vec<SceneSocket> = []
+    names: Vec<str> = []
+    forgotten: u64 = 0
+    answer: Vec<str> = ["93.184.216.34"]
+    slow_names: bool = false
+    /// This many dials fail before one opens.
+    dead: u64 = 0
+}
+
+priv service Scene {
+    fn with(f: |mut SceneState| -> ())
+    fn look() -> SceneState
+}
+
+// No engine, socket, pipe or clock: every answer is scripted here.
+priv layer SceneLayer: WebkitEngine, WebkitNet, WebkitHost, Scene, std.sys.Random {
+    let state: std.sync.Mutex<SceneState> = std.sync.Mutex.new(SceneState {})
+    fn with(f: |mut SceneState| -> ()) { state.with(f) }
+    fn look() -> SceneState { state.with { mut s => s.clone() } }
+    fn begin(secret: str) {
+        let word = secret.clone()
+        state.with { mut s => s.secret = word.clone() }
+    }
+    fn turn(wait_ms: u64) { state.with { mut s => s.now_ns += 1_000_000 } }
+    fn event() -> Option<WebkitEvent> { state.with { mut s => s.events.try_remove(0) } }
+    fn decide(ticket: u64, allow: bool) { state.with { mut s => s.decisions.push(Decision { ticket, allow }) } }
+    fn show(html: str) -> u64 {
+        state.with { mut s =>
+            s.shows += 1
+            s.pages += 1
+            s.pages
+        }
+    }
+    fn configure(setup: WebkitSetup) { state.with { mut s => s.looks += 1 } }
+    fn load(url: str) -> u64 {
+        let address = url.clone()
+        state.with { mut s =>
+            s.loads.push(address.clone())
+            s.pages += 1
+            s.pages
+        }
+    }
+    fn stop() { state.with { mut s => s.stops += 1 } }
+    fn snapshot(width: u64, height: u64) -> bool {
+        state.with { mut s => s.shots += 1 }
+        true
+    }
+    fn input(event: WebkitInput) {
+        let e = event.clone()
+        state.with { mut s => s.inputs.push(e.clone()) }
+    }
+    fn bytes(n: u64) -> Vec<u8> {
+        let out: Vec<u8> = []
+        for i in 0..n { out.push_byte((i * 7 + 160).to_u8()) }
+        out
+    }
+    fn accept() -> Option<u64> { state.with { mut s => s.waiting.try_remove(0) } }
+    fn resolve(host: str) -> Option<u64> {
+        let name = host.clone()
+        state.with { mut s =>
+            s.names.push(name.clone())
+            Option.Some(s.names.len())
+        }
+    }
+    fn resolved(lookup: u64) -> WebkitLookup {
+        let (slow, texts) = state.with { mut s => (s.slow_names, s.answer.clone()) }
+        if slow { return .Pending }
+        let out: Vec<std.sys.IpAddr> = []
+        for t in texts { if (try std.sys.IpAddr.parse(t)) is .Ok(ip) { out.push(ip) } }
+        .Done { addresses: out }
+    }
+    fn forget(lookup: u64) { state.with { mut s => s.forgotten += 1 } }
+    fn dial(address: std.sys.IpAddr, port: u16) -> Option<u64> {
+        let text = "${address.text()}:${port}"
+        state.with { mut s =>
+            let dial: WebkitDial = if s.dead > 0 { .Failed } else { .Open }
+            s.dead = s.dead.saturating_sub(1)
+            s.sockets.push(SceneSocket { address: text.clone(), dial })
+            Option.Some(s.sockets.len())
+        }
+    }
+    fn dialed(socket: u64) -> WebkitDial { state.with { mut s => s.sockets[socket - 1].dial } }
+    fn read(socket: u64, mut into: [u8]) -> freemix.process.Transfer {
+        let room = into.len()
+        let (bytes, ended) = state.with { mut s =>
+            let n = std.num.min<u64>(room, s.sockets[socket - 1].incoming.len())
+            let part = s.sockets[socket - 1].incoming[0..n].to_vec()
+            s.sockets[socket - 1].incoming.consume(n)
+            (part, s.sockets[socket - 1].ended)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if ended { .Closed } else { .Blocked }
+    }
+    fn write(socket: u64, bytes: [u8]) -> freemix.process.Transfer {
+        let part = bytes.to_vec()
+        state.with { mut s => s.sockets[socket - 1].written.push_bytes(part) }
+        .Moved { bytes: part.len() }
+    }
+    fn finish(socket: u64) { state.with { mut s => s.sockets[socket - 1].finished = true } }
+    fn close(socket: u64) { state.with { mut s => s.sockets[socket - 1].closed = true } }
+    fn receive(mut into: [u8]) -> freemix.process.Transfer {
+        // Short reads split headers and bodies.
+        let room = std.num.min<u64>(into.len(), 13)
+        let (bytes, closed) = state.with { mut s =>
+            let n = std.num.min<u64>(room, s.to_helper.len())
+            let part = s.to_helper[0..n].to_vec()
+            s.to_helper.consume(n)
+            (part, s.closed)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if closed { .Closed } else { .Blocked }
+    }
+    fn send(bytes: [u8]) -> freemix.process.Transfer {
+        let part = bytes[0..std.num.min<u64>(bytes.len(), 900)].to_vec()
+        let stuck = state.with { mut s =>
+            if !s.jammed { s.from_helper.push_bytes(part) }
+            s.jammed
+        }
+        if stuck { .Blocked } else { .Moved { bytes: part.len() } }
+    }
+    fn wait_send() { state.with { mut s => s.now_ns += 1_000_000 } }
+    fn now_ns() -> u64 { state.with { mut s => s.now_ns } }
+}
+
+priv struct Said { kind: u32, generation: u64, body: Vec<u8> }
+
+/// The helper's records, read with the host's own header check.
+priv fn said() -> Vec<Said> needs { Scene } fails { BrowserFault } {
+    let bytes = Scene.look().from_helper
+    Scene.with { mut s => s.from_helper.clear() }
+    let out: Vec<Said> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let head = wire_head(bytes[at..at + BROWSER_WIRE_HEADER], 4 * 2 * 4, DEFAULT_MAX_URL_BYTES)?
+        let start = at + BROWSER_WIRE_HEADER
+        out.push(Said { kind: head.kind, generation: head.generation, body: bytes[start..start + head.length].to_vec() })
+        at = start + head.length
+    }
+    out
+}
+
+priv fn asked(records: Vec<Said>) -> Vec<WireAsk> fails { BrowserFault } {
+    let out: Vec<WireAsk> = []
+    for r in records { if r.kind == BROWSER_IN_ASK { out.push(wire_ask(r.body)?) } }
+    out
+}
+
+/// Load outcomes, in order.
+priv fn outcomes(records: Vec<Said>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in records { if r.kind == BROWSER_IN_LOAD { out.push(std.bytes.load_u32_le(r.body, 0)) } }
+    out
+}
+
+priv fn happen(event: WebkitEvent) needs { Scene } {
+    let e = event.clone()
+    Scene.with { mut s => s.events.push(e.clone()) }
+}
+
+priv fn order(kind: u32, generation: u64, body: [u8]) needs { Scene } {
+    let record = browser_record(kind, generation, body)
+    Scene.with { mut s => s.to_helper.push_bytes(record) }
+}
+
+priv fn step(mut h: WebkitHelper, turns: u64) needs { WebkitEngine, WebkitNet, WebkitHost } fails { WebkitExit } {
+    for _ in 0..turns { h.turn()? }
+}
+
+/// WebKit connects to the proxy and says `bytes`.
+priv fn connect(bytes: [u8]) -> u64 needs { Scene } {
+    let data = bytes.to_vec()
+    Scene.with { mut s =>
+        s.sockets.push(SceneSocket { incoming: data.clone() })
+        s.waiting.push(s.sockets.len())
+    }
+    Scene.look().sockets.len()
+}
+
+priv fn socks(host: str, port: u16, first: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\x05\x01\x00\x03")
+    out.push_byte(host.len().to_u8())
+    out.push_str(host)
+    out.push_u16_be(port)
+    out.push_bytes(first)
+    out
+}
+
+/// The same as a caller that knows the password.
+priv fn proven(host: str, port: u16, first: [u8]) -> Vec<u8> needs { Scene } {
+    let secret = Scene.look().secret
+    let out = b"\x05\x02\x00\x02\x01\x07freemix".to_vec()
+    out.push_byte(secret.len().to_u8())
+    out.push_str(secret)
+    out.push_bytes(socks(host, port, first))
+    out
+}
+
+priv fn test_picture(painted: bool, clear: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..32 {
+        for x in 0..64 {
+            if x >= 32 && painted { out.push_bytes([226u8, 95, 18, 255]) }
+            else if clear { out.push_bytes([0u8, 0, 0, 0]) }
+            else { out.push_bytes([255u8, 255, 255, 255]) }
+        }
+    }
+    out
+}
+
+/// Passes the proxy test, up to the test page.
+priv fn pass_proxy(mut h: WebkitHelper) needs { WebkitEngine, WebkitNet, WebkitHost, Scene } fails { WebkitExit } {
+    happen(.Prepared)
+    step(mut h, 1)?
+    happen(.Action { ticket: 900, url: "http://freemix-probe.example/", main: true, opens: false })
+    let _ = connect(proven(WEBKIT_PROBE_HOST, 80, b""))
+    step(mut h, 2)?
+    happen(.Failed { page: 1 })
+    step(mut h, 1)?
+}
+
+priv fn pass_tests(mut h: WebkitHelper) needs { WebkitEngine, WebkitNet, WebkitHost, Scene } fails { WebkitExit } {
+    pass_proxy(mut h)?
+    happen(.Action { ticket: 901, url: "about:blank", main: true, opens: false })
+    happen(.Finished { page: 2 })
+    step(mut h, 1)?
+    happen(.Picture { pixels: .Some(test_picture(true, true)) })
+    step(mut h, 1)?
+}
+
+priv fn configure_body(flags: u64) -> Vec<u8> {
+    let body = webkit_pair(4, 2)
+    body.push_bytes(webkit_pair(30, 1))
+    body.push_bytes(webkit_pair(100, flags))
+    body.push_u64_le(7)
+    body
+}
+
+/// A helper with page one ordered, and its tests and Ready already read.
+priv fn running() -> WebkitHelper needs { WebkitEngine, WebkitNet, WebkitHost, Scene, std.sys.Random } fails { WebkitExit, BrowserFault } {
+    let h = WebkitHelper.start()?
+    pass_tests(mut h)?
+    order(BROWSER_OUT_CONFIGURE, 0, configure_body(13))
+    order(BROWSER_OUT_NAVIGATE, 1, b"https://overlay.example/live?token=secret")
+    step(mut h, 2)?
+    let _ = said()?
+    Scene.with { mut s => s.decisions.clear() }
+    move h
+}
+
+priv fn verdict(id: u64, allowed: bool, left: u64) needs { Scene } {
+    let body: Vec<u8> = []
+    body.push_u64_le(id)
+    body.push_u32_le(if allowed { 1 } else { 0 })
+    body.push_u32_le(0)
+    body.push_u64_le(left)
+    order(BROWSER_OUT_VERDICT, 1, body)
+}
+
+priv fn action(ticket: u64, url: str, main: bool) needs { Scene } {
+    happen(.Action { ticket, url: url.clone(), main, opens: false })
+}
+
+priv fn filler(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_byte(65) }
+    out
+}
+
+priv fn press(code: str, down: bool) -> WebkitOrder {
+    WebkitOrder.Input { tag: 3, pressed: down, x: 0, y: 0, button: 0, text: code.clone() }
+}
+
+priv fn ended(result: Result<(), WebkitExit>) -> Option<WebkitExit> { match result { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "webkit component: SOCKS requests parse whole, and anything but CONNECT is refused" {
+    let whole = socks("cdn.example", 8443, b"")
+    for n in 0..whole.len() { assert socks_ask(whole[0..n]) == .More }
+    assert socks_ask(whole) == .Ask { host: "cdn.example", address: .None, port: 8443, used: whole.len() }
+    let v4 = std.sys.IpAddr.parse("10.0.0.9")?
+    assert socks_ask(b"\x05\x01\x00\x01\x0a\x00\x00\x09\x00\x50") == .Ask { host: "10.0.0.9", address: .Some(v4), port: 80, used: 10 }
+    assert socks_ask(b"\x05\x03\x00\x01\x0a\x00\x00\x09\x00\x50") == .Refused
+    assert socks_ask(b"\x04\x01\x00\x01\x0a\x00\x00\x09\x00\x50") == .Refused
+    assert socks_ask(b"\x05\x01\x00\x01\x0a\x00\x00\x09\x00\x00") == .Refused
+    assert socks_ask(b"\x05\x01\x00\x03\x03a/b\x00\x50") == .Refused
+}
+
+test "webkit component: the first bytes tell TLS, HTTP and WebSocket apart" {
+    assert peek_scheme(b"") == .More
+    assert peek_scheme(b"\x16\x03\x01") == .Scheme("https")
+    assert peek_scheme(b"GET / HTTP/1.1\r\nHost: a") == .More
+    assert peek_scheme(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n") == .Scheme("http")
+    assert peek_scheme(b"GET / HTTP/1.1\r\nUpgrade: WebSocket\r\n\r\n") == .Scheme("ws")
+    assert peek_scheme(b"GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n") == .Refused
+    assert peek_scheme(b"\x00\x01") == .Refused
+    assert peek_scheme(filler(WEBKIT_HEAD_BYTES)) == .Refused
+    assert origin_url("https", "a.example", 443) == "https://a.example/"
+    assert origin_url("ws", "[::2]", 9000) == "ws://[::2]:9000/"
+}
+
+test "webkit component: hosts the system reaches directly are known and blocked" {
+    for host in ["localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "127.9.9.9", "0.0.0.0", "169.254.1.1", "[::1]", "[::]", "[::ffff:127.0.0.1]", "[fe80::1]"] {
+        assert webkit_direct_host(UrlHost.parse(host)?)
+    }
+    for host in ["localhost.example", "192.168.1.4", "10.0.0.1", "[2001:db8::1]", "[fd00::1]"] {
+        assert !webkit_direct_host(UrlHost.parse(host)?)
+    }
+    let rules = webkit_content_rules()
+    assert rules.starts_with("[{\"trigger\":") && rules.ends_with("}]")
+    assert rules.contains("\\\\[0?:") && !rules.contains("|")
+}
+
+test "webkit component: keys, modifiers, clicks and bounds" {
+    assert webkit_key("KeyA") == .Some(WebkitKey { code: 0, plain: 97, shifted: 65, flag: 0 })
+    assert webkit_key("Digit2") == .Some(WebkitKey { code: 19, plain: 50, shifted: 64, flag: 0 })
+    assert webkit_key("MetaLeft").is_none() && webkit_key("Keya").is_none() && webkit_key("").is_none()
+    assert webkit_key_text(0xF700) == b"\xEF\x9C\x80".to_vec() && webkit_key_text(65) == b"A".to_vec()
+    let setup = WebkitSetup {
+        width: 4, height: 2, rate_num: 30, rate_den: 1, zoom: 100, transparent: true, audio: false, interactive: true, connections: true, css: "",
+    }
+    let hands = WebkitHands {}
+    let _ = webkit_event(mut hands, setup, press("ShiftLeft", true), 0)?
+    let _ = webkit_event(mut hands, setup, press("ShiftRight", true), 0)?
+    let _ = webkit_event(mut hands, setup, press("ShiftLeft", false), 0)?
+    assert hands.flags == WEBKIT_SHIFT
+    let _ = webkit_event(mut hands, setup, press("ShiftRight", false), 0)?
+    assert hands.flags == 0
+    let click = WebkitOrder.Input { tag: 1, pressed: true, x: 1, y: 1, button: 0, text: "" }
+    let first = webkit_event(mut hands, setup, click, 1_000)?
+    assert first == .Some(WebkitInput.Button { x: 1, y: 1, button: 0, down: true, clicks: 1 })
+    let second = webkit_event(mut hands, setup, click, 1_200)?
+    assert second == .Some(WebkitInput.Button { x: 1, y: 1, button: 0, down: true, clicks: 2 })
+    let outside = WebkitOrder.Input { tag: 0, pressed: false, x: 4, y: 0, button: 0, text: "" }
+    assert (try webkit_event(mut hands, setup, outside, 0)).is_err()
+}
+
+test "webkit component: host records are checked before they are obeyed" {
+    let bytes = browser_record(BROWSER_OUT_CONFIGURE, 0, configure_body(13))
+    bytes.push_bytes(browser_record(BROWSER_OUT_PING, 3, b"\x09\x00\x00\x00\x00\x00\x00\x00"))
+    let first = webkit_take(mut bytes)?
+    assert first is .Some(r) && r.order is .Configure(s) && s.width == 4 && s.transparent && s.interactive && !s.audio && s.connections
+    assert webkit_take(mut bytes)? == .Some(WebkitRecord { generation: 3, order: .Ping(9) })
+    assert webkit_take(mut bytes)?.is_none()
+    let wide = configure_body(13)
+    wide.put_u32_le(0, 1_000_000)
+    let zoomed = configure_body(13)
+    zoomed.put_u32_le(16, 501)
+    for bad in [wide, zoomed, configure_body(16)] {
+        let record = browser_record(BROWSER_OUT_CONFIGURE, 0, bad)
+        assert (try webkit_take(mut record)).is_err()
+    }
+    let huge = browser_record(BROWSER_OUT_NAVIGATE, 1, filler(DEFAULT_MAX_URL_BYTES + 1))
+    assert (try webkit_take(mut huge)).is_err()
+    let unknown = browser_record(9, 1, b"")
+    assert (try webkit_take(mut unknown)).is_err()
+}
+
+test "webkit component: Ready follows proof of the proxy and of a safe, clear page" {
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_tests(mut h)?
+        let s = Scene.look()
+        assert s.loads == ["http://freemix-probe.example/"] && s.shows == 1
+        assert s.decisions == [Decision { ticket: 900, allow: true }, Decision { ticket: 901, allow: true }]
+        // The test never left this process.
+        assert s.names.is_empty() && s.sockets.len() == 1 && s.sockets[0].closed
+        let records = said()?
+        assert records.len() == 1 && records[0].kind == BROWSER_IN_READY
+        assert records[0].body == webkit_pair(1, 1 | 4 | 16 | 32)
+    }
+}
+
+test "webkit component: an engine that skips the proxy or keeps unsafe interfaces never gets Ready" {
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        happen(.Prepared)
+        step(mut h, 1)?
+        // The load failed, but no connection for it reached the proxy.
+        happen(.Failed { page: 1 })
+        assert ended(try step(mut h, 1)) == .Some(.ProxyIgnored)
+        assert said()?.is_empty()
+    }
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_proxy(mut h)?
+        happen(.Finished { page: 2 })
+        let last: Option<WebkitExit> = .None
+        for _ in 0..5 {
+            step(mut h, 1)?
+            happen(.Picture { pixels: .Some(test_picture(false, true)) })
+            Scene.with { mut s => s.now_ns += 200_000_000 }
+            last = ended(try step(mut h, 1))
+            if last.is_some() { break }
+        }
+        assert last == .Some(.PageUnsafe) && said()?.is_empty()
+    }
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        happen(.Unfit)
+        assert ended(try step(mut h, 1)) == .Some(.Engine)
+    }
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        Scene.with { mut s => s.now_ns += 11_000_000_000 }
+        assert ended(try step(mut h, 1)) == .Some(.Timeout)
+    }
+}
+
+test "webkit component: without a clear picture the helper does not claim transparency" {
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_proxy(mut h)?
+        happen(.Finished { page: 2 })
+        step(mut h, 1)?
+        happen(.Picture { pixels: .Some(test_picture(true, false)) })
+        step(mut h, 1)?
+        let records = said()?
+        assert records.len() == 1 && records[0].body == webkit_pair(1, 1 | 16 | 32)
+    }
+}
+
+test "webkit component: documents and redirects wait for a verdict on their whole URL" {
+    provide { SceneLayer } {
+        let h = running()?
+        action(1, "https://overlay.example/live?token=secret", true)
+        step(mut h, 2)?
+        assert Scene.look().decisions.is_empty()
+        let first = asked(said()?)?
+        assert first.len() == 1 && first[0].purpose == 0 && first[0].url == "https://overlay.example/live?token=secret"
+        assert first[0].addresses == [std.sys.IpAddr.parse("93.184.216.34")?]
+        verdict(first[0].id, true, 1000)
+        step(mut h, 1)?
+        assert Scene.look().decisions == [Decision { ticket: 1, allow: true }]
+        action(2, "https://overlay.example/moved", true)
+        step(mut h, 2)?
+        let second = asked(said()?)?
+        assert second.len() == 1 && second[0].purpose == 1
+        verdict(second[0].id, false, 0)
+        step(mut h, 1)?
+        assert Scene.look().decisions[1] == Decision { ticket: 2, allow: false }
+        assert outcomes(said()?) == [1u32]
+        // A frame is a resource. Its refusal does not fail the page.
+        action(3, "https://frames.example/x", false)
+        step(mut h, 2)?
+        let third = asked(said()?)?
+        assert third.len() == 1 && third[0].purpose == 2
+    }
+}
+
+test "webkit component: files, windows, direct hosts and silence are all refused" {
+    provide { SceneLayer } {
+        let h = running()?
+        let urls = ["file:///etc/passwd", "http://localhost:8080/", "http://127.0.0.1/", "javascript:1", "data:text/html,x", "http://[::1]/"]
+        for i in 0..urls.len() { action(i + 1, urls[i], true) }
+        happen(.Action { ticket: 7, url: "https://overlay.example/", main: true, opens: true })
+        step(mut h, 1)?
+        let d = Scene.look().decisions
+        assert d.len() == 7
+        for x in d { assert !x.allow }
+        assert asked(said()?)?.is_empty() && Scene.look().names.is_empty()
+        // Embedded text needs no network.
+        action(8, "about:srcdoc", false)
+        step(mut h, 1)?
+        assert Scene.look().decisions[7] == Decision { ticket: 8, allow: true }
+        // The host never answers.
+        action(9, "https://overlay.example/slow", true)
+        step(mut h, 2)?
+        Scene.with { mut s => s.now_ns += 11_000_000_000 }
+        step(mut h, 1)?
+        assert Scene.look().decisions[8] == Decision { ticket: 9, allow: false }
+    }
+}
+
+test "webkit component: a connection opens only after a verdict, to an address the question listed" {
+    provide { SceneLayer } {
+        let h = running()?
+        // The first address does not answer, so the next listed one is tried.
+        Scene.with { mut s =>
+            s.answer = ["93.184.216.34", "93.184.216.35"]
+            s.dead = 1
+        }
+        let engine = connect(proven("cdn.example", 443, b"\x16\x03\x01hello"))
+        step(mut h, 3)?
+        let asks = asked(said()?)?
+        assert asks.len() == 1 && asks[0].purpose == 3 && asks[0].url == "https://cdn.example/" && asks[0].addresses.len() == 2
+        assert Scene.look().sockets.len() == engine
+        verdict(asks[0].id, true, 100)
+        step(mut h, 3)?
+        let s = Scene.look()
+        assert s.sockets[engine].address == "93.184.216.34:443"
+        assert s.sockets[engine].closed && s.sockets[engine].written.is_empty()
+        assert s.sockets[engine + 1].address == "93.184.216.35:443"
+        assert s.sockets[engine + 1].written == b"\x16\x03\x01hello".to_vec()
+        Scene.with { mut s => s.sockets[engine + 1].incoming.push_bytes(b"reply") }
+        step(mut h, 1)?
+        assert Scene.look().sockets[engine - 1].written.view_of().ends_with(b"reply")
+        // More than the host allows is not passed on.
+        Scene.with { mut s => s.sockets[engine + 1].incoming.push_bytes(filler(96)) }
+        step(mut h, 1)?
+        assert Scene.look().sockets[engine - 1].closed && Scene.look().sockets[engine + 1].closed
+        let spent = said()?
+        assert spent.len() == 1 && spent[0].kind == BROWSER_IN_SPENT && std.bytes.load_u64_le(spent[0].body, 8) == 5
+    }
+}
+
+test "webkit component: a refused connection never dials, and a new page ends the old one's" {
+    provide { SceneLayer } {
+        let h = running()?
+        let engine = connect(proven("ads.example", 443, b"\x16\x03\x01"))
+        step(mut h, 3)?
+        verdict(asked(said()?)?[0].id, false, 0)
+        step(mut h, 1)?
+        assert Scene.look().sockets.len() == engine && Scene.look().sockets[engine - 1].closed
+        let waiting = connect(proven("cdn.example", 443, b"\x16\x03\x01"))
+        action(4, "https://overlay.example/a", false)
+        step(mut h, 3)?
+        let old = asked(said()?)?
+        assert old.len() == 2
+        order(BROWSER_OUT_NAVIGATE, 2, b"https://overlay.example/next")
+        step(mut h, 1)?
+        let s = Scene.look()
+        assert s.sockets[waiting - 1].closed && s.decisions.contains(Decision { ticket: 4, allow: false })
+        // A late verdict finds nothing to open.
+        for ask in old { verdict(ask.id, true, 1000) }
+        step(mut h, 2)?
+        assert Scene.look().sockets.len() == waiting
+        order(BROWSER_OUT_NAVIGATE, 2, b"https://overlay.example/again")
+        assert ended(try step(mut h, 1)) == .Some(.Protocol)
+    }
+}
+
+test "webkit component: pictures belong to the committed page and unchanged ones are not repeated" {
+    provide { SceneLayer } {
+        let h = running()?
+        let before = Scene.look().shots
+        step(mut h, 3)?
+        assert Scene.look().shots == before
+        happen(.Committed { page: 3 })
+        happen(.Finished { page: 3 })
+        // The outcome leaves first, and then a picture is asked for.
+        step(mut h, 2)?
+        assert Scene.look().shots == before + 1 && outcomes(said()?) == [0u32]
+        let red: Vec<u8> = []
+        for _ in 0..8 { red.push_bytes([0u8, 0, 128, 128]) }
+        happen(.Picture { pixels: .Some(red.clone()) })
+        step(mut h, 1)?
+        let records = said()?
+        assert records.len() == 1 && records[0].kind == BROWSER_IN_FRAME && records[0].generation == 1
+        // The host turns it into straight RGBA.
+        let body = records[0].body.clone()
+        let stamp = wire_frame(mut body)?
+        assert stamp.sequence == 1 && stamp.bgra && stamp.premultiplied && stamp.duration_ns == 33_333_333
+        straight_rgba(mut body[0..], stamp.bgra, stamp.premultiplied, false)
+        assert body[0..4].to_vec() == [255u8, 0, 0, 128]
+        step(mut h, 40)?
+        assert Scene.look().shots == before + 2
+        happen(.Picture { pixels: .Some(red.clone()) })
+        step(mut h, 1)?
+        assert said()?.is_empty()
+        // One asked for before a new page is not shown as the new page.
+        step(mut h, 40)?
+        order(BROWSER_OUT_NAVIGATE, 2, b"https://overlay.example/next")
+        step(mut h, 6)?
+        happen(.Picture { pixels: .Some(red.clone()) })
+        step(mut h, 1)?
+        assert said()?.is_empty()
+    }
+}
+
+test "webkit component: error pages, crashes, sound and stray input" {
+    provide { SceneLayer } {
+        let h = running()?
+        happen(.Response { ticket: 5, main: true, status: 503, shown: true })
+        happen(.Response { ticket: 6, main: false, status: 404, shown: true })
+        happen(.Failed { page: 3 })
+        step(mut h, 1)?
+        assert Scene.look().decisions == [Decision { ticket: 5, allow: false }, Decision { ticket: 6, allow: true }]
+        assert outcomes(said()?) == [1u32]
+        happen(.Gone)
+        step(mut h, 1)?
+        assert outcomes(said()?) == [1u32]
+        let body = input_body(.PointerMove { x: 3, y: 1 }, default_browser_limits()) ?? []
+        order(BROWSER_OUT_INPUT, 1, body)
+        order(BROWSER_OUT_PING, 1, b"\x07\x00\x00\x00\x00\x00\x00\x00")
+        step(mut h, 1)?
+        assert Scene.look().inputs == [WebkitInput.Move { x: 3, y: 1 }]
+        let pong = said()?
+        assert pong.len() == 1 && pong[0].kind == BROWSER_IN_PONG && std.bytes.load_u64_le(pong[0].body, 0) == 7
+        Scene.with { mut s => s.closed = true }
+        assert ended(try step(mut h, 1)) == .Some(.Done)
+    }
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_tests(mut h)?
+        order(BROWSER_OUT_CONFIGURE, 0, configure_body(11))
+        assert ended(try step(mut h, 1)) == .Some(.Unsupported)
+    }
+}
+
+test "webkit component: a host that did not accept approval by connection gets no page" {
+    provide { SceneLayer } {
+        let h = WebkitHelper.start()?
+        pass_tests(mut h)?
+        order(BROWSER_OUT_CONFIGURE, 0, configure_body(5))
+        order(BROWSER_OUT_NAVIGATE, 1, b"https://overlay.example/")
+        assert ended(try step(mut h, 1)) == .Some(.Unsupported)
+        assert Scene.look().loads.len() == 1 && Scene.look().looks == 0
+    }
+}
+
+test "webkit component: the look can change on a running page, and nothing else can" {
+    provide { SceneLayer } {
+        let h = running()?
+        let larger = configure_body(13)
+        larger.put_u32_le(16, 200)
+        larger.push_str("body{color:red}")
+        order(BROWSER_OUT_CONFIGURE, 1, larger)
+        step(mut h, 1)?
+        assert Scene.look().looks == 2 && Scene.look().loads.len() == 2
+        order(BROWSER_OUT_CONFIGURE, 1, configure_body(12))
+        assert ended(try step(mut h, 1)) == .Some(.Protocol)
+    }
+}
+
+test "webkit component: the proxy serves only a caller with this launch's password" {
+    provide { SceneLayer } {
+        let h = running()?
+        let secret = Scene.look().secret
+        assert secret.len() == 64 && secret.starts_with("a0a7ae")
+        let good = proven("cdn.example", 443, b"\x16\x03\x01")
+        let wrong = good.clone()
+        wrong[20] = 'x'
+        let unnamed = good.clone()
+        unnamed[8] = 'x'
+        let open = b"\x05\x01\x00".to_vec()
+        open.push_bytes(socks("cdn.example", 443, b"\x16\x03\x01"))
+        for bytes in [wrong, unnamed, open] {
+            let caller = connect(bytes)
+            step(mut h, 2)?
+            let s = Scene.look()
+            assert s.sockets[caller - 1].closed && s.names.is_empty()
+        }
+        // One that says nothing soon gives up its place.
+        let silent = connect(b"\x05")
+        step(mut h, 1)?
+        assert !Scene.look().sockets[silent - 1].closed
+        Scene.with { mut s => s.now_ns += 2_100_000_000 }
+        step(mut h, 1)?
+        assert Scene.look().sockets[silent - 1].closed
+        assert asked(said()?)?.is_empty()
+        let caller = connect(good)
+        step(mut h, 3)?
+        assert asked(said()?)?.len() == 1 && !Scene.look().sockets[caller - 1].closed
+        assert Scene.look().sockets[caller - 1].written.view_of().starts_with(b"\x05\x02\x01\x00\x05\x00")
+    }
+    for n in 0..13 { assert socks_proof(b"\x01\x07freemix\x03abc"[0..n], "abc") == .More }
+    assert socks_proof(b"\x01\x07freemix\x03abc", "abc") == .Right { used: 13 }
+    assert socks_proof(b"\x01\x07freemix\x00", "") == .Wrong
+}
+
+test "webkit component: private and internal networks are refused before and after their names resolve" {
+    provide { SceneLayer } {
+        let h = running()?
+        let names = ["nas.local", "intranet", "wiki.corp", "db.internal", "192.168.1.4", "10.0.0.1", "[fd00::1]", "100.64.0.9"]
+        for i in 0..names.len() {
+            let _ = connect(proven(names[i], 443, b"\x16\x03\x01"))
+            action(i + 1, "https://${names[i]}/", true)
+        }
+        step(mut h, 2)?
+        assert Scene.look().names.is_empty() && asked(said()?)?.is_empty()
+        for d in Scene.look().decisions { assert !d.allow }
+        assert Scene.look().decisions.len() == names.len()
+        // One private answer among public ones refuses the name.
+        Scene.with { mut s => s.answer = ["93.184.216.34", "10.0.0.8"] }
+        let engine = connect(proven("cdn.example", 443, b"\x16\x03\x01"))
+        action(50, "https://overlay.example/", true)
+        step(mut h, 3)?
+        assert Scene.look().names.len() == 2 && asked(said()?)?.is_empty()
+        assert Scene.look().sockets[engine - 1].closed && !Scene.look().decisions[names.len()].allow
+    }
+}
+
+test "webkit component: custom CSS cannot leave its string" {
+    let script = webkit_css_script("a::after{content:\"');x\\\"\"}\n")
+    assert script.contains("textContent=\"a::after{content:\\\"');x")
+    assert !script.contains("\n") && script.starts_with("(()=>{let s=globalThis.freemixStyle;")
+}

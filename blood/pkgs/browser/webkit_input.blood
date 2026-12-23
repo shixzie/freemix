@@ -1,0 +1,192 @@
+namespace freemix.browser
+
+// DOM key codes as macOS key codes, for a US layout. Command keys are left
+// out: a page must never reach this machine's clipboard or menus.
+
+@derive(Copy, Eq, Show)
+pub struct WebkitKey {
+    pub code: u16
+    /// The character without and with Shift, as a code point. Zero for a modifier.
+    pub plain: u32
+    pub shifted: u32
+    /// The AppKit modifier flag, for a modifier key.
+    pub flag: u64
+}
+
+priv const WEBKIT_SHIFT: u64 = 0x2_0000
+priv const WEBKIT_CONTROL: u64 = 0x4_0000
+priv const WEBKIT_OPTION: u64 = 0x8_0000
+
+priv fn webkit_char_key(code: u16, plain: u32, shifted: u32) -> Option<WebkitKey> {
+    .Some(WebkitKey { code, plain, shifted, flag: 0 })
+}
+
+priv fn webkit_same_key(code: u16, char: u32) -> Option<WebkitKey> { webkit_char_key(code, char, char) }
+
+priv fn webkit_modifier(code: u16, flag: u64) -> Option<WebkitKey> {
+    .Some(WebkitKey { code, plain: 0, shifted: 0, flag })
+}
+
+priv fn webkit_letter(letter: u8) -> Option<WebkitKey> {
+    let codes: [u16; 26] = [
+        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
+    ]
+    if letter < 'A' || letter > 'Z' { return .None }
+    webkit_char_key(codes[(letter - 'A').to_u64()], letter.to_u32() + 32, letter.to_u32())
+}
+
+priv fn webkit_digit(digit: u8) -> Option<WebkitKey> {
+    let codes: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
+    let shifted = b")!@#$%^&*("
+    if digit < '0' || digit > '9' { return .None }
+    let i = (digit - '0').to_u64()
+    webkit_char_key(codes[i], digit.to_u32(), shifted[i].to_u32())
+}
+
+/// The macOS key of a DOM `code`, or None for one that is not sent.
+pub fn webkit_key(code: str) -> Option<WebkitKey> {
+    let bytes = std.bytes.of_str(code)
+    if bytes.len() == 4 && code.starts_with("Key") { return webkit_letter(bytes[3]) }
+    if bytes.len() == 6 && code.starts_with("Digit") { return webkit_digit(bytes[5]) }
+    if bytes.len() == 7 && code.starts_with("Numpad") {
+        let codes: [u16; 10] = [82, 83, 84, 85, 86, 87, 88, 89, 91, 92]
+        if bytes[6] < '0' || bytes[6] > '9' { return .None }
+        return webkit_same_key(codes[(bytes[6] - '0').to_u64()], bytes[6].to_u32())
+    }
+    match code {
+        "Space" => webkit_same_key(49, 32),
+        "Enter" => webkit_same_key(36, 13),
+        "NumpadEnter" => webkit_same_key(76, 3),
+        "Tab" => webkit_char_key(48, 9, 25),
+        "Backspace" => webkit_same_key(51, 127),
+        "Escape" => webkit_same_key(53, 27),
+        "Minus" => webkit_char_key(27, 45, 95),
+        "Equal" => webkit_char_key(24, 61, 43),
+        "BracketLeft" => webkit_char_key(33, 91, 123),
+        "BracketRight" => webkit_char_key(30, 93, 125),
+        "Backslash" => webkit_char_key(42, 92, 124),
+        "Semicolon" => webkit_char_key(41, 59, 58),
+        "Quote" => webkit_char_key(39, 39, 34),
+        "Backquote" => webkit_char_key(50, 96, 126),
+        "Comma" => webkit_char_key(43, 44, 60),
+        "Period" => webkit_char_key(47, 46, 62),
+        "Slash" => webkit_char_key(44, 47, 63),
+        "NumpadDecimal" => webkit_same_key(65, 46),
+        "NumpadAdd" => webkit_same_key(69, 43),
+        "NumpadSubtract" => webkit_same_key(78, 45),
+        "NumpadMultiply" => webkit_same_key(67, 42),
+        "NumpadDivide" => webkit_same_key(75, 47),
+        "ArrowUp" => webkit_same_key(126, 0xF700),
+        "ArrowDown" => webkit_same_key(125, 0xF701),
+        "ArrowLeft" => webkit_same_key(123, 0xF702),
+        "ArrowRight" => webkit_same_key(124, 0xF703),
+        "F1" => webkit_same_key(122, 0xF704),
+        "F2" => webkit_same_key(120, 0xF705),
+        "F3" => webkit_same_key(99, 0xF706),
+        "F4" => webkit_same_key(118, 0xF707),
+        "F5" => webkit_same_key(96, 0xF708),
+        "F6" => webkit_same_key(97, 0xF709),
+        "F7" => webkit_same_key(98, 0xF70A),
+        "F8" => webkit_same_key(100, 0xF70B),
+        "F9" => webkit_same_key(101, 0xF70C),
+        "F10" => webkit_same_key(109, 0xF70D),
+        "F11" => webkit_same_key(103, 0xF70E),
+        "F12" => webkit_same_key(111, 0xF70F),
+        "Delete" => webkit_same_key(117, 0xF728),
+        "Home" => webkit_same_key(115, 0xF729),
+        "End" => webkit_same_key(119, 0xF72B),
+        "PageUp" => webkit_same_key(116, 0xF72C),
+        "PageDown" => webkit_same_key(121, 0xF72D),
+        "ShiftLeft" => webkit_modifier(56, WEBKIT_SHIFT),
+        "ShiftRight" => webkit_modifier(60, WEBKIT_SHIFT),
+        "ControlLeft" => webkit_modifier(59, WEBKIT_CONTROL),
+        "ControlRight" => webkit_modifier(62, WEBKIT_CONTROL),
+        "AltLeft" => webkit_modifier(58, WEBKIT_OPTION),
+        "AltRight" => webkit_modifier(61, WEBKIT_OPTION),
+        _ => .None,
+    }
+}
+
+/// UTF-8 of a code point below 0x10000, for the text of a key event.
+pub fn webkit_key_text(char: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if char < 0x80 {
+        out.push_byte(char.to_u8())
+    } else if char < 0x800 {
+        out.push_byte((0xC0 | (char >> 6)).to_u8())
+        out.push_byte((0x80 | (char & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xE0 | ((char >> 12) & 0xF)).to_u8())
+        out.push_byte((0x80 | ((char >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (char & 0x3F)).to_u8())
+    }
+    out
+}
+
+/// Held keys and clicks, so that Shift and double clicks work.
+priv struct WebkitHands {
+    held: Vec<u16> = []
+    flags: u64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    click_ms: u64 = 0
+    click_x: i64 = 0
+    click_y: i64 = 0
+    click_button: u32 = 0
+    clicks: i64 = 0
+}
+
+priv fn webkit_near(a: i64, b: i64) -> bool { a - b <= 4 && b - a <= 4 }
+
+/// Turns one host record into an engine event. None is for one to ignore.
+priv fn webkit_event(mut hands: WebkitHands, setup: WebkitSetup, order: WebkitOrder, now_ms: u64) -> Option<WebkitInput>
+    fails { BrowserFault } {
+    let .Input { tag, pressed, x, y, button, text } = order else { return .None }
+    if tag < 2 && (x < 0 || y < 0 || x >= setup.width.to_i64() || y >= setup.height.to_i64()) { fail BrowserFault.Protocol }
+    if tag < 2 {
+        hands.x = x
+        hands.y = y
+    }
+    match tag {
+        0 => .Some(WebkitInput.Move { x, y }),
+        1 => {
+            if pressed {
+                let again = now_ms.saturating_sub(hands.click_ms) <= 500 && button == hands.click_button &&
+                    webkit_near(x, hands.click_x) && webkit_near(y, hands.click_y)
+                hands.clicks = if again && hands.clicks < 3 { hands.clicks + 1 } else { 1 }
+                hands.click_ms = now_ms
+                hands.click_x = x
+                hands.click_y = y
+                hands.click_button = button
+            }
+            .Some(WebkitInput.Button { x, y, button, down: pressed, clicks: std.num.max<i64>(hands.clicks, 1) })
+        }
+        2 => .Some(WebkitInput.Scroll { x: hands.x, y: hands.y, dx: x, dy: y }),
+        3 => {
+            let .Some(key) = webkit_key(text) else { return .None }
+            let kept: Vec<u16> = []
+            for code in hands.held { if code != key.code { kept.push(code) } }
+            if pressed && key.flag != 0 { kept.push(key.code) }
+            hands.held = kept
+            if key.flag != 0 {
+                // Either key of a pair keeps its flag on.
+                let on = pressed
+                for name in ["ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight"] {
+                    if webkit_key(name) is .Some(other) {
+                        if other.flag == key.flag && hands.held.contains(other.code) { on = true }
+                    }
+                }
+                hands.flags = if on { hands.flags | key.flag } else { hands.flags & ~key.flag }
+            }
+            .Some(WebkitInput.Key { key, down: pressed, flags: hands.flags })
+        }
+        4 => if text.len() == 0 { fail BrowserFault.Protocol } else { .Some(WebkitInput.Text(text.clone())) },
+        _ => {
+            if !pressed {
+                hands.held.clear()
+                hands.flags = 0
+            }
+            .Some(WebkitInput.Focus(pressed))
+        }
+    }
+}

@@ -1,0 +1,404 @@
+namespace freemix_capture_node
+
+// System calls of the browser helper. The package manifest must list every
+// symbol, class and selector below. WebKit and AppKit are opened only when the
+// helper runs, so relaying cameras never loads a browser engine.
+
+@derive(Copy, Eq)
+@repr(transparent)
+priv struct KitObj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct KitSpot { priv x: f64, priv y: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct KitArea { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct KitRange { priv at: u64, priv length: u64 }
+
+@target(os: "macos")
+pub extern service WebkitSys {
+    priv fn kit_main_thread() -> i32 = "pthread_main_np";
+    priv fn kit_open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn kit_symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn kit_pool() -> KitObj = "objc_autoreleasePoolPush";
+    priv fn kit_drain(pool: KitObj) = "objc_autoreleasePoolPop";
+    priv fn kit_retain(obj: u64) -> u64 = "objc_retain";
+    priv fn kit_release(obj: u64) = "objc_release";
+    priv fn kit_class(name: std.ffi.CStr) -> Option<KitObj> = "objc_getClass";
+    priv fn kit_selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn kit_new_class(parent: KitObj, name: std.ffi.CStr, extra: u64) -> Option<KitObj> = "objc_allocateClassPair";
+    priv fn kit_add_method(cls: KitObj, selector: u64, code: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    priv fn kit_register(cls: KitObj) = "objc_registerClassPair";
+    priv fn kit_instance(cls: KitObj, extra: u64) -> Option<KitObj> = "class_createInstance";
+    priv fn kit_extra(obj: u64) -> std.ffi.MutPtr<u64> = "object_getIndexedIvars";
+    priv fn kit_memory(count: u64, size: u64) -> std.ffi.MutPtr<u64> = "calloc";
+    priv fn kit_free(memory: std.ffi.MutPtr<u64>) = "free";
+    priv fn kit_copy_out(@ptr mut out: [u8], from: KitObj, count: u64) -> KitObj = "memcpy";
+    priv fn kit_block_copy(block: u64) -> u64 = "_Block_copy";
+    priv fn kit_block_release(block: u64) = "_Block_release";
+    @c_symbol("_NSConcreteGlobalBlock")
+    priv fn kit_global_block() -> std.ffi.Ptr<u8>;
+    @indirect priv fn kit_answer(code: u64, block: u64, answer: i64);
+    @indirect priv fn kit_endpoint(code: u64, host: u64, port: u64) -> u64;
+    @indirect priv fn kit_socks(code: u64, endpoint: u64) -> u64;
+    @indirect priv fn kit_set_password(code: u64, proxy: u64, user: u64, password: u64);
+    @indirect priv fn kit_set_failover(code: u64, proxy: u64, allowed: u8);
+    @indirect priv fn kit_get_failover(code: u64, proxy: u64) -> u8;
+
+    @c_symbol("freemix_webkit_action")
+    priv fn kit_on_action() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_response")
+    priv fn kit_on_response() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_started")
+    priv fn kit_on_started() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_committed")
+    priv fn kit_on_committed() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_finished")
+    priv fn kit_on_finished() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_failed")
+    priv fn kit_on_failed() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_gone")
+    priv fn kit_on_gone() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_capture")
+    priv fn kit_on_capture() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, i64, u64) -> ()>;
+    @c_symbol("freemix_webkit_place")
+    priv fn kit_on_place() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>;
+    @c_symbol("freemix_webkit_yes")
+    priv fn kit_on_yes() -> std.ffi.CFn<fn(u64, u64) -> u8>;
+    @c_symbol("freemix_webkit_done")
+    priv fn kit_on_done() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+
+    @objc("alloc") priv fn alloc(cls: KitObj) -> KitObj;
+    @objc("init") priv fn init(obj: KitObj) -> KitObj;
+    @objc("autorelease") priv fn autorelease(obj: KitObj) -> KitObj;
+    @objc("respondsToSelector:") priv fn responds(obj: KitObj, selector: u64) -> bool;
+    @objc("initWithBytes:length:encoding:")
+    priv fn string(obj: KitObj, @ptr data: [u8], length: u64, encoding: u64) -> KitObj;
+    @objc("lengthOfBytesUsingEncoding:") priv fn string_length(s: KitObj, encoding: u64) -> u64;
+    @objc("getCString:maxLength:encoding:")
+    priv fn c_string(s: KitObj, @ptr mut out: [u8], capacity: u64, encoding: u64) -> bool;
+    @objc("arrayWithObject:") priv fn array(cls: KitObj, item: KitObj) -> KitObj;
+    @objc("count") priv fn count(list: KitObj) -> u64;
+    @objc("numberWithDouble:") priv fn number(cls: KitObj, value: f64) -> KitObj;
+    @objc("dateWithTimeIntervalSinceNow:") priv fn date(cls: KitObj, seconds: f64) -> KitObj;
+    @objc("processInfo") priv fn process(cls: KitObj) -> KitObj;
+    @objc("systemUptime") priv fn uptime(process: KitObj) -> f64;
+    @objc("globallyUniqueString") priv fn unique(process: KitObj) -> KitObj;
+    @objc("defaultManager") priv fn files(cls: KitObj) -> KitObj;
+    @objc("temporaryDirectory") priv fn temporary(files: KitObj) -> KitObj;
+    @objc("URLByAppendingPathComponent:isDirectory:") priv fn child(url: KitObj, name: KitObj, directory: bool) -> KitObj;
+    @objc("createDirectoryAtURL:withIntermediateDirectories:attributes:error:")
+    priv fn make_directory(files: KitObj, url: KitObj, parents: bool, attributes: Option<KitObj>, error: u64) -> bool;
+    @objc("removeItemAtURL:error:") priv fn remove(files: KitObj, url: KitObj, error: u64) -> bool;
+    @objc("URLWithString:") priv fn url(cls: KitObj, text: KitObj) -> Option<KitObj>;
+    @objc("requestWithURL:") priv fn request(cls: KitObj, url: KitObj) -> KitObj;
+    @objc("absoluteString") priv fn url_text(url: KitObj) -> Option<KitObj>;
+
+    @objc("sharedApplication") priv fn application(cls: KitObj) -> KitObj;
+    @objc("setActivationPolicy:") priv fn policy(app: KitObj, policy: i64) -> bool;
+    @objc("finishLaunching") priv fn launch(app: KitObj);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    priv fn next_event(app: KitObj, mask: u64, until: KitObj, mode: KitObj, dequeue: bool) -> Option<KitObj>;
+    @objc("sendEvent:") priv fn send(app: KitObj, event: KitObj);
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    priv fn window(obj: KitObj, move area: KitArea, mask: u64, backing: u64, later: bool) -> Option<KitObj>;
+    @objc("setReleasedWhenClosed:") priv fn release_on_close(win: KitObj, flag: bool);
+    @objc("setOpaque:") priv fn opaque(win: KitObj, flag: bool);
+    @objc("clearColor") priv fn clear(cls: KitObj) -> KitObj;
+    @objc("setBackgroundColor:") priv fn background(win: KitObj, color: KitObj);
+    @objc("setHasShadow:") priv fn shadow(win: KitObj, flag: bool);
+    @objc("setIgnoresMouseEvents:") priv fn ignore_mouse(win: KitObj, flag: bool);
+    @objc("setCanHide:") priv fn can_hide(win: KitObj, flag: bool);
+    @objc("setCollectionBehavior:") priv fn behavior(win: KitObj, flags: u64);
+    @objc("setContentView:") priv fn content(win: KitObj, view: KitObj);
+    @objc("setContentSize:") priv fn resize(win: KitObj, move size: KitSpot);
+    @objc("orderFrontRegardless") priv fn order_front(win: KitObj);
+    @objc("windowNumber") priv fn window_number(win: KitObj) -> i64;
+    @objc("makeFirstResponder:") priv fn respond(win: KitObj, view: Option<KitObj>) -> bool;
+
+    @objc("nonPersistentDataStore") priv fn private_store(cls: KitObj) -> KitObj;
+    @objc("isPersistent") priv fn persistent(store: KitObj) -> bool;
+    @objc("setProxyConfigurations:") priv fn set_proxies(store: KitObj, list: KitObj);
+    @objc("proxyConfigurations") priv fn proxies(store: KitObj) -> Option<KitObj>;
+    @objc("setWebsiteDataStore:") priv fn set_store(config: KitObj, store: KitObj);
+    @objc("defaultWebpagePreferences") priv fn page_preferences(config: KitObj) -> KitObj;
+    @objc("setLockdownModeEnabled:") priv fn set_lockdown(preferences: KitObj, on: bool);
+    @objc("isLockdownModeEnabled") priv fn lockdown(preferences: KitObj) -> bool;
+    @objc("preferences") priv fn preferences(config: KitObj) -> KitObj;
+    @objc("setJavaScriptCanOpenWindowsAutomatically:") priv fn set_popups(preferences: KitObj, on: bool);
+    @objc("setMediaTypesRequiringUserActionForPlayback:") priv fn set_autoplay(config: KitObj, blocked: u64);
+    @objc("setAllowsAirPlayForMediaPlayback:") priv fn set_airplay(config: KitObj, on: bool);
+    @objc("userContentController") priv fn content_of(config: KitObj) -> KitObj;
+    @objc("initWithSource:injectionTime:forMainFrameOnly:")
+    priv fn script(obj: KitObj, source: KitObj, time: i64, main: bool) -> KitObj;
+    @objc("defaultClientWorld") priv fn client_world(cls: KitObj) -> KitObj;
+    @objc("initWithSource:injectionTime:forMainFrameOnly:inContentWorld:")
+    priv fn script_in(obj: KitObj, source: KitObj, time: i64, main: bool, world: KitObj) -> KitObj;
+    @objc("addUserScript:") priv fn add_script(content: KitObj, script: KitObj);
+    @objc("removeAllUserScripts") priv fn drop_scripts(content: KitObj);
+    @objc("evaluateJavaScript:inFrame:inContentWorld:completionHandler:")
+    priv fn run_script(view: KitObj, source: KitObj, frame: Option<KitObj>, world: KitObj, done: u64);
+    @objc("storeWithURL:") priv fn rule_store(cls: KitObj, url: KitObj) -> Option<KitObj>;
+    @objc("compileContentRuleListForIdentifier:encodedContentRuleList:completionHandler:")
+    priv fn compile_rules(store: KitObj, name: KitObj, rules: KitObj, done: u64);
+    @objc("addContentRuleList:") priv fn add_rules(content: KitObj, rules: KitObj);
+
+    @objc("initWithFrame:configuration:") priv fn view(obj: KitObj, move area: KitArea, config: KitObj) -> Option<KitObj>;
+    @objc("setNavigationDelegate:") priv fn set_navigation(view: KitObj, delegate: KitObj);
+    @objc("setUIDelegate:") priv fn set_ui(view: KitObj, delegate: KitObj);
+    @objc("_setDrawsBackground:") priv fn draw_background(view: KitObj, on: bool);
+    @objc("_setWindowOcclusionDetectionEnabled:") priv fn watch_occlusion(view: KitObj, on: bool);
+    @objc("_setPageMuted:") priv fn mute(view: KitObj, what: u64);
+    @objc("setPageZoom:") priv fn zoom(view: KitObj, factor: f64);
+    @objc("loadRequest:") priv fn load_request(view: KitObj, request: KitObj) -> Option<KitObj>;
+    @objc("loadHTMLString:baseURL:") priv fn load_text(view: KitObj, html: KitObj, base: Option<KitObj>) -> Option<KitObj>;
+    @objc("stopLoading") priv fn stop_loading(view: KitObj);
+    @objc("setSnapshotWidth:") priv fn snapshot_width(config: KitObj, width: KitObj);
+    @objc("takeSnapshotWithConfiguration:completionHandler:")
+    priv fn take_snapshot(view: KitObj, config: KitObj, done: u64);
+
+    @objc("request") priv fn action_request(action: KitObj) -> KitObj;
+    @objc("URL") priv fn request_url(request: KitObj) -> Option<KitObj>;
+    @objc("targetFrame") priv fn target(action: KitObj) -> Option<KitObj>;
+    @objc("isMainFrame") priv fn main_frame(frame: KitObj) -> bool;
+    @objc("shouldPerformDownload") priv fn download(action: KitObj) -> bool;
+    @objc("response") priv fn response(navigation: KitObj) -> KitObj;
+    @objc("isForMainFrame") priv fn for_main(navigation: KitObj) -> bool;
+    @objc("canShowMIMEType") priv fn can_show(navigation: KitObj) -> bool;
+    @objc("statusCode") priv fn status(response: KitObj) -> i64;
+
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    priv fn mouse(cls: KitObj, kind: u64, move at: KitSpot, flags: u64, time: f64, window: i64, context: Option<KitObj>,
+        number: i64, clicks: i64, pressure: f32) -> Option<KitObj>;
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    priv fn key(cls: KitObj, kind: u64, move at: KitSpot, flags: u64, time: f64, window: i64, context: Option<KitObj>,
+        text: KitObj, plain: KitObj, again: bool, code: u16) -> Option<KitObj>;
+    @objc("eventWithCGEvent:") priv fn event_of(cls: KitObj, event: KitObj) -> Option<KitObj>;
+    @objc("mouseMoved:") priv fn mouse_moved(view: KitObj, event: KitObj);
+    @objc("mouseDown:") priv fn mouse_down(view: KitObj, event: KitObj);
+    @objc("mouseUp:") priv fn mouse_up(view: KitObj, event: KitObj);
+    @objc("mouseDragged:") priv fn mouse_dragged(view: KitObj, event: KitObj);
+    @objc("rightMouseDown:") priv fn right_down(view: KitObj, event: KitObj);
+    @objc("rightMouseUp:") priv fn right_up(view: KitObj, event: KitObj);
+    @objc("rightMouseDragged:") priv fn right_dragged(view: KitObj, event: KitObj);
+    @objc("otherMouseDown:") priv fn other_down(view: KitObj, event: KitObj);
+    @objc("otherMouseUp:") priv fn other_up(view: KitObj, event: KitObj);
+    @objc("scrollWheel:") priv fn scroll(view: KitObj, event: KitObj);
+    @objc("keyDown:") priv fn key_down(view: KitObj, event: KitObj);
+    @objc("keyUp:") priv fn key_up(view: KitObj, event: KitObj);
+    @objc("flagsChanged:") priv fn flags_changed(view: KitObj, event: KitObj);
+    @objc("insertText:replacementRange:") priv fn insert(view: KitObj, text: KitObj, move range: KitRange);
+
+    // These only build events. Nothing is posted to the system.
+    priv fn cg_scroll(source: u64, unit: u32, wheels: u32, first: i32, second: i32, third: i32) -> Option<KitObj> = "CGEventCreateScrollWheelEvent2";
+    priv fn cg_mouse(source: u64, kind: u32, move at: KitSpot, button: u32) -> Option<KitObj> = "CGEventCreateMouseEvent";
+    priv fn cg_place(event: KitObj, move at: KitSpot) = "CGEventSetLocation";
+    priv fn cg_main_display() -> u32 = "CGMainDisplayID";
+    priv fn cg_bounds(display: u32) -> KitArea = "CGDisplayBounds";
+    priv fn cf_release(obj: KitObj) = "CFRelease";
+
+    @objc("CGImageForProposedRect:context:hints:")
+    priv fn cg_image(image: KitObj, area: u64, context: Option<KitObj>, hints: Option<KitObj>) -> Option<KitObj>;
+    priv fn cg_color(name: KitObj) -> Option<KitObj> = "CGColorSpaceCreateWithName";
+    priv fn cg_canvas(memory: u64, width: u64, height: u64, bits: u64, row: u64, space: KitObj, info: u32) -> Option<KitObj> = "CGBitmapContextCreate";
+    priv fn cg_blend(canvas: KitObj, mode: i32) = "CGContextSetBlendMode";
+    priv fn cg_clear(canvas: KitObj, move area: KitArea) = "CGContextClearRect";
+    priv fn cg_draw(canvas: KitObj, move area: KitArea, image: KitObj) = "CGContextDrawImage";
+    priv fn cg_pixels(canvas: KitObj) -> Option<KitObj> = "CGBitmapContextGetData";
+
+    priv fn net_socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    priv fn net_bind(fd: i32, address: std.os.SockAddrIn, size: u32) -> i32 fails { std.os.Errno } = "bind";
+    priv fn net_listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    priv fn net_name(fd: i32, mut address: std.os.SockAddrIn, @ptr mut size: [u32]) -> i32 fails { std.os.Errno } = "getsockname";
+    priv fn net_accept(fd: i32, address: u64, size: u64) -> i32 fails { std.os.Errno } = "accept";
+    priv fn net_connect(fd: i32, address: std.os.SockAddrIn, size: u32) -> i32 fails { std.os.Errno } = "connect";
+    priv fn net_option(fd: i32, level: i32, name: i32, @ptr value: [i32], size: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    priv fn net_error(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut size: [u32]) -> i32 fails { std.os.Errno } = "getsockopt";
+    priv fn net_read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn net_write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write";
+    priv fn net_shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown";
+    priv fn net_close(fd: i32) -> i32 = "close";
+
+    priv fn dns_lookup(@ptr mut out: [u64], flags: u32, interface: u32, protocol: u32, host: std.ffi.CStr,
+        reply: std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u32, std.ffi.MutPtr<u64>) -> ()>, context: std.ffi.MutPtr<u64>) -> i32 = "DNSServiceGetAddrInfo";
+    priv fn dns_socket(service: u64) -> i32 = "DNSServiceRefSockFD";
+    priv fn dns_process(service: u64) -> i32 = "DNSServiceProcessResult";
+    priv fn dns_end(service: u64) = "DNSServiceRefDeallocate";
+    @c_symbol("freemix_webkit_address")
+    priv fn dns_on_address() -> std.ffi.CFn<fn(u64, u32, u32, i32, u64, u64, u32, std.ffi.MutPtr<u64>) -> ()>;
+}
+
+// ------------------------------------------------------------- callbacks
+//
+// WebKit calls these on the main thread, from inside `turn` or another engine
+// call that already holds the layer's lock. They only write to C memory, which
+// `event` reads later. The memory lives as long as the process.
+//
+// Mail: words written, words read, lost, unused, then slots of three words.
+
+priv const MAIL_SLOTS: u64 = 256
+priv const MAIL_WORDS: u64 = 4 + MAIL_SLOTS * 3
+
+priv const MAIL_ACTION: u64 = 1
+priv const MAIL_RESPONSE: u64 = 2
+priv const MAIL_STARTED: u64 = 3
+priv const MAIL_COMMITTED: u64 = 4
+priv const MAIL_FINISHED: u64 = 5
+priv const MAIL_FAILED: u64 = 6
+priv const MAIL_GONE: u64 = 7
+priv const MAIL_PICTURE: u64 = 8
+priv const MAIL_RULES: u64 = 9
+
+/// False when the box is full, which the layer reports as an unfit engine.
+@overflow(wrap)
+priv fn mail_put(mail: std.ffi.MutPtr<u64>, kind: u64, a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let written = mail.read()
+    if written - mail.read_at(1) >= MAIL_SLOTS {
+        mail.write_at(2, 1)
+        return false
+    }
+    let at = 4 + (written % MAIL_SLOTS) * 3
+    mail.write_at(at, kind)
+    mail.write_at(at + 1, a)
+    mail.write_at(at + 2, b)
+    mail.write(written + 1)
+    true
+}
+
+priv fn mail_of(this: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe, WebkitSys } {
+    std.ffi.MutPtr.from_raw<u64>(WebkitSys.kit_extra(this).read())
+}
+
+/// Calls a block that takes one integer. Its code address is its third word.
+priv fn block_answer(block: u64, answer: i64) needs { std.Unsafe, WebkitSys } {
+    WebkitSys.kit_answer(std.ffi.Ptr.from_raw<u64>(block).read_at(2), block, answer)
+}
+
+/// Keeps the question and its handler until the verdict.
+priv fn mail_question(this: u64, kind: u64, subject: u64, handler: u64) needs { std.Unsafe, WebkitSys } {
+    let kept = WebkitSys.kit_retain(subject)
+    let block = WebkitSys.kit_block_copy(handler)
+    if !mail_put(mail_of(this), kind, kept, block) {
+        block_answer(block, 0)
+        WebkitSys.kit_block_release(block)
+        WebkitSys.kit_release(kept)
+    }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_action")
+pub fn webkit_on_action(this: u64, _cmd: u64, _view: u64, action: u64, handler: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { mail_question(this, MAIL_ACTION, action, handler) } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_response")
+pub fn webkit_on_response(this: u64, _cmd: u64, _view: u64, response: u64, handler: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { mail_question(this, MAIL_RESPONSE, response, handler) } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_started")
+pub fn webkit_on_started(this: u64, _cmd: u64, _view: u64, page: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } {
+        // Kept, so that its address cannot name another page.
+        if !mail_put(mail_of(this), MAIL_STARTED, WebkitSys.kit_retain(page), 0) { WebkitSys.kit_release(page) }
+    } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_committed")
+pub fn webkit_on_committed(this: u64, _cmd: u64, _view: u64, page: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { let _ = mail_put(mail_of(this), MAIL_COMMITTED, page, 0) } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_finished")
+pub fn webkit_on_finished(this: u64, _cmd: u64, _view: u64, page: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { let _ = mail_put(mail_of(this), MAIL_FINISHED, page, 0) } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_failed")
+pub fn webkit_on_failed(this: u64, _cmd: u64, _view: u64, page: u64, _error: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { let _ = mail_put(mail_of(this), MAIL_FAILED, page, 0) } }
+}
+
+@target(os: "macos")
+@c_fn("freemix_webkit_gone")
+pub fn webkit_on_gone(this: u64, _cmd: u64, _view: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { let _ = mail_put(mail_of(this), MAIL_GONE, 0, 0) } }
+}
+
+/// Camera and microphone: always denied, and never asked about on screen.
+@target(os: "macos")
+@c_fn("freemix_webkit_capture")
+pub fn webkit_on_capture(_this: u64, _cmd: u64, _view: u64, _origin: u64, _frame: u64, _kind: i64, handler: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { block_answer(handler, 2) } }
+}
+
+/// Location: the same.
+@target(os: "macos")
+@c_fn("freemix_webkit_place")
+pub fn webkit_on_place(_this: u64, _cmd: u64, _view: u64, _origin: u64, _frame: u64, handler: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } { block_answer(handler, 2) } }
+}
+
+/// The hidden window says that it is the key window, so that the page shows
+/// focus, without taking the keyboard from any real window.
+@target(os: "macos")
+@c_fn("freemix_webkit_yes")
+pub fn webkit_on_yes(_this: u64, _cmd: u64) -> u8 { 1 }
+
+/// The code of our own completion blocks. After its four standard words such a
+/// block holds the mail address and the kind to report.
+@target(os: "macos")
+@c_fn("freemix_webkit_done")
+pub fn webkit_on_done(block: u64, value: u64, error: u64) {
+    provide { std.Unsafe } { provide { WebkitSys } {
+        let words = std.ffi.Ptr.from_raw<u64>(block)
+        let kept = if value == 0 { 0 } else { WebkitSys.kit_retain(value) }
+        let sent = mail_put(std.ffi.MutPtr.from_raw<u64>(words.read_at(4)), words.read_at(5), kept, error)
+        if !sent && kept != 0 { WebkitSys.kit_release(kept) }
+    } }
+}
+
+// Address memory: count, answered families, more to come, failed, then three
+// words for each address: its family and sixteen octets.
+priv const ADDRESS_MAX: u64 = 16
+priv const ADDRESS_WORDS: u64 = 4 + ADDRESS_MAX * 3
+
+/// `DNSServiceGetAddrInfoReply`, called only from inside `dns_process`.
+@target(os: "macos")
+@c_fn("freemix_webkit_address")
+@overflow(wrap)
+pub fn webkit_on_address(_service: u64, flags: u32, _interface: u32, code: i32, _host: u64, address: u64, _ttl: u32,
+    context: std.ffi.MutPtr<u64>) {
+    provide { std.Unsafe } {
+        context.write_at(2, (flags & 1).to_u64())
+        if address == 0 {
+            context.write_at(3, 1)
+            return
+        }
+        let bytes = std.ffi.Ptr.from_raw<u8>(address)
+        let family = bytes.read_at(1)
+        if family != 2 && family != 30 { return }
+        context.write_at(1, context.read_at(1) | (if family == 2 { 1 } else { 2 }))
+        let count = context.read()
+        if code != 0 || flags & 2 == 0 || count >= ADDRESS_MAX { return }
+        let from: u64 = if family == 2 { 4 } else { 8 }
+        let size: u64 = if family == 2 { 4 } else { 16 }
+        let words: [u64; 2] = [0u64; 2]
+        for i in 0..size { words[i / 8] = words[i / 8] | (bytes.read_at(from + i).to_u64() << ((i % 8) * 8)) }
+        let at = 4 + count * 3
+        context.write_at(at, family.to_u64())
+        context.write_at(at + 1, words[0])
+        context.write_at(at + 2, words[1])
+        context.write(count + 1)
+    }
+}

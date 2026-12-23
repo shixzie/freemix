@@ -1,0 +1,20 @@
+namespace freemix_capture_node
+
+pub const WEBKIT_HELPER_HELP: str = "BROWSER HELPER\n  freemixd can run this program as its --browser-helper on macOS 14 or later.\n  FreeMix starts it by itself; it is not a command. WebKit cannot show single\n  requests, so each input also needs --browser-options ID=connections, which\n  approves connections by origin. It plays no sound and reaches no private\n  network."
+
+/// Whether `args`, without the program's name, are exactly what the FreeMix
+/// host passes to a browser helper.
+pub fn webkit_helper_asked(args: Vec<str>) -> bool {
+    args.len() == 1 && args[0] == freemix.browser.BROWSER_WIRE_ARGUMENT
+}
+
+/// Runs as a browser helper until the host is done with it. Call it on the main
+/// thread and before anything else: WebKit works nowhere else.
+pub fn webkit_helper_main() -> u8
+    needs { freemix.browser.WebkitEngine, freemix.browser.WebkitNet, freemix.browser.WebkitHost, std.sys.Random, std.sys.Stdio } {
+    let reason = freemix.browser.run_webkit_helper()
+    if reason == .Done { return 0 }
+    // One fixed word. The host counts these bytes and never shows them.
+    std.sys.Stdio.eprintln("freemix-browser: ${reason.token()}")
+    1
+}
