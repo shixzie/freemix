@@ -31,6 +31,10 @@ pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, in
     if !sounding(show, i) { return zeros(n) }
     let heard = a.channels[i].heard
     let samples = zeros(n)
+    if strip_feed(show, a.channels[i].source) is .Some(feed) {
+        peek_bus(a.buses, show, feed, a.channels[i].patch, mut samples[0..n])
+        return move samples
+    }
     for block in sources {
         if block.input == heard {
             if !well_formed(a, block, a.channels[i].source) { fail RenderError.Source { input } }
@@ -94,7 +98,8 @@ priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus:
 // their own picture, so they take the strip before that gate and, like the
 // aux sends, are not affected by somebody listening to a solo.
 priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, mut block: [f32], mut scratch: [f32],
-    mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut monitor: [f32], mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp) fails { RenderError } {
+    mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut buses: BusAudio, mut phones: Vec<Headphones>, mut monitor: [f32],
+    mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp) fails { RenderError } {
     delayed(mut ch.alignment, mut block, mut scratch)?
     process(mut ch.processor, mut block, mut scratch)?
     let fader = ch.group_gain * linear(strip.gain_millidb)
@@ -106,7 +111,8 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     ch.stereo = StereoPeaks {}
     if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
     if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }
-    let wanted = !is_silent(gate)
+    for h in mut phones { cue_headphones(mut h, k, block, l, r) }
+    let wanted = !is_silent(gate) || buses_want(buses, k)
     for lane in lanes { if !is_silent(lane.gains[k]) { wanted = true } }
     if !wanted || strip.muted || ch.group_mute {
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
@@ -117,6 +123,7 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
         scratch[2*f+1] = block[2*f+1] * r
     }
     for lane in mut lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
+    for lane in mut buses.lanes { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) }
     if is_silent(gate) {
         ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15)
         return
@@ -129,13 +136,19 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
         send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, 1.0, 1.0)
+        send(mut buses.dry, ch.heard, ch.patch.reads, 0, scratch, 1.0, 1.0)
     }
     for j in 0..strip.aux_sends.len() {
         let s = strip.aux_sends[j]
         if !s.enabled { continue }
         let g = linear(s.level_millidb)
-        if s.pre_fader { send(mut mixes, ch.heard, ch.patch.reads, j+1, block, g, g) }
-        else { send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g) }
+        if s.pre_fader {
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, block, g, g)
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, block, g, g)
+        } else {
+            send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+            send(mut buses.dry, ch.heard, ch.patch.reads, j+1, scratch, g, g)
+        }
     }
 }
 
@@ -165,22 +178,37 @@ priv fn finish_mix(mut mix: Mix, order: [freemix.audio.MixBus], routes: [freemix
 /// sources provide silence. Reject malformed blocks before touching history.
 /// Call master(), aux(), monitor() and output() for zero-copy stereo views.
 pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock]) -> RenderReport fails { RenderError } {
-    render_sources(mut a, show, sources, [], false)?
+    let phones: Vec<Headphones> = []
+    render_sources(mut a, show, sources, [], false, mut phones)?
 }
 
 pub fn LiveAudio.render_with_stingers(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
     tracks: [StingerSound]) -> RenderReport fails { RenderError } {
-    render_sources(mut a, show, sources, tracks, true)?
+    let phones: Vec<Headphones> = []
+    render_sources(mut a, show, sources, tracks, true, mut phones)?
+}
+
+/// `render_with_stingers`, and one block for each listener. The owner keeps
+/// the listeners, so they last through `rebuild`; an empty list costs nothing.
+/// Listening changes no sample of any other bus. Read `Headphones.block` after
+/// each call: it is empty if the tick failed, or if only that listener did,
+/// which never fails the tick. After `Topology`, rebuild and call again.
+pub fn LiveAudio.render_with_headphones(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
+    tracks: [StingerSound], mut phones: Vec<Headphones>) -> RenderReport fails { RenderError } {
+    render_sources(mut a, show, sources, tracks, true, mut phones)?
 }
 
 priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
-    tracks: [StingerSound], generated: bool) -> RenderReport fails { RenderError } {
+    tracks: [StingerSound], generated: bool, mut phones: Vec<Headphones>) -> RenderReport fails { RenderError } {
+    for h in mut phones { drop_headphones(mut h) }
     if !a.matches_inputs(show) { fail RenderError.Topology }
     let frames = a.next_frames()
     let n = frames * 2
     let indices = check_sources(a, sources)?
     a.bank.cues = clip_cues(a, show, tracks, n, generated)?
     let solo = sync_controls(mut a, show)?
+    begin_buses(mut a.buses, a.channels, show, n)?
+    for h in mut phones { begin_headphones(mut h, show, a.channels, a.solo, n) }
     let gains = bus_gains(show)
     for mix in mut a.mixes {
         for i in 0..n * 8 { mix.samples[i] = 0.0 }
@@ -190,6 +218,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     a.bank.paths = freemix.switcher.mix_paths(show.switcher)
     sync_lanes(mut a.lanes, a.output_lanes, show, a.mixes, a.block.len())
     for lane in mut a.lanes { route_lane(mut lane, mut a.bank, show, a.mixes, a.channels, n) }
+    route_buses(mut a.buses, mut a.bank, show, a.mixes, a.channels, n)
     let main = freemix.switcher.mix_index(show.switcher, 1)
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
     for k in 0..a.channels.len() {
@@ -198,6 +227,16 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         if !sounding(show, k) {
             a.channels[k].stereo = StereoPeaks {}
             a.channels[k].meter = a.channels[k].meter.observed(0.0, 0.0, 0.9, 15)
+            continue
+        }
+        let gate = Ramp {}
+        if a.afv && show.inputs[k].strip.follow_video {
+            gate = if main is .Some(row) { a.bank.rows[row * STRIPS + k] } else { NOTHING }
+        }
+        // A block supplied for a feed input never replaces the bus.
+        if strip_feed(show, a.channels[k].source) is .Some(feed) {
+            route_feed(mut a.buses, feed, mut a.channels[k], k, show.inputs[k].strip, mut a.block[0..n], mut a.scratch[0..n],
+                mut a.mixes, mut a.lanes, mut phones, mut a.monitor[0..n], a.solo, solo, gate)?
             continue
         }
         let block = indices[a.channels[k].source]
@@ -209,16 +248,13 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
             let points = block_gains(a.channels[k].patch, sources[block])
             patch_block(points, sources[block].samples, sources[block].channels, mut a.block[0..n])
         }
-        let gate = Ramp {}
-        if a.afv && show.inputs[k].strip.follow_video {
-            gate = if main is .Some(row) { a.bank.rows[row * STRIPS + k] } else { NOTHING }
-        }
         route_strip(mut a.channels[k], k, show.inputs[k].strip, mut a.block[0..n], mut a.scratch[0..n],
-            mut a.mixes, mut a.lanes, mut a.monitor[0..n], a.solo, solo, gate)?
+            mut a.mixes, mut a.lanes, mut a.buses, mut phones, mut a.monitor[0..n], a.solo, solo, gate)?
     }
     for mix in mut a.mixes {
         finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?
     }
+    commit_buses(mut a.buses, show, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n], a.bank.cues[1], tracks)?
     a.fade = program_fade(show)
     for lane in mut a.lanes {
         if lane.feed is .Mix(number) && number <= 16 && a.bank.cues[number.to_u64()] is .Some(cue) {
@@ -265,5 +301,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     a.position += frames
     a.remainder = (a.remainder + RATE * a.rate.den) % a.rate.num
     a.length = n
+    // A listener's fault is their own silence, never Program's.
+    for h in mut phones { if (try finish_headphones(mut h, a)).is_err() { drop_headphones(mut h) } }
     RenderReport { first_sample, frames, master: a.meters[0], loudness: a.loudness.take_reading() }
 }

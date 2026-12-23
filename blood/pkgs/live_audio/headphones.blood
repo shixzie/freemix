@@ -1,0 +1,283 @@
+namespace freemix.live_audio
+
+// Headphone monitoring (AU-008). Each listener owns one `Headphones`, outside
+// the show: choosing a source, cueing a strip, dim and mute are not commands
+// and cannot reach Program, an aux or a recording. The bus reads the mixer
+// through shared borrows only and sums into its own block.
+//
+// Cues replace the chosen source while any is on:
+// - PFL hears the strip after its delay and DSP, before fader, pan and mute.
+// - AFL adds group gain, fader, pan and balance.
+// Both ignore mute and audio-follow-video, so a closed strip can be checked
+// before it goes on air. A paused strip is silent, and does not fall back.
+//
+// Every change of source, cue or level is ramped. Storage is allocated once.
+
+/// Largest sample ever sent to the ears.
+pub const HEADPHONE_CEILING: f32 = 1.0
+
+/// What is heard while nothing is cued. All are stereo.
+@derive(Copy, Eq, Show)
+pub enum HeadphoneSource {
+    /// Program after Fade to Black.
+    Program
+    /// Program before Fade to Black.
+    Master
+    /// Aux bus 1–7.
+    Aux { bus: u64 }
+    /// Exactly what one output carries, with its mix-minus, gain and fade.
+    Output { output: freemix.types.OutputId }
+    /// A mix as it is shown. Mix 1 is Program.
+    Mix { number: u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeadphoneTap { Pfl, Afl }
+
+@derive(Copy, Eq, Show)
+pub struct HeadphoneControls {
+    pub source: HeadphoneSource = .Master
+    /// For this listener's own cues.
+    pub tap: HeadphoneTap = .Pfl
+    /// -96 dB, which is silence, to +12 dB.
+    pub gain_millidb: i64 = 0
+    /// 20 dB down, for talkback or a word with somebody in the room.
+    pub dimmed: bool = false
+    pub muted: bool = false
+    /// Also hear the desk's own solos when the project's solo mode is PFL or
+    /// AFL, with that tap. In-place solos are already heard on Program.
+    pub follow_solo: bool = true
+}
+
+pub fn HeadphoneControls.validate(c: HeadphoneControls) -> bool {
+    if c.gain_millidb < freemix.audio.MIN_GAIN_MILLIDB || c.gain_millidb > freemix.audio.MAX_GAIN_MILLIDB { return false }
+    match c.source {
+        .Aux { bus } => bus >= 1 && bus <= freemix.audio.AUX_BUS_COUNT
+        .Mix { number } => number >= 1 && number <= 16
+        _ => true
+    }
+}
+
+/// Take the level and mute saved in the project. A saved gain above +12 dB
+/// is held there. The other controls are the listener's and are kept.
+pub fn HeadphoneControls.from_project(c: HeadphoneControls, p: freemix.model.Project) -> HeadphoneControls {
+    let gain: i64 = p.audio_monitor_output.gain
+    let next = c
+    next.gain_millidb = freemix.audio.clamp_gain_millidb(gain)
+    next.muted = p.audio_monitor_output.muted
+    next
+}
+
+/// One take of an input. Its replacement is not cued by accident.
+@derive(Copy, Eq)
+priv struct HeadphoneCue {
+    input: freemix.types.InputId
+    generation: u64
+}
+
+/// A strip's share of this block, before and after its fader.
+@derive(Copy)
+priv struct CueGain {
+    take: HeadphoneCue = HeadphoneCue { input: freemix.types.InputId { value: 0 }, generation: 0 }
+    pre: Ramp = Ramp { from: 0.0, to: 0.0 }
+    post: Ramp = Ramp { from: 0.0, to: 0.0 }
+}
+
+pub struct Headphones {
+    controls: HeadphoneControls
+    cues: [Option<HeadphoneCue>; 64]
+    strips: [CueGain; 64]
+    /// The chosen source's gain; zero while a cue is on.
+    base: Ramp
+    playing: Option<HeadphoneSource>
+    level: freemix.audio.GainSmoother
+    samples: Vec<f32>
+    length: u64
+    /// Between `begin_headphones` and `finish_headphones`.
+    open: bool
+    cueing: bool
+    available: bool
+}
+
+/// Starts silent and fades in. Keep it across mixer rebuilds.
+pub fn Headphones.new(controls: HeadphoneControls) -> Headphones fails { RenderError } {
+    if !controls.validate() { fail RenderError.Controls }
+    let level = try {
+        freemix.audio.GainSmoother.new(freemix.audio.gain_smoother_default_config(), freemix.audio.MIN_GAIN_MILLIDB)?
+    } catch { _ => fail RenderError.Dsp }
+    let cues: [Option<HeadphoneCue>; 64] = [.None; 64]
+    Headphones {
+        controls, cues, strips: [CueGain {}; 64], base: NOTHING, playing: .None, level,
+        samples: zeros(2 * MAX_FRAMES), length: 0, open: false, cueing: false, available: false,
+    }
+}
+
+pub fn Headphones.controls(h: Headphones) -> HeadphoneControls { h.controls }
+
+/// Heard from the next block. Invalid controls change nothing.
+pub fn Headphones.set(mut h: Headphones, controls: HeadphoneControls) fails { RenderError } {
+    if !controls.validate() { fail RenderError.Controls }
+    h.controls = controls
+}
+
+/// Cue a strip for this listener only. Its solo button is not touched.
+pub fn Headphones.cue(mut h: Headphones, show: freemix.engine.ShowState, input: freemix.types.InputId) fails { RenderError } {
+    let .Some(row) = show.input_index(input) else { fail RenderError.Source { input } }
+    let slot: Option<u64> = .None
+    for i in 0..64 {
+        if h.cues[i] is .Some(c) {
+            if c.input == input { slot = .Some(i); break }
+        } else if slot.is_none() { slot = .Some(i) }
+    }
+    let .Some(i) = slot else { fail RenderError.Capacity }
+    h.cues[i] = .Some(HeadphoneCue { input, generation: show.inputs[row].generation })
+}
+
+pub fn Headphones.uncue(mut h: Headphones, input: freemix.types.InputId) {
+    for i in 0..64 { if h.cues[i] is .Some(c) && c.input == input { h.cues[i] = .None } }
+}
+
+pub fn Headphones.clear_cues(mut h: Headphones) { for i in 0..64 { h.cues[i] = .None } }
+
+pub fn Headphones.is_cued(h: Headphones, input: freemix.types.InputId) -> bool {
+    for i in 0..64 { if h.cues[i] is .Some(c) && c.input == input { return true } }
+    false
+}
+
+/// Interleaved stereo at 48 kHz, as long as the mixer's last block. Empty
+/// after a tick that failed, so old sound is never played twice.
+pub fn Headphones.block(h: Headphones) -> [f32] { h.samples[0..h.length] }
+
+pub fn Headphones.peaks(h: Headphones) -> StereoPeaks { stereo_peaks(h.block()) }
+
+/// Whether the last block carried cues instead of the chosen source.
+pub fn Headphones.cueing(h: Headphones) -> bool { h.cueing }
+
+/// Whether the chosen source existed in the last block. A missing one is
+/// silent; it is never replaced by another.
+pub fn Headphones.available(h: Headphones) -> bool { h.available }
+
+/// Forget the last block. Called before a tick can fail.
+priv fn drop_headphones(mut h: Headphones) {
+    h.length = 0
+    h.open = false
+}
+
+/// Start a tick, after `sync_controls` and before any strip. `n` is the
+/// number of interleaved samples and `mode` the project's solo mode.
+priv fn begin_headphones(mut h: Headphones, show: freemix.engine.ShowState, channels: [Channel],
+    mode: freemix.model.AudioSoloMode, n: u64) {
+    h.length = 0
+    h.open = n <= h.samples.len() && channels.len() <= 64 && channels.len() == show.inputs.len()
+    if !h.open { return }
+    for i in 0..n { h.samples[i] = 0.0 }
+    let before = h.strips
+    let live = [false; 64]
+    let any = false
+    for k in 0..64 {
+        h.strips[k] = CueGain {}
+        if k >= channels.len() { continue }
+        let take = HeadphoneCue { input: channels[k].id, generation: channels[k].generation }
+        let own = false
+        if !show.inputs[k].lifecycle.closed {
+            for i in 0..64 { if h.cues[i] == .Some(take) { own = true; live[i] = true } }
+        }
+        let on = sounding(show, k)
+        let shared = on && h.controls.follow_solo && !(mode is .InPlace) &&
+            (show.inputs[k].strip.soloed || channels[k].group_solo)
+        any = any || own || shared
+        h.strips[k].take = take
+        if !on { continue }
+        let after = if own { h.controls.tap is .Afl } else { mode is .Afl }
+        let to = if own || shared { 1.0f32 } else { 0.0f32 }
+        let gain = CueGain { take }
+        // Strips may have been reordered since the last block.
+        for old in before {
+            if old.take != take { continue }
+            gain.pre.from = old.pre.to
+            gain.post.from = old.post.to
+            break
+        }
+        if after { gain.post.to = to } else { gain.pre.to = to }
+        h.strips[k] = gain
+    }
+    for i in 0..64 { if !live[i] { h.cues[i] = .None } }
+    h.cueing = any
+    h.base = Ramp { from: h.base.to, to: if any { 0.0 } else { 1.0 } }
+}
+
+/// Take strip `k` after its delay and DSP, before its fader. `l` and `r` are
+/// the gains its fader, group, pan and balance come to.
+@budget(max_heap_allocs: 0)
+priv fn cue_headphones(mut h: Headphones, k: u64, block: [f32], l: f32, r: f32) {
+    if !h.open || k >= 64 { return }
+    let g = h.strips[k]
+    if is_silent(g.pre) && is_silent(g.post) { return }
+    let frames = block.len() / 2
+    for f in 0..frames {
+        let last = f + 1 == frames
+        let at = (f + 1).to_f32() / frames.to_f32()
+        let pre = if last { g.pre.to } else { g.pre.from + (g.pre.to - g.pre.from) * at }
+        let post = if last { g.post.to } else { g.post.from + (g.post.to - g.post.from) * at }
+        h.samples[2*f] += block[2*f] * (pre + post * l)
+        h.samples[2*f+1] += block[2*f+1] * (pre + post * r)
+    }
+}
+
+priv fn headphone_feed(a: LiveAudio, source: HeadphoneSource) -> Option<[f32]> {
+    match source {
+        .Program => .Some(a.program())
+        .Master => .Some(a.master())
+        .Aux { bus } => a.aux(bus)
+        .Output { output } => a.output(output)
+        .Mix { number } => {
+            if number == 1 { return .Some(a.program()) }
+            // The metering lanes, before any output's own fade.
+            for i in a.output_lanes..a.lanes.len() {
+                if a.lanes[i].feed == .Mix(number) { return .Some(a.lanes[i].samples[0..a.length]) }
+            }
+            .None
+        }
+    }
+}
+
+/// Keep NaN and anything over full scale away from the ears.
+@budget(max_heap_allocs: 0)
+priv fn guard_ears(mut block: [f32]) {
+    for i in 0..block.len() {
+        let v = block[i]
+        if !std.f32.is_finite(v) { block[i] = 0.0 }
+        else if v > HEADPHONE_CEILING { block[i] = HEADPHONE_CEILING }
+        else if v < -HEADPHONE_CEILING { block[i] = -HEADPHONE_CEILING }
+    }
+}
+
+/// Finish the tick, after the mixer has: its length, fades and output fades
+/// must be those of this block.
+priv fn finish_headphones(mut h: Headphones, a: LiveAudio) fails { RenderError } {
+    if !h.open { return }
+    h.open = false
+    let n = a.length
+    if n > h.samples.len() { fail RenderError.Capacity }
+    let source = h.controls.source
+    let gain = h.base
+    if h.playing != .Some(source) {
+        // Crossfade, also when a cue starts or ends in the same block.
+        if h.playing is .Some(old) && headphone_feed(a, old) is .Some(feed) {
+            accumulate_ramp(feed, Ramp { from: gain.from, to: 0.0 }, mut h.samples[0..n])
+        }
+        gain.from = 0.0
+        h.playing = .Some(source)
+    }
+    h.available = false
+    if headphone_feed(a, source) is .Some(feed) {
+        h.available = true
+        accumulate_ramp(feed, gain, mut h.samples[0..n])
+    }
+    let c = h.controls
+    let dim = if c.dimmed { freemix.audio.MONITOR_DIM_MILLIDB } else { 0 }
+    let _ = h.level.set_target(if c.muted { freemix.audio.MIN_GAIN_MILLIDB } else { c.gain_millidb + dim })
+    try { h.level.apply_stereo(mut h.samples[0..n])? } catch { _ => fail RenderError.Dsp }
+    guard_ears(mut h.samples[0..n])
+    h.length = n
+}

@@ -1,0 +1,319 @@
+namespace freemix.live_audio
+
+// Program and Preview as audio inputs (IN-024). A feed strip hears its bus one
+// block late, like its picture, and any number of strips and aliases read the
+// same samples.
+//
+// Program is the finished master before Fade to Black. Preview is the strips
+// it shows, after their faders, or the last block of the mix it shows.
+//
+// No bus is ever captured with its own return in it, so sound cannot circulate:
+// - Program is captured without any feed strip. It has its own master chain,
+//   which matches the real one exactly while no feed is sent to a bus.
+// - Preview is captured without Preview feeds, and is silent while it shows a
+//   mix that leads back to one. It may carry a Program feed, two blocks late.
+//
+// Every mix-minus group has its own capture and its own copy of each feed
+// strip's processing. The excluded source therefore cannot return through a
+// feed, not even through a delay or a compressor.
+//
+// The delay is one maximum-length block, constant in samples: at fractional
+// frame rates nothing is resampled, repeated or dropped. A missing, repeated
+// or backward frame starts again from silence. (A feed picture holds instead.)
+
+/// Extra feed strip histories, one per feed strip and mix-minus group.
+pub const MAX_BUS_VOICES: u64 = 64
+
+/// The last maximum-length block of one bus, in one mix-minus group.
+priv struct HeldSound {
+    feed: freemix.model.MixFeed
+    group: u64
+    minus: Option<Exclusion>
+    samples: Vec<f32>
+}
+
+/// A feed strip as heard by a mix-minus group. Group 0 uses the strip itself.
+priv struct BusVoice {
+    channel: u64
+    group: u64
+    minus: Option<Exclusion>
+    reads: u64
+    controls: freemix.engine.EngineStripDsp
+    alignment: freemix.audio.SampleDelay
+    processor: Processor
+}
+
+/// Empty, and free to run, in a show without feed inputs.
+priv struct BusAudio {
+    last_frame: Option<u64> = .None
+    held: Vec<HeldSound> = []
+    voices: Vec<BusVoice> = []
+    /// Program without feed strips, one per mix-minus group.
+    dry: Vec<Mix> = []
+    /// Preview without Preview feeds, one per mix-minus group.
+    lanes: Vec<Lane> = []
+}
+
+/// The bus that strip `row` is the source for. Pass `Channel.source`, so an
+/// alias finds the feed at the end of its chain.
+priv fn strip_feed(show: freemix.engine.ShowState, row: u64) -> Option<freemix.model.MixFeed> {
+    if row < show.inputs.len() && show.inputs[row].saved_kind is .Some(.MixFeed(feed)) { .Some(feed) } else { .None }
+}
+
+priv fn hears_bus(show: freemix.engine.ShowState, channels: [Channel], feed: freemix.model.MixFeed) -> bool {
+    for ch in channels { if strip_feed(show, ch.source) == .Some(feed) { return true } }
+    false
+}
+
+/// All storage is allocated here. `capacity` is the mixer's block length:
+/// interleaved samples in the longest block of this frame rate.
+priv fn make_bus_audio(p: freemix.model.Project, show: freemix.engine.ShowState, channels: [Channel], mixes: [Mix],
+    capacity: u64) -> BusAudio fails { RenderError } {
+    let b = BusAudio {}
+    let program = hears_bus(show, channels, .Program)
+    let preview = hears_bus(show, channels, .Preview)
+    if !program && !preview { return move b }
+    for g in 0..mixes.len() {
+        let minus = mixes[g].minus
+        if program {
+            b.dry.push(make_mix(p, capacity, minus)?)
+            b.held.push(HeldSound { feed: .Program, group: g, minus, samples: zeros(capacity) })
+        }
+        if preview {
+            b.lanes.push(make_lane(.Preview, minus, capacity))
+            b.held.push(HeldSound { feed: .Preview, group: g, minus, samples: zeros(capacity) })
+        }
+        if g == 0 { continue }
+        for k in 0..channels.len() {
+            if strip_feed(show, channels[k].source).is_none() ||
+                excludes(minus, channels[k].heard, channels[k].patch.reads) { continue }
+            if b.voices.len() == MAX_BUS_VOICES { fail RenderError.Capacity }
+            b.voices.push(BusVoice {
+                channel: k, group: g, minus, reads: channels[k].patch.reads, controls: channels[k].controls,
+                alignment: delay(channels[k].alignment.delay_frames)?,
+                processor: prepare(effective(channels[k].dsp, channels[k].controls), channels[k].plugins)?,
+            })
+        }
+    }
+    move b
+}
+
+/// Keep the buses, and the histories of unchanged strips, across a rebuild.
+/// Call only when both mixers have the same frame rate.
+priv fn carry_bus_audio(mut next: BusAudio, channels: [Channel], old: BusAudio, before: [Channel]) {
+    next.last_frame = old.last_frame
+    for held in mut next.held {
+        for h in old.held {
+            if h.feed == held.feed && h.minus == held.minus && h.samples.len() == held.samples.len() {
+                held.samples = h.samples.clone()
+                break
+            }
+        }
+    }
+    for voice in mut next.voices {
+        for v in old.voices {
+            let ch = channels[voice.channel]
+            let was = before[v.channel]
+            if v.minus != voice.minus || was.id != ch.id || was.generation != ch.generation || was.heard != ch.heard ||
+                was.source_generation != ch.source_generation || v.reads != voice.reads { continue }
+            if v.alignment.delay_frames == voice.alignment.delay_frames { voice.alignment = v.alignment.clone() }
+            if v.controls == voice.controls && was.dsp == ch.dsp && was.plugins == ch.plugins {
+                voice.processor = v.processor.clone()
+            }
+            break
+        }
+    }
+}
+
+priv fn buses_follow(b: BusAudio, frame: u64) -> bool { frame > 0 && b.last_frame == .Some(frame - 1) }
+
+/// Start a tick, after `sync_controls` and before any strip. Allocates only
+/// for a strip whose delay, DSP or channel patch was edited.
+priv fn begin_buses(mut b: BusAudio, channels: [Channel], show: freemix.engine.ShowState, n: u64) fails { RenderError } {
+    if b.held.is_empty() { return }
+    for voice in mut b.voices {
+        let ch = channels[voice.channel]
+        let moved = voice.reads != ch.patch.reads
+        if moved || voice.controls != ch.controls {
+            voice.processor = prepare(effective(ch.dsp, ch.controls), ch.plugins)?
+            voice.controls = ch.controls
+        }
+        if moved || voice.alignment.delay_frames != ch.alignment.delay_frames {
+            voice.alignment = delay(ch.alignment.delay_frames)?
+        }
+        voice.reads = ch.patch.reads
+    }
+    if !buses_follow(b, show.current_frame) {
+        b.last_frame = .None
+        for held in mut b.held {
+            for i in 0..held.samples.len() { held.samples[i] = 0.0 }
+        }
+    }
+    for mix in mut b.dry {
+        for i in 0..n * 8 { mix.samples[i] = 0.0 }
+    }
+}
+
+/// Whether Preview shows a mix that leads back to a Preview feed. Follows the
+/// gains in use, so an idle Preview or a finished transition does not count.
+priv fn preview_returns(mut bank: Bank, show: freemix.engine.ShowState, channels: [Channel]) -> bool {
+    let .Some(main) = freemix.switcher.mix_index(show.switcher, 1) else { return false }
+    let .Some(.Mix(first)) = show.switcher.mixes[main].preview else { return false }
+    if first == 0 || first.to_u64() > BANK { return false }
+    let queue = [0u64; 16]
+    let queued = [false; 16]
+    queue[0] = (first - 1).to_u64()
+    queued[queue[0]] = true
+    let count = 1u64
+    let at = 0u64
+    while at < count {
+        let number = queue[at] + 1
+        at += 1
+        if number == 1 {
+            // Main carries every strip sent to it, whatever its picture is.
+            for ch in channels {
+                if strip_feed(show, ch.source) != .Some(.Preview) { continue }
+                let .Some(k) = show.input_index(ch.id) else { continue }
+                let strip = show.inputs[k].strip
+                if !strip.muted && (strip.master_send || (strip.aux_sends.any { s => s.enabled })) { return true }
+            }
+            continue
+        }
+        let .Some(row) = freemix.switcher.mix_index(show.switcher, number.to_u8()) else { continue }
+        if row >= BANK { continue }
+        resolve_mix(mut bank, show, row)
+        for k in 0..channels.len() {
+            if strip_feed(show, channels[k].source) == .Some(.Preview) && !is_silent(bank.rows[row * STRIPS + k]) { return true }
+        }
+        for j in 0..BANK {
+            if queued[j] || is_silent(bank.taps[row * BANK + j]) { continue }
+            queue[count] = j
+            queued[j] = true
+            count += 1
+        }
+    }
+    false
+}
+
+/// Route the Preview captures. Call with the mixer's own lanes, while its
+/// mixes still hold the previous block.
+priv fn route_buses(mut b: BusAudio, mut bank: Bank, show: freemix.engine.ShowState, mixes: [Mix], channels: [Channel], n: u64) {
+    if b.lanes.is_empty() { return }
+    let returns = preview_returns(mut bank, show, channels)
+    for lane in mut b.lanes {
+        route_lane(mut lane, mut bank, show, mixes, channels, n)
+        for k in 0..channels.len() {
+            if returns || strip_feed(show, channels[k].source) == .Some(.Preview) { lane.gains[k] = NOTHING }
+        }
+        if returns { for i in 0..n { lane.samples[i] = 0.0 } }
+    }
+}
+
+/// Whether a Preview capture takes strip `k`, although no output may.
+priv fn buses_want(b: BusAudio, k: u64) -> bool {
+    for lane in b.lanes { if !is_silent(lane.gains[k]) { return true } }
+    false
+}
+
+priv fn silence(mut dst: [f32]) { for i in 0..dst.len() { dst[i] = 0.0 } }
+
+@budget(max_heap_allocs: 0)
+priv fn copy_sound(src: [f32], mut dst: [f32]) { for i in 0..dst.len() { dst[i] = src[i] } }
+
+// A patch made for another channel count cannot fit a stereo bus.
+priv fn read_bus(b: BusAudio, feed: freemix.model.MixFeed, group: u64, patch: Patch, mut dst: [f32]) {
+    for held in b.held {
+        if held.feed != feed || held.group != group { continue }
+        let src = held.samples[0..dst.len()]
+        if patch.channels == 0 { copy_sound(src, mut dst) }
+        else if patch.channels == 2 { patch_block(patch.gains, src, 2, mut dst) }
+        else { silence(mut dst) }
+        return
+    }
+    silence(mut dst)
+}
+
+/// The next block of a bus as one feed strip hears it, before its delay and
+/// DSP. For `source_samples`; reading does not advance anything.
+priv fn peek_bus(b: BusAudio, show: freemix.engine.ShowState, feed: freemix.model.MixFeed, patch: Patch, mut dst: [f32]) {
+    if buses_follow(b, show.current_frame) { read_bus(b, feed, 0, patch, mut dst) } else { silence(mut dst) }
+}
+
+/// `route_strip` for a strip that hears a bus: once per mix-minus group, each
+/// with its own capture and history. Meters and solo come from group 0.
+/// Nothing is sent to the Program captures; that is what ends the loop.
+priv fn route_feed(mut b: BusAudio, feed: freemix.model.MixFeed, mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip,
+    mut block: [f32], mut scratch: [f32], mut mixes: Vec<Mix>, mut lanes: Vec<Lane>, mut phones: Vec<Headphones>, mut monitor: [f32],
+    mode: freemix.model.AudioSoloMode, solo: bool, gate: Ramp) fails { RenderError } {
+    let fader = ch.group_gain * linear(strip.gain_millidb)
+    let (pl, pr) = freemix.audio.pan_coefficients(strip.pan_bp / 10)
+    let (bl, br) = freemix.audio.balance_coefficients(strip.balance_bp / 10)
+    let l = pl * bl * fader
+    let r = pr * br * fader
+    let selected = strip.soloed || ch.group_solo
+    let audible = !solo || selected || !(mode is .InPlace)
+    let muted = strip.muted || ch.group_mute
+    ch.stereo = StereoPeaks {}
+    for g in 0..mixes.len() {
+        let minus = mixes[g].minus
+        if excludes(minus, ch.heard, ch.patch.reads) { continue }
+        read_bus(b, feed, g, ch.patch, mut block)
+        if g == 0 {
+            delayed(mut ch.alignment, mut block, mut scratch)?
+            process(mut ch.processor, mut block, mut scratch)?
+            for h in mut phones { cue_headphones(mut h, k, block, l, r) }
+            if selected && mode is .Pfl { freemix.audio.mix_accumulate_simd(block, 1.0, mut monitor) }
+            if selected && mode is .Afl { freemix.audio.mix_accumulate_stereo_simd(block, l, r, mut monitor) }
+        } else {
+            let at = 0u64
+            while at < b.voices.len() && (b.voices[at].channel != k || b.voices[at].group != g) { at += 1 }
+            if at == b.voices.len() { fail RenderError.Topology }
+            delayed(mut b.voices[at].alignment, mut block, mut scratch)?
+            process(mut b.voices[at].processor, mut block, mut scratch)?
+        }
+        if muted { continue }
+        for f in 0..block.len() / 2 {
+            scratch[2*f] = block[2*f] * l
+            scratch[2*f+1] = block[2*f+1] * r
+        }
+        for lane in mut lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
+        for lane in mut b.lanes { if lane.minus == minus { accumulate_ramp(scratch, lane.gains[k], mut lane.samples) } }
+        if is_silent(gate) { continue }
+        apply_ramp(mut block, gate)
+        apply_ramp(mut scratch, gate)
+        if g == 0 && audible {
+            ch.stereo = stereo_peaks(scratch)
+            ch.meter = observe(ch.meter, scratch)
+        }
+        if strip.master_send && audible {
+            freemix.audio.mix_accumulate_stereo_at(scratch, 1.0, 1.0, mut mixes[g].samples, 0)
+        }
+        for j in 0..strip.aux_sends.len() {
+            let s = strip.aux_sends[j]
+            if !s.enabled { continue }
+            let gain = linear(s.level_millidb)
+            let base = (j + 1) * block.len()
+            if s.pre_fader { freemix.audio.mix_accumulate_stereo_at(block, gain, gain, mut mixes[g].samples, base) }
+            else { freemix.audio.mix_accumulate_stereo_at(scratch, gain, gain, mut mixes[g].samples, base) }
+        }
+    }
+    if muted || is_silent(gate) || !audible { ch.meter = ch.meter.observed(0.0, 0.0, 0.9, 15) }
+}
+
+/// Finish the Program captures and take this block. Call once per tick, after
+/// every strip. The arguments are those the real mixes were finished with.
+priv fn commit_buses(mut b: BusAudio, show: freemix.engine.ShowState, order: [freemix.audio.MixBus],
+    routes: [freemix.audio.BusReturnRoute], gains: [f32; 8], mut block: [f32], mut scratch: [f32],
+    cue: Option<ClipCue>, tracks: [StingerSound]) fails { RenderError } {
+    if b.held.is_empty() { return }
+    for mix in mut b.dry { finish_mix(mut mix, order, routes, gains, mut block, mut scratch, cue, tracks)? }
+    let n = block.len()
+    for h in 0..b.held.len() {
+        let g = b.held[h].group
+        let keep = b.held[h].samples.len() - n
+        for i in 0..keep { b.held[h].samples[i] = b.held[h].samples[i + n] }
+        if b.held[h].feed == .Program { copy_sound(b.dry[g].samples[0..n], mut b.held[h].samples[keep..keep + n]) }
+        else { copy_sound(b.lanes[g].samples[0..n], mut b.held[h].samples[keep..keep + n]) }
+    }
+    b.last_frame = .Some(show.current_frame)
+}
