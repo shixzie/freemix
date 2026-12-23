@@ -528,6 +528,15 @@ pub fn tick_frame(
         c += 1
     }
 
+    // A cue that fired after step 1 is already part of this picture. It
+    // must not repeat frame zero or defer a zero-frame cut to the next tick.
+    if draft.switcher.stinger_on_next_tick &&
+        (draft.switcher.mixes.any { m => m.transition is .Some(r) && r.first_picture_pending }) {
+        for event in freemix.switcher.present_pending_stingers(mut draft.switcher) {
+            events.push(.Switcher(event))
+        }
+    }
+
     // 6. Script wait suspensions due on this frame. The outer host adapter
     //    runs the interpreter and feeds ScriptActions back through the bridge.
     let s = 0

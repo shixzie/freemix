@@ -2391,7 +2391,13 @@ pub fn automation_action_to_command(
                 kind: .Zoom
                 duration_frames: show.frames_for_ms(duration_ms)
             }),
-            .Stinger => .Ok(EngineCommand.Fade { duration_frames: show.frames_for_ms(duration_ms) }),
+            .Stinger => {
+                // The generic cue verb has no slot argument. Follow Main's
+                // selected Stinger, defaulting to slot 1, including its
+                // configured missing-media policy.
+                let slot = if show.switcher.mix(1) is .Some(main) { main.transition_kind.slot() ?? 1u8 } else { 1u8 }
+                .Ok(.FireStinger { slot, duration_frames: show.frames_for_ms(duration_ms) })
+            },
         },
         .CueGo { cue } => .Ok(EngineCommand.CueControl {
             list: 1

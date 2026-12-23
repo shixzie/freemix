@@ -289,6 +289,40 @@ test "tick advances cue pre/post waits and fires actions on the due frame" {
     assert two.events.len() > 0
 }
 
+test "scheduled Stinger cues render frame zero once, cut on time and respect the selected slot" {
+    for cut in [0u32, 2] {
+        let s = ShowState.demo()
+        s.switcher.stinger_on_next_tick = true
+        let desc = freemix.switcher.StingerDescriptor { media_input: r_input(3), preload: true,
+            cut_point_frames: cut, audio_policy: .Muted, missing_media_fallback: .KeepProgram }
+        s = r_ok(s, .ConfigureStinger { slot: 7, descriptor: desc })
+        s = r_ok(s, .PreloadStinger { slot: 7, media_available: true })
+        s = r_ok(s, .SetTransitionStyle { kind: .Stinger { slot: 7 } })
+        let cue = freemix.automation.StackCue.new(1, "Key", [
+            freemix.automation.CueStep.Wait(2u32),
+            .Action(.Transition { kind: .Stinger, duration_ms: 100 }),
+        ], false)
+        s = r_ok(s, .SetCueList { list: 1, cues: [cue] })
+        s = r_ok(s, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+        for frame in 1..=5 {
+            let tick = tick_frame(s, EngineRuntime.new(), frame, frame*33)
+            assert tick.diagnostics.is_empty()
+            s = move tick.show
+            let main = s.switcher.mixes[0]
+            if frame >= 2 && frame < 5 {
+                let .Some(run) = main.transition else { assert false; return }
+                assert run.kind == .Stinger { slot: 7 } && run.duration_frames == 3
+                assert !run.first_picture_pending && run.elapsed_frames.to_u64() == frame-2
+            } else { assert main.is_idle() }
+            assert main.program == .Input(r_input(if frame < 2 + cut.to_u64() { 1 } else { 2 }))
+        }
+    }
+    let s = ShowState.demo()
+    s.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    assert s.frames_for_ms(1001) == 30 && s.frames_for_ms(1002) == 31
+    assert s.frames_for_ms(0) == 1 && s.frames_for_ms(std.u64.MAX) == MAX_TRANSITION_FRAMES
+}
+
 test "self-triggering cue is bounded by the per-tick action budget" {
     let s = ShowState.demo()
     let steps = [

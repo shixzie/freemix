@@ -181,15 +181,6 @@ fn require_playable_stinger(
     }
 }
 
-fn set_stinger_phase(mut state: SwitcherState, slot: u8, phase: StingerPhase) {
-    if slot >= 1 && slot <= STINGER_SLOT_COUNT.to_u8() {
-        let index = (slot - 1).to_u64()
-        if index < state.stingers.len() {
-            state.stingers[index].phase = phase
-        }
-    }
-}
-
 fn swap_take_on_mix(
     mut state: SwitcherState,
     mix_index: u64,
@@ -1136,23 +1127,20 @@ fn config_uses_mix(config: LogicalOutputConfig, mix: u8) -> bool {
     }
 }
 
-fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
+/// Automation can start a clip after the switcher tick but before the host
+/// renders this frame. Consume only those new starts, including cuts at zero.
+pub fn present_pending_stingers(mut state: SwitcherState) -> Vec<SwitcherEvent> {
     let events: Vec<SwitcherEvent> = []
-    for i in 0..state.mixes.len() {
-        if state.mixes[i].number != 1 { advance_mix_keys(mut state.mixes[i], mut events) }
-        match state.mixes[i].t_bar {
-            .Some(t_bar) => {
-                let updated = t_bar
-                updated.interval_start = updated.position
-                state.mixes[i].t_bar = .Some(updated)
-            }
-            .None => {},
-        }
-    }
+    advance_runs(mut state, mut events, true)
+    move events
+}
+
+priv fn advance_runs(mut state: SwitcherState, mut events: Vec<SwitcherEvent>, pending_only: bool) {
     for i in 0..state.mixes.len() {
         let mix = state.mixes[i]
         match mix.transition {
             .Some(run) => {
+                if pending_only && !run.first_picture_pending { continue }
                 let r = run
                 if r.first_picture_pending { r.first_picture_pending = false }
                 else { r.elapsed_frames += 1 }
@@ -1241,6 +1229,34 @@ fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
             .None => {},
         }
     }
+    // A slot can be running at several different ordinals. The latest
+    // trigger owns the shared indicator until its own transition ends.
+    let newest = [std.u32.MAX; 8]
+    for mix in state.mixes {
+        if mix.transition is .Some(run) && run.kind is .Stinger { slot } && run.stinger_phase is .Some(phase) {
+            let index = (slot - 1).to_u64()
+            if index < state.stingers.len() && index < newest.len() && run.elapsed_frames < newest[index] {
+                state.stingers[index].phase = phase
+                newest[index] = run.elapsed_frames
+            }
+        }
+    }
+}
+
+fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
+    let events: Vec<SwitcherEvent> = []
+    for i in 0..state.mixes.len() {
+        if state.mixes[i].number != 1 { advance_mix_keys(mut state.mixes[i], mut events) }
+        match state.mixes[i].t_bar {
+            .Some(t_bar) => {
+                let updated = t_bar
+                updated.interval_start = updated.position
+                state.mixes[i].t_bar = .Some(updated)
+            }
+            .None => {},
+        }
+    }
+    advance_runs(mut state, mut events, false)
     for i in 0..state.mixes.len() {
         let mix = state.mixes[i]
         let advanced = fade_to_black_advance(mix.fade_to_black)

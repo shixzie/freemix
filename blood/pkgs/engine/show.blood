@@ -231,8 +231,10 @@ pub fn ShowState.frame_ms(show: ShowState) -> u64 {
 
 /// Converts milliseconds to whole output frames, rounded up, at least one.
 pub fn ShowState.frames_for_ms(show: ShowState, ms: u64) -> u32 {
-    let frame_ms = show.frame_ms()
-    let frames = (ms + frame_ms - 1) / frame_ms
+    let den = show.frame_rate.den.saturating_mul(1000)
+    if den == 0 || show.frame_rate.num == 0 { return 1 }
+    let ticks = ms.saturating_mul(show.frame_rate.num)
+    let frames = ticks / den + (if ticks % den == 0 { 0u64 } else { 1u64 })
     if frames < 1 { 1u32 } else if frames > MAX_TRANSITION_FRAMES.to_u64() { MAX_TRANSITION_FRAMES } else { frames.to_u32() }
 }
 

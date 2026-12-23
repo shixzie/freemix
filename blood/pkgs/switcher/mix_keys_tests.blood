@@ -24,6 +24,25 @@ test "frame-driven Stingers present ordinal zero exactly once and swap at either
     }
 }
 
+test "overlapping Stingers keep the newest active phase and never tick other banks twice" {
+    let state = with_secondary_mixes()
+    state.stinger_on_next_tick = true
+    let descriptor = StingerDescriptor { media_input: input(3), preload: true, cut_point_frames: 2,
+        audio_policy: .Muted, missing_media_fallback: .KeepProgram }
+    state = step(state, .ConfigureStinger { slot: 1, descriptor }).state
+    state = step(state, .PreloadStinger { slot: 1, media_available: true }).state
+    let effect = MixEffect.Stinger { slot: 1, duration_frames: 4 }
+    state = step(state, .ApplyMixEffect { targets: [1], effect }).state
+    for _ in 0..=2 { state = step(state, .Tick).state }
+    state = step(state, .ApplyMixEffect { targets: [2], effect }).state
+    assert present_pending_stingers(mut state).is_empty()
+    assert state.mixes[0].transition is .Some(r) && r.elapsed_frames == 2
+    for expected in [StingerPhase.PlayingBeforeCut, .SceneSwap, .Tail, .Complete] {
+        state = step(state, .Tick).state
+        assert clean(state) && state.stingers[0].phase == expected
+    }
+}
+
 test "secondary keys: group effects roll back on the last target and preserve Main's channel configuration" {
     let state = with_secondary_mixes()
     let _ = state.overlays[2].enqueue(input(3))
