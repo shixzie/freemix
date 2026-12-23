@@ -1,0 +1,196 @@
+namespace freemix.network
+
+/// Names the other end of an accepted socket. `std.sys.Net` cannot, and this
+/// package calls no C, so the application supplies it.
+pub shareable service OmtPeerName {
+    fn of(raw: i32) -> Option<std.sys.IpAddr>
+}
+
+/// Knows nobody, so an outlet with an approval list admits nobody.
+pub layer OmtPeerName.Unknown: OmtPeerName {
+    fn of(_raw: i32) -> Option<std.sys.IpAddr> { .None }
+}
+
+priv const OMT_MAX_SOCKETS: u64 = 256
+
+@derive(Copy)
+priv struct OmtSocket {
+    id: u64
+    /// `std.os.Fd` is linear and cannot sit in a mutex.
+    raw: i32
+    dialing: bool = false
+}
+
+priv struct OmtSockets {
+    next: u64 = 1
+    rows: Vec<OmtSocket> = []
+}
+
+priv fn omt_socket(t: OmtSockets, id: u64) -> u64 fails { OmtLinkError } {
+    for i in 0..t.rows.len() { if t.rows[i].id == id { return i } }
+    fail OmtLinkError.NotOpen
+}
+
+priv fn omt_keep(mut t: OmtSockets, raw: i32, dialing: bool) -> u64 {
+    let id = t.next
+    t.next += 1
+    t.rows.push(OmtSocket { id, raw, dialing })
+    id
+}
+
+priv fn omt_room(t: OmtSockets) fails { OmtLinkError } {
+    if t.rows.len() >= OMT_MAX_SOCKETS { fail OmtLinkError.Capacity }
+}
+
+priv fn omt_close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// Asks once whether a dialing socket has an answer, without waiting.
+priv fn omt_writable(raw: i32) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let result = try {
+        std.sys.Poll.register(mut queue, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        std.sys.Poll.wait(mut queue, mut events, .Some(0))?
+    }
+    let _ = try std.sys.Poll.close(mut queue)
+    match result {
+        .Ok(n) => n > 0,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn omt_finish(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    if result is .Err(error) { fail error.clone() }
+}
+
+/// The bound listener, already nonblocking.
+priv fn omt_listener(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let result = try std.sys.Net.set_nonblocking(fd, true)
+    if result is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error.clone()
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn omt_blocked(error: std.sys.IoError) -> bool { error.kind is .WouldBlock }
+
+priv fn omt_close_all(state: std.sync.Mutex<OmtSockets>) needs { std.sys.Net } {
+    state.with { mut t =>
+        for row in t.rows { omt_close_raw(row.raw) }
+        t.rows = []
+    }
+}
+
+/// Plain TCP, which is what OMT speaks. Leaving the scope closes every socket.
+pub layer OmtLink.Tcp: OmtLink needs { std.sys.Net, std.sys.Poll, OmtPeerName } {
+    let state: std.sync.Mutex<OmtSockets> = std.sync.Mutex.new(OmtSockets {})
+    defer omt_close_all(state)
+
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
+        state.with_try { mut t =>
+            omt_room(t)?
+            let started = std.sys.Net.connect_start(address) catch { _ => fail OmtLinkError.Failed }
+            match move started {
+                .Connected { fd } => omt_keep(mut t, std.os.into_raw(move fd), false),
+                .InProgress { fd } => omt_keep(mut t, std.os.into_raw(move fd), true),
+            }
+        }
+    }
+
+    fn connected(id: u64) -> bool fails { OmtLinkError } {
+        state.with_try { mut t =>
+            let i = omt_socket(t, id)?
+            if !t.rows[i].dialing { return true }
+            let ready = omt_writable(t.rows[i].raw) catch { _ => fail OmtLinkError.Failed }
+            if !ready { return false }
+            omt_finish(t.rows[i].raw) catch { _ => fail OmtLinkError.Failed }
+            t.rows[i].dialing = false
+            true
+        }
+    }
+
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
+        state.with_try { mut t =>
+            omt_room(t)?
+            let raw = omt_listener(address) catch { _ => fail OmtLinkError.Failed }
+            omt_keep(mut t, raw, false)
+        }
+    }
+
+    fn port(listener: u64) -> u16 fails { OmtLinkError } {
+        state.with_try { mut t =>
+            let fd = std.os.from_raw(t.rows[omt_socket(t, listener)?].raw)
+            let result = try std.sys.Net.local_port(fd)
+            let _ = std.os.into_raw(move fd)
+            match result { .Ok(port) => port, .Err(_) => fail OmtLinkError.Failed }
+        }
+    }
+
+    fn accept(listener: u64) -> Option<OmtArrival> fails { OmtLinkError } {
+        state.with_try { mut t =>
+            let i = omt_socket(t, listener)?
+            omt_room(t)?
+            let fd = std.os.from_raw(t.rows[i].raw)
+            let result: Result<i32, std.sys.IoError> = try {
+                std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?)
+            }
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(raw) => .Some(OmtArrival { id: omt_keep(mut t, raw, false), peer: OmtPeerName.of(raw) }),
+                .Err(error) => {
+                    if !omt_blocked(error) { fail OmtLinkError.Failed }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } {
+        state.with_try { mut t =>
+            let fd = std.os.from_raw(t.rows[omt_socket(t, id)?].raw)
+            let empty: [u8; 0] = []
+            let result = try std.sys.Net.send_vectored2(fd, bytes, empty)
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(n) => n,
+                .Err(error) => {
+                    if !omt_blocked(error) { fail OmtLinkError.Failed }
+                    0
+                }
+            }
+        }
+    }
+
+    fn recv(id: u64, max_bytes: u64) -> OmtLinkRead fails { OmtLinkError } {
+        state.with_try { mut t =>
+            let fd = std.os.from_raw(t.rows[omt_socket(t, id)?].raw)
+            let into = std.bytes.Bytes.with_capacity(max_bytes)
+            let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(0) => .Closed,
+                .Ok(_) => .Data { bytes: std.bytes.Bytes.into_vec(move into) },
+                .Err(error) => {
+                    if !omt_blocked(error) { fail OmtLinkError.Failed }
+                    .Idle
+                }
+            }
+        }
+    }
+
+    fn close(id: u64) {
+        state.with { mut t =>
+            for i in 0..t.rows.len() {
+                if t.rows[i].id != id { continue }
+                omt_close_raw(t.rows[i].raw)
+                let _ = t.rows.try_remove(i)
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,735 @@
+namespace freemix.browser
+
+// One helper process per browser input. Pages never share a process, so their
+// cookies, storage and crashes stay apart. The owner calls `update` and `pull`
+// on each show tick and `poll` on each reactor turn; none of them waits for a
+// page, beyond the two milliseconds `poll` may spend receiving pictures.
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const OUTBOX_BYTES: u64 = 262_144
+priv const READY_MS: u64 = 15_000
+priv const PING_MS: u64 = 1_000
+priv const PONG_MS: u64 = 5_000
+priv const BUDGET_MS: u64 = 60_000
+/// Stereo frames of sound held at most, kept after trimming, and wanted ahead.
+priv const SOUND_MAX: u64 = 12_000
+priv const SOUND_KEEP: u64 = 4_800
+priv const SOUND_LEAD: u64 = 960
+
+/// Why a helper was stopped. Its own text is never repeated: it can hold URLs.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserFault {
+    /// The executable is not the one that was granted. It is not started again.
+    Changed
+    Launch
+    Transport
+    Exited
+    Protocol
+    /// No Ready record in time, another version, or a missing ability.
+    Handshake
+    /// The helper did not attest its sandbox and request checks.
+    Unsandboxed
+    Unresponsive
+    Backlog
+}
+
+pub fn BrowserFault.token(fault: BrowserFault) -> str {
+    match fault {
+        .Changed => "helper_changed", .Launch => "launch", .Transport => "transport", .Exited => "exited",
+        .Protocol => "protocol", .Handshake => "handshake", .Unsandboxed => "unsandboxed",
+        .Unresponsive => "stalled", .Backlog => "backlog",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserIsolateState {
+    Closed
+    Starting
+    /// Running, without a picture of the current page yet.
+    Loading
+    Live
+    Restarting
+    Quarantined
+    /// Needs a new launch.
+    Refused
+}
+
+/// Safe to publish: no URL, path or page text.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BrowserIsolateStatus {
+    pub input: u64
+    pub state: BrowserIsolateState
+    /// The most recent fault, kept after recovery.
+    pub fault: Option<BrowserFault>
+    pub load_failed: bool
+    pub generation: u64
+    pub starts: u64
+    pub frames: u64
+    pub dropped: u64
+    pub underruns: u64
+    pub trimmed_samples: u64
+    pub allowed: u64
+    pub denied: u64
+    pub stderr_bytes: u64
+}
+
+/// One show tick from one page.
+pub struct BrowserBlock {
+    /// Remove the input's last picture before using `image`.
+    pub clear: bool = false
+    /// Straight RGBA8, only when there is a new one.
+    pub image: Option<freemix.types.RawVideo> = .None
+    /// Interleaved 48 kHz stereo, exactly as long as requested.
+    pub audio: Option<Vec<f32>> = .None
+}
+
+priv struct Isolate {
+    grant: BrowserGrant
+    policy: NetworkPolicy
+    wanted: bool = false
+    active: bool = false
+    refused: bool = false
+    supervisor: ChildSupervisor
+    retry_ms: u64 = 0
+    child: Option<u64> = .None
+    ready: bool = false
+    started_ms: u64 = 0
+    // The record being received.
+    header: Vec<u8> = Vec.zeroed_u8(BROWSER_WIRE_HEADER)
+    head: Option<WireHead> = .None
+    body: Vec<u8> = []
+    filled: u64 = 0
+    // Bytes the helper has not taken yet, and the newest pointer position.
+    outbox: Vec<u8> = []
+    pointer: Option<Vec<u8>> = .None
+    ping_ms: u64 = 0
+    ping_sent: Option<u64> = .None
+    nonce: u64 = 0
+    // The page.
+    generation: u64 = 0
+    chain: Option<RedirectChain> = .None
+    budget: NetworkBudget = NetworkBudget.new()
+    budget_ms: u64 = 0
+    exhausted: bool = false
+    load_failed: bool = false
+    load_tries: u64 = 0
+    reload_ms: Option<u64> = .None
+    // Its pictures and sound.
+    frame_seen: bool = false
+    frame_sequence: Option<u64> = .None
+    frame_pts: i64 = -1
+    frames: Vec<freemix.types.RawVideo> = []
+    sound_sequence: Option<u64> = .None
+    sound: Vec<f32> = []
+    sound_end: i64 = 0
+    primed: bool = false
+    clear: bool = false
+    // Counters for the status.
+    fault: Option<BrowserFault> = .None
+    starts: u64 = 0
+    taken: u64 = 0
+    dropped: u64 = 0
+    underruns: u64 = 0
+    trimmed: u64 = 0
+    allowed: u64 = 0
+    denied: u64 = 0
+    stderr_bytes: u64 = 0
+}
+
+/// Every browser input of one show. Call `shutdown` before dropping it.
+pub struct BrowserIsolates {
+    priv program: BrowserProgram
+    priv limits: BrowserLimits
+    priv rows: Vec<Isolate>
+    priv retiring: Vec<u64>
+    priv turn: u64
+}
+
+pub fn BrowserIsolates.new(program: BrowserProgram) -> BrowserIsolates {
+    BrowserIsolates { program: program.clone(), limits: default_browser_limits(), rows: [], retiring: [], turn: 0 }
+}
+
+/// Reserves an input. Nothing starts until `update` wants it.
+pub fn BrowserIsolates.admit(mut b: BrowserIsolates, grant: BrowserGrant) fails { BrowserIsolateError } {
+    for row in b.rows {
+        if row.grant.input == grant.input { fail BrowserIsolateError.Duplicate { input: grant.input } }
+    }
+    // The size is only safe to multiply once it has been checked.
+    let policy = check_grant(grant, b.limits)?
+    let total = picture_bytes(grant.config) * (PICTURES_HELD + 2)
+    for row in b.rows { total += picture_bytes(row.grant.config) * (PICTURES_HELD + 2) }
+    if b.rows.len() >= BROWSER_MAX_ISOLATES || total > BROWSER_MAX_PICTURE_BYTES { fail BrowserIsolateError.Capacity }
+    b.rows.push(Isolate { grant: grant.clone(), policy, supervisor: ChildSupervisor.new(default_restart_policy()) })
+}
+
+priv fn isolate_index(b: BrowserIsolates, input: u64) -> u64 fails { BrowserIsolateError } {
+    for i in 0..b.rows.len() { if b.rows[i].grant.input == input { return i } }
+    fail BrowserIsolateError.Unknown { input }
+}
+
+/// Closes the pipes now; later polls enforce the deadlines and reap the child.
+priv fn retire_child(mut retiring: Vec<u64>, child: u64) needs { freemix.process.Processes } {
+    let _ = try freemix.process.Processes.close(child, .Stdout)
+    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 500, terminate_ms: 500 })
+    retiring.push(child)
+}
+
+priv fn reap_children(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < retiring.len() {
+        if (try freemix.process.Processes.poll_once(retiring[i])) is .Ok(status) {
+            if !(status.phase is .Exited { .. }) {
+                i += 1
+                continue
+            }
+            let _ = try freemix.process.Processes.release(retiring[i])
+        }
+        let _ = retiring.try_remove(i)
+    }
+}
+
+priv fn forget_media(mut s: Isolate) {
+    s.frames.clear()
+    s.sound.clear()
+    s.primed = false
+    s.frame_seen = false
+}
+
+/// Ends the process and everything that belonged to it. The picture on screen stays.
+priv fn end_isolate(mut s: Isolate, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if s.child.take() is .Some(child) { retire_child(mut retiring, child) }
+    s.ready = false
+    s.head = .None
+    s.body = []
+    s.filled = 0
+    s.outbox.clear()
+    s.pointer = .None
+    s.ping_sent = .None
+    s.chain = .None
+    s.load_failed = false
+    s.load_tries = 0
+    s.reload_ms = .None
+    s.frame_sequence = .None
+    s.sound_sequence = .None
+    s.frame_pts = -1
+    forget_media(mut s)
+}
+
+priv fn crash_isolate(mut s: Isolate, mut retiring: Vec<u64>, fault: BrowserFault, now_ms: u64)
+    needs { freemix.process.Processes } {
+    end_isolate(mut s, mut retiring)
+    s.fault = .Some(fault)
+    if fault == .Changed {
+        s.refused = true
+        s.clear = true
+        return
+    }
+    if s.supervisor.crash(now_ms.saturating_mul(NS_PER_MS)) is .Quarantined { .. } { s.clear = true }
+    s.retry_ms = now_ms.saturating_add(500u64 << std.num.min<u64>(s.supervisor.crashes.len(), 6))
+}
+
+priv fn post(mut s: Isolate, kind: u32, body: [u8]) fails { BrowserFault } {
+    if s.outbox.len() + BROWSER_WIRE_HEADER + body.len() > OUTBOX_BYTES { fail BrowserFault.Backlog }
+    s.outbox.push_bytes(browser_record(kind, s.generation, body))
+}
+
+priv fn post_pointer(mut s: Isolate) fails { BrowserFault } {
+    if s.pointer.take() is .Some(body) { post(mut s, BROWSER_OUT_INPUT, body)? }
+}
+
+priv fn send_config(mut s: Isolate) fails { BrowserFault } {
+    let c = s.grant.config
+    let body: Vec<u8> = []
+    for v in [c.dimensions.width, c.dimensions.height, s.grant.rate.num, s.grant.rate.den, c.zoom.percent().to_u64()] {
+        body.push_u32_le(v.to_u32())
+    }
+    let flags: u32 = 0
+    if c.transparent_background { flags |= 1 }
+    if s.grant.audio { flags |= 2 }
+    if c.interaction == .Enabled { flags |= 4 }
+    body.push_u32_le(flags)
+    // One process, one profile: the input's own number.
+    body.push_u64_le(s.grant.input)
+    body.push_str(c.custom_css() ?? "")
+    post(mut s, BROWSER_OUT_CONFIGURE, body)?
+}
+
+priv fn renew_budget(mut s: Isolate, now_ms: u64) {
+    s.budget = NetworkBudget.new()
+    s.budget_ms = now_ms.saturating_add(BUDGET_MS)
+    s.exhausted = false
+}
+
+/// Loads the granted URL as a new generation. The old picture stays on screen
+/// until the new page draws.
+priv fn load_page(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
+    s.generation += 1
+    s.pointer = .None
+    s.chain = .None
+    s.reload_ms = .None
+    s.load_failed = false
+    forget_media(mut s)
+    renew_budget(mut s, now_ms)
+    let url = s.grant.url.clone()
+    post(mut s, BROWSER_OUT_NAVIGATE, url)?
+}
+
+priv fn send_active(mut s: Isolate) fails { BrowserFault } {
+    let body: Vec<u8> = []
+    body.push_u32_le(if s.active { 1 } else { 0 })
+    body.push_u32_le(0)
+    post(mut s, BROWSER_OUT_ACTIVE, body)?
+}
+
+/// Applies the policy to one request, following the document's redirects.
+priv fn judge(mut s: Isolate, ask: WireAsk) -> bool {
+    let limits = s.grant.network
+    if s.exhausted || (try s.budget.consume(limits, 1, 0, 0)).is_err() { return false }
+    let chain = s.chain.clone()
+    try {
+        let url = match ask.purpose {
+            0 => {
+                let begun = s.policy.begin_navigation(ask.url, limits)?
+                let first = begun.current()
+                chain = .Some(begun)
+                first
+            }
+            1 => {
+                let .Some(current) = chain.take() else { return false }
+                let next = current.follow(s.policy, ask.url)?
+                chain = .Some(current)
+                next
+            }
+            _ => {
+                let guarded = match chain {
+                    .Some(document) => document.current().scheme() == "https",
+                    .None => return false,
+                }
+                let url = s.policy.check(ask.url)?
+                // No mixed content.
+                if guarded && url.scheme() != "https" && url.scheme() != "wss" { return false }
+                url
+            }
+        }
+        if ask.purpose < 2 && !web_document(url) { return false }
+        // A name must arrive resolved, or its addresses could not be checked.
+        if ask.addresses.is_empty() { return false }
+        let _ = s.policy.check_resolved(url.as_str(), ask.addresses)?
+        s.chain = chain
+        true
+    } catch { _ => false }
+}
+
+priv fn answer(mut s: Isolate, ask: WireAsk, current: bool) fails { BrowserFault } {
+    let allowed = current && judge(mut s, ask)
+    if allowed { s.allowed += 1 } else { s.denied += 1 }
+    let left = s.grant.network.max_response_bytes.saturating_sub(s.budget.response_bytes())
+    let body: Vec<u8> = []
+    body.push_u64_le(ask.id)
+    body.push_u32_le(if allowed { 1 } else { 0 })
+    body.push_u32_le(0)
+    body.push_u64_le(if allowed { left } else { 0 })
+    post(mut s, BROWSER_OUT_VERDICT, body)?
+}
+
+/// Sequences only rise. A gap means the helper dropped something itself.
+priv fn advance(mut last: Option<u64>, next: u64) -> u64 fails { BrowserFault } {
+    let missed: u64 = 0
+    if last is .Some(before) {
+        if next <= before { fail BrowserFault.Protocol }
+        missed = next - before - 1
+    }
+    last = .Some(next)
+    missed
+}
+
+priv fn take_frame(mut s: Isolate, move body: Vec<u8>, current: bool) fails { BrowserFault } {
+    let stamp = wire_frame(mut body)?
+    let missed = advance(mut s.frame_sequence, stamp.sequence)?
+    s.dropped = s.dropped.saturating_add(missed)
+    if stamp.pts_ns <= s.frame_pts { fail BrowserFault.Protocol }
+    s.frame_pts = stamp.pts_ns
+    if !current { return }
+    straight_rgba(mut body[0..], stamp.bgra, stamp.premultiplied, !s.grant.config.transparent_background)
+    if s.frames.len() >= PICTURES_HELD {
+        let _ = s.frames.try_remove(0)
+        s.dropped = s.dropped.saturating_add(1)
+    }
+    s.frame_seen = true
+    s.taken += 1
+    s.frames.push(freemix.types.RawVideo {
+        data: move body, pts_ns: stamp.pts_ns, duration_ns: stamp.duration_ns,
+        format: freemix.types.VideoFormat {
+            dims: s.grant.config.dimensions, rate: s.grant.rate, pixel: .Rgba8, scan: .Progressive,
+            color: freemix.types.ColorMetadata { primaries: .Srgb, transfer: .Srgb, matrix: .Bt709, range: .Full },
+        },
+    })
+}
+
+priv fn sound_ns(frames: u64) -> i64 { (frames * 1_000_000_000 / 48_000).to_i64() }
+
+priv fn drop_sound(mut s: Isolate, frames: u64) { s.sound = s.sound[frames * 2..].to_vec() }
+
+priv fn take_sound(mut s: Isolate, body: [u8], current: bool) fails { BrowserFault } {
+    if !s.grant.audio { fail BrowserFault.Protocol }
+    let block = wire_sound(body)?
+    let _ = advance(mut s.sound_sequence, block.sequence)?
+    if !current { return }
+    let gap = block.pts_ns - s.sound_end
+    if gap > 100_000_000 || gap < -100_000_000 {
+        s.sound.clear()
+        s.primed = false
+    }
+    s.sound_end = block.pts_ns + sound_ns(block.samples.len() / 2)
+    for v in block.samples { s.sound.push(v) }
+    let held = s.sound.len() / 2
+    if held > SOUND_MAX {
+        s.trimmed = s.trimmed.saturating_add(held - SOUND_KEEP)
+        drop_sound(mut s, held - SOUND_KEEP)
+    }
+}
+
+priv fn take_ready(mut s: Isolate, body: [u8], now_ms: u64) fails { BrowserFault } {
+    let r = std.bytes.Reader.new(body)
+    if s.ready || wire_u32(mut r)? != BROWSER_WIRE_VERSION { fail BrowserFault.Handshake }
+    let can = wire_u32(mut r)?
+    if can & BROWSER_CAN_SANDBOX == 0 || can & BROWSER_CAN_ASK == 0 { fail BrowserFault.Unsandboxed }
+    if (s.grant.config.transparent_background && can & BROWSER_CAN_ALPHA == 0) ||
+        (s.grant.audio && can & BROWSER_CAN_AUDIO == 0) ||
+        (s.grant.config.interaction == .Enabled && can & BROWSER_CAN_INTERACT == 0) { fail BrowserFault.Handshake }
+    s.ready = true
+    s.ping_ms = now_ms.saturating_add(PING_MS)
+    send_config(mut s)?
+    load_page(mut s, now_ms)?
+    send_active(mut s)?
+}
+
+priv fn take_record(mut s: Isolate, head: WireHead, move body: Vec<u8>, now_ms: u64) fails { BrowserFault } {
+    if head.kind == BROWSER_IN_READY {
+        take_ready(mut s, body, now_ms)?
+        return
+    }
+    if !s.ready { fail BrowserFault.Handshake }
+    if head.generation > s.generation { fail BrowserFault.Protocol }
+    // The helper may still be finishing records of the page it just left.
+    let current = head.generation == s.generation
+    if head.kind == BROWSER_IN_FRAME {
+        take_frame(mut s, move body, current)?
+        return
+    }
+    let r = std.bytes.Reader.new(body)
+    if head.kind == BROWSER_IN_AUDIO { take_sound(mut s, body, current)? }
+    else if head.kind == BROWSER_IN_ASK { answer(mut s, wire_ask(body)?, current)? }
+    else if head.kind == BROWSER_IN_SPENT {
+        let _ = wire_u64(mut r)?
+        let bytes = wire_u64(mut r)?
+        if current && (try s.budget.consume(s.grant.network, 0, bytes, 0)).is_err() { s.exhausted = true }
+    } else if head.kind == BROWSER_IN_LOAD {
+        let outcome = wire_u32(mut r)?
+        if outcome > 1 { fail BrowserFault.Protocol }
+        if !current { return }
+        s.load_failed = outcome == 1
+        if outcome == 1 {
+            s.reload_ms = .Some(now_ms.saturating_add(2_000u64 << std.num.min<u64>(s.load_tries, 5)))
+            s.load_tries += 1
+        } else { s.load_tries = 0 }
+    } else {
+        if s.ping_sent.is_none() || wire_u64(mut r)? != s.nonce { fail BrowserFault.Protocol }
+        s.ping_sent = .None
+        s.ping_ms = now_ms.saturating_add(PING_MS)
+    }
+}
+
+priv fn receive_bytes(child: u64, mut into: [u8]) -> u64 needs { freemix.process.Processes } fails { BrowserFault } {
+    let got = freemix.process.Processes.read(child, .Stdout, mut into) catch { _ => fail BrowserFault.Transport }
+    match got {
+        .Moved { bytes } => bytes,
+        .Blocked => 0,
+        .Closed => fail BrowserFault.Exited,
+    }
+}
+
+/// Moves the current record along. The answer is its head once it is complete.
+priv fn receive(mut s: Isolate, child: u64, max_url: u64, until: u64) -> Option<WireHead>
+    needs { freemix.process.Processes, std.sys.Clock } fails { BrowserFault } {
+    if s.head.is_none() {
+        s.filled += receive_bytes(child, mut s.header[s.filled..])?
+        if s.filled < BROWSER_WIRE_HEADER { return .None }
+        let head = wire_head(s.header, picture_bytes(s.grant.config), max_url)?
+        // Nothing large is reserved for a helper that has not said Ready.
+        if !s.ready && head.kind != BROWSER_IN_READY { fail BrowserFault.Handshake }
+        s.body = Vec.zeroed_u8(head.length)
+        s.filled = 0
+        s.head = .Some(head)
+    }
+    loop {
+        let n = receive_bytes(child, mut s.body[s.filled..])?
+        s.filled += n
+        if s.filled == s.body.len() {
+            s.filled = 0
+            break s.head.take()
+        }
+        if std.sys.Clock.now() >= until { break .None }
+        if n == 0 {
+            // A picture is far larger than a pipe, so give its writer a moment.
+            if s.body.len() < 65_536 { break .None }
+            let ready = freemix.process.Processes.wait(child, false, 1) catch { _ => fail BrowserFault.Transport }
+            if !ready.stdout { break .None }
+        }
+        continue
+    }
+}
+
+priv fn flush_outbox(mut s: Isolate, child: u64) needs { freemix.process.Processes } fails { BrowserFault } {
+    if s.outbox.is_empty() { post_pointer(mut s)? }
+    if s.outbox.is_empty() { return }
+    let sent = freemix.process.Processes.write(child, .Stdin, s.outbox) catch { _ => fail BrowserFault.Transport }
+    match sent {
+        .Moved { bytes } => s.outbox.consume(bytes),
+        .Blocked => (),
+        .Closed => fail BrowserFault.Exited,
+    }
+}
+
+priv fn check_deadlines(mut s: Isolate, now_ms: u64) fails { BrowserFault } {
+    if !s.ready {
+        if now_ms.saturating_sub(s.started_ms) >= READY_MS { fail BrowserFault.Handshake }
+        return
+    }
+    if s.ping_sent is .Some(at) {
+        if now_ms.saturating_sub(at) >= PONG_MS { fail BrowserFault.Unresponsive }
+    } else if now_ms >= s.ping_ms {
+        s.nonce += 1
+        let body: Vec<u8> = []
+        body.push_u64_le(s.nonce)
+        post(mut s, BROWSER_OUT_PING, body)?
+        s.ping_sent = .Some(now_ms)
+    }
+    if now_ms >= s.budget_ms { renew_budget(mut s, now_ms) }
+    if s.reload_ms is .Some(at) && now_ms >= at { load_page(mut s, now_ms)? }
+}
+
+/// The page is never part of the command line: every helper starts alike.
+priv fn start_isolate(mut s: Isolate, program: BrowserProgram, now_ms: u64)
+    needs { std.sys.Fs, freemix.process.Processes } fails { BrowserFault } {
+    // Checked at every start, so a replaced file is not run.
+    if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail BrowserFault.Changed }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.path.clone(), args: [BROWSER_WIRE_ARGUMENT], cwd: .Some("/"),
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]), stdin: true, stdout: true, stderr_limit: 4096,
+    }) catch { _ => fail BrowserFault.Launch }
+    s.child = .Some(child)
+    s.starts += 1
+    s.started_ms = now_ms
+}
+
+priv fn drive(mut s: Isolate, program: BrowserProgram, max_url: u64, now_ms: u64, until: u64)
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { BrowserFault } {
+    let .Some(child) = s.child else {
+        match s.supervisor.state {
+            .Stopped => s.supervisor.start(),
+            .Running => (),
+            _ => {
+                if now_ms < s.retry_ms { return }
+                if (try s.supervisor.restart(now_ms.saturating_mul(NS_PER_MS))).is_err() { return }
+            }
+        }
+        start_isolate(mut s, program, now_ms)?
+        return
+    }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail BrowserFault.Transport }
+    s.stderr_bytes = status.stderr_bytes
+    if status.phase is .Exited { .. } { fail BrowserFault.Exited }
+    flush_outbox(mut s, child)?
+    for _ in 0..64 {
+        let .Some(head) = receive(mut s, child, max_url, until)? else { break }
+        let body: Vec<u8> = []
+        std.mem.swap(mut body, mut s.body)
+        take_record(mut s, head, move body, now_ms)?
+        if head.kind == BROWSER_IN_FRAME { break }
+    }
+    check_deadlines(mut s, now_ms)?
+    flush_outbox(mut s, child)?
+}
+
+/// Whether an input should run at all, and whether it is on air. Coming on air
+/// reloads a page that was granted `refresh`. Unwanted pages are closed.
+pub fn BrowserIsolates.update(mut b: BrowserIsolates, input: u64, wanted: bool, active: bool, now_ms: u64)
+    needs { freemix.process.Processes } fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let was = b.rows[i].active
+    if b.rows[i].wanted && !wanted {
+        end_isolate(mut b.rows[i], mut b.retiring)
+        b.rows[i].clear = true
+        // Closing does not wipe a crash history, or it would defeat quarantine.
+        if b.rows[i].supervisor.state is .Running { b.rows[i].supervisor.state = .Stopped }
+    }
+    b.rows[i].wanted = wanted
+    b.rows[i].active = wanted && active
+    if !b.rows[i].ready || b.rows[i].active == was { return }
+    let sent: Result<(), BrowserFault> = try {
+        if b.rows[i].active && b.rows[i].grant.config.refresh_on_activate { load_page(mut b.rows[i], now_ms)? }
+        .Ok(send_active(mut b.rows[i])?)
+    } catch { fault => .Err(fault) }
+    if sent is .Err(fault) { crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms) }
+}
+
+/// Starts, feeds, reads and restarts helpers. Call it on every reactor turn.
+pub fn BrowserIsolates.poll(mut b: BrowserIsolates, now_ms: u64)
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    reap_children(mut b.retiring)
+    let until = std.sys.Clock.now().saturating_add(2_000_000)
+    let count = b.rows.len()
+    for j in 0..count {
+        let i = (b.turn + j) % count
+        if !b.rows[i].wanted || b.rows[i].refused { continue }
+        if (try drive(mut b.rows[i], b.program, DEFAULT_MAX_URL_BYTES, now_ms, until)) is .Err(fault) {
+            crash_isolate(mut b.rows[i], mut b.retiring, fault, now_ms)
+        }
+    }
+    if count > 0 { b.turn = (b.turn + 1) % count }
+}
+
+/// The newest picture due by `sound`, or simply the newest without a shared clock.
+priv fn choose_frame(mut s: Isolate, sound: Option<i64>) -> Option<freemix.types.RawVideo> {
+    if s.frames.is_empty() { return .None }
+    let index = s.frames.len() - 1
+    if sound is .Some(at) {
+        let lead = s.frames[0].pts_ns - at
+        // Early pictures wait while there is room, unless the clocks plainly disagree.
+        if lead > 0 && lead < 500_000_000 {
+            if s.frames.len() < PICTURES_HELD { return .None }
+            index = 0
+        }
+        if lead <= 0 { while index > 0 && s.frames[index].pts_ns > at { index -= 1 } }
+    }
+    for _ in 0..index { let _ = s.frames.try_remove(0) }
+    s.dropped = s.dropped.saturating_add(index)
+    s.frames.try_remove(0)
+}
+
+/// Takes one show tick: a new picture if there is one, and `samples` stereo
+/// frames of sound once enough is held. A tick that runs short ends in silence.
+pub fn BrowserIsolates.pull(mut b: BrowserIsolates, input: u64, samples: u64) -> BrowserBlock fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let out = BrowserBlock { clear: b.rows[i].clear }
+    b.rows[i].clear = false
+    let held = b.rows[i].sound.len() / 2
+    let at: Option<i64> = .None
+    if samples > 0 && samples <= SOUND_MAX - SOUND_LEAD {
+        if !b.rows[i].primed && held >= samples + SOUND_LEAD { b.rows[i].primed = true }
+        if b.rows[i].primed {
+            // Judge pictures against the end of the sound this tick plays.
+            at = .Some(b.rows[i].sound_end - sound_ns(held) + sound_ns(samples))
+            let n = std.num.min<u64>(held, samples)
+            let heard = b.rows[i].sound[0..n * 2].to_vec()
+            drop_sound(mut b.rows[i], n)
+            if n < samples {
+                b.rows[i].underruns += 1
+                b.rows[i].primed = false
+                for _ in 0..(samples - n) * 2 { heard.push(0.0) }
+            }
+            out.audio = .Some(move heard)
+        }
+    }
+    out.image = choose_frame(mut b.rows[i], at)
+    move out
+}
+
+/// Sends one operator event. Consecutive pointer moves merge while the helper is busy.
+pub fn BrowserIsolates.interact(mut b: BrowserIsolates, input: u64, kind: InteractionKind) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let d = b.rows[i].grant.config.dimensions
+    if b.rows[i].grant.config.interaction != .Enabled { fail BrowserIsolateError.InteractionDisabled }
+    let inside = match kind {
+        .PointerMove { x, y } => x < d.width && y < d.height,
+        .PointerButton { x, y, .. } => x < d.width && y < d.height,
+        _ => true,
+    }
+    if !inside { fail BrowserIsolateError.OutOfBounds }
+    let .Some(body) = input_body(kind, b.limits) else { fail BrowserIsolateError.InvalidEvent }
+    if !b.rows[i].ready { fail BrowserIsolateError.NotReady }
+    if kind is .PointerMove { .. } {
+        b.rows[i].pointer = .Some(move body)
+        return
+    }
+    // Leave room for answers and pings, so typing cannot fault the helper.
+    if b.rows[i].outbox.len() + body.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    let sent: Result<(), BrowserFault> = try {
+        post_pointer(mut b.rows[i])?
+        .Ok(post(mut b.rows[i], BROWSER_OUT_INPUT, body)?)
+    } catch { fault => .Err(fault) }
+    if sent.is_err() { fail BrowserIsolateError.Busy }
+}
+
+/// Goes to another page within the same grant. A closed input opens there.
+pub fn BrowserIsolates.navigate(mut b: BrowserIsolates, input: u64, url: str, now_ms: u64) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let next = b.rows[i].policy.check(url) catch { _ => fail BrowserIsolateError.Policy { input } }
+    if !web_document(next) { fail BrowserIsolateError.Policy { input } }
+    if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    b.rows[i].grant.url = next.as_str()
+    b.rows[i].load_tries = 0
+    if b.rows[i].ready { load_page(mut b.rows[i], now_ms) catch { _ => fail BrowserIsolateError.Busy } }
+}
+
+/// Loads the page again. A page that is not running loads when it next starts.
+pub fn BrowserIsolates.reload(mut b: BrowserIsolates, input: u64, now_ms: u64) fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    b.rows[i].load_tries = 0
+    if b.rows[i].ready { load_page(mut b.rows[i], now_ms) catch { _ => fail BrowserIsolateError.Busy } }
+}
+
+/// Ends an input's grant. Later polls still reap its helper.
+pub fn BrowserIsolates.revoke(mut b: BrowserIsolates, input: u64) needs { freemix.process.Processes }
+    fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    end_isolate(mut b.rows[i], mut b.retiring)
+    let _ = b.rows.try_remove(i)
+}
+
+/// Changes the zoom and custom CSS of a running page without reloading it.
+pub fn BrowserIsolates.set_look(mut b: BrowserIsolates, input: u64, zoom: Zoom, css: Option<str>)
+    fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    let config = b.rows[i].grant.config.clone()
+    config.zoom = zoom
+    config.set_custom_css(css, b.limits) catch { _ => fail BrowserIsolateError.InvalidGrant { input, reason: "CSS" } }
+    check_look(b.rows[i].policy, config, b.limits, input)?
+    if b.rows[i].outbox.len() > OUTBOX_BYTES / 2 { fail BrowserIsolateError.Busy }
+    b.rows[i].grant.config = config
+    if b.rows[i].ready { send_config(mut b.rows[i]) catch { _ => fail BrowserIsolateError.Busy } }
+}
+
+priv fn isolate_status(s: Isolate) -> BrowserIsolateStatus {
+    let state: BrowserIsolateState = if s.refused { .Refused } else if !s.wanted { .Closed }
+        else if s.supervisor.state is .Quarantined { .. } { .Quarantined }
+        else if s.supervisor.state is .RestartPending { .Restarting }
+        else if !s.ready { .Starting } else if s.frame_seen { .Live } else { .Loading }
+    BrowserIsolateStatus {
+        input: s.grant.input, state, fault: s.fault, load_failed: s.load_failed, generation: s.generation,
+        starts: s.starts, frames: s.taken, dropped: s.dropped, underruns: s.underruns, trimmed_samples: s.trimmed,
+        allowed: s.allowed, denied: s.denied, stderr_bytes: s.stderr_bytes,
+    }
+}
+
+pub fn BrowserIsolates.status(b: BrowserIsolates, input: u64) -> BrowserIsolateStatus fails { BrowserIsolateError } {
+    isolate_status(b.rows[isolate_index(b, input)?])
+}
+
+pub fn BrowserIsolates.inputs(b: BrowserIsolates) -> Vec<u64> { b.rows.map { s => s.grant.input } }
+
+/// Kills and reaps every helper. False if the system has not ended one yet.
+pub fn BrowserIsolates.shutdown(mut b: BrowserIsolates) -> bool needs { freemix.process.Processes } {
+    for i in 0..b.rows.len() {
+        end_isolate(mut b.rows[i], mut b.retiring)
+        b.rows[i].wanted = false
+        b.rows[i].active = false
+        b.rows[i].clear = true
+    }
+    let left: Vec<u64> = []
+    for child in b.retiring { if (try freemix.process.Processes.abort(child)).is_err() { left.push(child) } }
+    b.retiring = move left
+    b.retiring.is_empty()
+}

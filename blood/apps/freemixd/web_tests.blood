@@ -59,7 +59,7 @@ test "web: discovery appears only after both records are live and is withdrawn o
 
 test "web: the local CA, origin list and served identity agree; operator files never offer a root" {
     provide { NativeTestHost, std.sys.Stdio.Capture,
-        freemix.discovery.Responder.Unavailable, freemix.discovery.Discovery.Live } {
+        freemix.discovery.Discovery.Live } {
         let tmp = std.test.TempDir.with_prefix("freemix-gateway")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)

@@ -1,0 +1,497 @@
+namespace freemix.browser
+
+priv struct FakeHelper {
+    spec: freemix.process.ProcSpec
+    out: Vec<u8> = []
+    heard: Vec<u8> = []
+    exited: bool = false
+    released: bool = false
+}
+
+priv service HelperDesk {
+    fn say(id: u64, data: [u8])
+    /// What the host wrote since the last call.
+    fn heard(id: u64) -> Vec<u8>
+    fn end(id: u64)
+    fn jam(on: bool)
+    fn spec(id: u64) -> freemix.process.ProcSpec
+    fn count() -> u64
+    fn live() -> u64
+}
+
+// No real process: short reads split headers, pictures and samples, and a
+// jammed pipe takes nothing.
+priv layer HelperPipes: freemix.process.Processes, HelperDesk {
+    let children: std.sync.Mutex<Vec<FakeHelper>> = std.sync.Mutex.new([])
+    let jammed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        children.with { mut list =>
+            list.push(FakeHelper { spec: spec.clone() })
+            list.len()
+        }
+    }
+    fn say(id: u64, data: [u8]) {
+        let bytes = data.to_vec()
+        children.with { mut list => list[id - 1].out.push_bytes(bytes) }
+    }
+    fn heard(id: u64) -> Vec<u8> {
+        children.with { mut list =>
+            let all = list[id - 1].heard.clone()
+            list[id - 1].heard.clear()
+            all
+        }
+    }
+    fn end(id: u64) { children.with { mut list => list[id - 1].exited = true } }
+    fn jam(on: bool) { jammed.with { mut j => j = on } }
+    fn spec(id: u64) -> freemix.process.ProcSpec { children.with { list => list[id - 1].spec.clone() } }
+    fn count() -> u64 { children.with { list => list.len() } }
+    fn live() -> u64 {
+        children.with { list =>
+            let n = 0u64
+            for c in list { if !c.released { n += 1 } }
+            n
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let room = std.num.min<u64>(into.len(), if into.len() > 256 { 503 } else { 7 })
+        let (bytes, closed) = children.with { mut list =>
+            let n = std.num.min<u64>(room, list[id - 1].out.len())
+            let data = list[id - 1].out[0..n].to_vec()
+            list[id - 1].out.consume(n)
+            (data, list[id - 1].exited)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if closed { .Closed } else { .Blocked }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let stuck = jammed.with { j => j }
+        if stuck { return .Blocked }
+        let part = bytes[0..std.num.min<u64>(bytes.len(), 100)].to_vec()
+        let n = part.len()
+        children.with { mut list => list[id - 1].heard.push_bytes(part) }
+        .Moved { bytes: n }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exited = children.with { list => list[id - 1].exited }
+        freemix.process.ProcStatus {
+            id, pid: 123, phase: if exited { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 9,
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { children.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn abort(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady { stdout: true } }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv fn test_grant(input: u64) -> BrowserGrant {
+    let config = SurfaceConfig.new(freemix.types.VideoDimensions { width: 4, height: 2 })
+    config.transparent_background = true
+    config.interaction = .Enabled
+    BrowserGrant {
+        input, url: "https://overlay.example/live?token=secret", config, rate: freemix.types.FPS_30,
+        audio: true, hosts: ["*.cdn.example"],
+    }
+}
+
+/// MemFs has no permission bits, so tests pin the stamp directly.
+priv fn test_isolates(grant: BrowserGrant) -> BrowserIsolates needs { std.sys.Fs, freemix.process.Processes }
+    fails { std.sys.IoError, BrowserIsolateError } {
+    std.sys.Fs.write_atomic("helper", b"fixture")?
+    let b = BrowserIsolates.new(BrowserProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? })
+    b.admit(grant)?
+    b.update(grant.input, true, false, 0)?
+    move b
+}
+
+priv fn refusal(result: Result<(), BrowserIsolateError>) -> Option<BrowserIsolateError> {
+    match result { .Ok(_) => .None, .Err(error) => .Some(error.clone()) }
+}
+
+priv fn turns(mut b: BrowserIsolates, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    for _ in 0..60 { b.poll(now_ms) }
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u32_le(v.to_u32()) }
+    out
+}
+
+priv fn say_ready(id: u64, can: u64) needs { HelperDesk } {
+    HelperDesk.say(id, browser_record(BROWSER_IN_READY, 0, words([1, can])))
+}
+
+/// Eight copies of one pixel.
+priv fn test_frame(generation: u64, sequence: u64, pts: u64, pixel: [u8; 4], layout: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for _ in 0..8 { body.push_bytes(pixel) }
+    body.push_u64_le(sequence)
+    body.push_u64_le(pts)
+    body.push_u64_le(33_333_333)
+    body.push_u32_le(layout)
+    body.push_u32_le(0)
+    browser_record(BROWSER_IN_FRAME, generation, body)
+}
+
+priv fn test_sound(generation: u64, sequence: u64, pts: u64, frames: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u64_le(sequence)
+    body.push_u64_le(pts)
+    body.push_u32_le(48_000)
+    body.push_u32_le(2)
+    for _ in 0..frames {
+        body.push_u32_le(0.25f32.to_bits())
+        body.push_u32_le((-0.5f32).to_bits())
+    }
+    browser_record(BROWSER_IN_AUDIO, generation, body)
+}
+
+priv fn test_ask(id: u64, purpose: u32, url: str, addresses: Vec<str>) -> Vec<u8> fails { std.Malformed } {
+    let body: Vec<u8> = []
+    body.push_u64_le(id)
+    body.push_u32_le(purpose)
+    body.push_u32_le(url.len().to_u32())
+    body.push_u32_le(addresses.len().to_u32())
+    body.push_str(url)
+    for a in addresses {
+        body.push_byte(4)
+        body.push_bytes(std.sys.Ipv4Addr.parse(a)?.octets())
+        for _ in 0..12 { body.push_byte(0) }
+    }
+    browser_record(BROWSER_IN_ASK, 1, body)
+}
+
+priv struct Heard { kind: u32, generation: u64, body: Vec<u8> }
+
+priv fn heard_records(id: u64) -> Vec<Heard> needs { HelperDesk } {
+    let bytes = HelperDesk.heard(id)
+    let out: Vec<Heard> = []
+    let at: u64 = 0
+    while at + 24 <= bytes.len() {
+        let n = std.bytes.load_u32_le(bytes, at + 16).to_u64()
+        out.push(Heard {
+            kind: std.bytes.load_u32_le(bytes, at + 4), generation: std.bytes.load_u64_le(bytes, at + 8),
+            body: bytes[at + 24..at + 24 + n].to_vec(),
+        })
+        at += 24 + n
+    }
+    out
+}
+
+/// Allowed or not, in the order asked.
+priv fn verdicts(id: u64) -> Vec<bool> needs { HelperDesk } {
+    let out: Vec<bool> = []
+    for r in heard_records(id) {
+        if r.kind == BROWSER_OUT_VERDICT { out.push(std.bytes.load_u32_le(r.body, 8) == 1) }
+    }
+    out
+}
+
+test "browser isolate: launch options grant one trusted program and bounded pages" {
+    let launch = BrowserLaunch.new()
+    check_browser_launch(launch, false)?
+    browser_option(mut launch, "--browser-options", "7=audio,interactive,private,zoom=125")?
+    browser_option(mut launch, "--browser-helper", "/opt/freemix/browser-helper")?
+    assert (try check_browser_launch(launch, true)).is_err()
+    browser_option(mut launch, "--allow-browser", "7=http://127.0.0.1:8080/a")?
+    browser_option(mut launch, "--browser-allow-host", "7=*.cdn.example")?
+    check_browser_launch(launch, true)?
+    assert (try check_browser_launch(launch, false)).is_err()
+    assert launch.inputs() == [7u64].to_vec()
+    let page = launch.pages[0].clone()
+    assert page.url == "http://127.0.0.1:8080/a" && page.audio && page.interactive && page.lan && page.zoom == 125
+    for bad in [
+        ("--browser-helper", "/other"), ("--allow-browser", "7=https://two.example/"), ("--allow-browser", "0=https://a.example/"),
+        ("--allow-browser", "https://a.example/"), ("--browser-options", "7=audio"), ("--browser-options", "8=no-sandbox"),
+        ("--browser-options", "9=zoom=900"), ("--browser-allow-host", "7=bad host"),
+        ("--allow-browser", "8=https://a.example/?key=1"), ("--allow-browser", "8=https://u:p@a.example/"),
+        ("--allow-browser", "8=https://a.example/#key"), ("--browser-page-file", "7=relative"),
+    ] {
+        let copy = launch.clone()
+        assert (try browser_option(mut copy, bad.0, bad.1)).is_err()
+    }
+    browser_option(mut launch, "--browser-page-file", "7=/private/page")?
+    assert launch.page_file(7) == .Some("/private/page")
+    for wrong in ["http://127.0.0.1:8080/a", "http://127.0.0.1:8080/ab?k=1", "https://127.0.0.1:8080/a?k=1"] {
+        assert (try launch.set_page_address(7, wrong)).is_err()
+    }
+    launch.set_page_address(7, "http://127.0.0.1:8080/a?k=1")?
+    assert launch.pages[0].secret == .Some("http://127.0.0.1:8080/a?k=1") && launch.page_url(7) == .Some("http://127.0.0.1:8080/a")
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        std.sys.Fs.write_atomic("/helper", b"x")?
+        let stamp = std.sys.Fs.lstat("/helper")?
+        stamp.inode = 5
+        stamp.dev = 1
+        stamp.mode = 0o100755
+        assert trusted_program("/helper", stamp) && !trusted_program("helper", stamp) && !trusted_program("/a/../helper", stamp)
+        let loose: [u16; 4] = [0o100644, 0o100775, 0o100757, 0o104755]
+        for mode in loose {
+            stamp.mode = mode
+            assert !trusted_program("/helper", stamp)
+        }
+        // MemFs reports no execute permission, so the real check refuses it.
+        assert (try grant_browser_program("/helper")) == .Err(.Program)
+        assert (try grant_browser_program("/missing")) == .Err(.Program)
+        let b = test_isolates(test_grant(7))?
+        assert refusal((try b.admit(test_grant(7)))) == .Some(.Duplicate { input: 7 })
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "http://127.0.0.1/", "wss://overlay.example/"] {
+            let grant = test_grant(8)
+            grant.url = url.clone()
+            assert refusal((try b.admit(grant))) == .Some(.Policy { input: 8 })
+        }
+        let huge = test_grant(8)
+        huge.config.dimensions = freemix.types.VideoDimensions { width: 4096, height: 4096 }
+        b.admit(huge)?
+        huge.input = 9
+        assert refusal((try b.admit(huge))) == .Some(.Capacity)
+    }
+}
+
+test "browser isolate: a granted helper delivers alpha pictures and sound and takes policy verdicts and events" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = test_isolates(test_grant(7))?
+        assert b.status(7)?.state == .Starting && HelperDesk.count() == 0
+        turns(mut b, 0)
+        let spec = HelperDesk.spec(1)
+        assert spec.program == "helper" && spec.args == ["--freemix-browser-protocol=1"].to_vec()
+        assert spec.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec()) && spec.stdin && spec.stdout
+        assert HelperDesk.heard(1).is_empty()
+        assert refusal((try b.interact(7, .Text("a")))) == .Some(.NotReady)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        let opening = heard_records(1)
+        let kinds = opening.map { r => r.kind }
+        assert kinds == [BROWSER_OUT_CONFIGURE, BROWSER_OUT_NAVIGATE, BROWSER_OUT_ACTIVE].to_vec()
+        let config = words([4, 2, 30, 1, 100, 7])
+        config.push_u64_le(7)
+        assert opening[0].body == config
+        assert opening[1].generation == 1 && std.text.from_utf8_lossy(opening[1].body) == "https://overlay.example/live?token=secret"
+        assert b.status(7)?.state == .Loading
+
+        // Half-transparent red, premultiplied BGRA, becomes straight RGBA.
+        HelperDesk.say(1, test_frame(1, 0, 0, [0, 0, 128, 128], 3))
+        turns(mut b, 20)
+        let first = b.pull(7, 0)?
+        assert first.image is .Some(f) && f.data[0..4].to_vec() == [255u8, 0, 0, 128].to_vec() && f.data.len() == 32
+        assert first.audio.is_none() && b.status(7)?.state == .Live
+        assert b.pull(7, 0)?.image.is_none()
+
+        HelperDesk.say(1, test_sound(1, 0, 40_000_000, 2_000))
+        turns(mut b, 30)
+        assert b.pull(7, 1_600)?.audio.is_none()
+        HelperDesk.say(1, test_sound(1, 1, 81_666_666, 1_000))
+        // Due with the first tick of sound, which ends 33 ms after 40 ms.
+        HelperDesk.say(1, test_frame(1, 1, 60_000_000, [1, 2, 3, 255], 0))
+        HelperDesk.say(1, test_frame(1, 3, 100_000_000, [4, 5, 6, 255], 0))
+        turns(mut b, 40)
+        let tick = b.pull(7, 1_600)?
+        assert tick.audio is .Some(s) && s.len() == 3_200 && s[0] == 0.25 && s[1] == -0.5
+        assert tick.image is .Some(f) && f.pts_ns == 60_000_000
+        let short = b.pull(7, 1_600)?
+        assert short.audio is .Some(s) && s.len() == 3_200 && s[2_798] == 0.25 && s[2_800] == 0.0
+        assert short.image is .Some(f) && f.data[0] == 4
+        assert b.status(7)?.dropped == 1 && b.status(7)?.underruns == 1
+
+        HelperDesk.say(1, test_ask(1, 2, "https://overlay.example/early.js", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(2, 0, "https://overlay.example/live", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(3, 1, "/next", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(4, 1, "http://overlay.example/plain", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(5, 2, "https://a.cdn.example/x.webm", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(6, 2, "https://a.cdn.example/x.webm", ["93.184.216.34", "10.0.0.8"])?)
+        HelperDesk.say(1, test_ask(7, 2, "https://a.cdn.example/x.webm", [])?)
+        HelperDesk.say(1, test_ask(8, 2, "https://evil.example/x", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(9, 2, "wss://overlay.example/feed", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(10, 2, "http://a.cdn.example/mixed", ["93.184.216.34"])?)
+        HelperDesk.say(1, test_ask(11, 0, "file:///etc/passwd", ["93.184.216.34"])?)
+        for _ in 0..40 { turns(mut b, 50) }
+        assert verdicts(1) == [false, true, true, false, true, false, false, false, true, false, false].to_vec()
+        assert b.status(7)?.allowed == 4 && b.status(7)?.denied == 7
+
+        // Moves merge while the pipe is stuck, and keep their place before a click.
+        HelperDesk.jam(true)
+        b.interact(7, .Text("hi"))?
+        turns(mut b, 60)
+        b.interact(7, .PointerMove { x: 1, y: 1 })?
+        b.interact(7, .PointerMove { x: 3, y: 1 })?
+        b.interact(7, .PointerButton { x: 3, y: 1, button: .Primary, state: .Pressed })?
+        assert refusal((try b.interact(7, .PointerMove { x: 4, y: 0 }))) == .Some(.OutOfBounds)
+        assert refusal((try b.interact(7, .Key { code: "Key A", state: .Pressed }))) == .Some(.InvalidEvent)
+        HelperDesk.jam(false)
+        turns(mut b, 70)
+        let events = heard_records(1).filter { r => r.kind == BROWSER_OUT_INPUT }
+        let tags = events.map { r => std.bytes.load_u32_le(r.body, 0) }
+        assert tags == [4u32, 0, 1].to_vec()
+        assert std.bytes.load_u64_le(events[1].body, 8) == 3 && std.text.from_utf8_lossy(events[0].body[32..]) == "hi"
+        let public = std.json.encode(b.status(7)?)
+        assert !public.contains("secret") && !public.contains("overlay") && !public.contains("helper")
+        assert b.shutdown() && HelperDesk.live() == 0
+    }
+}
+
+test "browser isolate: activation, failed loads and navigation renew the page inside its grant" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let grant = test_grant(7)
+        grant.config.refresh_on_activate = true
+        let b = test_isolates(grant)?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_frame(1, 0, 0, [9, 9, 9, 255], 0))
+        turns(mut b, 20)
+        b.update(7, true, true, 30)?
+        assert b.status(7)?.generation == 2 && b.status(7)?.state == .Loading
+        let after = b.pull(7, 0)?
+        assert after.image.is_none() && !after.clear
+        // A picture of the page just left is dropped without a fault.
+        HelperDesk.say(1, test_frame(1, 1, 10, [8, 8, 8, 255], 0))
+        turns(mut b, 40)
+        assert b.pull(7, 0)?.image.is_none() && b.status(7)?.fault.is_none()
+        b.update(7, true, true, 41)?
+        assert b.status(7)?.generation == 2
+        b.update(7, true, false, 42)?
+        assert b.status(7)?.generation == 2
+
+        HelperDesk.say(1, browser_record(BROWSER_IN_LOAD, 2, words([1, 0])))
+        turns(mut b, 50)
+        assert b.status(7)?.load_failed
+        turns(mut b, 2_049)
+        assert b.status(7)?.generation == 2
+        let _ = heard_records(1)
+        turns(mut b, 2_050)
+        assert b.status(7)?.generation == 3 && !b.status(7)?.load_failed
+
+        assert refusal((try b.navigate(7, "https://evil.example/", 2_060))) == .Some(.Policy { input: 7 })
+        b.navigate(7, "https://show.cdn.example/two", 2_060)?
+        b.set_look(7, Zoom.new(200)?, .Some("body { background: transparent }"))?
+        assert refusal((try b.set_look(7, ZOOM_ONE, .Some("a { background: url(https://evil.example/x.png); }")))) == .Some(.Policy { input: 7 })
+        turns(mut b, 2_070)
+        let sent = heard_records(1)
+        let moved = sent.filter { r => r.kind == BROWSER_OUT_NAVIGATE }
+        // The retry of the failed load, then the operator's page.
+        assert moved.len() == 2 && moved[0].generation == 3 && moved[1].generation == 4
+        let looks = sent.filter { r => r.kind == BROWSER_OUT_CONFIGURE }
+        assert looks.len() == 1 && std.bytes.load_u32_le(looks[0].body, 16) == 200
+        assert std.text.from_utf8_lossy(looks[0].body[32..]) == "body { background: transparent }"
+        b.update(7, false, false, 2_080)?
+        assert b.status(7)?.state == .Closed && b.pull(7, 0)?.clear
+        turns(mut b, 2_090)
+        assert HelperDesk.live() == 0 && HelperDesk.count() == 1
+        b.update(7, true, false, 2_100)?
+        turns(mut b, 2_100)
+        assert HelperDesk.count() == 2 && b.status(7)?.fault.is_none()
+        say_ready(2, 31)
+        turns(mut b, 2_110)
+        let before = b.status(7)?.generation
+        b.reload(7, 2_120)?
+        assert b.status(7)?.generation == before + 1
+        b.revoke(7)?
+        turns(mut b, 2_130)
+        assert HelperDesk.live() == 0 && b.inputs().is_empty() && (try b.status(7)).is_err()
+        assert b.shutdown()
+    }
+}
+
+test "browser isolate: crashes and hangs restart with backoff, then quarantine and clear the picture" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = test_isolates(test_grant(7))?
+        turns(mut b, 0)
+        say_ready(1, 31)
+        turns(mut b, 10)
+        HelperDesk.say(1, test_frame(1, 0, 0, [9, 9, 9, 255], 0))
+        turns(mut b, 20)
+        assert b.pull(7, 0)?.image.is_some()
+        HelperDesk.end(1)
+        turns(mut b, 30)
+        // The last picture stays up while a restart is due.
+        assert b.status(7)?.state == .Restarting && b.status(7)?.fault == .Some(.Exited) && !b.pull(7, 0)?.clear
+        turns(mut b, 1_029)
+        assert HelperDesk.count() == 1
+        turns(mut b, 1_030)
+        assert HelperDesk.count() == 2 && b.status(7)?.state == .Starting
+        say_ready(2, 31)
+        turns(mut b, 1_040)
+        assert b.status(7)?.generation == 2
+        // It answers one ping, then hangs.
+        turns(mut b, 2_040)
+        let pings = heard_records(2).filter { r => r.kind == BROWSER_OUT_PING }
+        assert pings.len() == 1
+        HelperDesk.say(2, browser_record(BROWSER_IN_PONG, 2, pings[0].body))
+        turns(mut b, 2_050)
+        turns(mut b, 3_050)
+        turns(mut b, 8_049)
+        assert b.status(7)?.fault == .Some(.Exited)
+        turns(mut b, 8_050)
+        assert b.status(7)?.fault == .Some(.Unresponsive)
+        turns(mut b, 10_050)
+        assert HelperDesk.count() == 3
+        // Never says Ready.
+        turns(mut b, 25_050)
+        assert b.status(7)?.fault == .Some(.Handshake) && !b.pull(7, 0)?.clear
+        turns(mut b, 29_050)
+        assert HelperDesk.count() == 4
+        HelperDesk.end(4)
+        turns(mut b, 29_060)
+        assert b.status(7)?.state == .Quarantined && b.pull(7, 0)?.clear
+        // Closing and reopening the input does not lift it.
+        b.update(7, false, false, 29_070)?
+        b.update(7, true, false, 29_080)?
+        turns(mut b, 329_059)
+        assert HelperDesk.count() == 4 && HelperDesk.live() == 0
+        turns(mut b, 329_060)
+        assert HelperDesk.count() == 5
+        HelperDesk.end(5)
+        turns(mut b, 329_070)
+        std.sys.Fs.write_atomic("helper", b"another program")?
+        turns(mut b, 340_000)
+        assert HelperDesk.count() == 5 && b.status(7)?.state == .Refused && b.status(7)?.fault == .Some(.Changed)
+        assert b.shutdown() && HelperDesk.live() == 0
+    }
+}
+
+test "browser isolate: malformed, oversized and unattested helpers are stopped before their media is used" {
+    let ready = browser_record(BROWSER_IN_READY, 0, words([1, 31]))
+    let oversized = browser_record(BROWSER_IN_FRAME, 1, Vec.zeroed_u8(68))
+    let nan = test_sound(1, 0, 0, 1)
+    nan.put_u32_le(48, 0x7fc0_0000)
+    let cases: Vec<(Vec<u8>, Vec<u8>, BrowserFault)> = [
+        (browser_record(BROWSER_IN_READY, 0, words([1, 30])), [], .Unsandboxed),
+        (browser_record(BROWSER_IN_READY, 0, words([1, 29])), [], .Unsandboxed),
+        (browser_record(BROWSER_IN_READY, 0, words([2, 31])), [], .Handshake),
+        (browser_record(BROWSER_IN_READY, 0, words([1, 27])), [], .Handshake),
+        (test_frame(0, 0, 0, [1, 1, 1, 255], 0), [], .Handshake),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(), [], .Protocol),
+        (ready.clone(), move oversized, .Protocol),
+        (ready.clone(), test_frame(2, 0, 0, [1, 1, 1, 255], 0), .Protocol),
+        (ready.clone(), test_frame(1, 0, 0, [1, 1, 1, 255], 4), .Protocol),
+        (ready.clone(), move nan, .Protocol),
+        (ready.clone(), browser_record(BROWSER_IN_PONG, 1, words([1, 0])), .Protocol),
+        (ready.clone(), ready.clone(), .Handshake),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+            let b = test_isolates(test_grant(7))?
+            turns(mut b, 0)
+            HelperDesk.say(1, case.0)
+            turns(mut b, 10)
+            if !case.1.is_empty() {
+                assert b.status(7)?.state == .Loading
+                HelperDesk.say(1, case.1)
+                turns(mut b, 20)
+            }
+            assert b.status(7)?.fault == .Some(case.2) && b.status(7)?.state == .Restarting
+            let block = b.pull(7, 800)?
+            assert block.image.is_none() && block.audio.is_none() && HelperDesk.live() == 0
+            assert b.shutdown()
+        }
+    }
+    // An opaque grant never lets page alpha through.
+    let straight = [200u8, 100, 0, 128]
+    straight_rgba(mut straight, false, false, true)
+    assert straight == [100, 50, 0, 255]
+    let clear = [9u8, 9, 9, 0]
+    straight_rgba(mut clear, true, true, false)
+    assert clear == [0, 0, 0, 0]
+}

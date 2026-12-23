@@ -104,7 +104,7 @@ priv fn prepare_cameras(
     for row in project.inputs {
         let .Device { stable_key, capture } = row.kind else { continue }
         if !config.capture_inputs.contains(row.id.value) { continue }
-        if names_device_port(live.device_ports, row.id) { continue }
+        if is_relay_key(stable_key) || names_device_port(live.device_ports, row.id) { continue }
         if live.cameras.tracks.len() >= freemix.io.MAX_CAPTURE_INPUTS {
             fail input_error(row.id, "capture input limit reached")
         }

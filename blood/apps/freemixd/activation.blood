@@ -12,6 +12,9 @@ priv struct InputRoster {
     generation: u64 = 0
     owners: Vec<InputTicket> = []
     grants: Vec<BoundGrant> = []
+    /// A reserved network ID never falls through to the general URL reader,
+    /// even after its original connection or input has gone away.
+    dedicated: Vec<InputTicket> = []
     stills: Vec<freemix.types.InputId> = []
     titles: Vec<TitleLease> = []
     aliases: Vec<AliasBinding> = []
@@ -102,6 +105,10 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
     if row.kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } {
         if granted.is_none() { fail input_error(id, "missing runtime grant") }
     }
+    if row.kind is .NetworkStream { .. } && (dedicated_network(live.roster, ticket)? || browser_provides(live.browser, ticket)?) {
+        live.roster.owners.push(ticket)
+        return false
+    }
     live.roster.owners.push(ticket)
     if is_timed_image(row.kind) {
         register_timed_image(mut live.images, row, ticket, canvas)?
@@ -129,7 +136,11 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
             }
             "screen"
         },
-        .Device { .. } => {
+        .Device { stable_key, .. } => {
+            if is_relay_key(stable_key) {
+                if !relay_supplies(live.relay, row) { fail input_error(id, "missing capture relay grant") }
+                return false
+            }
             if skip_device_source(live.device_ports, ticket)? { return false }
             for track in mut live.cameras.tracks {
                 if track.id == id {

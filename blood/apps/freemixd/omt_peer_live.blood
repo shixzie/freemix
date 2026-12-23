@@ -1,0 +1,111 @@
+namespace freemixd_main
+
+// `OmtPeers` over the real OMT hub. Only a launch approval reaches it.
+
+/// Names accepted sockets for the outlets' approval lists.
+pub layer OmtNames: freemix.network.OmtPeerName needs { std.os.Libc } {
+    fn of(raw: i32) -> Option<std.sys.IpAddr> { omt_peer_ip(raw) }
+}
+
+priv fn omt_fault_token(fault: freemix.network.OmtPeerFault) -> str {
+    match fault {
+        .Unreachable => "unreachable",
+        .Closed => "closed",
+        .Link => "link",
+        .Protocol => "protocol",
+        .Stalled => "stalled",
+        .Unlisted => "unlisted",
+        .Frame => "frame",
+        .Listen => "listen",
+        .Config => "config",
+    }
+}
+
+priv fn omt_start_error(fault: freemix.network.OmtPeerFault) -> OmtStartError {
+    if fault is .Listen { .Listen } else { .Settings }
+}
+
+priv fn omt_intake_config(g: OmtInputGrant) -> freemix.network.OmtIntakeConfig {
+    freemix.network.OmtIntakeConfig {
+        preview: g.preview,
+        quality: match g.quality { .Default => .Default, .Low => .Low, .Medium => .Medium, .High => .High },
+    }
+}
+
+priv fn omt_outlet_config(g: OmtOutputGrant, allow: Vec<std.sys.IpAddr>) -> freemix.network.OmtOutletConfig {
+    freemix.network.OmtOutletConfig {
+        listen: g.listen,
+        // A loopback listener can only ever meet this machine.
+        allow: if omt_loopback(g.listen.ip()) { [] } else { allow.clone() },
+        info: freemix.network.OmtSenderInfo { product_name: "FreeMix", manufacturer: "FreeMix", version: "1" },
+    }
+}
+
+/// The caller closes the hub if this fails, so no listener outlives a refusal.
+priv fn omt_open_all(mut hub: freemix.network.OmtHub, launch: OmtLaunch, host: str)
+    needs { freemix.network.OmtLink } fails { freemix.network.OmtPeerFault } {
+    if launch.discovery is .Some(server) { hub.discover(server)? }
+    for g in launch.inputs {
+        let approval = freemix.network.OmtApproval { ip: g.ip, port: g.port, name: g.name.clone() }
+        hub.receive(g.input, approval, omt_intake_config(g))?
+    }
+    for g in launch.outputs {
+        let _ = hub.send(g.output, "${host} (${g.name})", omt_outlet_config(g, launch.allow), g.mode == .Alpha)?
+    }
+}
+
+priv fn omt_input_health(s: freemix.network.OmtHubInputStatus) -> OmtInputHealth {
+    let l = s.link
+    OmtInputHealth {
+        connected: l.phase == .Connected, generation: l.generation,
+        fault: if l.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
+        pictures: l.video_frames, sounds: l.audio_frames, dropped: l.dropped, corrupt: l.corrupt, unsupported: s.unsupported,
+    }
+}
+
+priv fn omt_output_health(s: freemix.network.OmtOutletStatus) -> OmtOutputHealth {
+    OmtOutputHealth {
+        port: s.port, receivers: s.peers, refused: s.refused, dropped: s.dropped, sent: s.sent_frames,
+        preview: s.tally.preview, program: s.tally.program,
+        fault: if s.fault is .Some(f) { .Some(omt_fault_token(f)) } else { .None },
+    }
+}
+
+priv fn omt_shut(state: std.sync.Mutex<freemix.network.OmtHub>) needs { freemix.network.OmtLink } {
+    state.with { mut hub => hub.close() }
+}
+
+/// `host` names this machine in the discovery server's list. Leaving the
+/// scope closes every connection.
+pub layer OmtPeers.Live(host: str): OmtPeers needs { freemix.network.OmtLink } {
+    let state: std.sync.Mutex<freemix.network.OmtHub> = std.sync.Mutex.new(freemix.network.OmtHub.new())
+    defer omt_shut(state)
+
+    fn start(launch: OmtLaunch) fails { OmtStartError } {
+        state.with_try { mut hub =>
+            if (try omt_open_all(mut hub, launch, host)) is .Err(fault) {
+                hub.close()
+                fail omt_start_error(fault)
+            }
+        }
+    }
+    fn pump_once(now_ms: u64) { state.with { mut hub => hub.pump(now_ms) } }
+    fn picture(input: u64) -> Option<freemix.types.RawVideo> { state.with { mut hub => hub.picture(input) } }
+    fn sound(input: u64) -> Option<freemix.types.RawAudio> { state.with { mut hub => hub.sound(input) } }
+    fn tally(input: u64, preview: bool, program: bool) { state.with { mut hub => hub.tally(input, preview, program) } }
+    fn revoke(input: u64) { state.with { mut hub => hub.revoke(input) } }
+    fn wanted(output: u64) -> (bool, bool) { state.with { mut hub => hub.wanted(output) } }
+    fn show(output: u64, picture: freemix.types.RawVideo) -> bool {
+        state.with { mut hub => (try hub.show(output, picture)).is_ok() }
+    }
+    fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
+        state.with { mut hub => (try hub.play(output, samples, 2, pts_ns)).is_ok() }
+    }
+    fn input_health(input: u64) -> OmtInputHealth {
+        state.with { mut hub => if hub.input_status(input) is .Some(s) { omt_input_health(s) } else { OmtInputHealth {} } }
+    }
+    fn output_health(output: u64) -> OmtOutputHealth {
+        state.with { mut hub => if hub.output_status(output) is .Some(s) { omt_output_health(s) } else { OmtOutputHealth {} } }
+    }
+    fn close() { state.with { mut hub => hub.close() } }
+}

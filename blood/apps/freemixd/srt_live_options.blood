@@ -1,0 +1,257 @@
+namespace freemixd_main
+
+// Launch approvals for SRT. The command line names a mode and one numeric
+// address; passphrases and stream IDs stay in the project, never in an option.
+
+pub const SRT_LIVE_HELP: str = "  --srt-input ID=MODE:IP:PORT    receive a network input over SRT (repeat up to 8; needs --native-media)\n                                MODE is caller, listener or rendezvous and must match the project,\n                                whose passphrase, stream ID, latency and retries are used\n  --srt-input-media ID=av|video|audio\n                                what that stream carries (default av)\n  --srt-input-channels ID=N      sound channels to receive, 1 to 8 (default 2)\n  --srt-output ID=MODE:IP:PORT   the approved address and mode of an SRT stream target\n  --srt-rendezvous-ffmpeg        this FFmpeg binds a local address for rendezvous; standard releases do not\n"
+
+pub const SRT_LIVE_MAX_ROUTES: u64 = 8
+pub const SRT_LIVE_MAX_CHANNELS: u64 = 8
+
+/// Has no Show: it holds an address.
+@derive(Eq)
+pub struct SrtInputGrant {
+    pub input: u64
+    pub route: freemix.network.SrtLiveRoute
+    pub video: bool = true
+    pub audio: bool = true
+    pub channels: u64 = 2
+}
+
+@derive(Eq)
+pub struct SrtOutputGrant {
+    /// A stream target of the project.
+    pub target: u64
+    pub route: freemix.network.SrtLiveRoute
+}
+
+@derive(Eq)
+pub struct SrtLaunch {
+    pub inputs: Vec<SrtInputGrant> = []
+    pub outputs: Vec<SrtOutputGrant> = []
+    pub rendezvous: bool = false
+}
+
+pub fn SrtLaunch.is_empty(l: SrtLaunch) -> bool { l.inputs.is_empty() && l.outputs.is_empty() }
+
+priv fn srt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn is_srt_option(name: str) -> bool {
+    name == "--srt-input" || name == "--srt-input-media" || name == "--srt-input-channels" || name == "--srt-output"
+}
+
+/// `ID=VALUE`, with a positive ID.
+priv fn srt_pair(name: str, text: str) -> (u64, str) fails { freemix.daemon_arguments.ArgError } {
+    let at = std.text.find(text, "=") ?? 0
+    let id = osc_number(text[0..at].clone()) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() || at + 1 >= text.len() { fail srt_refuse("${name} needs ID=VALUE") }
+    (id, text[at + 1..].clone())
+}
+
+priv fn srt_route(name: str, text: str) -> freemix.network.SrtLiveRoute fails { freemix.daemon_arguments.ArgError } {
+    freemix.network.SrtLiveRoute.parse(text) catch {
+        _ => fail srt_refuse("${name} needs caller, listener or rendezvous, then a numeric IP and port of one machine")
+    }
+}
+
+/// Takes every SRT option out of `args`. Errors never repeat a value.
+pub fn take_srt_options(args: Vec<str>) -> (Vec<str>, SrtLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let l = SrtLaunch {}
+    let media: Vec<(u64, str)> = []
+    let widths: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if raw == "--srt-rendezvous-ffmpeg" {
+            l.rendezvous = true
+            continue
+        }
+        if !is_srt_option(name) {
+            rest.push(raw.clone())
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        let (id, text) = srt_pair(name, value)?
+        if name == "--srt-input" {
+            if l.inputs.len() >= SRT_LIVE_MAX_ROUTES || (l.inputs.any { g => g.input == id }) {
+                fail srt_refuse("${name} accepts ${SRT_LIVE_MAX_ROUTES} different inputs")
+            }
+            l.inputs.push(SrtInputGrant { input: id, route: srt_route(name, text)? })
+        } else if name == "--srt-output" {
+            if l.outputs.len() >= SRT_LIVE_MAX_ROUTES || (l.outputs.any { g => g.target == id }) {
+                fail srt_refuse("${name} accepts ${SRT_LIVE_MAX_ROUTES} different stream targets")
+            }
+            l.outputs.push(SrtOutputGrant { target: id, route: srt_route(name, text)? })
+        } else if name == "--srt-input-media" {
+            if text != "av" && text != "video" && text != "audio" { fail srt_refuse("${name} takes av, video or audio") }
+            media.push((id, text))
+        } else {
+            let n = osc_number(text) ?? 0
+            if n == 0 || n > SRT_LIVE_MAX_CHANNELS { fail srt_refuse("${name} takes 1 to ${SRT_LIVE_MAX_CHANNELS}") }
+            widths.push((id, n))
+        }
+    }
+    for (id, what) in media {
+        let known = false
+        for g in mut l.inputs {
+            if g.input == id {
+                g.video = what != "audio"
+                g.audio = what != "video"
+                known = true
+            }
+        }
+        if !known { fail srt_refuse("--srt-input-media has no matching --srt-input") }
+    }
+    for (id, n) in widths {
+        let known = false
+        for g in mut l.inputs { if g.input == id { g.channels = n; known = true } }
+        if !known { fail srt_refuse("--srt-input-channels has no matching --srt-input") }
+    }
+    // Two sockets cannot share one local port, whichever way the media goes.
+    let ports: Vec<u16> = []
+    for g in l.inputs { srt_local_port(mut ports, g.route)? }
+    for g in l.outputs { srt_local_port(mut ports, g.route)? }
+    (rest, l)
+}
+
+priv fn srt_local_port(mut ports: Vec<u16>, r: freemix.network.SrtLiveRoute) fails { freemix.daemon_arguments.ArgError } {
+    if r.mode == .Caller { return }
+    if ports.contains(r.address.port()) { fail srt_refuse("two SRT listeners share a port") }
+    ports.push(r.address.port())
+}
+
+/// The inputs to add to the network inputs given to `bind_native_inputs`.
+pub fn srt_input_ids(l: SrtLaunch) -> Vec<u64> { l.inputs.map { g => g.input } }
+
+priv fn srt_reason(e: freemix.network.SrtLiveError) -> str {
+    match e {
+        .Route => "the SRT address is invalid",
+        .Latency => "SRT latency must be 20 to 120000 ms",
+        .KeyLength => "the SRT key length is invalid",
+        .Passphrase => "an SRT passphrase needs 10 to 79 printable characters without spaces",
+        .StreamId => "an SRT stream ID needs 1 to 512 printable characters",
+        .OpenListener => "an SRT listener beyond this machine needs a passphrase",
+        .StreamIdUnchecked => "only an SRT caller can use a stream ID",
+        .RendezvousBind => "FFmpeg cannot make SRT rendezvous connections; use caller and listener",
+        .Reconnect => "the SRT retry settings are invalid",
+    }
+}
+
+/// The project may say where a stream is, but only the same numeric address
+/// that the launch approved is used. A query could hide a secret or an option.
+priv fn srt_same_place(url: str, route: freemix.network.SrtLiveRoute) -> bool {
+    if !url.starts_with("srt://") { return false }
+    match (try std.sys.SocketAddr.parse(url[6..])) { .Ok(a) => a == route.address, .Err(_) => false }
+}
+
+priv fn srt_policy(attempts: u32, delay_ms: u32) -> freemix.network.SrtReconnectPolicy {
+    let first = delay_ms.to_u64()
+    freemix.network.SrtReconnectPolicy {
+        max_attempts: attempts, initial_delay_ms: first,
+        max_delay_ms: std.num.max<u64>(first, std.num.min<u64>(first * 32, 300_000)),
+    }
+}
+
+priv fn srt_link(
+    route: freemix.network.SrtLiveRoute, latency_ms: u32, passphrase: Option<str>, stream_id: Option<str>,
+    reconnect: freemix.network.SrtReconnectPolicy, rendezvous: bool,
+) -> freemix.network.SrtLiveLink fails { freemix.network.SrtLiveError } {
+    let link = freemix.network.SrtLiveLink { route, latency_ms, reconnect }
+    if passphrase is .Some(p) {
+        link.passphrase = .Some(freemix.network.SrtPassphrase.new(p) catch { _ => fail freemix.network.SrtLiveError.Passphrase })
+    }
+    if stream_id is .Some(s) { link.stream_id = .Some(freemix.network.SrtLiveStreamId.new(s)?) }
+    link.check(rendezvous)?
+    link
+}
+
+/// What one approved input needs to run. No Show: it holds secrets.
+@derive(Eq)
+pub struct SrtInputPlan {
+    pub grant: SrtInputGrant
+    pub link: freemix.network.SrtLiveLink
+    pub canvas: freemix.live_source.Canvas
+    /// Without media for this long, a connection is dropped and tried again.
+    pub stall_ms: u64 = 10_000
+}
+
+/// Fits every input approval to the loaded project. An SRT input must not also have
+/// a general network grant, or two readers would feed one input.
+pub fn plan_srt_inputs(l: SrtLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>, p: freemix.model.Project)
+    -> Vec<SrtInputPlan> fails { MediaError } {
+    let plans: Vec<SrtInputPlan> = []
+    if l.is_empty() { return plans }
+    let .Some(config) = native else { fail MediaError { message: "SRT requires --native-media" } }
+    let canvas = native_canvas(p)?
+    for g in l.inputs {
+        let id = freemix.types.InputId { value: g.input }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown SRT grant") }
+        let .NetworkStream { config: net } = row.kind else { fail input_error(id, "an SRT grant needs a network input") }
+        if config.network_inputs.contains(g.input) { fail input_error(id, "choose either --srt-input or --allow-network-input") }
+        let mode: freemix.network.SrtModeToken = match net.mode {
+            .Caller => .Caller, .Listener => .Listener, .Rendezvous => .Rendezvous,
+        }
+        if mode != g.route.mode || !srt_same_place(net.url, g.route) {
+            fail input_error(id, "the project's SRT mode and numeric address do not match --srt-input")
+        }
+        let latency = if net.jitter_ms == 0 { 120u32 } else { net.jitter_ms }
+        let link = srt_link(g.route, latency, net.passphrase, net.stream_id,
+            srt_policy(net.reconnect_attempts, net.reconnect_delay_ms), l.rendezvous) catch {
+            e => fail input_error(id, srt_reason(e))
+        }
+        let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.max<u64>(net.timeout_ms.to_u64(), 1_000) }
+        plans.push(SrtInputPlan { grant: g.clone(), link, canvas, stall_ms: stall })
+    }
+    plans
+}
+
+/// A listener fills its queue until someone calls, which is not a broken encoder.
+priv const SRT_LISTEN_STALL_MS: u64 = 600_000
+
+/// The approved encoder target of a stream target, for the existing `Destination`
+/// supervisor. `None` leaves the target to its own rules.
+pub fn srt_output_spec(l: SrtLaunch, t: freemix.model.StreamTarget, spec: freemix.live_sink.SinkSpec)
+    -> Option<freemix.live_sink.SinkSpec> fails { MediaError } {
+    for g in l.outputs {
+        if g.target != t.id { continue }
+        if t.protocol != .Srt { fail destination_error(t.id, "an SRT grant needs an SRT stream target") }
+        if t.backup_endpoint.is_some() { fail destination_error(t.id, "an SRT grant covers one address, not a backup") }
+        if !srt_same_place(t.endpoint, g.route) {
+            fail destination_error(t.id, "the project's numeric address does not match --srt-output")
+        }
+        let caller = g.route.mode == .Caller
+        // The project requires a key for every SRT target; only a caller can send it.
+        let key: Option<str> = if caller { t.key.clone() } else { .None }
+        let link = srt_link(g.route, t.srt_latency_ms ?? 200, t.srt_passphrase, key,
+            srt_policy(t.reconnect_attempts, t.reconnect_delay_ms), l.rendezvous) catch {
+            e => fail destination_error(t.id, srt_reason(e))
+        }
+        // The sink allows a shorter range than the session model.
+        if link.latency_ms > 60_000 { fail destination_error(t.id, "SRT latency must be at most 60000 ms") }
+        let full = g.route.address.text()
+        let suffix = ":${g.route.address.port()}"
+        let next = spec.clone()
+        next.target = .Srt {
+            host: full[0..full.len() - suffix.len()].clone(), port: g.route.address.port().to_u64(),
+            mode: match g.route.mode { .Caller => .Caller, .Listener => .Listener, .Rendezvous => .Rendezvous },
+            latency_ms: link.latency_ms.to_u64(),
+            stream_id: if key is .Some(k) { .Some(freemix.live_sink.SinkSecret.new(k)) } else { .None },
+            passphrase: if t.srt_passphrase is .Some(p) { .Some(freemix.live_sink.SinkSecret.new(p)) } else { .None },
+        }
+        if g.route.mode == .Listener { next.stall_ms = SRT_LISTEN_STALL_MS }
+        freemix.live_sink.check_sink_spec(next) catch { e => fail destination_error(t.id, sink_error(e)) }
+        return .Some(next)
+    }
+    .None
+}

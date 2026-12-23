@@ -1,0 +1,393 @@
+namespace freemixd_main
+
+// The real sender and receiver over byte vectors. No socket, file or device.
+
+priv const RELAY_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv struct WireEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true }
+priv struct WireState { next: u64 = 1, ends: Vec<WireEnd> = [], waiting: Vec<u64> = [], listening: bool = false }
+
+priv service RelayCable {
+    fn cut()
+    fn listening() -> bool
+}
+
+priv fn wire_end(s: WireState, id: u64) -> u64 fails { freemix.capture_node.RelayLinkError } {
+    for i in 0..s.ends.len() { if s.ends[i].id == id { return i } }
+    fail freemix.capture_node.RelayLinkError.NotOpen
+}
+
+priv layer MemoryRelay: freemix.capture_node.RelayLink, RelayCable {
+    let state: std.sync.Mutex<WireState> = std.sync.Mutex.new(WireState {})
+    fn cut() { state.with { mut s => for e in mut s.ends { e.open = false } } }
+    fn listening() -> bool { state.with { mut s => s.listening } }
+    fn dial(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        state.with_try { mut s =>
+            if !s.listening { fail freemix.capture_node.RelayLinkError.Failed }
+            let id = s.next + 1
+            s.next += 2
+            s.ends.push(WireEnd { id, other: id + 1 })
+            s.ends.push(WireEnd { id: id + 1, other: id })
+            s.waiting.push(id + 1)
+            id
+        }
+    }
+    fn ready(_id: u64) -> Option<freemix.capture_node.RelayTrust> { .Some(.Loopback) }
+    fn listen(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 {
+        state.with { mut s =>
+            s.listening = true
+            1u64
+        }
+    }
+    fn port(_listener: u64) -> u16 { 9_480u16 }
+    fn accept(_listener: u64) -> Option<freemix.capture_node.RelayArrival> {
+        let got: Option<u64> = state.with { mut s => s.waiting.try_remove(0) }
+        match got {
+            .Some(id) => .Some(freemix.capture_node.RelayArrival { id, trust: .Loopback }),
+            .None => .None,
+        }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        state.with_try { mut s =>
+            let i = wire_end(s, id)?
+            if !s.ends[i].open { fail freemix.capture_node.RelayLinkError.Failed }
+            let to = wire_end(s, s.ends[i].other)?
+            s.ends[to].rx.push_bytes(bytes)
+            bytes.len()
+        }
+    }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead fails { freemix.capture_node.RelayLinkError } {
+        state.with_try { mut s =>
+            let i = wire_end(s, id)?
+            let n = std.num.min<u64>(max_bytes, s.ends[i].rx.len())
+            if n == 0 {
+                if s.ends[i].open { freemix.capture_node.RelayRead.Idle } else { freemix.capture_node.RelayRead.Closed }
+            } else {
+                let bytes = s.ends[i].rx[0..n].to_vec()
+                s.ends[i].rx = s.ends[i].rx[n..s.ends[i].rx.len()].to_vec()
+                freemix.capture_node.RelayRead.Data { bytes }
+            }
+        }
+    }
+    fn close(id: u64) {
+        state.with { mut s =>
+            if id == 1 { s.listening = false }
+            s.ends.retain { e => e.id != id }
+            for e in mut s.ends { if e.other == id { e.open = false } }
+        }
+    }
+}
+
+priv fn relay_test_keys() -> StaticDigests {
+    StaticDigests {
+        operator: freemix.auth.TokenDigest.from_token("operator-login"), viewer: freemix.auth.TokenDigest.from_token("viewer-login"),
+        admin: .None,
+    }
+}
+
+priv fn relay_test_file(id: str, token: str, tail: str) -> str {
+    let hex = freemix.auth.TokenDigest.from_token(token).to_hex()
+    let node = "{\"id\":\"${id}\",\"token_sha256\":\"${hex}\",\"sources\":[\"screen\"]}"
+    "{\"version\":1,\"port\":9480,\"nodes\":[${node}]${tail}}"
+}
+
+priv fn relay_test_launch() -> RelayLaunch fails { RelayFileError } {
+    let text = relay_test_file("suite", RELAY_SECRET, "")
+    plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])?
+}
+
+priv fn relay_test_project() -> freemix.model.Project fails { BootError } {
+    let project = default_demo_project()?
+    project.inputs[0].kind = .Device { stable_key: "relay:suite:screen:Private", capture: freemix.model.CaptureConfig {
+        width: 16, height: 16, frame_rate: freemix.types.FPS_30, audio_device: .Some("relay"),
+    } }
+    project
+}
+
+priv fn relay_test_grants() -> freemix.daemon_arguments.DaemonConfig {
+    let config = freemix.daemon_arguments.DaemonConfig.new("test.freemix")
+    config.native_media = true
+    config.capture_inputs = [1]
+    config
+}
+
+priv fn relay_test_sender(token: str) -> freemix.capture_node.RelayNode fails { freemix.capture_node.RelayFault } {
+    let format = freemix.io.CaptureFormat {
+        width: 16, height: 16, rate: freemix.types.FPS_30, pixel_format: .Bgra, scan: .Progressive,
+    }
+    let node = freemix.capture_node.RelayNode.new(freemix.capture_node.RelayNodeConfig {
+        studio: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 }, node_id: "suite", node_name: "Private Suite",
+        session_id: "user", token: token.clone(),
+    }, [freemix.capture_node.RelayOffer {
+        id: 1, source: .Screen, key: "screen:Private", name: "Private Desk", formats: [format],
+        sound: .Some(freemix.capture_node.RelaySound { sample_rate: 48_000, channels: 2 }),
+    }])?
+    node.permit(.ScreenRecording, .Granted)
+    node.permit(.ApplicationAudio, .Granted)
+    node.start()
+    node
+}
+
+priv struct RelayRig {
+    host: Option<RelayHost>
+    node: freemix.capture_node.RelayNode
+    show: freemix.engine.ShowState
+    frames: Vec<freemix.render.SourceFrame>
+    blocks: Vec<freemix.live_audio.SourceBlock> = []
+    now_ns: u64 = 1_000_000_000
+    stream: u64 = 0
+    starts: u64 = 0
+    stops: u64 = 0
+    preview: bool = false
+    program: bool = false
+}
+
+priv fn relay_rig(token: str) -> RelayRig needs { freemix.capture_node.RelayLink }
+    fails { BootError, RelayFileError, MediaError, freemix.capture_node.RelayFault, freemix.engine.EngineLoadError } {
+    let project = relay_test_project()?
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let host = prepare_relay(.Some(relay_test_launch()?), project, relay_test_grants(), mut frames)?
+    RelayRig { host: move host, node: relay_test_sender(token)?, show: freemix.engine.from_project(project)?, frames: move frames }
+}
+
+/// One show frame: both ends pump a few times, then the frame is taken.
+priv fn relay_step(mut r: RelayRig) needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
+    for _ in 0..3 {
+        r.now_ns += 11_111_111
+        r.node.pump(r.now_ns)
+        relay_poll(mut r.host, r.show.frame_rate, r.now_ns)
+    }
+    for event in r.node.take_events() {
+        match event {
+            .Start { stream, .. } => {
+                r.stream = stream
+                r.starts += 1
+            }
+            .Stop { .. } => {
+                r.stream = 0
+                r.stops += 1
+            }
+            .Tally { preview, program, .. } => {
+                r.preview = preview
+                r.program = program
+            }
+            _ => (),
+        }
+    }
+    r.blocks.clear()
+    relay_frame(mut r.host, r.show, freemix.model.default_video_format(), 1600, mut r.frames, mut r.blocks)
+}
+
+priv fn relay_send(mut r: RelayRig, shade: u8, level: f32) {
+    let stream = r.stream
+    let pts = r.now_ns.to_i64()
+    let now = r.now_ns
+    let data: Vec<u8> = []
+    for _ in 0..256 { data.push_bytes([shade, 0u8, 9u8, 0u8]) }
+    let _ = r.node.picture(stream, pts, now, move data)
+    let samples: Vec<f32> = []
+    for _ in 0..1600 { samples.push(level); samples.push(0.0f32 - level) }
+    let _ = r.node.sound(stream, pts, now, samples)
+}
+
+priv fn relay_play(mut r: RelayRig, count: u64, shade: u8, level: f32)
+    needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
+    for _ in 0..count {
+        relay_send(mut r, shade, level)
+        relay_step(mut r)
+    }
+}
+
+priv fn relay_test_state(r: RelayRig) -> FeedStatus {
+    let out: Vec<FeedStatus> = []
+    relay_statuses(r.host, mut out)
+    out[0].clone()
+}
+
+/// Blue of the first pixel, or 999 without a picture.
+priv fn relay_blue(r: RelayRig) -> u64 {
+    for f in r.frames { if f.input == 1 { return f.frame.data[2].to_u64() } }
+    999
+}
+
+test "relay host: the option and its file accept only loopback, digests and separate tokens" {
+    let (rest, path) = take_relay_option(["serve", "--capture-relay", "/etc/relay.json", "a.freemix"].to_vec())?
+    assert rest == ["serve", "a.freemix"].to_vec() && path == .Some("/etc/relay.json")
+    assert (try take_relay_option(["--capture-relay"].to_vec())).is_err()
+    assert (try take_relay_option(["--capture-relay=/a", "--capture-relay=/b"].to_vec())).is_err()
+    assert (try check_relay_option(path, false)).is_err() && (try check_relay_option(path, true)).is_ok()
+    let launch = relay_test_launch()?
+    assert launch.grants.len() == 1 && launch.listen.port == 9_480
+    let .Some(token) = freemix.capture_node.RelayToken.of(RELAY_SECRET) else { assert false; return }
+    assert launch.grants[0].token.matches(token) && launch.grants[0].sources == [freemix.capture_node.CaptureSource.Screen].to_vec()
+    let good = relay_test_file("suite", RELAY_SECRET, "")
+    assert (try plan_relay(std.bytes.of_str(good).view_of(), relay_test_keys(), [9_480u16])) is .Err(.Port)
+    for (text, why) in [
+        (relay_test_file("suite", "operator-login", ""), RelayFileError.Reused { row: 1 }),
+        (relay_test_file("a:b", RELAY_SECRET, ""), RelayFileError.Node { row: 1 }),
+        (relay_test_file("suite", RELAY_SECRET, ",\"listen\":\"0.0.0.0\""), RelayFileError.NotLoopback),
+        (relay_test_file("suite", RELAY_SECRET, ",\"listen\":\"studio.example\""), RelayFileError.NotLoopback),
+        (relay_test_file("suite", RELAY_SECRET, ",\"token\":\"x\""), RelayFileError.Invalid),
+        (relay_test_file("suite", RELAY_SECRET, ",\"port\":9481"), RelayFileError.Invalid),
+    ] {
+        match (try plan_relay(std.bytes.of_str(text).view_of(), relay_test_keys(), [])) {
+            .Ok(_) => assert false,
+            .Err(got) => assert got == why,
+        }
+    }
+    provide { std.sys.MemFs } {
+        assert (try load_relay("relay.json", "a.freemix", relay_test_keys(), [])) is .Err(.NotAbsolute)
+    }
+}
+
+test "relay host: an input needs its grant, its node, its own sound and a source of its own" {
+    assert relay_key_parts("relay:suite:screen:1") == .Some(("suite", "screen:1"))
+    for bad in ["relay:", "relay:suite", "relay:suite:", "relay::key", "camera:suite:1"] { assert relay_key_parts(bad).is_none() }
+    provide { MemoryRelay } {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let project = relay_test_project()?
+        let config = relay_test_grants()
+        assert (try prepare_relay(.None, project, config, mut frames)).is_err()
+        let none = relay_test_grants()
+        none.capture_inputs = []
+        assert (try prepare_relay(.Some(relay_test_launch()?), project, none, mut frames)).is_err()
+        let stranger = relay_test_project()?
+        stranger.inputs[0].kind = .Device { stable_key: "relay:other:screen", capture: freemix.model.CaptureConfig {} }
+        assert (try prepare_relay(.Some(relay_test_launch()?), stranger, config, mut frames)).is_err()
+        let mic = relay_test_project()?
+        mic.inputs[0].kind = .Device { stable_key: "relay:suite:screen", capture: freemix.model.CaptureConfig { audio_device: .Some("hw:0") } }
+        assert (try prepare_relay(.Some(relay_test_launch()?), mic, config, mut frames)).is_err()
+        let twice = relay_test_project()?
+        twice.inputs[1].kind = twice.inputs[0].kind.clone()
+        config.capture_inputs = [1, twice.inputs[1].id.value]
+        assert (try prepare_relay(.Some(relay_test_launch()?), twice, config, mut frames)).is_err()
+        assert !RelayCable.listening() && frames.is_empty()
+        let host = prepare_relay(.Some(relay_test_launch()?), project, relay_test_grants(), mut frames)?
+        assert RelayCable.listening() && frames.len() == 1
+        assert relay_supplies(host, project.inputs[0]) && !relay_supplies(host, mic.inputs[0])
+        close_relay(mut host)
+        close_relay(mut host)
+        assert host.is_none() && !RelayCable.listening()
+        let server = freemix.control.ControlConfig.demo().server
+        let engine = relay_engine(server)
+        server.log_id = "fresh-control-log"
+        assert engine == relay_engine(server)
+        server.state_epoch += 1
+        assert engine != relay_engine(server)
+        server.state_epoch -= 1
+        server.project_id = "different-project"
+        assert engine != relay_engine(server)
+    }
+}
+
+test "relay host: pictures, stereo sound and tally pass, and status names nothing private" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig(RELAY_SECRET)?
+        for _ in 0..6 { relay_step(mut r) }
+        assert r.starts == 1 && r.stream != 0
+        relay_play(mut r, 12, 77, 0.25)
+        assert relay_test_state(r).state == "playing" && relay_blue(r) == 77
+        assert r.blocks.len() == 1 && r.blocks[0].samples.len() == 3200
+        assert std.f32.abs(r.blocks[0].samples[3198] - 0.25) < 0.001 && std.f32.abs(r.blocks[0].samples[3199] + 0.25) < 0.001
+        let .Some(main) = r.show.switcher.mix(1) else { assert false; return }
+        assert r.program == (main.program == .Input(freemix.types.InputId { value: 1 }))
+        assert r.preview == (main.preview == .Some(.Input(freemix.types.InputId { value: 1 })))
+        assert r.program || r.preview
+        assert describe_relay(r.host) is .Some(s) && s.nodes == 1 && s.inputs.len() == 1 && s.inputs[0].live
+        let public = "${std.json.encode(relay_test_state(r))}${std.json.encode(describe_relay(r.host))}"
+        for secret in ["Private", "suite", "screen:", RELAY_SECRET, "9480", "127.0.0.1"] { assert !public.contains(secret) }
+        close_relay(mut r.host)
+    }
+}
+
+test "relay host: a lost node shows the slate, and a new session starts with nothing old" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig(RELAY_SECRET)?
+        for _ in 0..6 { relay_step(mut r) }
+        relay_play(mut r, 12, 77, 0.25)
+        assert relay_blue(r) == 77
+        RelayCable.cut()
+        relay_step(mut r)
+        assert relay_blue(r) == 0 && r.blocks.is_empty()
+        let lost = relay_test_state(r)
+        assert lost.state == "recovering" && lost.offline == .Some(.DeviceUnavailable) && lost.fault == .Some("node_offline")
+        for _ in 0..60 { relay_step(mut r) }
+        assert r.starts == 2 && relay_blue(r) == 0 && r.blocks.is_empty()
+        relay_play(mut r, 12, 88, 0.5)
+        assert relay_blue(r) == 88 && relay_test_state(r).generation == 2
+        assert r.blocks.len() == 1 && std.f32.abs(r.blocks[0].samples[3198] - 0.5) < 0.001
+        close_relay(mut r.host)
+    }
+}
+
+test "relay host: pausing holds the picture, ends the capture and rejects what was queued" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig(RELAY_SECRET)?
+        for _ in 0..6 { relay_step(mut r) }
+        relay_play(mut r, 12, 77, 0.25)
+        r.show.inputs[0].lifecycle.paused = true
+        relay_play(mut r, 1, 99, 0.25)
+        assert relay_blue(r) == 77 && relay_test_state(r).state == "paused" && r.blocks.is_empty()
+        for _ in 0..3 { relay_step(mut r) }
+        assert r.stream == 0 && r.stops == 1 && relay_blue(r) == 77
+        r.show.inputs[0].lifecycle.paused = false
+        for _ in 0..6 { relay_step(mut r) }
+        assert r.starts == 2 && r.stream != 0 && relay_blue(r) != 99 && r.blocks.is_empty()
+        relay_play(mut r, 12, 55, 0.25)
+        assert relay_blue(r) == 55
+        close_relay(mut r.host)
+    }
+}
+
+test "relay host: a replaced ID starts over, and another source or a closed row gets nothing" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig(RELAY_SECRET)?
+        for _ in 0..6 { relay_step(mut r) }
+        relay_play(mut r, 12, 77, 0.25)
+        r.show.inputs[0].generation += 100
+        relay_play(mut r, 1, 99, 0.25)
+        assert relay_blue(r) == 999 && r.blocks.is_empty()
+        for _ in 0..4 { relay_step(mut r) }
+        assert r.starts == 2 && relay_blue(r) == 999
+        relay_play(mut r, 12, 55, 0.25)
+        assert relay_blue(r) == 55
+        r.show.inputs[0].generation += 1
+        r.show.inputs[0].source = .Device { stable_key: "relay:suite:screen:Else" }
+        for _ in 0..4 { relay_step(mut r) }
+        assert r.stream == 0 && relay_blue(r) == 999 && relay_test_state(r).state == "closed"
+        r.show.inputs[0].source = .Device { stable_key: "relay:suite:screen:Private" }
+        r.show.inputs[0].lifecycle.closed = true
+        for _ in 0..4 { relay_step(mut r) }
+        assert r.starts == 2 && r.stream == 0
+        close_relay(mut r.host)
+        assert !RelayCable.listening()
+    }
+}
+
+test "relay host: a wrong token never reaches an input" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig("ffffffffffffffffffffffffffffffff")?
+        for _ in 0..160 { relay_step(mut r) }
+        assert r.starts == 0 && relay_blue(r) == 0
+        assert describe_relay(r.host) is .Some(s) && s.nodes == 0 && !s.inputs[0].live
+        assert relay_test_state(r).fault == .Some("node_offline")
+        close_relay(mut r.host)
+    }
+}
+
+test "relay host: held pictures stay bounded and follow the sound" {
+    let project = relay_test_project()?
+    let .Device { stable_key, capture } = project.inputs[0].kind else { assert false; return }
+    let bind = relay_bind(relay_test_launch()?, project.inputs[0], stable_key, capture)?
+    let one = camera_pixel(freemix.model.default_video_format(), 0x000000FF)
+    for i in 0..10 {
+        let p = one.clone()
+        p.pts_ns = (i * 100).to_i64()
+        relay_hold(mut bind, move p)
+    }
+    assert bind.pending.len() == RELAY_HELD_PICTURES && bind.late == 4
+    assert relay_due(mut bind, .Some(399)).is_none()
+    assert relay_due(mut bind, .Some(650)) is .Some(p) && p.pts_ns == 600
+    assert relay_due(mut bind, .None) is .Some(p) && p.pts_ns == 900
+    assert bind.pending.is_empty()
+}

@@ -1,0 +1,106 @@
+namespace freemix.network
+
+// `OmtLink.Tcp` over a scripted `std.sys.Net`. No descriptor here is real.
+
+priv struct FakeTcp { log: Vec<str> = [], inbound: Vec<Vec<u8>> = [], blocked: bool = true, accepts: u64 = 1 }
+
+priv shareable service FakeWire {
+    fn note(text: str)
+    fn log() -> Vec<str>
+    fn block(on: bool)
+    fn blocked() -> bool
+    fn put(bytes: Vec<u8>)
+    fn next() -> Option<Vec<u8>>
+    fn arrive() -> bool
+}
+
+priv layer FakeWire.Memory: FakeWire {
+    let state: std.sync.Mutex<FakeTcp> = std.sync.Mutex.new(FakeTcp {})
+    fn note(text: str) { state.with { mut s => s.log.push(text.clone()) } }
+    fn log() -> Vec<str> { state.with { s => s.log.clone() } }
+    fn block(on: bool) { state.with { mut s => s.blocked = on } }
+    fn blocked() -> bool { state.with { s => s.blocked } }
+    fn put(bytes: Vec<u8>) { state.with { mut s => s.inbound.push(bytes.clone()) } }
+    fn next() -> Option<Vec<u8>> { state.with { mut s => s.inbound.try_remove(0) } }
+    fn arrive() -> bool {
+        state.with { mut s =>
+            let any = s.accepts > 0
+            if any { s.accepts -= 1 }
+            any
+        }
+    }
+}
+
+priv fn fake_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+priv layer FakeNet: std.sys.Net needs { FakeWire } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn set_nonblocking(_fd: std.os.Fd, on: bool) fails { std.sys.IoError } { FakeWire.note("nonblocking ${on}") }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 6_400 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { FakeWire.note("close ${std.os.into_raw(move fd)}") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(700) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if !FakeWire.arrive() { fail fake_io(.WouldBlock) }
+        std.os.from_raw(701)
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { .InProgress { fd: std.os.from_raw(702) } }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { FakeWire.note("finish") }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail fake_io(.Invalid) }
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        if FakeWire.blocked() { fail fake_io(.WouldBlock) }
+        std.num.min<u64>(a.len(), 3)
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
+        let .Some(bytes) = FakeWire.next() else { fail fake_io(.WouldBlock) }
+        into.push_bytes(bytes.view_of())
+        bytes.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+}
+
+/// `std.sys.Poll.Test` whose sockets are writable once unblocked.
+priv layer FakePoll: std.sys.Poll needs { std.sys.Poll, FakeWire } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        if !FakeWire.blocked() { std.sys.test_poll_ready(mut p, fd, std.sys.ReadySet.of(.Writable))? }
+    }
+    ..
+}
+
+priv layer FakeName: OmtPeerName {
+    fn of(raw: i32) -> Option<std.sys.IpAddr> { if raw == 701 { .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]))) } else { .None } }
+}
+
+test "omt peer: the TCP link never waits and closes every socket once" {
+    provide { FakeWire.Memory } {
+        provide { FakeNet, std.sys.Poll.Test, FakeName } { provide { FakePoll } { provide { OmtLink.Tcp } {
+            let door = OmtLink.listen(std.sys.SocketAddr.localhost(6_400))?
+            assert OmtLink.port(door)? == 6_400
+            assert OmtLink.accept(door)? is .Some(a) && a.peer is .Some(ip) && ip.text() == "10.0.0.7"
+            assert OmtLink.accept(door)? is .None
+            let id = OmtLink.dial(std.sys.SocketAddr.localhost(6_401))?
+            assert !OmtLink.connected(id)? && OmtLink.send(id, [1, 2, 3, 4])? == 0
+            FakeWire.block(false)
+            assert OmtLink.connected(id)? && OmtLink.connected(id)?
+            assert OmtLink.send(id, [1, 2, 3, 4])? == 3
+            assert OmtLink.recv(id, 8)? is .Idle
+            FakeWire.put([5, 6])
+            assert OmtLink.recv(id, 8)? == .Data { bytes: [5, 6] }
+            FakeWire.put([])
+            assert OmtLink.recv(id, 8)? is .Closed
+            OmtLink.close(id)
+            OmtLink.close(id)
+            assert (try OmtLink.recv(id, 8)) is .Err(.NotOpen)
+        } } }
+        assert FakeWire.log() == ["nonblocking true", "finish", "close 702", "close 700", "close 701"]
+    }
+}

@@ -3,7 +3,7 @@ namespace freemixd_main
 // No host descriptors. CountedReader is a memory source that records every
 // attempt to accidentally open an image as an ordinary movie or device.
 test "timed images: the native driver prepares, draws and retires a sequence with its aliases" {
-    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off } {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
         put_timed("f_1.png", 31, 0)?
         put_timed("f_2.png", 67, 0)?
         let p = default_demo_project()?
@@ -55,7 +55,7 @@ test "timed images: the native driver prepares, draws and retires a sequence wit
 }
 
 test "timed images: replacing a folder in flight with a still or a sequence never installs the old reply" {
-    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off } {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
         put_timed("f_1.png", 71, 0)?
         let p = default_demo_project()?
         p.settings.video.dims = freemix.types.VideoDimensions { width: 32, height: 32 }

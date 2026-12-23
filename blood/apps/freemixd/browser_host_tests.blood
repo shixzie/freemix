@@ -1,0 +1,349 @@
+namespace freemixd_main
+
+// `Processes` and `Fs` answer from memory here. No helper, socket or file is opened.
+
+priv struct PageChild {
+    spec: freemix.process.ProcSpec
+    out: Vec<u8> = []
+    heard: Vec<u8> = []
+    ended: bool = false
+    gone: bool = false
+}
+
+priv service PageStage {
+    fn say(id: u64, bytes: Vec<u8>)
+    fn child(id: u64) -> PageChild
+    fn count() -> u64
+}
+
+priv layer PagePipes: freemix.process.Processes, PageStage {
+    let kids: std.sync.Mutex<Vec<PageChild>> = std.sync.Mutex.new([])
+    fn count() -> u64 { kids.with { k => k.len() } }
+    fn child(id: u64) -> PageChild { kids.with { k => k[id - 1].clone() } }
+    fn say(id: u64, bytes: Vec<u8>) { kids.with { mut k => k[id - 1].out.push_bytes(bytes.view_of()) } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        kids.with { mut k =>
+            k.push(PageChild { spec: spec.clone() })
+            k.len()
+        }
+    }
+    fn write(id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let part = bytes.to_vec()
+        kids.with { mut k => k[id - 1].heard.push_bytes(part) }
+        .Moved { bytes: bytes.len() }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let room = into.len()
+        let data = kids.with { mut k =>
+            let n = std.num.min<u64>(room, k[id - 1].out.len())
+            let d = k[id - 1].out[0..n].to_vec()
+            k[id - 1].out.consume(n)
+            d
+        }
+        for i in 0..data.len() { into[i] = data[i] }
+        if data.is_empty() { .Blocked } else { .Moved { bytes: data.len() } }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let ended = kids.with { k => k[id - 1].ended }
+        freemix.process.ProcStatus { id, pid: 1, phase: if ended { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 0 }
+    }
+    fn close(_id: u64, _port: freemix.process.ProcPort) {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn stderr(_id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn stop(id: u64, _policy: freemix.process.StopPolicy) { kids.with { mut k => k[id - 1].ended = true } }
+    fn release(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+    fn abort(id: u64) { kids.with { mut k => k[id - 1].gone = true } }
+}
+
+/// MemFs with the permission bits a real disk would report.
+priv layer PageDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind == .File { st.mode = if path.ends_with("helper") { 0o100755 } else if path.ends_with("shared") { 0o100644 } else { 0o100600 } }
+        if st.kind == .File && st.inode == 0 { st.inode = 7 }
+        st
+    }
+    ..
+}
+
+priv const PAGE_URL: str = "https://overlay.example/live"
+
+priv fn page_project() -> freemix.model.Project fails { BootError } {
+    let p = iso_project()?
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: PAGE_URL.clone() } }
+    move p
+}
+
+priv fn page_launch(p: freemix.model.Project, more: Vec<str>) -> freemix.browser.BrowserLaunch
+    fails { freemix.daemon_arguments.ArgError } {
+    let id = p.inputs[2].id.value
+    let words = opt_strings(["--browser-helper", "/tools/helper", "--allow-browser", "${id}=${PAGE_URL}"])
+    for w in more { words.push(w.clone()) }
+    take_browser_options(words)?.1
+}
+
+priv fn page_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tools")?
+    std.sys.Fs.make_dir_all("/show.freemix")?
+    std.sys.Fs.write_atomic("/tools/helper", b"fixture")?
+    std.sys.Fs.write_atomic("/show.freemix/helper", b"fixture")?
+    for path in ["/tools/page", "/tools/shared", "/show.freemix/page"] {
+        std.sys.Fs.write_atomic(path, b"https://overlay.example/live?token=hidden\n")?
+    }
+    std.sys.Fs.write_atomic("/tools/other", b"https://other.example/live?token=hidden\n")?
+}
+
+priv fn page_config(p: freemix.model.Project) -> freemix.daemon_arguments.DaemonConfig {
+    let c = iso_config(p)
+    c.project = "/show.freemix"
+    c
+}
+
+/// Why the launch was refused; empty when it was not.
+priv fn page_refusal(launch: freemix.browser.BrowserLaunch, p: freemix.model.Project,
+    c: freemix.daemon_arguments.DaemonConfig) -> str needs { std.sys.Fs } fails { freemix.engine.EngineLoadError } {
+    let show = freemix.engine.from_project(p)?
+    match (try prepare_browser(launch, show, p, .Some(c.clone()))) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn page_words(values: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u32_le(v.to_u32()) }
+    out
+}
+
+priv fn page_frame(sequence: u64, red: u8) -> Vec<u8> {
+    let body = iso_picture(16, red).data
+    body.push_u64_le(sequence)
+    body.push_u64_le(sequence * 33_333_333)
+    body.push_u64_le(33_333_333)
+    body.push_u64_le(0)
+    freemix.browser.browser_record(freemix.browser.BROWSER_IN_FRAME, 1, body)
+}
+
+priv fn page_sound(frames: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u64_le(0)
+    body.push_u64_le(0)
+    body.push_u32_le(48_000)
+    body.push_u32_le(2)
+    for _ in 0..frames * 2 { body.push_u32_le(0.25f32.to_bits()) }
+    freemix.browser.browser_record(freemix.browser.BROWSER_IN_AUDIO, 1, body)
+}
+
+priv fn page_turns(mut desk: BrowserDesk, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    for _ in 0..8 { browser_poll(mut desk, now_ms) }
+}
+
+test "browser host: options leave other arguments alone and never repeat an address" {
+    let (rest, launch) = take_browser_options(opt_strings(["serve", "--allow-browser=3=https://a.example/x",
+        "--browser-helper", "/tools/helper", "--browser-options", "3=audio", "--port", "8123"]))?
+    assert rest == opt_strings(["serve", "--port", "8123"]) && launch.inputs() == [3u64].to_vec()
+    assert take_browser_options(opt_strings(["serve"]))?.1.is_empty()
+    for bad in ["3=https://hidden.example/?token=1", "3=https://hidden:pw@a.example/", "3=https://a.example/#hidden", "hidden"] {
+        assert (try take_browser_options(opt_strings(["--allow-browser", bad.clone()]))) is .Err(e) && !e.message.contains("hidden")
+    }
+    assert (try take_browser_options(opt_strings(["--browser-helper", "--port"]))).is_err()
+}
+
+test "browser host: a page needs its exact network input, both permissions and files outside the project" {
+    provide { std.sys.MemFs } { provide { PageDisk } {
+        page_files()?
+        let p = page_project()?
+        let c = page_config(p)
+        let id = p.inputs[2].id.value
+        let plain = page_launch(p, [])?
+        assert page_refusal(plain, p, c)? == ""
+        let ungranted = c.clone()
+        ungranted.network_inputs = []
+        assert page_refusal(plain, p, ungranted)?.contains("--allow-network-input")
+        let other = p.clone()
+        other.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "https://overlay.example/live/" } }
+        assert page_refusal(plain, other, c)?.contains("exactly")
+        other.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: PAGE_URL.clone(), jitter_ms: 100 } }
+        assert page_refusal(plain, other, c)?.contains("exactly")
+        other.inputs[2].kind = .Color
+        assert page_refusal(plain, other, c)?.contains("exactly")
+
+        assert page_refusal(page_launch(p, ["--browser-page-file", "${id}=/tools/page"])?, p, c)? == ""
+        for path in ["/tools/shared", "/show.freemix/page", "/tools/missing"] {
+            let why = page_refusal(page_launch(p, ["--browser-page-file", "${id}=${path}"])?, p, c)?
+            assert why.contains("private regular file") && !why.contains(path)
+        }
+        let foreign = page_refusal(page_launch(p, ["--browser-page-file", "${id}=/tools/other"])?, p, c)?
+        assert foreign.contains("does not match") && !foreign.contains("hidden")
+        let inner = take_browser_options(opt_strings(["--browser-helper", "/show.freemix/helper", "--allow-browser", "${id}=${PAGE_URL}"]))?.1
+        assert page_refusal(inner, p, c)?.contains("outside the project")
+        let file = std.sys.Fs.stat("/tools/page")?
+        let folder = std.sys.Fs.stat("/tools")?
+        assert private_page_file(file, folder)
+        folder.mode = 0o040777
+        assert !private_page_file(file, folder)
+        folder.mode = 0o040755
+        file.kind = .Symlink
+        assert !private_page_file(file, folder)
+    } }
+}
+
+test "browser host: a bound page reaches the show, takes operator actions and loses its input for good" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes } { provide { PageDisk } {
+        page_files()?
+        let p = page_project()?
+        let id = p.inputs[2].id
+        let show = freemix.engine.from_project(p)?
+        let launch = page_launch(p, ["--browser-page-file", "${id.value}=/tools/page", "--browser-options", "${id.value}=audio,interactive"])?
+        let desk = prepare_browser(launch, show, p, .Some(page_config(p)))?
+        let ticket = input_ticket(show.inputs[2])
+        assert browser_provides(desk, ticket)? && !browser_provides(desk, input_ticket(show.inputs[0]))?
+        page_turns(mut desk, 0)
+        assert PageStage.count() == 0
+
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
+        page_turns(mut desk, 0)
+        let started = PageStage.child(1)
+        assert started.spec.program == "/tools/helper" && started.spec.args == [freemix.browser.BROWSER_WIRE_ARGUMENT.clone()].to_vec()
+        assert !std.text.show(started.spec.env).contains("hidden") && started.heard.is_empty()
+        PageStage.say(1, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
+        page_turns(mut desk, 10)
+        assert std.text.from_utf8_lossy(PageStage.child(1).heard.view_of()).contains("https://overlay.example/live?token=hidden")
+        PageStage.say(1, page_sound(3_000))
+        PageStage.say(1, page_frame(0, 77))
+        page_turns(mut desk, 20)
+        browser_tick(mut desk, show, [], 1_600, 33, mut frames, mut blocks)
+        assert frames.len() == 1 && frames[0].input == id.value && frames[0].frame.data[0] == 77
+        assert blocks.len() == 1 && blocks[0].input == id && blocks[0].samples.len() == 3_200 && blocks[0].samples[0] == 0.25
+        let report = describe_browser(desk)
+        assert report.len() == 1 && report[0].state == "playing" && report[0].kind == "browser" && report[0].fault.is_none()
+        let text = std.json.encode(report[0])
+        assert !text.contains("hidden") && !text.contains("overlay") && !text.contains("tools")
+
+        let viewer = bun_viewer()
+        let operator = freemix.ingress.CallerContext { role: .Operator, ..viewer }
+        assert browser_answer((try browser_action(mut desk, viewer, show, ticket, .Reload, 40))) == .Some(.Forbidden)
+        let web = freemix.ingress.CallerContext { web: true, ..operator }
+        assert browser_answer((try browser_action(mut desk, web, show, ticket, .Reload, 40))) == .Some(.Forbidden)
+        let stale = InputTicket { input: id, generation: ticket.generation + 1 }
+        assert browser_answer((try browser_action(mut desk, operator, show, stale, .Reload, 40))) == .Some(.NotOurs)
+        assert browser_answer((try browser_action(mut desk, operator, show, ticket, .Event(.PointerMove { x: 16, y: 0 }), 40))) == .Some(.Refused)
+        browser_action(mut desk, operator, show, ticket, .Event(.Text("typed")), 40)?
+        page_turns(mut desk, 50)
+        assert std.text.from_utf8_lossy(PageStage.child(1).heard.view_of()).contains("typed")
+
+        // Pausing the row ends the process but holds the picture.
+        show.inputs[2].lifecycle.paused = true
+        browser_tick(mut desk, show, [], 1_600, 66, mut frames, mut blocks)
+        assert frames.len() == 1 && PageStage.child(1).ended && describe_browser(desk)[0].state == "paused"
+        show.inputs[2].lifecycle.paused = false
+        browser_tick(mut desk, show, [], 1_600, 99, mut frames, mut blocks)
+        page_turns(mut desk, 99)
+        assert PageStage.count() == 2 && PageStage.child(1).gone
+
+        // A reopened row has a new generation; its number stays reserved.
+        show.inputs[2].generation += 1
+        browser_tick(mut desk, show, [], 1_600, 133, mut frames, mut blocks)
+        assert frames.is_empty() && PageStage.child(2).ended && describe_browser(desk).is_empty()
+        assert (try browser_provides(desk, input_ticket(show.inputs[2]))).is_err()
+        page_turns(mut desk, 140)
+        show.inputs[2].generation -= 1
+        browser_tick(mut desk, show, [], 1_600, 166, mut frames, mut blocks)
+        page_turns(mut desk, 170)
+        assert PageStage.count() == 2 && PageStage.child(2).gone
+        assert close_browser(mut desk) && close_browser(mut desk)
+    } }
+}
+
+test "browser routing: a private page needs both grants and an exclusive file" {
+    let words = opt_strings(["serve", "show.freemix", "--port", "8180", "--browser-helper=/tools/helper",
+        "--allow-browser=3=https://overlay.example/live", "--browser-page-file=3=/tools/private"])
+    assert opt_error(words).contains("--native-media")
+    words.push("--native-media")
+    assert opt_error(words).contains("--allow-network-input")
+    words.push("--allow-network-input=3")
+    let options = opt_serve(words)?
+    assert options.browser.inputs() == [3u64].to_vec()
+    let text = describe_runtime_options(options)
+    assert !text.contains("private") && !text.contains("overlay") && !text.contains("helper")
+    for arg in ["--browser-css=3=/tools/private", "--data-feeds=/tools/private",
+        "--input-triggers=/tools/private", "--srt-input=3=caller:10.0.0.4:9000", "--omt-input=3=192.0.2.3:6400"] {
+        let bad = words.clone()
+        bad.push(arg.clone())
+        let error = opt_error(bad)
+        assert error != "" && !error.contains("/tools/") && !error.contains("overlay")
+    }
+}
+
+test "browser routing: only the helper acquires a page, and its grant ends before another frame" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, CountedReader,
+        std.sys.Process.Test, std.sys.Env.Empty, freemix.devices.Displays, TimedImageQueue.Off,
+        freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } { provide { PageDisk } {
+        page_files()?
+        let p = page_project()?
+        p.inputs[0].kind = .Color
+        p.inputs[1].kind = .Color
+        let config = page_config(p)
+        config.capture_inputs = []
+        let id = p.inputs[2].id
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let launch = page_launch(p, ["--browser-options", "${id.value}=audio"])?
+        live.browser = prepare_browser(launch, show, p, .Some(config.clone()))?
+        validate_grants(config, p)?
+        prepare_inputs(mut live, mut show, p, config)?
+        assert live.feeds.is_empty() && ReaderLog.opened() == 0
+        let _ = gather_sources(mut live, show, p, 0)
+        page_turns(mut live.browser, 0)
+        assert PageStage.count() == 1
+        PageStage.say(1, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
+        page_turns(mut live.browser, 10)
+        PageStage.say(1, page_sound(3_000))
+        PageStage.say(1, page_frame(0, 77))
+        page_turns(mut live.browser, 20)
+        let (count, blocks, _) = gather_sources(mut live, show, p, 33)
+        assert count == 1_600 && blocks.len() == 1 && blocks[0].input == id
+        assert live.frames.len() == 1 && live.frames[0].frame.data[0] == 77
+        assert state_of(live, id.value) == "playing"
+        show.inputs[2].generation += 1
+        retire_browser(mut live.browser, show, mut live.frames)
+        assert PageStage.child(1).ended && live.frames.is_empty()
+        let ticket = input_ticket(show.inputs[2])
+        assert (try register_input(mut live, show, p.inputs[2], ticket, native_canvas(p)?, p.settings.video)).is_err()
+        assert ReaderLog.opened() == 0 && live.feeds.is_empty()
+        page_turns(mut live.browser, 40)
+        assert close_browser(mut live.browser)
+    } }
+}
+
+test "browser host: an edited address revokes the page, and shutdown ends a running one" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes } { provide { PageDisk } {
+        page_files()?
+        let p = page_project()?
+        let show = freemix.engine.from_project(p)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        for edited in [true, false] {
+            let desk = prepare_browser(page_launch(p, [])?, show, p, .Some(page_config(p)))?
+            browser_tick(mut desk, show, [], 1_600, 0, mut frames, mut blocks)
+            page_turns(mut desk, 0)
+            let child = PageStage.count()
+            if edited {
+                let changed = show.clone()
+                changed.inputs[2].source = .Network { url: "https://other.example/" }
+                browser_tick(mut desk, changed, [], 1_600, 33, mut frames, mut blocks)
+                page_turns(mut desk, 40)
+                assert describe_browser(desk).is_empty()
+            } else { assert describe_browser(desk)[0].state == "buffering" }
+            assert close_browser(mut desk) && PageStage.child(child).gone
+        }
+        assert PageStage.count() == 2
+    } }
+}
+
+priv fn browser_answer(result: Result<(), BrowserRefusal>) -> Option<BrowserRefusal> {
+    match result { .Ok(_) => .None, .Err(error) => .Some(error) }
+}

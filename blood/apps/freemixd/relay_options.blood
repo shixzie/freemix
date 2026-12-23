@@ -1,0 +1,214 @@
+namespace freemixd_main
+
+// Launch approval for capture nodes. The file names the nodes, the SHA-256 of
+// each one's token and the kinds of source it may send. It holds no token:
+//
+//   {"version":1,"port":9480,"nodes":[
+//     {"id":"edit-suite","token_sha256":"<64 hex digits>","sources":["screen","camera"]}]}
+//
+// An input takes a source with the device key `relay:<node>:<key>` and also
+// needs its own --allow-capture.
+
+pub const RELAY_HELP: str = "  --capture-relay FILE           receive the capture nodes named in this file on loopback, for\n                                inputs whose device is relay:NODE:KEY (an absolute path outside\n                                every project; needs --native-media and --allow-capture)\n"
+
+priv const RELAY_OPTION: str = "--capture-relay"
+priv const RELAY_PREFIX: str = "relay:"
+priv const RELAY_FILE_NODES: u64 = 32
+
+/// No message repeats a path, node, port or digest.
+@derive(Copy, Eq, Show)
+pub enum RelayFileError {
+    NotAbsolute
+    Project
+    InsideProject
+    Unreadable
+    Unprotected
+    TooLarge
+    Invalid
+    Version
+    NotLoopback
+    Port
+    Count
+    /// Counted from 1.
+    Node { row: u64 }
+    /// A token is shared with another node or a FreeMix login.
+    Reused { row: u64 }
+}
+
+pub fn RelayFileError.message(e: RelayFileError) -> str {
+    match e {
+        .NotAbsolute => "--capture-relay needs an absolute file path"
+        .Project => "the project folder could not be checked; create its parent folder, then start again"
+        .InsideProject => "the capture relay file must not be inside a project"
+        .Unreadable => "the capture relay file could not be read as a regular file"
+        .Unprotected => "the capture relay file or its folder can be changed by other users"
+        .TooLarge => "the capture relay file is too large"
+        .Invalid => "the capture relay file is not valid"
+        .Version => "the capture relay file has an unsupported version"
+        .NotLoopback => "the capture relay listens on loopback only; use a trusted tunnel"
+        .Port => "the capture relay needs a port of its own"
+        .Count => "the capture relay file must name 1 to 32 nodes"
+        .Node { row } => "capture relay node ${row}: the id, token digest or sources are not valid or are repeated"
+        .Reused { row } => "capture relay node ${row}: its token is already used by another node or a FreeMix login"
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayFileNode { id: str, token_sha256: str, sources: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RelayFile { version: u64, listen: str = "127.0.0.1", port: u64, nodes: Vec<RelayFileNode> }
+
+/// No Show: it names machines. `grants` goes to `RelayGate.Table`.
+pub struct RelayLaunch {
+    pub listen: freemix.capture_node.BrokerEndpoint
+    pub grants: Vec<freemix.capture_node.RelayGrant>
+}
+
+/// Takes `--capture-relay` out of `args` and returns the rest with its path.
+pub fn take_relay_option(args: Vec<str>) -> (Vec<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let path: Option<str> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let joined = raw.starts_with("${RELAY_OPTION}=")
+        if raw != RELAY_OPTION && !joined {
+            rest.push(raw)
+            continue
+        }
+        if path.is_some() { fail freemix.daemon_arguments.ArgError { message: "duplicate option `--capture-relay`" } }
+        let value: str = ""
+        if joined {
+            value = raw[RELAY_OPTION.len() + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for --capture-relay" } }
+        path = .Some(value)
+    }
+    (rest, path)
+}
+
+/// After the other options are resolved.
+pub fn check_relay_option(path: Option<str>, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if path.is_some() && !native { fail freemix.daemon_arguments.ArgError { message: "--capture-relay requires --native-media" } }
+}
+
+/// Includes dynamically assigned viewer ports as well as fixed control ports.
+priv fn listener_ports(options: DaemonRuntimeOptions, delivery: Delivery) -> Vec<u16> {
+    let ports = [options.port].to_vec()
+    let p = options.sessions
+    for entry in [p.control, p.vmix_tcp, p.vmix_http, p.status_http, options.osc_listen] {
+        if entry is .Some(port) && port != 0 { ports.push(port) }
+    }
+    for entry in [delivery.bound.hls, delivery.bound.live_lan] {
+        if entry is .Some(address) { ports.push(address.port()) }
+    }
+    if options.native is .Some(c) {
+        for entry in [c.hls_listen, c.live_lan_listen] {
+            if entry is .Some(address) && address.port() != 0 && !ports.contains(address.port()) { ports.push(address.port()) }
+        }
+    }
+    for output in options.omt.outputs { ports.push(output.listen.port()) }
+    for input in options.srt.inputs {
+        if input.route.mode != .Caller { ports.push(input.route.address.port()) }
+    }
+    for output in options.srt.outputs {
+        if output.route.mode != .Caller { ports.push(output.route.address.port()) }
+    }
+    move ports
+}
+
+priv fn check_relay_ports(ports: freemix.devices.BridgeGrants, project: freemix.model.Project) fails { MediaError } {
+    for grant in ports.grants {
+        let .Input(number) = grant.target else { continue }
+        let id = freemix.types.InputId { value: number }
+        if project.input(id) is .Some(row) && row.kind is .Device { stable_key, .. } && is_relay_key(stable_key) {
+            fail input_error(id, "a capture relay cannot also use --device-input")
+        }
+    }
+}
+
+priv fn relay_source_kind(word: str) -> Option<freemix.capture_node.CaptureSource> {
+    match word {
+        "camera" => .Some(.Camera),
+        "screen" => .Some(.Screen),
+        "application_audio" => .Some(.ApplicationAudio),
+        _ => .None,
+    }
+}
+
+priv fn plan_relay(bytes: [u8], keys: StaticDigests, own: [u16]) -> RelayLaunch fails { RelayFileError } {
+    let raw = std.json.decode_value_bytes(bytes, 8) catch { _ => fail RelayFileError.Invalid }
+    if feed_repeats_name(raw) { fail RelayFileError.Invalid }
+    let file = std.json.decode_bytes<RelayFile>(bytes) catch { _ => fail RelayFileError.Invalid }
+    if file.version != 1 { fail RelayFileError.Version }
+    if file.port == 0 || file.port > 65_535 { fail RelayFileError.Port }
+    let port = file.port.to_u16()
+    for used in own { if used == port { fail RelayFileError.Port } }
+    let listen = freemix.capture_node.BrokerEndpoint { host: file.listen.clone(), port }
+    let .Some(address) = freemix.capture_node.relay_address(listen) else { fail RelayFileError.NotLoopback }
+    if !freemix.capture_node.relay_loopback(address) { fail RelayFileError.NotLoopback }
+    if file.nodes.is_empty() || file.nodes.len() > RELAY_FILE_NODES { fail RelayFileError.Count }
+    let used = [keys.operator, keys.viewer].to_vec()
+    if keys.admin is .Some(admin) { used.push(admin) }
+    let grants: Vec<freemix.capture_node.RelayGrant> = []
+    let row: u64 = 0
+    for node in file.nodes {
+        row += 1
+        let bad = RelayFileError.Node { row }
+        if !feed_name(node.id) || node.sources.is_empty() || (grants.any { g => g.node_id == node.id }) { fail bad }
+        let digest = freemix.auth.TokenDigest.from_hex(node.token_sha256) catch { _ => fail bad }
+        if used.contains(digest) { fail RelayFileError.Reused { row } }
+        used.push(digest)
+        let sources: Vec<freemix.capture_node.CaptureSource> = []
+        for word in node.sources {
+            let .Some(kind) = relay_source_kind(word) else { fail bad }
+            if sources.contains(kind) { fail bad }
+            sources.push(kind)
+        }
+        grants.push(freemix.capture_node.RelayGrant {
+            node_id: node.id.clone(), token: freemix.capture_node.RelayToken.from_digest(digest.as_bytes()), sources,
+        })
+    }
+    RelayLaunch { listen, grants }
+}
+
+/// Read once at startup, with the same file rules as `--data-feeds`. `own`
+/// holds every TCP port this daemon listens on.
+pub fn load_relay(path: str, bundle: str, keys: StaticDigests, own: [u16]) -> RelayLaunch
+    needs { std.sys.Fs } fails { RelayFileError } {
+    if !feed_absolute(path) { fail RelayFileError.NotAbsolute }
+    let read: Result<std.bytes.Bytes, FeedManifestError> = try {
+        let project = feed_project_root(bundle)?
+        .Ok(read_feed_file(path, project)?)
+    } catch { why => .Err(why) }
+    match read {
+        .Err(.Project) => fail RelayFileError.Project
+        .Err(.InsideProject) => fail RelayFileError.InsideProject
+        .Err(.Unprotected) => fail RelayFileError.Unprotected
+        .Err(.TooLarge) => fail RelayFileError.TooLarge
+        .Err(_) => fail RelayFileError.Unreadable
+        .Ok(bytes) => plan_relay(bytes.view_of(), keys, own)?
+    }
+}
+
+/// Whether a device key belongs to the relay and to no local provider.
+priv fn is_relay_key(stable_key: str) -> bool { stable_key.starts_with(RELAY_PREFIX) }
+
+/// The node and its source key, which may itself hold colons.
+priv fn relay_key_parts(stable_key: str) -> Option<(str, str)> {
+    if !is_relay_key(stable_key) { return .None }
+    let tail: str = stable_key[RELAY_PREFIX.len()..].clone()
+    let cut = std.text.find(tail, ":") ?? 0
+    if cut == 0 || cut + 1 >= tail.len() { return .None }
+    let node: str = tail[0..cut].clone()
+    let key: str = tail[cut + 1..].clone()
+    if !feed_name(node) || !feed_plain_text(key, 256) { return .None }
+    .Some((node, key))
+}

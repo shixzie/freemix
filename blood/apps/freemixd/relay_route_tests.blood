@@ -1,0 +1,59 @@
+namespace freemixd_main
+
+test "relay route: a capture listener needs its own protected grant and port" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8180", "--capture-relay=/private/approved"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    args.push("--allow-capture=1")
+    args.push("--control-listen=127.0.0.1:9480")
+    let options = opt_serve(args)?
+    assert options.relay_file == .Some("/private/approved") && !describe_runtime_options(options).contains("approved")
+    let ports = listener_ports(options, Delivery {})
+    let text = relay_test_file("suite", RELAY_SECRET, "")
+    assert (try plan_relay(std.bytes.of_str(text).view_of(), options.keys, ports.view_of())) is .Err(.Port)
+    args.push("--input-triggers=/private/approved")
+    assert opt_error(args).contains("separate")
+    let device = port_args([("--device-input", "1=sim/SN-SECRET/in1,16x8@30:rgba")])?
+    assert (try check_relay_ports(device, relay_test_project()?)).is_err()
+}
+
+test "relay route: an approved node is the sole provider and close releases it before another frame" {
+    provide { MemoryRelay, freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants), InputTestHost,
+        CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
+        let p = relay_test_project()?
+        p.settings.frame_rate = freemix.types.FPS_30
+        p.settings.video.rate = freemix.types.FPS_30
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        let show = freemix.engine.from_project(p)?
+        let config = relay_test_grants()
+        let live = test_roster(p)?
+        live.relay = prepare_relay(.Some(relay_test_launch()?), p, config, mut live.frames)?
+        prepare_inputs(mut live, mut show, p, config)?
+        assert live.feeds.is_empty() && live.cameras.tracks.is_empty() && ReaderLog.opened() == 0
+        let node = relay_test_sender(RELAY_SECRET)?
+        let started = false
+        let ended = false
+        for tick in 1..=12 {
+            let now = tick * 33_333_333
+            node.pump(now)
+            relay_poll(mut live.relay, show.frame_rate, now)
+            for event in node.take_events() {
+                if event is .Start { .. } { assert !started; started = true }
+                if event is .Stop { .. } { ended = true }
+            }
+            if tick < 8 {
+                show.current_frame = tick
+                let _ = gather_sources(mut live, show, p, now / 1_000_000)
+            } else if tick == 8 {
+                let status = describe_media(live)
+                assert started && status.inputs.len() == 1 && status.inputs[0].kind == "relay"
+                assert status.relay is .Some(r) && r.nodes == 1 && !std.json.encode(status).contains("Private")
+                show.inputs[0].lifecycle.closed = true
+                retire_relays(mut live.relay, show, mut live.frames)
+            }
+        }
+        assert ended && describe_media(live).inputs[0].state == "closed"
+        close_relay(mut live.relay)
+        assert !RelayCable.listening()
+    }
+}

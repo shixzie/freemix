@@ -202,9 +202,16 @@ priv fn check_new_path(path: str, mut used: Vec<str>, id: u64) needs { std.sys.F
     used.push(path.clone())
 }
 
+priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+    t: freemix.model.StreamTarget, srt: SrtLaunch) -> freemix.live_sink.SinkSpec fails { MediaError } {
+    let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, t.video_bitrate_kbps, 160)
+    if srt_output_spec(srt, t, spec)? is .Some(approved) { return move approved }
+    move spec
+}
+
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
-    config: freemix.daemon_arguments.DaemonConfig, cwd: str,
+    config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch,
 ) needs { freemix.live_sink.Sinks, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
@@ -229,7 +236,7 @@ priv fn prepare_destinations(
         if !armed { continue }
         let output: Option<u64> = .Some(t.output.value)
         let route = picture_route(p, output)?
-        let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, t.video_bitrate_kbps, 160)
+        let spec = publishing_spec(p, config, t, srt)?
         let backup: Option<freemix.live_sink.SinkTarget> = if t.backup_endpoint is .Some(uri) {
             .Some(stream_target(t, uri)?)
         } else { .None }

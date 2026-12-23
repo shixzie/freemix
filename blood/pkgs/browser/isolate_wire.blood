@@ -1,0 +1,264 @@
+namespace freemix.browser
+
+// FreeMix browser helper protocol, version 1. All integers are little-endian.
+//
+// Both directions carry records with a 24-byte header: magic "FMB1", kind u32,
+// navigation generation u64, body length u32 and a zero u32. The helper reads
+// stdin and writes stdout. End of input on stdin tells it to exit.
+//
+// The helper owns the browser engine. It must keep the engine's own sandbox on,
+// keep all page state private to this one process, and hold every network
+// request, including each redirect hop and WebSocket, until the host answers
+// its Ask. It may then connect only to the addresses that Ask listed.
+
+pub const BROWSER_WIRE_VERSION: u32 = 1
+pub const BROWSER_WIRE_ARGUMENT: str = "--freemix-browser-protocol=1"
+pub const BROWSER_WIRE_HEADER: u64 = 24
+priv const WIRE_MAGIC: u32 = 0x3142_4D46
+
+/// Helper to host. Ready: version u32, abilities u32. It must come first.
+pub const BROWSER_IN_READY: u32 = 1
+/// Tight pixels, then sequence u64, pts_ns i64, duration_ns u64, layout u32
+/// (bit 0 BGRA instead of RGBA, bit 1 premultiplied) and a zero u32.
+pub const BROWSER_IN_FRAME: u32 = 2
+/// Sequence u64, pts_ns i64, rate u32 (48000), channels u32 (2), then f32 pairs.
+/// Pictures and sound share one clock.
+pub const BROWSER_IN_AUDIO: u32 = 3
+/// Id u64, purpose u32 (0 document, 1 redirect of the document, 2 resource),
+/// URL length u32, address count u32, URL, then 17-byte addresses: 4 or 6 and
+/// 16 octets, of which IPv4 uses the first four and leaves the rest zero.
+pub const BROWSER_IN_ASK: u32 = 4
+/// Id u64, response bytes u64. Sent as a response is received and at its end.
+pub const BROWSER_IN_SPENT: u32 = 5
+/// Outcome u32 (0 loaded, 1 failed), and a zero u32.
+pub const BROWSER_IN_LOAD: u32 = 6
+/// The nonce u64 of the ping it answers.
+pub const BROWSER_IN_PONG: u32 = 7
+
+/// Host to helper. Width, height, rate num, rate den, zoom percent and flags
+/// (1 transparent, 2 audio, 4 interactive) as u32, profile u64, then CSS.
+pub const BROWSER_OUT_CONFIGURE: u32 = 1
+/// The URL. Records of earlier generations are stale from here on.
+pub const BROWSER_OUT_NAVIGATE: u32 = 2
+/// Id u64, allowed u32, a zero u32, response bytes left u64.
+pub const BROWSER_OUT_VERDICT: u32 = 3
+/// Tag u32 (0 move, 1 button, 2 scroll, 3 key, 4 text, 5 focus), pressed u32,
+/// x i64, y i64, button u32, text length u32, text. Coordinates are viewport
+/// pixels, not divided by the zoom.
+pub const BROWSER_OUT_INPUT: u32 = 4
+pub const BROWSER_OUT_PING: u32 = 5
+/// On air u32, and a zero u32. A hidden page keeps playing.
+pub const BROWSER_OUT_ACTIVE: u32 = 6
+
+/// What Ready attests. The host refuses a helper without the first two.
+pub const BROWSER_CAN_SANDBOX: u32 = 1
+pub const BROWSER_CAN_ASK: u32 = 2
+pub const BROWSER_CAN_ALPHA: u32 = 4
+pub const BROWSER_CAN_AUDIO: u32 = 8
+pub const BROWSER_CAN_INTERACT: u32 = 16
+
+priv const FRAME_TRAILER: u64 = 32
+priv const AUDIO_HEAD: u64 = 24
+priv const ASK_HEAD: u64 = 20
+priv const MAX_BLOCK_FRAMES: u64 = 4096
+priv const MAX_ASK_ADDRESSES: u64 = 16
+
+@derive(Copy, Eq, Show)
+priv struct WireHead { kind: u32, generation: u64, length: u64 }
+
+@derive(Copy)
+priv struct FrameStamp { sequence: u64, pts_ns: i64, duration_ns: u64, bgra: bool, premultiplied: bool }
+
+priv struct WireAsk { id: u64, purpose: u32, url: str, addresses: Vec<std.sys.IpAddr> }
+
+priv struct WireSound { sequence: u64, pts_ns: i64, samples: Vec<f32> }
+
+priv fn wire_u32(mut r: std.bytes.Reader) -> u32 fails { BrowserFault } {
+    let .Some(v) = r.u32_le() else { fail BrowserFault.Protocol }
+    v
+}
+
+priv fn wire_u64(mut r: std.bytes.Reader) -> u64 fails { BrowserFault } {
+    let .Some(v) = r.u64_le() else { fail BrowserFault.Protocol }
+    v
+}
+
+priv fn wire_pts(mut r: std.bytes.Reader) -> i64 fails { BrowserFault } {
+    let v = wire_u64(mut r)?
+    // A century of nanoseconds leaves room for all later arithmetic.
+    if v > 3_000_000_000_000_000_000 { fail BrowserFault.Protocol }
+    v.to_i64()
+}
+
+priv fn wire_zero(mut r: std.bytes.Reader) fails { BrowserFault } {
+    if wire_u32(mut r)? != 0 { fail BrowserFault.Protocol }
+}
+
+/// Checks a header before anything is allocated for its body.
+priv fn wire_head(bytes: [u8], pixels: u64, max_url: u64) -> WireHead fails { BrowserFault } {
+    let r = std.bytes.Reader.new(bytes)
+    if wire_u32(mut r)? != WIRE_MAGIC { fail BrowserFault.Protocol }
+    let kind = wire_u32(mut r)?
+    let generation = wire_u64(mut r)?
+    let n = wire_u32(mut r)?.to_u64()
+    wire_zero(mut r)?
+    let ok = match kind {
+        1 | 6 | 7 => n == 8,
+        2 => n == pixels + FRAME_TRAILER,
+        3 => n >= AUDIO_HEAD + 8 && n <= AUDIO_HEAD + MAX_BLOCK_FRAMES * 8 && (n - AUDIO_HEAD) % 8 == 0,
+        4 => n > ASK_HEAD && n <= ASK_HEAD + max_url + MAX_ASK_ADDRESSES * 17,
+        5 => n == 16,
+        _ => false,
+    }
+    if !ok { fail BrowserFault.Protocol }
+    WireHead { kind, generation, length: n }
+}
+
+/// Removes the trailer, leaving `body` the bare picture without a copy.
+priv fn wire_frame(mut body: Vec<u8>) -> FrameStamp fails { BrowserFault } {
+    let at = body.len() - FRAME_TRAILER
+    let trailer = body[at..].to_vec()
+    let r = std.bytes.Reader.new(trailer)
+    let sequence = wire_u64(mut r)?
+    let pts_ns = wire_pts(mut r)?
+    let duration_ns = wire_u64(mut r)?
+    let layout = wire_u32(mut r)?
+    wire_zero(mut r)?
+    if layout > 3 || duration_ns == 0 || duration_ns > 60_000_000_000 { fail BrowserFault.Protocol }
+    body.truncate(at)
+    FrameStamp { sequence, pts_ns, duration_ns, bgra: layout & 1 != 0, premultiplied: layout & 2 != 0 }
+}
+
+priv fn wire_sound(body: [u8]) -> WireSound fails { BrowserFault } {
+    let r = std.bytes.Reader.new(body)
+    let sequence = wire_u64(mut r)?
+    let pts_ns = wire_pts(mut r)?
+    if wire_u32(mut r)? != 48_000 || wire_u32(mut r)? != 2 { fail BrowserFault.Protocol }
+    let samples: Vec<f32> = []
+    while r.remaining() > 0 {
+        let v = std.f32.from_bits(wire_u32(mut r)?)
+        if !std.f32.is_finite(v) { fail BrowserFault.Protocol }
+        samples.push(if v > 4.0 { 4.0 } else if v < -4.0 { -4.0 } else { v })
+    }
+    WireSound { sequence, pts_ns, samples: move samples }
+}
+
+priv fn wire_ask(body: [u8]) -> WireAsk fails { BrowserFault } {
+    let r = std.bytes.Reader.new(body)
+    let id = wire_u64(mut r)?
+    let purpose = wire_u32(mut r)?
+    let url_len = wire_u32(mut r)?.to_u64()
+    let count = wire_u32(mut r)?.to_u64()
+    if purpose > 2 || count > MAX_ASK_ADDRESSES || url_len == 0 || r.remaining() != url_len + count * 17 {
+        fail BrowserFault.Protocol
+    }
+    let .Some(text) = r.take(url_len) else { fail BrowserFault.Protocol }
+    let url = std.text.from_utf8_slice(text) catch { _ => fail BrowserFault.Protocol }
+    let addresses: Vec<std.sys.IpAddr> = []
+    for _ in 0..count {
+        let .Some(family) = r.u8() else { fail BrowserFault.Protocol }
+        let .Some(raw) = r.take(16) else { fail BrowserFault.Protocol }
+        let octets: [u8; 16] = [0u8; 16]
+        for i in 0..16 { octets[i] = raw[i] }
+        if family == 4 {
+            for i in 4..16 { if octets[i] != 0 { fail BrowserFault.Protocol } }
+            addresses.push(.V4(std.sys.Ipv4Addr.from_octets([octets[0], octets[1], octets[2], octets[3]])))
+        } else if family == 6 {
+            addresses.push(.V6(std.sys.Ipv6Addr.from_octets(octets)))
+        } else { fail BrowserFault.Protocol }
+    }
+    WireAsk { id, purpose, url, addresses: move addresses }
+}
+
+/// One whole record. Helpers written in Blood and the tests use it too.
+pub fn browser_record(kind: u32, generation: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(WIRE_MAGIC)
+    out.push_u32_le(kind)
+    out.push_u64_le(generation)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    out
+}
+
+/// Straight RGBA8, which the compositor takes. An opaque surface is laid over
+/// black, so a page cannot punch a hole its grant did not allow.
+priv fn straight_rgba(mut p: [u8], bgra: bool, premultiplied: bool, opaque: bool) {
+    let i: u64 = 0
+    while i + 4 <= p.len() {
+        if bgra {
+            let b = p[i]
+            p[i] = p[i + 2]
+            p[i + 2] = b
+        }
+        let a = p[i + 3].to_u32()
+        if a < 255 {
+            if opaque {
+                if !premultiplied { for k in 0..3 { p[i + k] = ((p[i + k].to_u32() * a + 127) / 255).to_u8() } }
+                p[i + 3] = 255
+            } else if a == 0 {
+                for k in 0..3 { p[i + k] = 0 }
+            } else if premultiplied {
+                for k in 0..3 { p[i + k] = std.num.min<u32>((p[i + k].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+            }
+        }
+        i += 4
+    }
+}
+
+/// The body of one input record, or None for an event the host will not send.
+priv fn input_body(kind: InteractionKind, limits: BrowserLimits) -> Option<Vec<u8>> {
+    let tag: u32 = 0
+    let pressed: u32 = 0
+    let x: i64 = 0
+    let y: i64 = 0
+    let button: u32 = 0
+    let text = ""
+    match kind {
+        .PointerMove { x: px, y: py } => {
+            x = px.to_i64()
+            y = py.to_i64()
+        }
+        .PointerButton { x: px, y: py, button: which, state } => {
+            tag = 1
+            x = px.to_i64()
+            y = py.to_i64()
+            button = match which { .Primary => 0, .Auxiliary => 1, .Secondary => 2 }
+            pressed = if state == .Pressed { 1 } else { 0 }
+        }
+        .Scroll { delta_x, delta_y } => {
+            if delta_x > 10_000 || delta_x < -10_000 || delta_y > 10_000 || delta_y < -10_000 { return .None }
+            tag = 2
+            x = delta_x
+            y = delta_y
+        }
+        .Key { code, state } => {
+            // A DOM code such as KeyA, Enter or F5.
+            if code.len() == 0 || code.len() > 32 { return .None }
+            for b in std.bytes.of_str(code) { if !is_ascii_alnum_b(b) { return .None } }
+            tag = 3
+            text = code.clone()
+            pressed = if state == .Pressed { 1 } else { 0 }
+        }
+        .Text(typed) => {
+            if typed.len() == 0 || typed.len() > limits.max_interaction_text_bytes { return .None }
+            for b in std.bytes.of_str(typed) { if (b < 32 && b != 9 && b != 10) || b == 127 { return .None } }
+            tag = 4
+            text = typed.clone()
+        }
+        .Focus(on) => {
+            tag = 5
+            pressed = if on { 1 } else { 0 }
+        }
+    }
+    let out: Vec<u8> = []
+    out.push_u32_le(tag)
+    out.push_u32_le(pressed)
+    out.push_u64_le(std.i64.cast_unsigned(x))
+    out.push_u64_le(std.i64.cast_unsigned(y))
+    out.push_u32_le(button)
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    .Some(move out)
+}

@@ -1,0 +1,601 @@
+namespace freemix.network
+
+// Every connection here is a pair of byte vectors. Nothing opens a socket.
+
+priv struct SimEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true, polls: u64 = 0 }
+priv struct SimDoor { id: u64, port: u16, waiting: Vec<OmtArrival> = [] }
+
+priv struct SimNet {
+    next: u64 = 1
+    ends: Vec<SimEnd> = []
+    doors: Vec<SimDoor> = []
+    dials: u64 = 0
+    down: bool = false
+    from: Option<std.sys.IpAddr> = .None
+    /// Most bytes one call moves, and most one end holds unread.
+    chunk: u64 = 1_048_576
+    window: u64 = 67_108_864
+}
+
+priv fn sim_end(s: SimNet, id: u64) -> u64 fails { OmtLinkError } {
+    for i in 0..s.ends.len() { if s.ends[i].id == id { return i } }
+    fail OmtLinkError.NotOpen
+}
+
+priv fn sim_close(mut s: SimNet, id: u64) {
+    for i in 0..s.ends.len() {
+        if s.ends[i].id == id {
+            let _ = s.ends.try_remove(i)
+            break
+        }
+    }
+    for i in 0..s.doors.len() {
+        if s.doors[i].id == id {
+            let _ = s.doors.try_remove(i)
+            break
+        }
+    }
+    for e in mut s.ends { if e.other == id { e.open = false } }
+}
+
+priv shareable service SimWire {
+    fn tune(chunk: u64, window: u64)
+    fn from(ip: Option<std.sys.IpAddr>)
+    fn down(on: bool)
+    fn cut()
+    fn dials() -> u64
+    fn open_ends() -> u64
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
+    fn connected(id: u64) -> bool fails { OmtLinkError }
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
+    fn port(id: u64) -> u16 fails { OmtLinkError }
+    fn accept(id: u64) -> Option<OmtArrival> fails { OmtLinkError }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError }
+    fn recv(id: u64, max: u64) -> OmtLinkRead fails { OmtLinkError }
+    fn close(id: u64)
+}
+
+priv layer SimWire.Memory: SimWire {
+    let net: std.sync.Mutex<SimNet> = std.sync.Mutex.new(SimNet { from: .Some(sim_ip(9)) })
+    fn tune(chunk: u64, window: u64) { net.with { mut s => s.chunk = chunk; s.window = window } }
+    fn from(ip: Option<std.sys.IpAddr>) { net.with { mut s => s.from = ip } }
+    fn down(on: bool) { net.with { mut s => s.down = on } }
+    fn cut() { net.with { mut s => for e in mut s.ends { e.open = false } } }
+    fn dials() -> u64 { net.with { s => s.dials } }
+    fn open_ends() -> u64 { net.with { s => s.ends.len() } }
+
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
+        net.with_try { mut s =>
+            s.dials += 1
+            if s.down { fail OmtLinkError.Failed }
+            for i in 0..s.doors.len() {
+                if s.doors[i].port != address.port() { continue }
+                let id = s.next
+                s.next += 2
+                s.ends.push(SimEnd { id, other: id + 1 })
+                s.ends.push(SimEnd { id: id + 1, other: id })
+                s.doors[i].waiting.push(OmtArrival { id: id + 1, peer: s.from })
+                return id
+            }
+            fail OmtLinkError.Failed
+        }
+    }
+    fn connected(id: u64) -> bool fails { OmtLinkError } {
+        net.with_try { mut s =>
+            let i = sim_end(s, id)?
+            s.ends[i].polls += 1
+            s.ends[i].polls > 1
+        }
+    }
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } {
+        net.with_try { mut s =>
+            for d in s.doors { if d.port == address.port() { fail OmtLinkError.Failed } }
+            let id = s.next
+            s.next += 1
+            s.doors.push(SimDoor { id, port: address.port() })
+            id
+        }
+    }
+    fn port(id: u64) -> u16 fails { OmtLinkError } {
+        net.with_try { mut s =>
+            for d in s.doors { if d.id == id { return d.port } }
+            fail OmtLinkError.NotOpen
+        }
+    }
+    fn accept(id: u64) -> Option<OmtArrival> fails { OmtLinkError } {
+        net.with_try { mut s =>
+            for i in 0..s.doors.len() { if s.doors[i].id == id { return s.doors[i].waiting.try_remove(0) } }
+            fail OmtLinkError.NotOpen
+        }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } {
+        net.with_try { mut s =>
+            let i = sim_end(s, id)?
+            if !s.ends[i].open { fail OmtLinkError.Failed }
+            let to = sim_end(s, s.ends[i].other)?
+            let room = s.window.saturating_sub(s.ends[to].rx.len())
+            let n = std.num.min<u64>(std.num.min<u64>(room, s.chunk), bytes.len())
+            s.ends[to].rx.push_bytes(bytes[0..n])
+            n
+        }
+    }
+    fn recv(id: u64, max: u64) -> OmtLinkRead fails { OmtLinkError } {
+        net.with_try { mut s =>
+            let i = sim_end(s, id)?
+            let n = std.num.min<u64>(std.num.min<u64>(max, s.chunk), s.ends[i].rx.len())
+            if n == 0 { return if s.ends[i].open { .Idle } else { .Closed } }
+            let bytes = s.ends[i].rx[0..n].to_vec()
+            s.ends[i].rx = s.ends[i].rx[n..s.ends[i].rx.len()].to_vec()
+            .Data { bytes }
+        }
+    }
+    fn close(id: u64) { net.with { mut s => sim_close(mut s, id) } }
+}
+
+priv layer SimLink: OmtLink needs { SimWire } {
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } { SimWire.dial(address)? }
+    fn connected(id: u64) -> bool fails { OmtLinkError } { SimWire.connected(id)? }
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError } { SimWire.listen(address)? }
+    fn port(listener: u64) -> u16 fails { OmtLinkError } { SimWire.port(listener)? }
+    fn accept(listener: u64) -> Option<OmtArrival> fails { OmtLinkError } { SimWire.accept(listener)? }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError } { SimWire.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> OmtLinkRead fails { OmtLinkError } { SimWire.recv(id, max_bytes)? }
+    fn close(id: u64) { SimWire.close(id) }
+}
+
+priv fn sim_ip(last: u8) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, last])) }
+
+priv fn sim_outlet(port: u16) -> OmtOutletConfig {
+    OmtOutletConfig {
+        listen: std.sys.SocketAddr.from_ip(sim_ip(2), port), allow: [sim_ip(9)],
+        info: OmtSenderInfo { product_name: "FreeMix", manufacturer: "FreeMix", version: "1" },
+    }
+}
+
+priv fn sim_intake(port: u16, config: OmtIntakeConfig) -> OmtIntake fails { OmtPeerFault } {
+    OmtIntake.new(OmtApproval { ip: sim_ip(2), port: .Some(port) }, config)?
+}
+
+priv fn sim_picture(width: u32, height: u32, shade: u8) -> OmtVideoFrame {
+    let data: Vec<u8> = []
+    for i in 0..width.to_u64() * height.to_u64() {
+        data.push(shade)
+        data.push((i % 251).to_u8())
+        data.push(7)
+        data.push((i % 256).to_u8())
+    }
+    OmtVideoFrame {
+        timestamp: shade.to_i64(), codec: .Bgra, width, height, frame_rate_num: 60, frame_rate_den: 1,
+        aspect_ratio: width.to_f32() / height.to_f32(), flags: OmtVideoFlags.alpha(), color_space: .Bt709, data, metadata: [],
+    }
+}
+
+/// Pumps both ends, two milliseconds a turn, and returns the time after.
+priv fn sim_run(mut o: OmtOutlet, mut r: OmtIntake, from_ms: u64, turns: u64) -> u64 needs { OmtLink } {
+    for i in 0..turns {
+        r.pump(from_ms + i * 2)
+        o.pump(from_ms + i * 2)
+    }
+    from_ms + turns * 2
+}
+
+/// A peer driven by hand, already connected.
+priv fn sim_raw(port: u16) -> u64 needs { OmtLink } fails { OmtLinkError } {
+    OmtLink.dial(std.sys.SocketAddr.from_ip(sim_ip(2), port))?
+}
+
+priv fn sim_say(id: u64, xml: str) needs { OmtLink } fails { OmtLinkError, OmtError } {
+    let _ = OmtLink.send(id, OmtFrame.encode(.Metadata(OmtMetadataFrame.new(xml)?))?.view_of())?
+}
+
+priv fn sim_feed(bytes: [u8], cuts: Vec<u64>, media: u64) -> Vec<Vec<u8>> fails { OmtPeerFault } {
+    let inbox = OmtInbox { media }
+    let frames: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for cut in cuts {
+        omt_inbox_feed(mut inbox, bytes[at..cut], mut frames)?
+        at = cut
+    }
+    omt_inbox_feed(mut inbox, bytes[at..bytes.len()], mut frames)?
+    frames
+}
+
+test "omt peer: frames survive every split of the byte stream" {
+    let sound = OmtAudioFrame.new(48_000, [[0.5, -0.5], [0.25, 0.0]])?
+    let parts: Vec<Vec<u8>> = [
+        OmtFrame.encode(.Metadata(OmtMetadataFrame.new(OMT_TALLY_BOTH)?))?,
+        OmtFrame.encode(.Video(sim_picture(4, 2, 9)))?,
+        OmtFrame.encode(.Audio(sound))?,
+    ]
+    let all: Vec<u8> = []
+    for p in parts { all.push_bytes(p.view_of()) }
+    for cut in 0..=all.len() { assert sim_feed(all.view_of(), [cut], 4_096)? == parts }
+    let singles: Vec<u64> = []
+    for i in 0..all.len() { singles.push(i) }
+    assert sim_feed(all.view_of(), singles, 4_096)? == parts
+}
+
+test "omt peer: hostile headers are refused before any body is held" {
+    let huge: [u8] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert (try sim_feed(huge, [], 4_096)) is .Err(.Protocol)
+    let negative: [u8] = [1, 2, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255]
+    assert (try sim_feed(negative, [3], 4_096)) is .Err(.Protocol)
+    let version: [u8] = [9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    assert (try sim_feed(version, [], 4_096)) is .Err(.Protocol)
+    let video = OmtFrame.encode(.Video(sim_picture(4, 2, 1)))?
+    assert (try sim_feed(video.view_of(), [], 0)) is .Err(.Protocol)
+    assert (try sim_feed(video.view_of(), [], 64)) is .Err(.Protocol)
+    // An empty body is a whole frame, and leaves the next one aligned.
+    let empty: Vec<u8> = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    empty.push_bytes(video.view_of())
+    assert sim_feed(empty.view_of(), [16], 4_096)?.len() == 2
+}
+
+test "omt peer: random bytes never trap the framing or the decoder" (seed: u64, mut t: std.Tape) {
+    // Few and short: each case runs under the VM's own memory cap.
+    for _ in 0..4 {
+        let bytes: Vec<u8> = [1]
+        for _ in 0..t.uint_span(0, 140) { bytes.push(t.uint_span(0, 255).to_u8()) }
+        if bytes.len() > 15 {
+            bytes[1] = [1u8, 2, 4][t.uint_span(0, 2)]
+            bytes[12] = t.uint_span(0, 120).to_u8()
+            for i in 13..16 { bytes[i] = 0 }
+        }
+        if (try sim_feed(bytes.view_of(), [t.uint_span(0, bytes.len())], 4_096)) is .Ok(frames) {
+            let state = OmtReceiverState.new()
+            for f in frames { let _ = try state.accept_encoded(f.view_of()) }
+        }
+    }
+}
+
+test "omt peer: picture with alpha, sound, text and sender name arrive in pieces" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        SimWire.tune(13, 64)
+        let o = OmtOutlet.new(sim_outlet(6_400))?
+        assert o.open()? == 6_400
+        let r = sim_intake(6_400, OmtIntakeConfig {})?
+        let now = sim_run(mut o, mut r, 0, 60)
+        assert r.status().phase == .Connected && r.status().generation == 1
+        assert o.wanted(.Video) && o.wanted(.Audio) && o.wanted(.Metadata)
+        assert r.sender() is .Some(info) && info.product_name == "FreeMix"
+        let picture = sim_picture(6, 4, 33)
+        let sound = OmtAudioFrame.new(48_000, [[0.5, -0.25, 1.0], [0.0, 0.125, -1.0]])?.at(77)
+        assert o.publish_video(picture)? == 1
+        assert o.publish_audio(sound)? == 1
+        assert o.publish_text("<PTZ Pan=\"1\" />", 5)? == 1
+        now = sim_run(mut o, mut r, now, 60)
+        assert r.take_video() == .Some(picture)
+        assert r.take_audio() == .Some(sound)
+        assert r.take_text() == .Some("<PTZ Pan=\"1\" />")
+        assert r.take_video() is .None && o.status().held_bytes == 0
+        // The other direction carries camera control.
+        assert r.say("<PTZ Tilt=\"2\" />")
+        let _ = sim_run(mut o, mut r, now, 20)
+        assert o.take_text() == .Some("<PTZ Tilt=\"2\" />")
+        r.close()
+        o.close()
+        assert SimWire.open_ends() == 0
+    } }
+}
+
+test "omt peer: tally is combined over receivers and leaves with them" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let o = OmtOutlet.new(sim_outlet(6_401))?
+        let _ = o.open()?
+        let a = sim_intake(6_401, OmtIntakeConfig {})?
+        let b = sim_intake(6_401, OmtIntakeConfig { quality: .High })?
+        // Set before connecting, so the greeting must carry it.
+        a.set_tally(OmtTally { preview: true, program: false })
+        let now = sim_run(mut o, mut a, 0, 5)
+        now = sim_run(mut o, mut b, now, 5)
+        assert o.status().tally == OmtTally { preview: true, program: false }
+        assert o.status().quality == .High
+        b.set_tally(OmtTally { preview: false, program: true })
+        now = sim_run(mut o, mut b, now, 3)
+        assert o.status().tally == OmtTally { preview: true, program: true } && o.status().peers == 2
+        b.close()
+        now = sim_run(mut o, mut a, now, 3)
+        assert o.status().tally == OmtTally { preview: true, program: false } && o.status().peers == 1
+        a.set_tally(OmtTally { preview: false, program: false })
+        let _ = sim_run(mut o, mut a, now, 3)
+        assert o.status().tally == OmtTally { preview: false, program: false }
+    } }
+}
+
+test "omt peer: only receivers that ask for previews get the small picture" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let o = OmtOutlet.new(sim_outlet(6_402))?
+        let _ = o.open()?
+        let full = sim_intake(6_402, OmtIntakeConfig {})?
+        let small = sim_intake(6_402, OmtIntakeConfig { preview: true })?
+        let now = sim_run(mut o, mut full, 0, 5)
+        now = sim_run(mut o, mut small, now, 5)
+        assert o.status().preview
+        assert o.publish_video(sim_picture(960, 4, 3))? == 2
+        now = sim_run(mut o, mut full, now, 3)
+        now = sim_run(mut o, mut small, now, 3)
+        let .Some(big) = full.take_video() else { assert false; return }
+        let .Some(little) = small.take_video() else { assert false; return }
+        assert big.width == 960 && !big.flags.contains(OmtVideoFlags.preview())
+        assert little.width == 480 && little.height == 2 && little.flags.contains(OmtVideoFlags.preview())
+        assert little.flags.contains(OmtVideoFlags.alpha()) && little.data[4..8].to_vec() == big.data[8..12].to_vec()
+        small.set_preview(false)
+        now = sim_run(mut o, mut small, now, 3)
+        let _ = o.publish_video(sim_picture(960, 4, 4))?
+        let _ = sim_run(mut o, mut small, now, 3)
+        assert small.take_video() is .Some(v) && v.width == 960
+    } }
+}
+
+test "omt peer: a slow receiver loses pictures while memory and others stay unharmed" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let config = sim_outlet(6_403)
+        config.stall_ms = 1_000
+        let o = OmtOutlet.new(config)?
+        let _ = o.open()?
+        let slow = sim_raw(6_403)?
+        sim_say(slow, OMT_SUBSCRIBE_VIDEO)?
+        sim_say(slow, OMT_SUBSCRIBE_AUDIO)?
+        let fast = sim_intake(6_403, OmtIntakeConfig {})?
+        let now = sim_run(mut o, mut fast, 0, 5)
+        assert o.status().peers == 2
+        // The slow end never reads, so its window closes inside a picture.
+        SimWire.tune(1_048_576, 3_000)
+        let one = 48 + 32 * 32 * 4
+        for i in 0..100 {
+            let _ = o.publish_video(sim_picture(32, 32, i.to_u8()))?
+            let _ = o.publish_audio(OmtAudioFrame.new(48_000, [[0.5]])?)?
+            now = sim_run(mut o, mut fast, now, 4)
+            assert fast.take_video() is .Some(v) && v.timestamp == i.to_i64()
+            assert o.status().held_bytes <= 2 * one + 33 * 44
+        }
+        assert o.status().dropped > 90 && o.status().peers == 2
+        // What it did get is still one unbroken stream.
+        let got: Vec<u8> = []
+        for _ in 0..40 {
+            if OmtLink.recv(slow, 65_536)? is .Data { bytes } { got.push_bytes(bytes.view_of()) }
+            now = sim_run(mut o, mut fast, now, 1)
+        }
+        let seen: Vec<i64> = []
+        for f in sim_feed(got.view_of(), [], 65_536)? {
+            if OmtFrame.decode(f.view_of())? is .Video(v) { seen.push(v.timestamp) }
+        }
+        assert seen == [0, 99]
+        // Then it stops for good, and is let go.
+        let _ = o.publish_video(sim_picture(32, 32, 100))?
+        let _ = sim_run(mut o, mut fast, now, 510)
+        assert o.status().peers == 1 && o.status().fault == .Some(.Stalled) && o.status().held_bytes == 0
+    } }
+}
+
+test "omt peer: outlets admit only approved machines and drop abusive ones" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let config = sim_outlet(6_404)
+        config.max_peers = 2
+        config.greet_ms = 1_000
+        let o = OmtOutlet.new(config)?
+        let _ = o.open()?
+        for stranger in [Option.Some(sim_ip(66)), Option<std.sys.IpAddr>.None] {
+            SimWire.from(stranger)
+            let _ = sim_raw(6_404)?
+        }
+        o.pump(0)
+        assert o.status().refused == 2 && o.status().peers == 0
+        SimWire.from(.Some(sim_ip(9)))
+        let video = sim_raw(6_404)?
+        let flood = sim_raw(6_404)?
+        let extra = sim_raw(6_404)?
+        o.pump(1)
+        assert o.status().peers == 2 && o.status().refused == 3
+        assert OmtLink.recv(extra, 9)? is .Closed
+        let _ = OmtLink.send(video, OmtFrame.encode(.Video(sim_picture(2, 2, 1)))?.view_of())?
+        for _ in 0..300 { sim_say(flood, OMT_TALLY_PROGRAM)? }
+        o.pump(2)
+        o.pump(3)
+        assert o.status().peers == 0 && o.status().fault == .Some(.Protocol)
+        assert o.status().tally == OmtTally { preview: false, program: false }
+        // Connecting without ever subscribing holds no slot, nor does half a frame.
+        let mute = sim_raw(6_404)?
+        let half = sim_raw(6_404)?
+        sim_say(half, OMT_SUBSCRIBE_VIDEO)?
+        let _ = OmtLink.send(half, [1, 1, 0])?
+        o.pump(10)
+        assert o.status().peers == 2
+        o.pump(1_010)
+        assert o.status().peers == 1
+        o.pump(5_011)
+        assert o.status().peers == 0
+        let _ = mute
+        // A receiver cannot rename the source.
+        let rude = sim_raw(6_404)?
+        sim_say(rude, "<OMTInfo ProductName=\"Other\" Manufacturer=\"\" Version=\"\" />")?
+        o.pump(5_020)
+        assert o.state.info is .Some(info) && info.product_name == "FreeMix"
+    } }
+}
+
+test "omt peer: open listeners and unbounded settings are refused" {
+    let config = sim_outlet(6_405)
+    config.allow = []
+    assert (try OmtOutlet.new(config)) is .Err(.Config)
+    config.listen = std.sys.SocketAddr.localhost(6_405)
+    assert (try OmtOutlet.new(config)).is_ok()
+    config.max_peers = 33
+    assert (try OmtOutlet.new(config)) is .Err(.Config)
+    assert (try sim_intake(0, OmtIntakeConfig {})) is .Err(.Config)
+    assert (try sim_intake(1, OmtIntakeConfig { video: false, audio: false })) is .Err(.Config)
+    assert (try sim_intake(1, OmtIntakeConfig { video_queue: 17 })) is .Err(.Config)
+    assert (try OmtIntake.new(OmtApproval { ip: sim_ip(2), port: .None }, OmtIntakeConfig {})) is .Err(.Config)
+}
+
+test "omt peer: reconnects back off, start a new generation and repeat the tally" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let r = sim_intake(6_406, OmtIntakeConfig {})?
+        r.set_tally(OmtTally { preview: false, program: true })
+        for now in 0..2_000 { r.pump(now) }
+        // 0, 250, 750 and 1750 ms: four dials, not two thousand.
+        assert SimWire.dials() == 4 && r.status().fault == .Some(.Unreachable)
+        let o = OmtOutlet.new(sim_outlet(6_406))?
+        let _ = o.open()?
+        let now = sim_run(mut o, mut r, 4_000, 5)
+        assert r.status().phase == .Connected && r.status().generation == 1 && r.status().fault is .None
+        let _ = o.publish_video(sim_picture(2, 2, 1))?
+        now = sim_run(mut o, mut r, now, 3)
+        assert r.status().attempts == 0
+        SimWire.cut()
+        now = sim_run(mut o, mut r, now, 2)
+        assert r.status().phase == .Waiting && r.status().fault == .Some(.Closed) && o.status().peers == 0
+        now = sim_run(mut o, mut r, now + 250, 5)
+        assert r.status().phase == .Connected && r.status().generation == 2
+        assert o.status().tally.program
+        // The picture nobody took belongs to the old connection.
+        assert r.take_video() is .None
+        let _ = o.publish_video(sim_picture(2, 2, 2))?
+        let _ = sim_run(mut o, mut r, now, 3)
+        assert r.take_video() is .Some(v) && v.timestamp == 2
+    } }
+}
+
+test "omt peer: a source that stops inside a frame is dropped and an idle one is kept" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(2), 6_407))?
+        let r = sim_intake(6_407, OmtIntakeConfig { video_queue: 2 })?
+        for now in 0..4 { r.pump(now) }
+        let .Some(end) = OmtLink.accept(door)? else { assert false; return }
+        r.pump(60_000)
+        assert r.status().phase == .Connected
+        // Whole frames with damaged contents cost only themselves.
+        let bad = OmtFrame.encode(.Video(sim_picture(2, 2, 1)))?
+        bad[16] = 0
+        let _ = OmtLink.send(end.id, bad.view_of())?
+        for shade in [2u8, 3, 4] { let _ = OmtLink.send(end.id, OmtFrame.encode(.Video(sim_picture(2, 2, shade)))?.view_of())? }
+        sim_say(end.id, "<OMTRedirect NewAddress=\"omt://192.168.1.77:6400\" />")?
+        r.pump(60_010)
+        assert r.status().corrupt == 1 && r.status().dropped == 1 && r.status().video_frames == 3
+        assert r.take_video() is .Some(v) && v.timestamp == 3
+        assert r.take_text() is .Some(_) && SimWire.dials() == 1
+        let _ = OmtLink.send(end.id, bad[0..30])?
+        r.pump(60_020)
+        r.pump(65_019)
+        assert r.status().phase == .Connected
+        r.pump(65_020)
+        assert r.status().phase == .Waiting && r.status().fault == .Some(.Stalled)
+    } }
+}
+
+test "omt peer: discovery lists sources but only an approval can choose one" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let door = OmtLink.listen(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT))?
+        let d = OmtDirectory.new(std.sys.SocketAddr.from_ip(sim_ip(3), OMT_DISCOVERY_PORT), OmtRetry {})?
+        d.announce(OmtAddress.new("studio", "Program", 6_400))?
+        for now in 0..4 { d.pump(now) }
+        let .Some(server) = OmtLink.accept(door)? else { assert false; return }
+        let .Data { bytes } = OmtLink.recv(server.id, 9_999)? else { assert false; return }
+        assert omt_frame_text(bytes.view_of()) == .Some(OmtAddress.new("studio", "Program", 6_400).to_xml())
+        let approval = OmtApproval { ip: sim_ip(2), port: .None, name: .Some("cam (One)") }
+        let r = OmtIntake.new(approval, OmtIntakeConfig {})?
+        r.pump(0)
+        assert r.status().fault == .Some(.Unlisted) && SimWire.dials() == 1
+        // The right name at a machine nobody approved.
+        let entry = OmtAddress.new("cam", "One", 6_410)
+        entry.addresses = ["192.168.1.66"]
+        sim_say(server.id, entry.to_xml())?
+        d.pump(5)
+        r.locate(d.sources())
+        r.pump(5)
+        assert d.sources().len() == 1 && SimWire.dials() == 1
+        entry.addresses = ["192.168.1.66", "192.168.1.2"]
+        sim_say(server.id, entry.to_xml())?
+        d.pump(6)
+        assert d.sources().len() == 1 && approval.resolve(d.sources()) == .Some(std.sys.SocketAddr.from_ip(sim_ip(2), 6_410))
+        r.locate(d.sources())
+        r.pump(6)
+        assert SimWire.dials() == 2
+        entry.removed = true
+        sim_say(server.id, entry.to_xml())?
+        d.pump(7)
+        assert d.sources().is_empty() && approval.resolve(d.sources()) is .None
+        d.withdraw("studio (Program)")
+        d.pump(8)
+        let .Data { bytes: gone } = OmtLink.recv(server.id, 9_999)? else { assert false; return }
+        assert omt_frame_text(gone.view_of()) is .Some(xml) && OmtAddress.from_xml(xml) is .Some(a) && a.removed
+    } }
+}
+
+test "omt peer: pictures and sound convert without losing alpha or order" {
+    let format = freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 2, height: 1 }, rate: freemix.types.FPS_5994, pixel: .Rgba8,
+        scan: .Progressive, color: freemix.types.BT709_LIMITED,
+    }
+    let picture = freemix.types.RawVideo { data: [255, 1, 2, 128, 4, 5, 6, 0], format, pts_ns: 1_000, duration_ns: 0 }
+    let sent = omt_from_picture(picture, true)?
+    assert sent.data == [2, 1, 255, 128, 6, 5, 4, 0] && sent.timestamp == 10
+    sent.validate()?
+    assert omt_to_picture(sent) is .Some(back) && back.data == picture.data && back.pts_ns == 1_000 && back.format.rate == format.rate
+    let solid = omt_from_picture(picture, false)?
+    assert solid.data[3] == 255 && solid.data[7] == 255 && !solid.flags.contains(OmtVideoFlags.alpha())
+    sent.flags = OmtVideoFlags { bits: 6 }
+    assert omt_to_picture(sent) is .Some(p) && p.data[1] == 2 && p.data[3] == 128
+    picture.data.push(0)
+    assert (try omt_from_picture(picture, true)) is .Err(.Frame)
+    // White, black and 50 % alpha through the 4:2:2:4 format.
+    let keyed = OmtVideoFrame.new(.Uyva, 2, 1, 30, 1, [128, 235, 128, 16, 255, 128])?
+    keyed.flags = OmtVideoFlags.alpha()
+    assert omt_to_picture(keyed) is .Some(k) && k.data == [255, 255, 255, 255, 0, 0, 0, 128]
+    let planar = OmtVideoFrame.new(.Nv12, 2, 2, 30, 1, [235, 16, 235, 16, 128, 128])?
+    assert omt_to_picture(planar) is .Some(n) && n.data[0] == 255 && n.data[4] == 0 && n.data[7] == 255
+    let vmx = OmtVideoFrame.new(.Vmx1, 2, 2, 30, 1, [1])?
+    assert omt_to_picture(vmx) is .None && !omt_displayable(.Vmx1)
+
+    let sound = omt_from_sound([0.5, -0.5, 0.25, 99.0], 2, 48_000, 200)?
+    assert sound.channels == [[0.5, 0.25], [-0.5, 99.0]]
+    assert omt_to_sound(sound).samples == [0.5, -0.5, 0.25, 0.0] && omt_to_sound(sound).pts_ns == 200
+    assert (try omt_from_sound([0.5, 0.5, 0.5], 2, 48_000, 0)) is .Err(.Frame)
+}
+
+test "omt peer: a hub routes four outputs apart and stops a revoked input" {
+    provide { SimWire.Memory } { provide { SimLink } {
+        let ours = OmtHub.new()
+        let theirs = OmtHub.new()
+        for n in 1..=4 {
+            let port = 6_410 + n.to_u16()
+            assert ours.send(n, "studio (Out ${n})", sim_outlet(port), n != 2)? == port
+            theirs.receive(n, OmtApproval { ip: sim_ip(2), port: .Some(port) }, OmtIntakeConfig { video: n != 4 })?
+        }
+        assert (try ours.send(5, "studio (Out 1)", sim_outlet(6_420), true)) is .Err(.Config)
+        assert (try theirs.receive(1, OmtApproval { ip: sim_ip(2), port: .Some(1) }, OmtIntakeConfig {})) is .Err(.Config)
+        for now in 0..6 {
+            theirs.pump(now)
+            ours.pump(now)
+        }
+        assert ours.wanted(1) == (true, true) && ours.wanted(4) == (false, true) && ours.wanted(9) == (false, false)
+        let format = freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 1, height: 1 }, rate: freemix.types.FPS_30, pixel: .Rgba8,
+            scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        }
+        for n in 1..=4 {
+            let picture = freemix.types.RawVideo { data: [n.to_u8(), 2, 3, 100], format, pts_ns: 0, duration_ns: 0 }
+            ours.show(n, picture)?
+            ours.play(n, [n.to_f32() / 8.0, 0.0], 2, 0)?
+        }
+        theirs.tally(3, false, true)
+        for now in 6..10 {
+            theirs.pump(now)
+            ours.pump(now)
+        }
+        for n in 1..=4 {
+            let picture = theirs.picture(n)
+            if n == 4 { assert picture is .None } else {
+                assert picture is .Some(p) && p.data == [n.to_u8(), 2, 3, if n == 2 { 255u8 } else { 100u8 }]
+            }
+            assert theirs.sound(n) is .Some(s) && s.samples == [n.to_f32() / 8.0, 0.0] && s.channels == 2
+            assert ours.output_status(n) is .Some(st) && st.tally.program == (n == 3)
+        }
+        theirs.revoke(3)
+        ours.pump(10)
+        assert ours.output_status(3) is .Some(st) && st.peers == 0 && !st.tally.program && theirs.input_status(3) is .None
+        theirs.close()
+        ours.close()
+        assert SimWire.open_ends() == 0
+    } }
+}

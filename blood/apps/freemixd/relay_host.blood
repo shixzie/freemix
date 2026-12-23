@@ -1,0 +1,574 @@
+namespace freemixd_main
+
+// Capture nodes as inputs. `relay_poll` moves bytes on socket wakes;
+// `relay_frame` runs once per show frame and only takes what has arrived.
+//
+// An input is bound to the exact source it had at launch. Pausing, closing or
+// replacing it ends the node's capture at once, and media from before the
+// current stream is never shown or heard.
+
+/// Longest wait for a node before its input counts as offline.
+priv const RELAY_WAIT_NS: u64 = 5_000_000_000
+priv const RELAY_HELD_PICTURES: u64 = 6
+priv const RELAY_HELD_BYTES: u64 = 134_217_728
+
+/// `audio_device` of a relay input: the source's own sound. None: no sound.
+priv const RELAY_OWN_SOUND: str = "relay"
+
+/// Follows the node's sample clock and hands out the show's.
+priv struct RelayClock {
+    left: freemix.audio.SourceSyncState
+    right: freemix.audio.SourceSyncState
+    rate: u64
+    anchor_ns: i64
+    next: u64 = 0
+    tail_ns: i64
+}
+
+priv struct RelayBind {
+    id: freemix.types.InputId
+    /// As launched. Any edit of the source ends the binding until it is undone.
+    kind: freemix.model.InputKind
+    choice: freemix.capture_node.RelayChoice
+    loss_slate: bool
+    /// The generation of the row it is open for.
+    owner: Option<u64> = .None
+    live: bool = false
+    lost: bool = false
+    /// A received picture is on screen.
+    shown: bool = false
+    since_ns: u64 = 0
+    format: Option<freemix.io.CaptureFormat> = .None
+    sound: Option<freemix.capture_node.RelaySound> = .None
+    pending: Vec<freemix.types.RawVideo> = []
+    queue: PictureDelay = PictureDelay {}
+    clock: Option<RelayClock> = .None
+    late: u64 = 0
+    status: FeedStatus
+}
+
+pub struct RelayHost {
+    desk: freemix.capture_node.RelayDesk
+    binds: Vec<RelayBind>
+    now_ns: u64 = 0
+}
+
+/// Holds no node, source, port, path or token.
+@derive(Eq, Show, std.Json)
+pub struct RelayStatus {
+    pub nodes: u64 = 0
+    pub refused: u64 = 0
+    /// Why the last connection ended.
+    pub fault: Option<str> = .None
+    pub inputs: Vec<freemix.capture_node.RelayReport> = []
+}
+
+// ---------------------------------------------------------------- launch
+
+/// Control subscribers need a fresh log on restart. The relay instead binds
+/// the durable project and epoch so a node can reconnect to the same show.
+priv fn relay_engine(server: freemix.protocol.ServerIdentity) -> freemix.capture_node.EngineIdentity {
+    freemix.capture_node.EngineIdentity {
+        engine_id: server.engine_id.clone(), state_epoch: server.state_epoch, log_id: server.project_id.clone(),
+    }
+}
+
+priv fn relay_bind(launch: RelayLaunch, row: freemix.model.Input, stable_key: str, capture: freemix.model.CaptureConfig)
+    -> RelayBind fails { MediaError } {
+    let .Some((node_id, key)) = relay_key_parts(stable_key) else {
+        fail input_error(row.id, "a relay source is written relay:NODE:KEY")
+    }
+    if !(launch.grants.any { g => g.node_id == node_id }) { fail input_error(row.id, "its capture node is not in the relay file") }
+    if capture.audio_device is .Some(device) && device != RELAY_OWN_SOUND {
+        fail input_error(row.id, "a relay source has only its own sound; set its audio device to `relay` or none")
+    }
+    RelayBind {
+        id: row.id, kind: row.kind.clone(), loss_slate: capture.loss_slate,
+        choice: freemix.capture_node.RelayChoice {
+            node_id, key, target: freemix.io.capture_target(capture.width, capture.height, capture.frame_rate),
+            sound: capture.audio_device.is_some(),
+        },
+        status: FeedStatus { input: row.id.value, kind: "relay" },
+    }
+}
+
+/// Call before `prepare_inputs`. Opens the listener only after every relay
+/// input has passed. None without `--capture-relay`.
+priv fn prepare_relay(launch: Option<RelayLaunch>, project: freemix.model.Project,
+    config: freemix.daemon_arguments.DaemonConfig, mut frames: Vec<freemix.render.SourceFrame>,
+    server: freemix.protocol.ServerIdentity = freemix.control.ControlConfig.default_server()) -> Option<RelayHost>
+    needs { freemix.capture_node.RelayLink } fails { MediaError } {
+    let binds: Vec<RelayBind> = []
+    for row in project.inputs {
+        let .Device { stable_key, capture } = row.kind else { continue }
+        if !is_relay_key(stable_key) || !config.capture_inputs.contains(row.id.value) { continue }
+        let .Some(l) = launch else { fail input_error(row.id, "a relay source requires --capture-relay") }
+        let bind = relay_bind(l, row, stable_key, capture)?
+        if (binds.any { b => b.choice.node_id == bind.choice.node_id && b.choice.key == bind.choice.key }) {
+            fail input_error(row.id, "another input already takes this relay source")
+        }
+        if binds.len() >= RELAY_FILE_NODES { fail input_error(row.id, "relay input limit reached") }
+        binds.push(move bind)
+    }
+    let .Some(l) = launch else { return .None }
+    if binds.is_empty() { fail MediaError { message: "--capture-relay requires an authorized relay input" } }
+    let desk = freemix.capture_node.RelayDesk.new(freemix.capture_node.RelayDeskConfig {
+        listen: l.listen.clone(), engine: relay_engine(server), max_nodes: l.grants.len(),
+    }) catch { _ => fail MediaError { message: "invalid capture relay settings" } }
+    let _ = desk.open() catch { _ => fail MediaError { message: "could not open the capture relay listener" } }
+    for bind in binds { put_picture(mut frames, bind.id.value, camera_pixel(project.settings.video, 0x000000FF)) }
+    .Some(RelayHost { desk: move desk, binds: move binds })
+}
+
+/// For `register_input`: whether the relay supplies exactly this source.
+priv fn relay_supplies(host: Option<RelayHost>, row: freemix.model.Input) -> bool {
+    let .Some(h) = host else { return false }
+    h.binds.any { b => b.id == row.id && b.kind == row.kind }
+}
+
+// ---------------------------------------------------------------- sound
+
+priv fn relay_clock(s: freemix.capture_node.RelaySound, frame: freemix.types.FrameRate, first: u64, pts_ns: i64)
+    -> Option<RelayClock> {
+    if s.sample_rate == 0 || frame.num == 0 || frame.den == 0 { return .None }
+    let rate = s.sample_rate
+    let most = freemix.capture_node.RELAY_BLOCK_FRAMES
+    let config = freemix.audio.source_sync_default_config(rate, 48_000)
+    // One show frame, plus 40 ms of jitter or one of the node's blocks.
+    config.min_fill_frames = (rate * frame.den + frame.num - 1) / frame.num
+    config.target_fill_frames = config.min_fill_frames + std.num.max<u64>(rate / 25, first)
+    config.max_fill_frames = config.target_fill_frames + rate / 5 + most
+    config.capacity_frames = config.max_fill_frames + most + rate / 100
+    config.max_gap_fill_frames = rate / 100
+    config.max_overlap_trim_frames = rate / 100
+    let .Ok(left) = (try freemix.audio.SourceSyncState.new(config, 1)) else { return .None }
+    let .Ok(right) = (try freemix.audio.SourceSyncState.new(config, 1)) else { return .None }
+    .Some(RelayClock { left: move left, right: move right, rate, anchor_ns: pts_ns, tail_ns: pts_ns })
+}
+
+/// The first two channels, or one on both sides. Within 5 ms of its place a
+/// block follows the last one, so that jittery stamps do not click.
+priv fn relay_hear(mut bind: RelayBind, block: freemix.types.RawAudio, frame: freemix.types.FrameRate) {
+    let .Some(s) = bind.sound else { return }
+    if block.channels == 0 || block.sample_rate != s.sample_rate { return }
+    let n = block.samples.len() / block.channels
+    if n == 0 { return }
+    if bind.clock.is_none() { bind.clock = relay_clock(s, frame, n, block.pts_ns) }
+    let .Some(c) = bind.clock.take() else { return }
+    let ns = std.num.max<i64>(block.pts_ns.saturating_sub(c.anchor_ns), 0).to_u64()
+    let at = ns / 1_000_000_000 * c.rate + (ns % 1_000_000_000 * c.rate + 500_000_000) / 1_000_000_000
+    let off = if at > c.next { at - c.next } else { c.next - at }
+    if off <= c.rate / 200 { at = c.next }
+    let other: u64 = if block.channels > 1 { 1 } else { 0 }
+    let left: Vec<f32> = Vec.with_capacity(n)
+    let right: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        left.push(block.samples[i * block.channels])
+        right.push(block.samples[i * block.channels + other])
+    }
+    let _ = c.left.push_stamped(left, at)
+    let _ = c.right.push_stamped(right, at)
+    c.next = at + n
+    c.tail_ns = block.pts_ns.saturating_add((n * 1_000_000_000 / c.rate).to_i64())
+    bind.clock = .Some(move c)
+}
+
+/// `frames` of stereo at 48 kHz, and the media time at which they begin.
+priv fn relay_pull(mut bind: RelayBind, frames: u64) -> Option<(Vec<f32>, i64)> {
+    if frames == 0 || frames > freemix.live_audio.MAX_FRAMES { return .None }
+    let .Some(c) = bind.clock.take() else { return .None }
+    let at_ns = c.tail_ns.saturating_sub((c.left.fill_frames() * 1_000_000_000 / c.rate).to_i64())
+    let left = Vec.filled(frames, 0.0f32)
+    let right = Vec.filled(frames, 0.0f32)
+    let l = c.left.pull_block(mut left)
+    let r = c.right.pull_block(mut right)
+    bind.clock = .Some(move c)
+    if l.underrun { bind.status.underruns += 1 }
+    if l != r || l.rendered_frames == 0 { return .None }
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        out.push(left[i])
+        out.push(right[i])
+    }
+    .Some((move out, at_ns))
+}
+
+// ---------------------------------------------------------------- pictures
+
+priv fn relay_drop_first(mut bind: RelayBind) {
+    let _ = bind.pending.try_remove(0)
+    bind.late += 1
+}
+
+priv fn relay_hold(mut bind: RelayBind, move frame: freemix.types.RawVideo) {
+    bind.pending.push(move frame)
+    while bind.pending.len() > RELAY_HELD_PICTURES ||
+        (bind.pending.len() > 1 && bind.pending.len() * bind.pending[0].data.len() > RELAY_HELD_BYTES) { relay_drop_first(mut bind) }
+}
+
+/// The newest picture due at `at_ns`, or simply the newest without sound or
+/// when the two stamps are a second apart and so share no clock.
+priv fn relay_due(mut bind: RelayBind, at_ns: Option<i64>) -> Option<freemix.types.RawVideo> {
+    if bind.pending.is_empty() { return .None }
+    let due = 9_223_372_036_854_775_807i64
+    if at_ns is .Some(at) && bind.pending[0].pts_ns <= at.saturating_add(1_000_000_000) { due = at }
+    while bind.pending.len() > 1 && bind.pending[1].pts_ns <= due { relay_drop_first(mut bind) }
+    if bind.pending[0].pts_ns > due { return .None }
+    bind.pending.try_remove(0)
+}
+
+// ---------------------------------------------------------------- streams
+
+/// Nothing received so far may still be shown or heard.
+priv fn relay_forget_media(mut bind: RelayBind) {
+    bind.pending.clear()
+    bind.queue.pending.clear()
+    bind.clock = .None
+}
+
+priv fn relay_apply(mut bind: RelayBind, move event: freemix.capture_node.RelayDeskEvent, rate: freemix.types.FrameRate) {
+    match move event {
+        .Live { format, sound, .. } => {
+            relay_forget_media(mut bind)
+            bind.live = true
+            bind.lost = false
+            bind.format = format
+            bind.sound = sound
+            bind.status.generation += 1
+        }
+        .Down { .. } => {
+            relay_forget_media(mut bind)
+            bind.live = false
+            bind.lost = true
+        }
+        .Picture { frame, .. } => if bind.live { relay_hold(mut bind, move frame) },
+        .Sound { block, .. } => if bind.live { relay_hear(mut bind, block, rate) },
+    }
+}
+
+priv fn relay_event_input(event: freemix.capture_node.RelayDeskEvent) -> u64 {
+    match event {
+        .Live { input, .. } => input,
+        .Down { input, .. } => input,
+        .Picture { input, .. } => input,
+        .Sound { input, .. } => input,
+    }
+}
+
+/// Empties the desk's queue in order. Every change of a choice is followed by
+/// this, so no event of an earlier stream can reach a later one.
+priv fn relay_drain(mut h: RelayHost, rate: freemix.types.FrameRate) {
+    let events = h.desk.take_events()
+    for event in move events {
+        let input = relay_event_input(event)
+        for i in 0..h.binds.len() {
+            if h.binds[i].id.value != input { continue }
+            relay_apply(mut h.binds[i], move event, rate)
+            break
+        }
+    }
+}
+
+/// Moves bytes without waiting. `now_ns` is monotonic, always the same clock.
+/// `rate` is the show's. Call on every socket wake and before every frame.
+priv fn relay_poll(mut host: Option<RelayHost>, rate: freemix.types.FrameRate, now_ns: u64)
+    needs { freemix.capture_node.RelayLink, freemix.capture_node.RelayGate } {
+    let .Some(h) = host.take() else { return }
+    h.now_ns = now_ns
+    h.desk.pump(now_ns)
+    relay_drain(mut h, rate)
+    host = .Some(move h)
+}
+
+priv fn relay_release(mut h: RelayHost, i: u64, rate: freemix.types.FrameRate) {
+    if h.binds[i].owner.is_none() { return }
+    h.desk.release(h.binds[i].id.value)
+    relay_drain(mut h, rate)
+    relay_forget_media(mut h.binds[i])
+    h.binds[i].owner = .None
+    h.binds[i].live = false
+    h.binds[i].lost = false
+}
+
+/// The row, while it still has the source this binding was approved for.
+priv fn relay_row(bind: RelayBind, show: freemix.engine.ShowState) -> Option<u64> {
+    let .Some(i) = show.input_index(bind.id) else { return .None }
+    let row = show.inputs[i]
+    let .Device { stable_key } = row.source else { return .None }
+    let .Device { stable_key: key, .. } = bind.kind else { return .None }
+    if row.lifecycle.closed || stable_key != key { return .None }
+    if row.saved_kind is .Some(kind) && kind != bind.kind { return .None }
+    .Some(i)
+}
+
+/// A close and undo can arrive before the next picture. Stop the previous
+/// stream at the edit boundary and discard all of its queued media.
+priv fn retire_relays(mut host: Option<RelayHost>, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>) {
+    let .Some(h) = host.take() else { return }
+    for i in 0..h.binds.len() {
+        let id = h.binds[i].id
+        let row = relay_row(h.binds[i], show)
+        let generation: Option<u64> = if row is .Some(k) { .Some(show.inputs[k].generation) } else { .None }
+        if row.is_none() || (h.binds[i].owner.is_some() && h.binds[i].owner != generation) {
+            relay_release(mut h, i, show.frame_rate)
+            if h.binds[i].shown { clear_picture(mut frames, id.value) }
+            h.binds[i].shown = false
+            h.binds[i].status = FeedStatus { input: id.value, kind: "relay", state: if row.is_none() { "closed" } else { "buffering" } }
+        } else if !freemix.live_video.acquisition_needed(show, id) {
+            relay_release(mut h, i, show.frame_rate)
+            h.binds[i].status.state = "paused"
+            h.binds[i].status.fault = .None
+            h.binds[i].status.offline = .None
+        }
+    }
+    host = .Some(move h)
+}
+
+// ---------------------------------------------------------------- tally
+
+/// Both sides are on air while a transition runs.
+priv fn relay_mix_sources(show: freemix.engine.ShowState, mix: freemix.switcher.MixState) -> Vec<freemix.switcher.MixSource> {
+    let out: Vec<freemix.switcher.MixSource> = [mix.program]
+    if mix.t_bar is .Some(bar) {
+        out.push(bar.from)
+        out.push(bar.to)
+    } else if mix.transition is .Some(run) {
+        out.push(run.from)
+        out.push(run.to)
+    }
+    if mix.number == 1 {
+        for ch in show.switcher.overlays {
+            if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { out.push(.Input(id)) }
+        }
+    } else {
+        for key in mix.keys { if key is .Some(k) && k.opacity > 0 { out.push(k.source) } }
+    }
+    out
+}
+
+/// Concrete inputs reached through mixes, scenes and aliases. Each is visited
+/// once, so loops end. An enabled but invisible layer counts as used.
+priv fn relay_reach(show: freemix.engine.ShowState, start: Vec<freemix.switcher.MixSource>) -> Vec<u64> {
+    let feeds = start.clone()
+    let scenes: Vec<freemix.types.SceneId> = []
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < feeds.len() || k < scenes.len() {
+        if at < feeds.len() {
+            let source = feeds[at]
+            at += 1
+            match source {
+                .Mix(number) => {
+                    let .Some(mix) = show.switcher.mix(number) else { continue }
+                    for next in relay_mix_sources(show, mix) { if !feeds.contains(next) { feeds.push(next) } }
+                }
+                .Input(id) => {
+                    if freemix.live_video.open_source(show, id) is .Some(real) && !out.contains(real.value) {
+                        out.push(real.value)
+                        // An alias of a scene shows that scene.
+                        if real != id && !feeds.contains(.Input(real)) { feeds.push(.Input(real)) }
+                    }
+                    let .Some(i) = show.input_index(id) else { continue }
+                    let .Scene { scene } = show.inputs[i].source else { continue }
+                    if !scenes.contains(scene) { scenes.push(scene) }
+                }
+            }
+            continue
+        }
+        let scene = scenes[k]
+        k += 1
+        let .Some(i) = show.scene_index(scene) else { continue }
+        for layer in show.scenes[i].layers {
+            if !layer.enabled { continue }
+            match layer.source {
+                .Input { id } => if !feeds.contains(.Input(id)) { feeds.push(.Input(id)) },
+                .Scene { id } => if !scenes.contains(id) { scenes.push(id) },
+            }
+        }
+    }
+    out
+}
+
+/// Relay and OMT senders see the same Preview and Program tally, including
+/// aliases of nested scenes and both sides of a manual transition.
+priv fn network_tallies(show: freemix.engine.ShowState) -> (Vec<u64>, Vec<u64>) {
+    let .Some(main) = show.switcher.mix(1) else { return ([], []) }
+    let on_air = relay_reach(show, relay_mix_sources(show, main))
+    let next: Vec<freemix.switcher.MixSource> = []
+    if main.preview is .Some(source) { next.push(source) }
+    (relay_reach(show, next), move on_air)
+}
+
+priv fn relay_tallies(mut h: RelayHost, show: freemix.engine.ShowState) {
+    let (cued, on_air) = network_tallies(show)
+    for bind in h.binds {
+        if bind.owner.is_some() { h.desk.tally(bind.id.value, cued.contains(bind.id.value), on_air.contains(bind.id.value)) }
+    }
+}
+
+// ---------------------------------------------------------------- frames
+
+priv fn relay_stop_token(reason: freemix.capture_node.RelayStop) -> str {
+    match reason {
+        .Studio => "studio", .Source => "source", .Permission => "permission",
+        .Format => "format", .Busy => "busy", .Link => "link",
+    }
+}
+
+priv fn relay_condition(mut bind: RelayBind, report: freemix.capture_node.RelayReport, now_ns: u64) {
+    let state: str = "buffering"
+    let fault: Option<str> = .None
+    if bind.live {
+        if report.pictures + report.sounds > 0 { state = "playing" }
+    } else if report.refused is .Some(reason) {
+        state = if reason is .Permission | .Format { "failed" } else { "recovering" }
+        fault = .Some(relay_stop_token(reason))
+    } else if bind.lost || now_ns.saturating_sub(bind.since_ns) >= RELAY_WAIT_NS {
+        state = "recovering"
+        fault = .Some("node_offline")
+    }
+    bind.status.state = state
+    bind.status.offline = if fault.is_some() { .Some(.DeviceUnavailable) } else { .None }
+    bind.status.fault = fault
+    bind.status.buffered = bind.pending.len()
+    bind.status.dropped = report.lost_pictures + bind.late
+    bind.status.reconnects = bind.status.generation.saturating_sub(1)
+    let capture = CaptureReport {
+        signal: if bind.live { "live" } else { "lost" }, audio: bind.live && bind.sound.is_some(),
+        frames: report.pictures, audio_dropped: report.lost_sounds,
+        format: if bind.format is .Some(f) { .Some(f.token()) } else { .None },
+    }
+    if bind.sound is .Some(s) {
+        capture.audio_sample_rate = .Some(s.sample_rate)
+        capture.audio_channels = s.channels
+    }
+    if bind.clock is .Some(c) {
+        let t = c.left.telemetry()
+        capture.buffered_samples = c.left.fill_frames()
+        capture.correction_ppm = c.left.correction_ppm()
+        capture.resyncs = t.resyncs
+        capture.trimmed_samples = t.trimmed_frames
+        capture.concealed_samples = t.concealed_frames
+    }
+    bind.status.capture = .Some(move capture)
+}
+
+priv fn relay_publish(mut bind: RelayBind, show: freemix.engine.ShowState, row: u64, format: freemix.types.VideoFormat,
+    samples: u64, mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>) {
+    let input = show.inputs[row]
+    let at_ns: Option<i64> = .None
+    if relay_pull(mut bind, samples) is .Some((pcm, at)) {
+        at_ns = .Some(at)
+        blocks.push(freemix.live_audio.SourceBlock { input: bind.id, samples: pcm.clone() })
+    }
+    let picture = relay_due(mut bind, at_ns)
+    if freezes_slot(show, input) {
+        bind.queue.pending.clear()
+        return
+    }
+    if move picture is .Some(frame) {
+        if (try deliver_picture(mut bind.queue, mut frames, input, move frame)).is_err() {
+            bind.status.state = "failed"
+            bind.status.fault = .Some("delay_capacity")
+        } else { bind.shown = true }
+    } else if !bind.live && bind.shown {
+        bind.shown = false
+        if bind.loss_slate { put_picture(mut frames, bind.id.value, camera_pixel(format, 0x000000FF)) }
+    }
+}
+
+/// Once per show frame, with the other sources: opens and ends streams as the
+/// show changes, then publishes pictures and `samples` frames of sound.
+priv fn relay_frame(mut host: Option<RelayHost>, show: freemix.engine.ShowState, format: freemix.types.VideoFormat,
+    samples: u64, mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>) {
+    let .Some(h) = host.take() else { return }
+    for i in 0..h.binds.len() {
+        let id = h.binds[i].id
+        let row = relay_row(h.binds[i], show)
+        let generation: Option<u64> = if row is .Some(k) { .Some(show.inputs[k].generation) } else { .None }
+        if h.binds[i].owner.is_some() && h.binds[i].owner != generation {
+            relay_release(mut h, i, show.frame_rate)
+            clear_picture(mut frames, id.value)
+            h.binds[i].shown = false
+        }
+        let .Some(k) = row else {
+            // Already released while paused: the last picture must go too.
+            if h.binds[i].shown {
+                clear_picture(mut frames, id.value)
+                h.binds[i].shown = false
+            }
+            h.binds[i].status.state = "closed"
+            h.binds[i].status.fault = .None
+            h.binds[i].status.offline = .None
+            continue
+        }
+        if !freemix.live_video.acquisition_needed(show, id) {
+            // The node stops capturing; the last picture stays on screen.
+            relay_release(mut h, i, show.frame_rate)
+            h.binds[i].status.state = "paused"
+            h.binds[i].status.fault = .None
+            h.binds[i].status.offline = .None
+            continue
+        }
+        if h.binds[i].owner.is_none() {
+            let choice = h.binds[i].choice.clone()
+            h.binds[i].owner = generation
+            h.binds[i].since_ns = h.now_ns
+            // Refused only for a second input on one source; launch rules that out.
+            let _ = try h.desk.choose(id.value, choice)
+        }
+        let report = h.desk.report(id.value) ?? freemix.capture_node.RelayReport { input: id.value }
+        let now_ns = h.now_ns
+        relay_condition(mut h.binds[i], report, now_ns)
+        relay_publish(mut h.binds[i], show, k, format, samples, mut frames, mut blocks)
+    }
+    relay_tallies(mut h, show)
+    host = .Some(move h)
+}
+
+// ---------------------------------------------------------------- status and end
+
+/// For `describe_media`, before `alias_statuses`.
+priv fn relay_statuses(host: Option<RelayHost>, mut inputs: Vec<FeedStatus>) {
+    if host is .Some(h) { for bind in h.binds { inputs.push(bind.status.clone()) } }
+}
+
+priv fn relay_fault_token(fault: freemix.capture_node.RelayFault) -> str {
+    match fault {
+        .Config => "config", .Unreachable => "unreachable", .Untrusted => "untrusted", .Closed => "closed",
+        .Link => "link", .Protocol => "protocol", .Stalled => "stalled", .Denied => "denied",
+        .Identity => "identity", .Replaced => "replaced", .Busy => "busy",
+    }
+}
+
+priv fn describe_relay(host: Option<RelayHost>) -> Option<RelayStatus> {
+    let .Some(h) = host else { return .None }
+    let nodes: Vec<str> = []
+    for l in h.desk.listings() { if !nodes.contains(l.node_id) { nodes.push(l.node_id.clone()) } }
+    let status = RelayStatus { nodes: nodes.len(), refused: h.desk.refusals() }
+    if h.desk.last_fault() is .Some(fault) { status.fault = .Some(relay_fault_token(fault)) }
+    for bind in h.binds { if h.desk.report(bind.id.value) is .Some(r) { status.inputs.push(r) } }
+    .Some(move status)
+}
+
+/// Ends every connection and the listener. Repeating it is harmless.
+priv fn close_relay(mut host: Option<RelayHost>) needs { freemix.capture_node.RelayLink } {
+    if host.take() is .Some(h) { h.desk.close() }
+}
+
+/// For compositions without a relay, such as tests of the connected driver.
+priv layer RelayOff: freemix.capture_node.RelayLink {
+    fn dial(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        fail freemix.capture_node.RelayLinkError.Failed
+    }
+    fn ready(_id: u64) -> Option<freemix.capture_node.RelayTrust> { .None }
+    fn listen(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 fails { freemix.capture_node.RelayLinkError } {
+        fail freemix.capture_node.RelayLinkError.Failed
+    }
+    fn port(_listener: u64) -> u16 fails { freemix.capture_node.RelayLinkError } { fail freemix.capture_node.RelayLinkError.NotOpen }
+    fn accept(_listener: u64) -> Option<freemix.capture_node.RelayArrival> { .None }
+    fn send(_id: u64, _bytes: [u8]) -> u64 fails { freemix.capture_node.RelayLinkError } { fail freemix.capture_node.RelayLinkError.NotOpen }
+    fn recv(_id: u64, _max_bytes: u64) -> freemix.capture_node.RelayRead { .Closed }
+    fn close(_id: u64) {}
+}

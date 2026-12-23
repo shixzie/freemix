@@ -54,6 +54,10 @@ pub struct DaemonRuntimeOptions {
     virtual_cameras: VirtualLaunch = VirtualLaunch {}
     ptz: Vec<freemix.ptz.PtzGrant> = []
     device_ports: freemix.devices.BridgeGrants = freemix.devices.BridgeGrants {}
+    relay_file: Option<str> = .None
+    omt: OmtLaunch = OmtLaunch {}
+    srt: SrtLaunch = SrtLaunch {}
+    browser: freemix.browser.BrowserLaunch = freemix.browser.BrowserLaunch.new()
     headphones: HeadphoneGrant = HeadphoneGrant {}
     pub headless: bool
     pub once: bool
@@ -223,6 +227,10 @@ pub fn daemon_help_text() -> str {
     out.push(MIC_AUTOMIX_HELP)
     out.push(VIRTUAL_DEVICE_HELP)
     out.push(DEVICE_PORT_HELP)
+    out.push(RELAY_HELP)
+    out.push(OMT_HELP)
+    out.push(SRT_LIVE_HELP)
+    out.push(freemix.browser.BROWSER_OPTION_HELP)
     out.push("  --linear-video                 blend in linear BT.2020 float; output full-range RGBA8\n")
     out.push("                                (CPU; unsupported effects use standard compositing)\n")
     out.push(HEADPHONE_OUTPUT_HELP)
@@ -459,7 +467,11 @@ priv fn resolve_options_with_tokens(
     let (extras, ptz) = freemix.ptz.take_ptz_options(rest) catch {
         error => fail freemix.daemon_arguments.ArgError { message: error.message.clone() }
     }
-    let (filtered, secrets) = extract_extra_tokens(extras)?
+    let (local, relay) = take_relay_option(extras)?
+    let (peers, omt) = take_omt_options(local)?
+    let (pages, srt) = take_srt_options(peers)?
+    let (ordinary, browser) = take_browser_options(pages)?
+    let (filtered, secrets) = extract_extra_tokens(ordinary)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
         .Help => DaemonCliCommand.Help,
@@ -513,6 +525,37 @@ priv fn resolve_options_with_tokens(
             options.virtual_cameras = move secrets.virtual_cameras
             check_device_ports(secrets.device_ports, options.native.is_some())?
             options.device_ports = move secrets.device_ports
+            check_relay_option(relay, options.native.is_some())?
+            if relay is .Some(file) {
+                if !valid_data_feeds_path(file) || options.import_files.contains(file) ||
+                    options.data_feeds == relay || options.input_triggers == relay {
+                    fail freemix.daemon_arguments.ArgError { message: "--capture-relay needs a separate absolute file outside the project" }
+                }
+            }
+            options.relay_file = move relay
+            if !omt.is_empty() || !srt.is_empty() || srt.rendezvous {
+                let .Some(native) = options.native else {
+                    fail freemix.daemon_arguments.ArgError { message: "OMT and SRT need --native-media" }
+                }
+                for grant in srt.outputs {
+                    if !native.stream_targets.contains(grant.target) {
+                        fail srt_refuse("--srt-output also requires --allow-stream for the same target")
+                    }
+                }
+                let ids = native.network_inputs.clone()
+                for number in move omt_input_ids(omt) {
+                    if ids.contains(number) { fail omt_refuse("use just one network provider per input") }
+                    ids.push(number)
+                }
+                for number in move srt_input_ids(srt) {
+                    if ids.contains(number) { fail srt_refuse("use just one network provider per input") }
+                }
+                options.omt = move omt
+                options.srt = move srt
+                check_media_listeners(options, Delivery {})?
+            }
+            check_browser_options(options, browser)?
+            options.browser = move browser
             check_headphone_grant(secrets.headphones)?
             if secrets.headphones.device.is_some() && options.native.is_none() {
                 fail freemix.daemon_arguments.ArgError { message: "--headphone-output requires --native-media" }

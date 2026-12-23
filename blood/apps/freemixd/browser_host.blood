@@ -1,0 +1,343 @@
+namespace freemixd_main
+
+// Browser inputs of the native driver. A page is bound to one network input of
+// the project at launch, by its number, its exact URL and its generation, and
+// needs that input's --allow-network-input too. The project never names the
+// helper, a private address or any page the launch did not. Pages run in
+// `freemix.browser`; this file only fits them to the show.
+
+priv const BROWSER_ADDRESS_BYTES: u64 = 8_192
+
+priv struct BrowserFeed {
+    id: freemix.types.InputId
+    /// The generation of the row this approval was given for.
+    owner: u64
+    kind: freemix.model.InputKind
+    url: str
+    queue: PictureDelay = PictureDelay {}
+    delay_fault: bool = false
+}
+
+/// One launch's browser inputs. Keep it in `MediaState` and end it with `close_browser`.
+pub struct BrowserDesk {
+    host: Option<freemix.browser.BrowserIsolates> = .None
+    feeds: Vec<BrowserFeed> = []
+    /// Every input approved at launch, also after its approval ended.
+    reserved: Vec<freemix.types.InputId> = []
+}
+
+/// Takes the browser options out of the arguments. No error repeats a value.
+pub fn take_browser_options(args: Vec<str>) -> (Vec<str>, freemix.browser.BrowserLaunch)
+    fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let launch = freemix.browser.BrowserLaunch.new()
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        if !freemix.browser.is_browser_option(name) {
+            rest.push(raw)
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        freemix.browser.browser_option(mut launch, name, value) catch {
+            e => fail freemix.daemon_arguments.ArgError { message: e.message.clone() }
+        }
+    }
+    (rest, launch)
+}
+
+/// Page addresses may contain login tokens. Do not also expose their files
+/// as stylesheets, imported assets, or launch files for other services.
+priv fn check_browser_options(options: DaemonRuntimeOptions, launch: freemix.browser.BrowserLaunch)
+    fails { freemix.daemon_arguments.ArgError } {
+    freemix.browser.check_browser_launch(launch, options.native.is_some()) catch {
+        e => fail freemix.daemon_arguments.ArgError { message: e.message.clone() }
+    }
+    if launch.is_empty() { return }
+    let .Some(native) = options.native else {
+        fail freemix.daemon_arguments.ArgError { message: "browser inputs require --native-media" }
+    }
+    let files = options.import_files.clone()
+    for path in [options.relay_file.clone(), options.data_feeds.clone(), options.input_triggers.clone(), launch.helper()] {
+        if path is .Some(file) { files.push(file.clone()) }
+    }
+    let inputs = launch.inputs()
+    for input in inputs {
+        if !native.network_inputs.contains(input) {
+            fail freemix.daemon_arguments.ArgError { message: "--allow-browser also requires --allow-network-input ${input}" }
+        }
+        if launch.page_file(input) is .Some(path) {
+            if !valid_data_feeds_path(path) || files.contains(path) {
+                fail freemix.daemon_arguments.ArgError { message: "--browser-page-file needs a separate absolute path outside the project" }
+            }
+            files.push(path.clone())
+        }
+    }
+    for input in inputs {
+        if launch.style_file(input) is .Some(path) && (!valid_data_feeds_path(path) || files.contains(path)) {
+            fail freemix.daemon_arguments.ArgError { message: "--browser-css needs a separate absolute path outside the project" }
+        }
+    }
+}
+
+/// Only its owner may read the file, and only its owner may replace it.
+priv fn private_page_file(file: std.sys.Stat, folder: std.sys.Stat) -> bool {
+    file.kind == .File && file.mode & 0o077 == 0 && file.len > 0 && file.len <= BROWSER_ADDRESS_BYTES &&
+        folder.kind == .Dir && folder.mode & 0o022 == 0
+}
+
+/// One line with a page's whole address. A link at `path` is refused, as is
+/// anything inside a project, which could be shared along with the show.
+priv fn read_page_file(path: str, project: str, id: freemix.types.InputId) -> str
+    needs { std.sys.Fs } fails { MediaError } {
+    let bad = input_error(id, "the browser page file must be a private regular file (mode 0600) outside the project")
+    let good = try {
+        let before = std.sys.Fs.stat(path)?
+        let real = std.sys.Fs.resolve(path)?
+        private_page_file(before, std.sys.Fs.stat(parent_folder(real))?) &&
+            !inside_project(real, std.sys.Fs.resolve(project)?)?
+    } catch { _ => false }
+    if !good { fail bad }
+    let text = try {
+        let before = std.sys.Fs.stat(path)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.sys.Fs.resolve(path)?, BROWSER_ADDRESS_BYTES)?
+        defer bytes.zeroize()
+        // Swapped or edited while it was read.
+        if std.sys.Fs.stat(path)? != before { "" } else { bytes.to_str()? }
+    } catch { _ => "" }
+    let line: str = text.trim().clone()
+    if line.is_empty() || line.contains("\n") { fail bad }
+    line
+}
+
+priv fn browser_reason(e: freemix.browser.BrowserIsolateError) -> str {
+    match e {
+        .Program => "the browser helper must be an absolute, executable, non-symlink file that only its owner can change",
+        .Capacity => "browser inputs need too much memory",
+        .InvalidGrant { input, reason } => "input ${input}: ${reason}",
+        .Policy { input } => "input ${input}: the browser network policy refuses this page or its CSS",
+        _ => "browser inputs were refused",
+    }
+}
+
+/// The page must be this exact network input, with nothing a page cannot use.
+priv fn browser_row(row: freemix.model.Input, url: str) -> bool {
+    let .NetworkStream { config: net } = row.kind else { return false }
+    net.url == url && net.mode == .Caller && net.transport == .Auto && net.jitter_ms == 0 &&
+        net.stream_id.is_none() && net.stream_key.is_none() && net.passphrase.is_none()
+}
+
+/// Checks every approval against the loaded project. Call it before
+/// `prepare_inputs`. It starts no process: `browser_poll` does, once
+/// `browser_tick` has asked for a page.
+pub fn prepare_browser(
+    launch: freemix.browser.BrowserLaunch, show: freemix.engine.ShowState, project: freemix.model.Project,
+    native: Option<freemix.daemon_arguments.DaemonConfig>,
+) -> BrowserDesk needs { std.sys.Fs } fails { MediaError } {
+    let desk = BrowserDesk {}
+    if launch.is_empty() { return move desk }
+    freemix.browser.check_browser_launch(launch, native.is_some()) catch {
+        e => fail MediaError { message: e.message.clone() }
+    }
+    let .Some(config) = native else { fail MediaError { message: "browser inputs require --native-media" } }
+    let canvas = native_canvas(project)?
+    let ready = launch.clone()
+    for input in launch.inputs() {
+        let id = freemix.types.InputId { value: input }
+        let .Some(row) = project.input(id) else { fail input_error(id, "unknown browser grant") }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown browser grant") }
+        if show.inputs[i].lifecycle.closed { fail input_error(id, "open the input before approving a browser page") }
+        if !config.network_inputs.contains(input) {
+            fail input_error(id, "a browser page also requires --allow-network-input ${input}")
+        }
+        let url = launch.page_url(input) ?? ""
+        if !browser_row(row, url) {
+            fail input_error(id, "--allow-browser must match the URL of a plain network input exactly")
+        }
+        if launch.page_file(input) is .Some(path) {
+            let full = read_page_file(path, config.project, id)?
+            ready.set_page_address(input, full) catch { e => fail MediaError { message: browser_reason(e) } }
+        }
+        if launch.style_file(input) is .Some(path) {
+            let outside = try { !inside_project(std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(config.project)?)? } catch { _ => false }
+            if !outside { fail input_error(id, "the stylesheet must exist outside the project") }
+        }
+        desk.reserved.push(id)
+        desk.feeds.push(BrowserFeed { id, owner: show.inputs[i].generation, kind: row.kind.clone(), url })
+    }
+    // A project must not bring its own helper along.
+    if launch.helper() is .Some(path) {
+        let outside = try { !inside_project(std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(config.project)?)? } catch { _ => false }
+        if !outside { fail MediaError { message: "the browser helper must exist outside the project" } }
+    }
+    let size = freemix.types.VideoDimensions { width: canvas.width, height: canvas.height }
+    desk.host = freemix.browser.open_browser_isolates(ready, size, canvas.rate) catch {
+        e => fail MediaError { message: browser_reason(e) }
+    }
+    move desk
+}
+
+/// Whether a browser page provides this row, so nothing else must open its URL.
+/// Fails for a row that had a page and was closed, replaced or edited since:
+/// its number stays reserved, or FFmpeg would fetch the page in its place.
+pub fn browser_provides(desk: BrowserDesk, ticket: InputTicket) -> bool fails { MediaError } {
+    if !desk.reserved.contains(ticket.input) { return false }
+    for feed in desk.feeds { if feed.id == ticket.input && feed.owner == ticket.generation { return true } }
+    fail input_error(ticket.input, "the browser approval ended; restart to approve it again")
+}
+
+priv fn browser_still_ours(feed: BrowserFeed, show: freemix.engine.ShowState) -> bool {
+    let .Some(i) = show.input_index(feed.id) else { return false }
+    let row = show.inputs[i]
+    if row.lifecycle.closed || row.generation != feed.owner { return false }
+    if row.saved_kind is .Some(kind) && kind != feed.kind { return false }
+    row.source is .Network { url } && url == feed.url
+}
+
+priv fn browser_feed_tick(
+    mut host: freemix.browser.BrowserIsolates, mut feed: BrowserFeed, show: freemix.engine.ShowState,
+    on_air: bool, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { freemix.process.Processes } fails { freemix.browser.BrowserIsolateError } {
+    let id = feed.id
+    let .Some(i) = show.input_index(id) else { return }
+    let input = show.inputs[i]
+    let needed = freemix.live_video.acquisition_needed(show, id)
+    host.update(id.value, needed, on_air, now_ms)?
+    let block = host.pull(id.value, samples)?
+    if !needed {
+        // A paused row keeps its picture, like every other source.
+        feed.queue.pending.clear()
+        return
+    }
+    if block.audio.take() is .Some(sound) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move sound }) }
+    if freezes_slot(show, input) {
+        feed.queue.pending.clear()
+        return
+    }
+    if block.clear {
+        feed.queue.pending.clear()
+        clear_picture(mut frames, id.value)
+    }
+    if block.image.take() is .Some(picture) {
+        feed.delay_fault = (try deliver_picture(mut feed.queue, mut frames, input, move picture)).is_err()
+    }
+}
+
+/// Catalogue changes can happen between two frame ticks. Retire the page
+/// before the helper can receive any more network approvals or interaction.
+priv fn retire_browser(mut desk: BrowserDesk, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    needs { freemix.process.Processes } {
+    let .Some(host) = desk.host.take() else { return }
+    let i: u64 = 0
+    while i < desk.feeds.len() {
+        let id = desk.feeds[i].id.value
+        if browser_still_ours(desk.feeds[i], show) {
+            i += 1
+            continue
+        }
+        let _ = try host.revoke(id)
+        clear_picture(mut frames, id)
+        let _ = desk.feeds.try_remove(i)
+    }
+    desk.host = .Some(move host)
+}
+
+/// Once per show frame, beside `helper_tick`. `on_air` lists the inputs Program
+/// shows, through scenes and overlays too; a page granted `refresh` reloads
+/// when it joins them. A closed or changed row loses its page for good.
+pub fn browser_tick(
+    mut desk: BrowserDesk, show: freemix.engine.ShowState, on_air: Vec<u64>, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { freemix.process.Processes } {
+    retire_browser(mut desk, show, mut frames)
+    let .Some(host) = desk.host.take() else { return }
+    for feed in mut desk.feeds {
+        let active = on_air.contains(feed.id.value)
+        let _ = try browser_feed_tick(mut host, mut feed, show, active, samples, now_ms, mut frames, mut blocks)
+    }
+    desk.host = .Some(move host)
+}
+
+/// On every reactor turn, beside `poll_helpers`. Spends about 2 ms at most.
+pub fn browser_poll(mut desk: BrowserDesk, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    if desk.host.take() is .Some(host) {
+        host.poll(now_ms)
+        desk.host = .Some(move host)
+    }
+}
+
+/// Ends every page. False when a helper could not be ended yet; repeating it is harmless.
+pub fn close_browser(mut desk: BrowserDesk) -> bool needs { freemix.process.Processes } {
+    desk.feeds = []
+    let .Some(host) = desk.host.take() else { return true }
+    let ok = host.shutdown()
+    if !ok { desk.host = .Some(move host) }
+    ok
+}
+
+pub enum BrowserAction {
+    Event(freemix.browser.InteractionKind)
+    Reload
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrowserRefusal { Forbidden, NotOurs, Refused }
+
+/// One operator action on a running page. Pages can sign in and post, so only
+/// operators and administrators may touch them. No action leaves the page's grant.
+pub fn browser_action(
+    mut desk: BrowserDesk, caller: freemix.ingress.CallerContext, show: freemix.engine.ShowState,
+    ticket: InputTicket, action: BrowserAction, now_ms: u64,
+) fails { BrowserRefusal } {
+    if caller.web || !(caller.role is .Operator | .Admin) { fail BrowserRefusal.Forbidden }
+    let ours = false
+    for feed in desk.feeds {
+        if feed.id == ticket.input && feed.owner == ticket.generation && browser_still_ours(feed, show) { ours = true }
+    }
+    if !ours { fail BrowserRefusal.NotOurs }
+    let .Some(host) = desk.host.take() else { fail BrowserRefusal.NotOurs }
+    let result: Result<(), freemix.browser.BrowserIsolateError> = match action {
+        .Event(kind) => try host.interact(ticket.input.value, kind),
+        .Reload => try host.reload(ticket.input.value, now_ms),
+    }
+    desk.host = .Some(move host)
+    if result.is_err() { fail BrowserRefusal.Refused }
+}
+
+priv fn browser_feed_status(s: freemix.browser.BrowserIsolateStatus, delay_fault: bool) -> FeedStatus {
+    let state = match s.state {
+        .Closed => "paused", .Starting | .Loading => "buffering", .Live => "playing",
+        .Restarting => "recovering", .Quarantined | .Refused => "failed",
+    }
+    let fault: Option<str> = .None
+    if delay_fault { fault = .Some("delay_capacity") }
+    else if s.load_failed { fault = .Some("page_load") }
+    else if state == "recovering" || state == "failed" {
+        if s.fault is .Some(f) { fault = .Some(f.token()) }
+    }
+    FeedStatus {
+        input: s.input, kind: "browser", state, fault, generation: s.generation, dropped: s.dropped,
+        offline: if s.state is .Restarting | .Quarantined | .Refused { .Some(.NetworkUnavailable) } else { .None },
+        underruns: s.underruns, reconnects: s.starts.saturating_sub(1),
+    }
+}
+
+/// Rows for `MediaStatus.inputs`. They hold no address, path or page text.
+pub fn describe_browser(desk: BrowserDesk) -> Vec<FeedStatus> {
+    let out: Vec<FeedStatus> = []
+    if desk.host is .Some(host) {
+        for feed in desk.feeds {
+            if (try host.status(feed.id.value)) is .Ok(s) { out.push(browser_feed_status(s, feed.delay_fault)) }
+        }
+    }
+    out
+}

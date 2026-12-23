@@ -1,0 +1,303 @@
+namespace freemix.network
+
+// Live OMT connections: the byte transport effect, incremental framing and the
+// dialing half shared by the media intake and the discovery directory.
+// Nothing here waits. Every caller pumps with its own clock.
+
+/// Bytes one connection may move in one pump.
+pub const OMT_PEER_PUMP_BYTES: u64 = 16 * 1024 * 1024
+/// The largest whole frame, header included.
+pub const OMT_MAX_WIRE_FRAME: u64 = 16_777_232
+/// Bytes asked for in one receive.
+priv const OMT_PEER_READ: u64 = 262_144
+/// The largest frame that carries only text.
+priv const OMT_PEER_TEXT: u64 = OMT_FRAME_HEADER_BYTES + OMT_MAX_METADATA_BYTES
+/// Commands waiting to leave one dialed connection.
+priv const OMT_PEER_OUTBOX: u64 = 262_144
+
+/// Safe to show: it never holds an address, a name or what a peer sent.
+@derive(Copy, Eq, Show)
+pub enum OmtPeerFault {
+    /// The dial failed or timed out.
+    Unreachable
+    /// The peer closed the connection.
+    Closed
+    /// The connection failed.
+    Link
+    /// The peer broke the frame format, or sent media where only text belongs.
+    Protocol
+    /// A frame or a send stopped halfway.
+    Stalled
+    /// The approved name is not in the discovery directory at the approved address.
+    Unlisted
+    /// The frame does not fit the wire format or its bounds.
+    Frame
+    /// The listener could not be opened.
+    Listen
+    /// The configuration breaks a bound.
+    Config
+}
+
+@derive(Eq, Show)
+pub enum OmtLinkError {
+    NotOpen
+    Capacity
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum OmtLinkRead {
+    Data { bytes: Vec<u8> }
+    Idle
+    Closed
+}
+
+/// `peer` is `None` when the host cannot name the other end. An outlet with an
+/// approval list refuses such a connection.
+@derive(Copy, Eq)
+pub struct OmtArrival { pub id: u64, pub peer: Option<std.sys.IpAddr> }
+
+/// Nonblocking byte streams. IDs are never reused.
+pub shareable service OmtLink {
+    /// Starts a dial. `connected` tells when it is done.
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
+    fn connected(id: u64) -> bool fails { OmtLinkError }
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { OmtLinkError }
+    fn port(listener: u64) -> u16 fails { OmtLinkError }
+    fn accept(listener: u64) -> Option<OmtArrival> fails { OmtLinkError }
+    /// How many leading bytes were taken; zero means try again later.
+    fn send(id: u64, bytes: [u8]) -> u64 fails { OmtLinkError }
+    fn recv(id: u64, max_bytes: u64) -> OmtLinkRead fails { OmtLinkError }
+    /// Closing an unknown ID does nothing.
+    fn close(id: u64)
+}
+
+// ---------------------------------------------------------------- framing
+
+/// Cuts a byte stream into whole frames. A frame is measured from its header
+/// and refused there, so a hostile length never makes us hold its body.
+priv struct OmtInbox {
+    /// The largest media frame accepted; zero admits metadata only.
+    media: u64
+    bytes: Vec<u8> = []
+    /// The current frame's full size, once its header is complete.
+    need: u64 = 0
+}
+
+priv fn omt_inbox_size(inbox: OmtInbox) -> u64 fails { OmtPeerFault } {
+    let header = OmtHeader.decode(inbox.bytes.view_of()) catch { _ => fail OmtPeerFault.Protocol }
+    let size = header.frame_len() catch { _ => fail OmtPeerFault.Protocol }
+    let most = if header.kind == .Metadata { OMT_PEER_TEXT } else { inbox.media }
+    if size > most { fail OmtPeerFault.Protocol }
+    size
+}
+
+priv fn omt_inbox_feed(mut inbox: OmtInbox, bytes: [u8], mut frames: Vec<Vec<u8>>) fails { OmtPeerFault } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let goal = if inbox.need == 0 { OMT_FRAME_HEADER_BYTES } else { inbox.need }
+        let n = std.num.min<u64>(goal - inbox.bytes.len(), bytes.len() - at)
+        inbox.bytes.push_bytes(bytes[at..at + n])
+        at += n
+        if inbox.bytes.len() < goal { return }
+        if inbox.need == 0 {
+            inbox.need = omt_inbox_size(inbox)?
+            if inbox.need > inbox.bytes.len() { continue }
+        }
+        frames.push(std.mem.take(mut inbox.bytes))
+        inbox.need = 0
+    }
+}
+
+@derive(Copy, Eq)
+priv enum OmtPull { Quiet, Moved, Closed }
+
+/// Reads what is there, up to about `budget` bytes. Frames completed before a
+/// close are still handed over.
+priv fn omt_pull(id: u64, mut inbox: OmtInbox, mut frames: Vec<Vec<u8>>, budget: u64) -> OmtPull
+    needs { OmtLink } fails { OmtPeerFault } {
+    let total: u64 = 0
+    while total < budget {
+        let got = OmtLink.recv(id, std.num.min<u64>(OMT_PEER_READ, budget - total)) catch { _ => fail OmtPeerFault.Link }
+        match got {
+            .Data { bytes } => {
+                if bytes.is_empty() { break }
+                total += bytes.len()
+                omt_inbox_feed(mut inbox, bytes.view_of(), mut frames)?
+            }
+            .Idle => break,
+            .Closed => return .Closed,
+        }
+    }
+    if total > 0 { .Moved } else { .Quiet }
+}
+
+/// The text of a metadata frame, or `None` for anything else.
+priv fn omt_frame_text(bytes: [u8]) -> Option<str> {
+    match (try OmtFrame.decode(bytes)) {
+        .Ok(.Metadata(m)) => .Some(m.xml.clone()),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------- dialing
+
+@derive(Copy, Eq, Show)
+pub struct OmtRetry {
+    pub connect_ms: u64 = 5_000
+    /// How long a half-finished frame or a refused send may take.
+    pub stall_ms: u64 = 5_000
+    /// The first delay. It doubles up to `max_ms`.
+    pub first_ms: u64 = 250
+    pub max_ms: u64 = 10_000
+}
+
+priv fn omt_retry_ok(r: OmtRetry) -> bool {
+    r.connect_ms >= 100 && r.connect_ms <= 60_000 && r.stall_ms >= 100 && r.stall_ms <= 60_000
+        && r.first_ms >= 50 && r.first_ms <= r.max_ms && r.max_ms <= 300_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum OmtPeerPhase { Closed, Waiting, Connecting, Connected }
+
+/// One outgoing connection and its reconnects.
+priv struct OmtWire {
+    /// `None` until an approved name resolves to an approved address.
+    address: Option<std.sys.SocketAddr>
+    retry: OmtRetry
+    inbox: OmtInbox
+    phase: OmtPeerPhase = .Waiting
+    conn: Option<u64> = .None
+    outbox: Vec<u8> = []
+    sent: u64 = 0
+    /// When the dial began, then when bytes last moved each way.
+    heard_ms: u64 = 0
+    wrote_ms: u64 = 0
+    until_ms: u64 = 0
+    attempts: u64 = 0
+    /// Rises with each established connection.
+    generation: u64 = 0
+    fault: Option<OmtPeerFault> = .None
+}
+
+@derive(Copy, Eq)
+priv enum OmtWireEvent { None, Opened, Lost }
+
+priv fn omt_wire_drop(mut w: OmtWire) needs { OmtLink } {
+    if w.conn.take() is .Some(id) { OmtLink.close(id) }
+    w.inbox.bytes = []
+    w.inbox.need = 0
+    w.outbox = []
+    w.sent = 0
+}
+
+priv fn omt_wire_lost(mut w: OmtWire, fault: OmtPeerFault, now_ms: u64) needs { OmtLink } {
+    omt_wire_drop(mut w)
+    let delay = w.retry.first_ms
+    for _ in 0..std.num.min<u64>(w.attempts, 16) { delay = std.num.min<u64>(delay * 2, w.retry.max_ms) }
+    w.attempts = w.attempts.saturating_add(1)
+    w.until_ms = now_ms.saturating_add(delay)
+    w.fault = .Some(fault)
+    w.phase = .Waiting
+}
+
+/// Whether the command was queued whole. Half a frame is never queued.
+priv fn omt_wire_say(mut w: OmtWire, xml: str) -> bool {
+    if w.phase != .Connected { return false }
+    let frame = OmtMetadataFrame.new(xml) catch { _ => return false }
+    let bytes = OmtFrame.encode(.Metadata(frame)) catch { _ => return false }
+    if w.outbox.len() - w.sent + bytes.len() > OMT_PEER_OUTBOX { return false }
+    w.outbox.push_bytes(bytes.view_of())
+    true
+}
+
+priv fn omt_wire_flush(mut w: OmtWire, id: u64, now_ms: u64) needs { OmtLink } fails { OmtPeerFault } {
+    if w.sent == w.outbox.len() {
+        w.wrote_ms = now_ms
+        return
+    }
+    while w.sent < w.outbox.len() {
+        let n = OmtLink.send(id, w.outbox[w.sent..w.outbox.len()]) catch { _ => fail OmtPeerFault.Link }
+        if n == 0 { break }
+        w.sent += std.num.min<u64>(n, w.outbox.len() - w.sent)
+        w.wrote_ms = now_ms
+    }
+    if w.sent == w.outbox.len() {
+        w.outbox.clear()
+        w.sent = 0
+    } else if now_ms.saturating_sub(w.wrote_ms) >= w.retry.stall_ms { fail OmtPeerFault.Stalled }
+}
+
+priv fn omt_wire_dial(mut w: OmtWire, now_ms: u64) needs { OmtLink } {
+    if now_ms < w.until_ms { return }
+    let .Some(address) = w.address else {
+        w.fault = .Some(.Unlisted)
+        return
+    }
+    let id = OmtLink.dial(address) catch {
+        _ => {
+            omt_wire_lost(mut w, .Unreachable, now_ms)
+            return
+        }
+    }
+    w.conn = .Some(id)
+    w.phase = .Connecting
+    w.heard_ms = now_ms
+}
+
+/// Whether the connection just became usable.
+priv fn omt_wire_join(mut w: OmtWire, id: u64, now_ms: u64) -> bool needs { OmtLink } {
+    let ready = OmtLink.connected(id) catch {
+        _ => {
+            omt_wire_lost(mut w, .Unreachable, now_ms)
+            return false
+        }
+    }
+    if ready {
+        w.phase = .Connected
+        w.generation = w.generation.saturating_add(1)
+        w.heard_ms = now_ms
+        w.wrote_ms = now_ms
+        w.fault = .None
+        return true
+    }
+    if now_ms.saturating_sub(w.heard_ms) >= w.retry.connect_ms { omt_wire_lost(mut w, .Unreachable, now_ms) }
+    false
+}
+
+priv fn omt_wire_pull(mut w: OmtWire, id: u64, now_ms: u64, mut frames: Vec<Vec<u8>>) needs { OmtLink } fails { OmtPeerFault } {
+    omt_wire_flush(mut w, id, now_ms)?
+    let budget = if w.inbox.media == 0 { OMT_PEER_TEXT * 2 } else { OMT_PEER_PUMP_BYTES }
+    match omt_pull(id, mut w.inbox, mut frames, budget)? {
+        .Closed => fail OmtPeerFault.Closed,
+        .Moved => w.heard_ms = now_ms,
+        // An idle peer is healthy. One that stops inside a frame is not.
+        .Quiet => if !w.inbox.bytes.is_empty() && now_ms.saturating_sub(w.heard_ms) >= w.retry.stall_ms {
+            fail OmtPeerFault.Stalled
+        }
+    }
+}
+
+/// Moves one connection along by at most one phase.
+priv fn omt_wire_step(mut w: OmtWire, now_ms: u64, mut frames: Vec<Vec<u8>>) -> OmtWireEvent needs { OmtLink } {
+    match w.phase {
+        .Closed => return .None,
+        .Waiting => omt_wire_dial(mut w, now_ms),
+        _ => (),
+    }
+    let .Some(id) = w.conn else { return .None }
+    if w.phase == .Connecting { return if omt_wire_join(mut w, id, now_ms) { .Opened } else { .None } }
+    if (try omt_wire_pull(mut w, id, now_ms, mut frames)) is .Err(fault) {
+        omt_wire_lost(mut w, fault, now_ms)
+        return .Lost
+    }
+    // Only a peer that speaks the protocol earns a quick reconnect.
+    if !frames.is_empty() { w.attempts = 0 }
+    .None
+}
+
+priv fn omt_wire_close(mut w: OmtWire) needs { OmtLink } {
+    omt_wire_drop(mut w)
+    w.phase = .Closed
+    w.fault = .None
+}

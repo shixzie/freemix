@@ -1,0 +1,99 @@
+namespace freemix.network
+
+priv fn live_link(route: str, attempts: u32) -> SrtLiveLink fails { SrtLiveError } {
+    SrtLiveLink {
+        route: SrtLiveRoute.parse(route)?,
+        reconnect: SrtReconnectPolicy { max_attempts: attempts, initial_delay_ms: 100, max_delay_ms: 400 },
+    }
+}
+
+test "srt live: routes are one numeric machine and a mode" {
+    for good in ["caller:10.0.0.4:9000", "listener:127.0.0.1:9000", "rendezvous:192.0.2.7:1", "caller:[2001:db8::1]:9000"] {
+        let _ = SrtLiveRoute.parse(good)?
+    }
+    for bad in ["10.0.0.4:9000", "caller:camera.local:9000", "caller:10.0.0.4", "caller:10.0.0.4:0", "push:10.0.0.4:9000",
+        "listener:0.0.0.0:9000", "listener:[::]:9000", "caller:224.0.0.1:9000", "caller:255.255.255.255:9000",
+        "caller:[ff02::1]:9000", "caller:10.0.0.4:9000?passphrase=0123456789", ""] {
+        assert (try SrtLiveRoute.parse(bad)) is .Err(.Route)
+    }
+}
+
+test "srt live: checks fail closed where FFmpeg cannot enforce a setting" {
+    let open = live_link("listener:10.0.0.4:9000", 1)?
+    assert (try open.check(false)) is .Err(.OpenListener)
+    open.passphrase = .Some(SrtPassphrase.new("correct-horse")?)
+    open.check(false)?
+    open.stream_id = .Some(SrtLiveStreamId.new("cam")?)
+    assert (try open.check(false)) is .Err(.StreamIdUnchecked)
+    live_link("listener:127.0.0.1:9000", 1)?.check(false)?
+    let meet = live_link("rendezvous:10.0.0.4:9000", 1)?
+    assert (try meet.check(false)) is .Err(.RendezvousBind)
+    meet.check(true)?
+    let call = live_link("caller:10.0.0.4:9000", 1)?
+    call.latency_ms = 19
+    assert (try call.check(false)) is .Err(.Latency)
+    call.latency_ms = 120
+    call.key_bytes = 20
+    assert (try call.check(false)) is .Err(.KeyLength)
+    call.key_bytes = 32
+    call.reconnect.initial_delay_ms = 0
+    assert (try call.check(false)) is .Err(.Reconnect)
+    assert (try SrtLiveStreamId.new("a\nb")).is_err()
+}
+
+test "srt live: only the script holds secrets, quoted for its parser" {
+    let l = live_link("caller:10.0.0.4:9000", 1)?
+    l.latency_ms = 250
+    l.passphrase = .Some(SrtPassphrase.new("it's\\secret")?)
+    l.stream_id = .Some(SrtLiveStreamId.new("#!::r=cam 1,m=request")?)
+    assert l.receive_script() == "ffconcat version 1.0\nfile 'srt://10.0.0.4:9000'\noption mode caller\noption transtype live\noption latency 250000\noption connect_timeout 3000\noption pbkeylen 32\noption enforced_encryption 1\noption passphrase 'it'\\''s\\secret'\noption srt_streamid '#!::r=cam 1,m=request'\n"
+    for a in srt_live_receive_args() { assert !a.contains("10.0.0.4") && !a.contains("secret") && !a.contains("cam") }
+    assert std.text.show(l.stream_id).contains("[REDACTED]") && !std.text.show(l.stream_id).contains("cam")
+    let wait = live_link("listener:127.0.0.1:9000", 1)?
+    assert wait.receive_script().contains("option mode listener\n") && !wait.receive_script().contains("connect_timeout")
+}
+
+test "srt live: a caller backs off, recovers and gives up" {
+    let life = SrtLiveLife.new(live_link("caller:10.0.0.4:9000", 2)?, 0)?
+    assert life.due(0) && life.state() == "connecting"
+    life.lost(.Unreachable, 1_000)
+    assert !life.due(1_099) && life.due(1_100)
+    life.media(1_200)
+    life.media(1_300)
+    assert life.is_connected() && life.connections == 1 && life.fault is .None && life.connected_ms(1_500) == 300
+    // A working connection earns fresh attempts.
+    life.lost(.Ended, 2_000)
+    assert life.due(2_100)
+    life.lost(.Rejected, 2_100)
+    assert !life.due(2_299) && life.due(2_300)
+    life.lost(.Rejected, 2_400)
+    assert life.is_over() && !life.due(99_999) && life.fault == .Some(.Rejected) && life.retries == 3
+    let absent = SrtLiveLife.new(live_link("caller:10.0.0.4:9000", 9)?, 0)?
+    absent.lost(.MissingTool, 0)
+    assert absent.is_over() && absent.state() == "failed"
+}
+
+test "srt live: a listener waits, reopens and stops when it cannot listen" {
+    let life = SrtLiveLife.new(live_link("listener:127.0.0.1:9000", 2)?, 0)?
+    assert life.due(0) && life.is_listening()
+    life.media(50_000)
+    assert life.is_connected()
+    life.lost(.Ended, 60_000)
+    assert life.is_listening() && !life.due(60_099) && life.due(60_100)
+    life.lost(.Address, 60_100)
+    life.lost(.Address, 60_300)
+    assert !life.due(60_499) && life.due(60_500)
+    life.lost(.Address, 60_500)
+    assert life.is_over() && life.fault == .Some(.Address)
+    life.stop(60_600)
+    assert life.state() == "off"
+}
+
+test "srt live: error text becomes a kind" {
+    assert srt_live_classify("pipe:0: Protocol not found") == .Unsupported
+    assert srt_live_classify("Connection setup failure: connection rejected") == .Rejected
+    assert srt_live_classify("Connection setup failure: connection timed out") == .Unreachable
+    assert srt_live_classify("Can't assign requested address") == .Address
+    assert srt_live_classify("Stream map '0:a:0' matches no streams.") == .MissingStream
+    assert srt_live_classify("") == .Ended
+}

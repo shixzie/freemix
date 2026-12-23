@@ -1,0 +1,281 @@
+namespace freemixd_main
+
+// Launch approvals for OMT. Only the command line can open a connection or a
+// listener: a project may hold an OMT-bound input or output, never its address.
+
+pub const OMT_HELP: str = "  --omt-input ID=IP:PORT         receive one approved OMT source into a network input\n                                (repeat up to 8; needs --native-media; the project's own URL is not used)\n  --omt-input ID=NAME@IP         the same, with the port taken from --omt-discovery\n  --omt-input-preview ID         ask that source for its small preview pictures\n  --omt-input-quality ID=low|medium|high\n  --omt-output ID=IP:PORT        publish a project output, or `program`, on this address\n                                (repeat up to 8)\n  --omt-output-name ID=NAME      its source name (default: Output ID)\n  --omt-output-mode ID=alpha|opaque|audio\n                                send transparency, solid pictures (default) or only sound\n  --omt-allow-peer IP            a machine that may receive; required unless listening on loopback\n  --omt-discovery IP:PORT        list and announce sources on this OMT discovery server\n  --omt-advertise                also announce outputs on the local network by DNS-SD\n"
+
+pub const OMT_MAX_ROUTES: u64 = 8
+priv const OMT_MAX_ALLOWED: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum OmtQualityChoice { Default, Low, Medium, High }
+
+@derive(Copy, Eq, Show)
+pub enum OmtOutputMode { Opaque, Alpha, Audio }
+
+/// Has no Show: it holds addresses.
+@derive(Eq)
+pub struct OmtInputGrant {
+    pub input: u64
+    pub ip: std.sys.IpAddr
+    /// `None` takes the port from the discovery server's entry for `name`.
+    pub port: Option<u16>
+    pub name: Option<str> = .None
+    pub preview: bool = false
+    pub quality: OmtQualityChoice = .Default
+}
+
+@derive(Eq)
+pub struct OmtOutputGrant {
+    /// A project output, or zero for the main Program.
+    pub output: u64
+    pub listen: std.sys.SocketAddr
+    pub name: str
+    pub mode: OmtOutputMode = .Opaque
+}
+
+/// Nothing here may be persisted, advertised or repeated in an error.
+@derive(Eq)
+pub struct OmtLaunch {
+    pub inputs: Vec<OmtInputGrant> = []
+    pub outputs: Vec<OmtOutputGrant> = []
+    pub allow: Vec<std.sys.IpAddr> = []
+    pub discovery: Option<std.sys.SocketAddr> = .None
+    pub advertise: bool = false
+}
+
+priv struct OmtWords {
+    launch: OmtLaunch = OmtLaunch {}
+    previews: Vec<u64> = []
+    qualities: Vec<(u64, OmtQualityChoice)> = []
+    names: Vec<(u64, str)> = []
+    modes: Vec<(u64, OmtOutputMode)> = []
+}
+
+priv fn omt_refuse(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn is_omt_option(name: str) -> bool {
+    match name {
+        "--omt-input" | "--omt-input-preview" | "--omt-input-quality" | "--omt-output" | "--omt-output-name"
+            | "--omt-output-mode" | "--omt-allow-peer" | "--omt-discovery" | "--omt-advertise" => true,
+        _ => false,
+    }
+}
+
+priv fn omt_number(name: str, text: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
+    let id = osc_number(text) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() { fail omt_refuse("${name} needs a positive ID") }
+    id
+}
+
+priv fn omt_route(name: str, text: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
+    if text == "program" { 0 } else { omt_number(name, text)? }
+}
+
+priv fn omt_pair(name: str, value: str) -> (str, str) fails { freemix.daemon_arguments.ArgError } {
+    let at = std.text.find(value, "=") ?? 0
+    if at == 0 || at + 1 >= value.len() { fail omt_refuse("${name} needs ID=VALUE") }
+    (value[0..at].clone(), value[at + 1..].clone())
+}
+
+priv fn omt_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name != name.trim() { return false }
+    for b in std.bytes.of_str(name) { if b < 32 || b == 127 { return false } }
+    true
+}
+
+/// One machine: not a wildcard, a multicast group or broadcast.
+priv fn omt_one_machine(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr != 0 && a.addr >> 28 < 14,
+        .V6(a) => !(a.hi == 0 && a.lo == 0) && a.hi >> 56 != 0xff,
+    }
+}
+
+priv fn omt_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 24 == 127,
+        .V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+priv fn omt_address(name: str, text: str) -> std.sys.SocketAddr fails { freemix.daemon_arguments.ArgError } {
+    let address = std.sys.SocketAddr.parse(text) catch { _ => fail omt_refuse("${name} needs a numeric IP and port") }
+    if address.port() == 0 { fail omt_refuse("${name} needs a port from 1 to 65535") }
+    address
+}
+
+priv fn omt_input_grant(value: str) -> OmtInputGrant fails { freemix.daemon_arguments.ArgError } {
+    let name = "--omt-input"
+    let (id, place) = omt_pair(name, value)?
+    let input = omt_number(name, id)?
+    // A source name may itself hold `@`, so the address follows the last one.
+    let at: Option<u64> = .None
+    for i in 0..place.len() { if place.byte(i) == '@' { at = .Some(i) } }
+    let grant = if at is .Some(i) {
+        let source = place[0..i].clone()
+        if !omt_name_ok(source) { fail omt_refuse("${name} has an invalid source name") }
+        let ip = std.sys.IpAddr.parse(place[i + 1..]) catch { _ => fail omt_refuse("${name} needs NAME@IP") }
+        OmtInputGrant { input, ip, port: .None, name: .Some(source) }
+    } else {
+        let address = omt_address(name, place)?
+        OmtInputGrant { input, ip: address.ip(), port: .Some(address.port()) }
+    }
+    if !omt_one_machine(grant.ip) { fail omt_refuse("${name} needs the address of one machine") }
+    grant
+}
+
+priv fn omt_word(mut w: OmtWords, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    match name {
+        "--omt-input" => {
+            let grant = omt_input_grant(value)?
+            if w.launch.inputs.len() >= OMT_MAX_ROUTES { fail omt_refuse("${name} accepts up to ${OMT_MAX_ROUTES} inputs") }
+            if (w.launch.inputs.any { g => g.input == grant.input }) { fail omt_refuse("${name} names an input twice") }
+            w.launch.inputs.push(move grant)
+        }
+        "--omt-input-preview" => w.previews.push(omt_number(name, value)?),
+        "--omt-input-quality" => {
+            let (id, level) = omt_pair(name, value)?
+            let quality: OmtQualityChoice = match level {
+                "low" => .Low, "medium" => .Medium, "high" => .High,
+                _ => fail omt_refuse("${name} takes low, medium or high"),
+            }
+            w.qualities.push((omt_number(name, id)?, quality))
+        }
+        "--omt-output" => {
+            let (id, place) = omt_pair(name, value)?
+            let output = omt_route(name, id)?
+            let listen = omt_address(name, place)?
+            // The native peer-name operation currently supplies IPv4 only.
+            if !(listen.ip() is .V4(_)) { fail omt_refuse("--omt-output requires an IPv4 listener") }
+            if w.launch.outputs.len() >= OMT_MAX_ROUTES { fail omt_refuse("${name} accepts up to ${OMT_MAX_ROUTES} outputs") }
+            if (w.launch.outputs.any { g => g.output == output || g.listen.port() == listen.port() }) {
+                fail omt_refuse("${name} needs a different output and port each time")
+            }
+            w.launch.outputs.push(OmtOutputGrant { output, listen, name: if output == 0 { "Program" } else { "Output ${output}" } })
+        }
+        "--omt-output-name" => {
+            let (id, label) = omt_pair(name, value)?
+            if !omt_name_ok(label) { fail omt_refuse("${name} has an invalid name") }
+            w.names.push((omt_route(name, id)?, label))
+        }
+        "--omt-output-mode" => {
+            let (id, word) = omt_pair(name, value)?
+            let mode: OmtOutputMode = match word {
+                "alpha" => .Alpha, "opaque" => .Opaque, "audio" => .Audio,
+                _ => fail omt_refuse("${name} takes alpha, opaque or audio"),
+            }
+            w.modes.push((omt_route(name, id)?, mode))
+        }
+        "--omt-allow-peer" => {
+            let ip = std.sys.IpAddr.parse(value) catch { _ => fail omt_refuse("${name} needs a numeric IP") }
+            if !(ip is .V4(_)) || !omt_one_machine(ip) { fail omt_refuse("${name} needs one machine's IPv4 address") }
+            if w.launch.allow.len() >= OMT_MAX_ALLOWED { fail omt_refuse("${name} accepts up to ${OMT_MAX_ALLOWED} machines") }
+            if !w.launch.allow.contains(ip) { w.launch.allow.push(ip) }
+        }
+        _ => {
+            if w.launch.discovery.is_some() { fail omt_refuse("duplicate option `${name}`") }
+            let server = omt_address(name, value)?
+            if !omt_one_machine(server.ip()) { fail omt_refuse("${name} needs the address of one machine") }
+            w.launch.discovery = .Some(server)
+        }
+    }
+}
+
+/// Joins the per-route settings to their routes, in whatever order they came.
+priv fn omt_settle(move words: OmtWords) -> OmtLaunch fails { freemix.daemon_arguments.ArgError } {
+    let w = move words
+    for id in w.previews {
+        let known = false
+        for g in mut w.launch.inputs { if g.input == id { g.preview = true; known = true } }
+        if !known { fail omt_refuse("--omt-input-preview has no matching --omt-input") }
+    }
+    for (id, quality) in w.qualities {
+        let known = false
+        for g in mut w.launch.inputs { if g.input == id { g.quality = quality; known = true } }
+        if !known { fail omt_refuse("--omt-input-quality has no matching --omt-input") }
+    }
+    for (id, name) in w.names {
+        let known = false
+        for g in mut w.launch.outputs { if g.output == id { g.name = name.clone(); known = true } }
+        if !known { fail omt_refuse("--omt-output-name has no matching --omt-output") }
+    }
+    for (id, mode) in w.modes {
+        let known = false
+        for g in mut w.launch.outputs { if g.output == id { g.mode = mode; known = true } }
+        if !known { fail omt_refuse("--omt-output-mode has no matching --omt-output") }
+    }
+    let l = w.launch
+    for i in 0..l.outputs.len() {
+        if l.allow.is_empty() && !omt_loopback(l.outputs[i].listen.ip()) {
+            fail omt_refuse("--omt-output beyond this machine requires --omt-allow-peer")
+        }
+        for j in 0..i { if l.outputs[j].name == l.outputs[i].name { fail omt_refuse("two OMT outputs share a name") } }
+    }
+    if l.outputs.is_empty() && (!l.allow.is_empty() || l.advertise) { fail omt_refuse("OMT receivers need an --omt-output") }
+    for g in l.inputs {
+        if g.port.is_none() && l.discovery.is_none() { fail omt_refuse("--omt-input NAME@IP requires --omt-discovery") }
+    }
+    if l.discovery.is_some() && l.inputs.is_empty() && l.outputs.is_empty() {
+        fail omt_refuse("--omt-discovery requires an --omt-input or --omt-output")
+    }
+    l.clone()
+}
+
+/// Takes every OMT option out of `args`. Errors never repeat a value.
+pub fn take_omt_options(args: Vec<str>) -> (Vec<str>, OmtLaunch) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let words = OmtWords {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at]
+        let split = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..split].clone()
+        at += 1
+        if !is_omt_option(name) {
+            rest.push(raw.clone())
+            continue
+        }
+        if name == "--omt-advertise" {
+            if split < raw.len() { fail omt_refuse("${name} takes no value") }
+            words.launch.advertise = true
+            continue
+        }
+        let value: str = ""
+        if split < raw.len() { value = raw[split + 1..].clone() }
+        else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail omt_refuse("missing value for ${name}") }
+        omt_word(mut words, name, value)?
+    }
+    (rest, omt_settle(move words)?)
+}
+
+pub fn OmtLaunch.is_empty(l: OmtLaunch) -> bool { l.inputs.is_empty() && l.outputs.is_empty() }
+
+/// The inputs to add to the network inputs given to `bind_native_inputs`.
+pub fn omt_input_ids(l: OmtLaunch) -> Vec<u64> { l.inputs.map { g => g.input } }
+
+/// Whether the approvals fit the loaded project. An OMT input must not also
+/// have a general network grant, or two readers would feed one input.
+pub fn check_omt_launch(l: OmtLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>, p: freemix.model.Project)
+    fails { MediaError } {
+    if l.is_empty() { return }
+    let .Some(config) = native else { fail MediaError { message: "OMT requires --native-media" } }
+    for g in l.inputs {
+        let id = freemix.types.InputId { value: g.input }
+        let .Some(row) = p.input(id) else { fail input_error(id, "unknown OMT grant") }
+        if !(row.kind is .NetworkStream { .. }) { fail input_error(id, "an OMT grant needs a network input") }
+        if config.network_inputs.contains(g.input) { fail input_error(id, "choose either --omt-input or --allow-network-input") }
+    }
+    for g in l.outputs {
+        if g.output != 0 && !(p.outputs.any { o => o.id.value == g.output }) {
+            fail MediaError { message: "OMT output ${g.output} is not in the project" }
+        }
+    }
+}

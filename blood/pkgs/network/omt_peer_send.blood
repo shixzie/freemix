@@ -1,0 +1,363 @@
+namespace freemix.network
+
+pub const OMT_OUTLET_MAX_PEERS: u64 = 32
+/// Texts one peer may have waiting.
+priv const OMT_LANE_TEXTS: u64 = 32
+/// Commands one peer may send in a second. A receiver needs a handful.
+priv const OMT_LANE_COMMANDS: u64 = 256
+
+/// One published source and who may receive it.
+@derive(Eq)
+pub struct OmtOutletConfig {
+    pub listen: std.sys.SocketAddr
+    /// The only machines admitted. May be empty only on a loopback listener.
+    pub allow: Vec<std.sys.IpAddr> = []
+    pub info: OmtSenderInfo
+    pub max_peers: u64 = 8
+    /// Sound blocks one peer may have waiting before the oldest go.
+    pub audio_queue: u64 = 32
+    /// Bytes one peer may have waiting, whatever they are.
+    pub queue_bytes: u64 = 50_331_648
+    pub stall_ms: u64 = 5_000
+    /// How long a connection may stay without subscribing to anything.
+    pub greet_ms: u64 = 10_000
+}
+
+pub fn omt_is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 24 == 127,
+        .V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+/// Encoded once and shared by every peer it was queued for.
+priv struct OmtPacket { id: u64, kind: OmtFrameKind, bytes: Vec<u8> }
+
+@derive(Copy, Eq)
+priv struct OmtQueued { packet: u64, kind: OmtFrameKind, size: u64 }
+
+priv struct OmtLane {
+    conn: u64
+    /// Its row in the shared `OmtSenderState`.
+    peer: u64
+    inbox: OmtInbox
+    queue: Vec<OmtQueued> = []
+    /// Bytes of `queue[0]` already sent. A started frame is always finished.
+    offset: u64 = 0
+    joined_ms: u64
+    wrote_ms: u64
+    heard_ms: u64
+    window_ms: u64
+    commands: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct OmtOutletStatus {
+    pub open: bool = false
+    pub port: u16 = 0
+    pub peers: u64 = 0
+    pub tally: OmtTally = OmtTally { preview: false, program: false }
+    pub quality: OmtQuality = .Default
+    pub preview: bool = false
+    pub accepted: u64 = 0
+    pub refused: u64 = 0
+    pub lost: u64 = 0
+    pub sent_frames: u64 = 0
+    pub sent_bytes: u64 = 0
+    /// Frames skipped for peers that fell behind.
+    pub dropped: u64 = 0
+    /// Bytes held for all peers. Shared frames count once.
+    pub held_bytes: u64 = 0
+    pub fault: Option<OmtPeerFault> = .None
+}
+
+pub struct OmtOutlet {
+    priv config: OmtOutletConfig
+    priv listener: Option<u64> = .None
+    priv state: OmtSenderState
+    priv lanes: Vec<OmtLane> = []
+    priv packets: Vec<OmtPacket> = []
+    priv next_packet: u64 = 1
+    priv texts: Vec<str> = []
+    priv counts: OmtOutletStatus = OmtOutletStatus {}
+}
+
+pub fn OmtOutlet.new(config: OmtOutletConfig) -> OmtOutlet fails { OmtPeerFault } {
+    if (config.allow.is_empty() && !omt_is_loopback(config.listen.ip())) || config.allow.len() > 64
+        || config.max_peers == 0 || config.max_peers > OMT_OUTLET_MAX_PEERS
+        || config.audio_queue == 0 || config.audio_queue > 256
+        || config.queue_bytes < OMT_PEER_TEXT || config.queue_bytes > 268_435_456
+        || config.stall_ms < 100 || config.stall_ms > 60_000 || config.greet_ms < 100 || config.greet_ms > 60_000
+    {
+        fail OmtPeerFault.Config
+    }
+    let state = OmtSenderState.new()
+    state.info = .Some(config.info.clone())
+    OmtOutlet { config: config.clone(), state }
+}
+
+pub fn OmtOutlet.open(mut o: OmtOutlet) -> u16 needs { OmtLink } fails { OmtPeerFault } {
+    if o.listener is .Some(_) { return o.counts.port }
+    o.counts.fault = .Some(.Listen)
+    let id = OmtLink.listen(o.config.listen) catch { _ => fail OmtPeerFault.Listen }
+    let port = OmtLink.port(id) catch {
+        _ => {
+            OmtLink.close(id)
+            fail OmtPeerFault.Listen
+        }
+    }
+    o.listener = .Some(id)
+    o.counts.port = port
+    o.counts.fault = .None
+    port
+}
+
+// ---------------------------------------------------------------- queues
+
+/// Forgets packets nobody is waiting for.
+priv fn omt_release(mut o: OmtOutlet) {
+    let lanes = o.lanes.view_of()
+    let used: Vec<u64> = []
+    for lane in lanes { for item in lane.queue { if !used.contains(item.packet) { used.push(item.packet) } } }
+    o.packets.retain { p => used.contains(p.id) }
+}
+
+/// Drops the oldest frame of this kind that has not started. False if none.
+priv fn omt_lane_skip(mut lane: OmtLane, kind: OmtFrameKind) -> bool {
+    for i in 0..lane.queue.len() {
+        if lane.queue[i].kind != kind || (i == 0 && lane.offset > 0) { continue }
+        let _ = lane.queue.try_remove(i)
+        return true
+    }
+    false
+}
+
+/// Queues one frame for one peer and says how many frames that peer lost.
+/// Pictures keep only the newest; sound keeps a short run.
+priv fn omt_lane_queue(mut lane: OmtLane, item: OmtQueued, config: OmtOutletConfig) -> u64 {
+    let lost: u64 = 0
+    if item.kind == .Video {
+        while omt_lane_skip(mut lane, .Video) { lost += 1 }
+    } else {
+        let most = if item.kind == .Audio { config.audio_queue } else { OMT_LANE_TEXTS }
+        let held: u64 = 0
+        for q in lane.queue { if q.kind == item.kind { held += 1 } }
+        if held >= most && omt_lane_skip(mut lane, item.kind) { lost += 1 }
+    }
+    let waiting = item.size
+    for q in lane.queue { waiting += q.size }
+    if waiting > config.queue_bytes { return lost + 1 }
+    lane.queue.push(item)
+    lost
+}
+
+/// Encodes `frame` once and queues it for the chosen peers.
+priv fn omt_fan_out(mut o: OmtOutlet, frame: OmtFrame, peers: Vec<u64>) -> u64 fails { OmtPeerFault } {
+    if peers.is_empty() { return 0 }
+    let kind = frame.kind()
+    let bytes = OmtFrame.encode(frame) catch { _ => fail OmtPeerFault.Frame }
+    let item = OmtQueued { packet: o.next_packet, kind, size: bytes.len() }
+    o.next_packet += 1
+    o.packets.push(OmtPacket { id: item.packet, kind, bytes: move bytes })
+    let count: u64 = 0
+    for i in 0..o.lanes.len() {
+        if !peers.contains(o.lanes[i].peer) { continue }
+        o.counts.dropped += omt_lane_queue(mut o.lanes[i], item, o.config)
+        count += 1
+    }
+    omt_release(mut o)
+    count
+}
+
+// ---------------------------------------------------------------- publishing
+
+/// Whether anyone wants this kind, so idle outlets need no rendering.
+pub fn OmtOutlet.wanted(o: OmtOutlet, kind: OmtFrameKind) -> bool { o.state.subscribers(kind) > 0 }
+
+/// Peers that asked for previews get a small copy, everyone else the original.
+/// Returns how many peers it was queued for.
+pub fn OmtOutlet.publish_video(mut o: OmtOutlet, picture: OmtVideoFrame) -> u64 fails { OmtPeerFault } {
+    let full: Vec<u64> = []
+    let small: Vec<u64> = []
+    for peer in o.state.peers {
+        if !peer.state.video { continue }
+        if peer.state.preview { small.push(peer.id) } else { full.push(peer.id) }
+    }
+    let count: u64 = 0
+    if !small.is_empty() {
+        match omt_preview_picture(picture) {
+            .Some(preview) => count += omt_fan_out(mut o, .Video(preview), small)?,
+            // A codec we cannot shrink: the full picture is better than none.
+            .None => full.append_copy(small),
+        }
+    }
+    count + omt_fan_out(mut o, .Video(picture.clone()), full)?
+}
+
+priv fn omt_subscribed(o: OmtOutlet, kind: OmtFrameKind) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for peer in o.state.peers { if peer.state.subscribed(kind) { ids.push(peer.id) } }
+    ids
+}
+
+pub fn OmtOutlet.publish_audio(mut o: OmtOutlet, sound: OmtAudioFrame) -> u64 fails { OmtPeerFault } {
+    let peers = omt_subscribed(o, .Audio)
+    if peers.is_empty() { return 0 }
+    omt_fan_out(mut o, .Audio(sound.clone()), peers)?
+}
+
+pub fn OmtOutlet.publish_text(mut o: OmtOutlet, xml: str, timestamp: i64) -> u64 fails { OmtPeerFault } {
+    let frame = OmtMetadataFrame.new(xml) catch { _ => fail OmtPeerFault.Frame }
+    let peers = omt_subscribed(o, .Metadata)
+    omt_fan_out(mut o, .Metadata(frame.at(timestamp)), peers)?
+}
+
+// ---------------------------------------------------------------- peers
+
+priv fn omt_lane_drop(mut o: OmtOutlet, at: u64) needs { OmtLink } {
+    let .Some(lane) = o.lanes.try_remove(at) else { return }
+    OmtLink.close(lane.conn)
+    // Its tally goes with it.
+    let _ = o.state.disconnect_peer(lane.peer)
+    o.counts.lost += 1
+    omt_release(mut o)
+}
+
+priv fn omt_admitted(o: OmtOutlet, peer: Option<std.sys.IpAddr>) -> bool {
+    if o.lanes.len() >= o.config.max_peers { return false }
+    if o.config.allow.is_empty() { return true }
+    let .Some(ip) = peer else { return false }
+    o.config.allow.contains(ip)
+}
+
+priv fn omt_outlet_accept(mut o: OmtOutlet, now_ms: u64) needs { OmtLink } {
+    let .Some(listener) = o.listener else { return }
+    for _ in 0..4 {
+        let got = OmtLink.accept(listener) catch { _ => return }
+        let .Some(arrival) = got else { return }
+        if !omt_admitted(o, arrival.peer) {
+            OmtLink.close(arrival.id)
+            o.counts.refused += 1
+            continue
+        }
+        let peer = o.state.connect_peer()
+        o.lanes.push(OmtLane {
+            conn: arrival.id, peer, inbox: OmtInbox { media: 0 },
+            joined_ms: now_ms, wrote_ms: now_ms, heard_ms: now_ms, window_ms: now_ms,
+        })
+        o.counts.accepted += 1
+        if (try OmtMetadataFrame.new(o.config.info.command())) is .Ok(frame) {
+            let _ = try omt_fan_out(mut o, .Metadata(frame), [peer])
+        }
+    }
+}
+
+priv fn omt_lane_command(mut o: OmtOutlet, i: u64, bytes: [u8], now_ms: u64) fails { OmtPeerFault } {
+    if now_ms.saturating_sub(o.lanes[i].window_ms) >= 1_000 {
+        o.lanes[i].window_ms = now_ms
+        o.lanes[i].commands = 0
+    }
+    o.lanes[i].commands += 1
+    if o.lanes[i].commands > OMT_LANE_COMMANDS { fail OmtPeerFault.Protocol }
+    let .Some(xml) = omt_frame_text(bytes) else { return }
+    match OmtCommand.parse(xml) {
+        // `OmtSenderState` keeps our own name there. A receiver may not change it.
+        .Info { .. } => (),
+        .Metadata { xml: text } => {
+            if o.texts.len() >= OMT_LANE_TEXTS { let _ = o.texts.try_remove(0) }
+            o.texts.push(text.clone())
+        }
+        command => { let _ = o.state.apply_command(o.lanes[i].peer, command) }
+    }
+}
+
+priv fn omt_lane_listen(mut o: OmtOutlet, i: u64, now_ms: u64) needs { OmtLink } fails { OmtPeerFault } {
+    let frames: Vec<Vec<u8>> = []
+    let pulled = omt_pull(o.lanes[i].conn, mut o.lanes[i].inbox, mut frames, OMT_PEER_TEXT * 2)?
+    for bytes in frames { omt_lane_command(mut o, i, bytes.view_of(), now_ms)? }
+    match pulled {
+        .Closed => fail OmtPeerFault.Closed,
+        .Moved => o.lanes[i].heard_ms = now_ms,
+        .Quiet => if !o.lanes[i].inbox.bytes.is_empty() &&
+            now_ms.saturating_sub(o.lanes[i].heard_ms) >= o.config.stall_ms { fail OmtPeerFault.Stalled }
+    }
+    if now_ms.saturating_sub(o.lanes[i].joined_ms) < o.config.greet_ms { return }
+    for peer in o.state.peers {
+        if peer.id == o.lanes[i].peer && !(peer.state.video || peer.state.audio || peer.state.metadata) {
+            fail OmtPeerFault.Stalled
+        }
+    }
+}
+
+priv fn omt_lane_write(mut o: OmtOutlet, i: u64, now_ms: u64) needs { OmtLink } fails { OmtPeerFault } {
+    let budget = OMT_PEER_PUMP_BYTES
+    if o.lanes[i].queue.is_empty() { o.lanes[i].wrote_ms = now_ms }
+    while budget > 0 && !o.lanes[i].queue.is_empty() {
+        let item = o.lanes[i].queue[0]
+        let from = o.lanes[i].offset
+        let to = std.num.min<u64>(item.size, from + budget)
+        let n: u64 = 0
+        for p in o.packets {
+            if p.id != item.packet { continue }
+            n = OmtLink.send(o.lanes[i].conn, p.bytes[from..to]) catch { _ => fail OmtPeerFault.Link }
+            break
+        }
+        n = std.num.min<u64>(n, to - from)
+        if n == 0 { break }
+        budget -= n
+        o.counts.sent_bytes += n
+        o.lanes[i].offset += n
+        o.lanes[i].wrote_ms = now_ms
+        if o.lanes[i].offset < item.size { continue }
+        let _ = o.lanes[i].queue.try_remove(0)
+        o.lanes[i].offset = 0
+        o.counts.sent_frames += 1
+    }
+    if !o.lanes[i].queue.is_empty() && now_ms.saturating_sub(o.lanes[i].wrote_ms) >= o.config.stall_ms {
+        fail OmtPeerFault.Stalled
+    }
+}
+
+priv fn omt_lane_step(mut o: OmtOutlet, i: u64, now_ms: u64) needs { OmtLink } fails { OmtPeerFault } {
+    omt_lane_listen(mut o, i, now_ms)?
+    omt_lane_write(mut o, i, now_ms)?
+}
+
+/// Admits peers, applies their commands and sends what each will take. A slow
+/// or hostile peer costs only its own connection.
+pub fn OmtOutlet.pump(mut o: OmtOutlet, now_ms: u64) needs { OmtLink } {
+    omt_outlet_accept(mut o, now_ms)
+    let i: u64 = 0
+    while i < o.lanes.len() {
+        if (try omt_lane_step(mut o, i, now_ms)) is .Err(fault) {
+            if fault != .Closed { o.counts.fault = .Some(fault) }
+            omt_lane_drop(mut o, i)
+        } else { i += 1 }
+    }
+    omt_release(mut o)
+}
+
+/// Texts receivers sent that are not OMT commands, such as camera control.
+pub fn OmtOutlet.take_text(mut o: OmtOutlet) -> Option<str> { o.texts.try_remove(0) }
+
+pub fn OmtOutlet.status(o: OmtOutlet) -> OmtOutletStatus {
+    let s = o.counts
+    s.open = o.listener is .Some(_)
+    s.peers = o.lanes.len()
+    s.tally = o.state.tally()
+    s.quality = o.state.quality()
+    s.preview = o.state.preview_requested()
+    for p in o.packets { s.held_bytes += p.bytes.len() }
+    s
+}
+
+pub fn OmtOutlet.close(mut o: OmtOutlet) needs { OmtLink } {
+    for lane in o.lanes { OmtLink.close(lane.conn) }
+    if o.listener.take() is .Some(id) { OmtLink.close(id) }
+    o.lanes = []
+    o.packets = []
+    o.texts = []
+    let info = o.state.info.clone()
+    o.state = OmtSenderState.new()
+    o.state.info = move info
+}

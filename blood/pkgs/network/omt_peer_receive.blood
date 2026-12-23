@@ -1,0 +1,286 @@
+namespace freemix.network
+
+/// An operator's approval of one source. Projects and discovery never make
+/// one: a listing can only supply the port an approval left open.
+@derive(Eq)
+pub struct OmtApproval {
+    pub ip: std.sys.IpAddr
+    pub port: Option<u16>
+    /// The advertised name, needed when `port` is open.
+    pub name: Option<str> = .None
+}
+
+/// The approved endpoint, if it is known. A listing under the approved name at
+/// any other address does not count.
+pub fn OmtApproval.resolve(a: OmtApproval, listed: Vec<OmtAddress>) -> Option<std.sys.SocketAddr> {
+    if a.port is .Some(port) { return if port == 0 { .None } else { .Some(std.sys.SocketAddr.from_ip(a.ip, port)) } }
+    let .Some(name) = a.name else { return .None }
+    for row in listed {
+        if row.name != name || row.removed || row.port == 0 { continue }
+        for text in row.addresses {
+            if (try std.sys.IpAddr.parse(text)) is .Ok(ip) && ip == a.ip {
+                return .Some(std.sys.SocketAddr.from_ip(a.ip, row.port))
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct OmtIntakeConfig {
+    pub video: bool = true
+    pub audio: bool = true
+    pub metadata: bool = true
+    /// Ask for the sender's small preview pictures.
+    pub preview: bool = false
+    pub quality: OmtQuality = .Default
+    /// Pictures and sound blocks held; the oldest go first.
+    pub video_queue: u64 = 3
+    pub audio_queue: u64 = 32
+    pub text_queue: u64 = 16
+    pub max_frame_bytes: u64 = OMT_MAX_WIRE_FRAME
+    /// Repeats the tally, so a vanished peer is noticed.
+    pub refresh_ms: u64 = 5_000
+    pub retry: OmtRetry = OmtRetry {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct OmtIntakeStatus {
+    pub phase: OmtPeerPhase
+    pub fault: Option<OmtPeerFault>
+    pub generation: u64
+    pub attempts: u64
+    pub video_frames: u64
+    pub audio_frames: u64
+    pub text_frames: u64
+    /// Whole frames whose content was not valid.
+    pub corrupt: u64
+    /// Media the caller was too slow to take.
+    pub dropped: u64
+    pub last_media_ms: Option<u64>
+}
+
+/// The largest sound block kept, over all its channels. A real one is far smaller.
+priv const OMT_INTAKE_SAMPLES: u64 = 262_144
+
+/// One received source.
+pub struct OmtIntake {
+    priv wire: OmtWire
+    priv config: OmtIntakeConfig
+    priv approval: OmtApproval
+    priv state: OmtReceiverState
+    priv info: Option<OmtSenderInfo> = .None
+    priv video: Vec<OmtVideoFrame> = []
+    priv audio: Vec<OmtAudioFrame> = []
+    priv texts: Vec<str> = []
+    priv counts: OmtIntakeStatus
+    priv refreshed_ms: u64 = 0
+}
+
+pub fn OmtIntake.new(approval: OmtApproval, config: OmtIntakeConfig) -> OmtIntake fails { OmtPeerFault } {
+    if !(config.video || config.audio) || config.video_queue == 0 || config.video_queue > 16
+        || config.audio_queue == 0 || config.audio_queue > 256 || config.text_queue == 0 || config.text_queue > 64
+        || config.max_frame_bytes < OMT_PEER_TEXT || config.max_frame_bytes > OMT_MAX_WIRE_FRAME
+        || config.refresh_ms < 500 || !omt_retry_ok(config.retry)
+        || approval.port == .Some(0) || (approval.port is .None && approval.name is .None)
+    {
+        fail OmtPeerFault.Config
+    }
+    OmtIntake {
+        wire: OmtWire {
+            address: approval.resolve([]), retry: config.retry, inbox: OmtInbox { media: config.max_frame_bytes },
+        },
+        config, approval: approval.clone(), state: OmtReceiverState.new(),
+        counts: OmtIntakeStatus {
+            phase: .Waiting, fault: .None, generation: 0, attempts: 0, video_frames: 0, audio_frames: 0,
+            text_frames: 0, corrupt: 0, dropped: 0, last_media_ms: .None,
+        },
+    }
+}
+
+/// Looks the approved name up again. A live connection is left alone.
+pub fn OmtIntake.locate(mut r: OmtIntake, listed: Vec<OmtAddress>) {
+    if r.wire.phase == .Waiting { r.wire.address = r.approval.resolve(listed) }
+}
+
+priv fn omt_intake_greet(mut r: OmtIntake, now_ms: u64) {
+    // Settings first, so the very first picture already honours them.
+    let hello: Vec<OmtCommand> = [r.state.set_preview(r.config.preview)]
+    if r.config.quality != .Default { hello.push(r.state.suggest_quality(r.config.quality)) }
+    hello.push(OmtCommand.Tally { state: r.state.tally })
+    for command in r.state.set_subscriptions(r.config.video, r.config.audio, r.config.metadata) { hello.push(command.clone()) }
+    for command in hello { let _ = omt_wire_say(mut r.wire, command.command()) }
+    r.refreshed_ms = now_ms
+}
+
+priv fn omt_intake_media(mut r: OmtIntake, now_ms: u64) {
+    r.counts.last_media_ms = .Some(now_ms)
+    while r.video.len() > r.config.video_queue {
+        let _ = r.video.try_remove(0)
+        r.counts.dropped += 1
+    }
+    while r.audio.len() > r.config.audio_queue {
+        let _ = r.audio.try_remove(0)
+        r.counts.dropped += 1
+    }
+}
+
+priv fn omt_intake_text(mut r: OmtIntake, move xml: str) {
+    r.counts.text_frames += 1
+    // Everything but the sender's name is passed on as text. In particular a
+    // redirect is never followed: only an approval may choose an endpoint.
+    if OmtSenderInfo.parse(xml) is .Some(info) {
+        r.info = .Some(info)
+        return
+    }
+    if r.texts.len() >= r.config.text_queue { let _ = r.texts.try_remove(0) }
+    r.texts.push(move xml)
+}
+
+priv fn omt_intake_frame(mut r: OmtIntake, bytes: [u8], now_ms: u64) fails { OmtError } {
+    let .Some(frame) = r.state.accept_encoded(bytes)? else { return }
+    match move frame {
+        .Video(picture) => {
+            r.counts.video_frames += 1
+            if r.config.video {
+                r.video.push(move picture)
+                omt_intake_media(mut r, now_ms)
+            }
+        }
+        .Audio(sound) => {
+            r.counts.audio_frames += 1
+            if sound.samples_per_channel() * sound.channels.len() > OMT_INTAKE_SAMPLES { r.counts.dropped += 1 }
+            else if r.config.audio {
+                r.audio.push(move sound)
+                omt_intake_media(mut r, now_ms)
+            }
+        }
+        .Metadata(text) => omt_intake_text(mut r, text.xml.clone()),
+    }
+}
+
+/// Dials, reads, writes and reconnects as far as possible without waiting.
+pub fn OmtIntake.pump(mut r: OmtIntake, now_ms: u64) needs { OmtLink } {
+    let frames: Vec<Vec<u8>> = []
+    let event = omt_wire_step(mut r.wire, now_ms, mut frames)
+    if event == .Opened {
+        // Nothing from an earlier connection may follow this one's media.
+        r.video.clear()
+        r.audio.clear()
+        r.texts.clear()
+        r.info = .None
+        omt_intake_greet(mut r, now_ms)
+    }
+    for bytes in frames {
+        if (try omt_intake_frame(mut r, bytes.view_of(), now_ms)).is_err() {
+            if r.wire.phase == .Connected { omt_wire_lost(mut r.wire, .Protocol, now_ms) }
+            break
+        }
+    }
+    if r.wire.phase != .Connected { return }
+    if now_ms.saturating_sub(r.refreshed_ms) >= r.config.refresh_ms {
+        r.refreshed_ms = now_ms
+        let _ = omt_wire_say(mut r.wire, r.state.tally.command())
+    }
+}
+
+/// Tells the source whether it is on air. Kept across reconnects.
+pub fn OmtIntake.set_tally(mut r: OmtIntake, tally: OmtTally) {
+    if r.state.tally == tally { return }
+    let _ = omt_wire_say(mut r.wire, r.state.set_tally(tally).command())
+}
+
+pub fn OmtIntake.set_preview(mut r: OmtIntake, on: bool) {
+    if r.config.preview == on { return }
+    r.config.preview = on
+    let _ = omt_wire_say(mut r.wire, r.state.set_preview(on).command())
+}
+
+/// Sends one text, such as a camera control message. False when it was not queued.
+pub fn OmtIntake.say(mut r: OmtIntake, xml: str) -> bool { omt_wire_say(mut r.wire, xml) }
+
+pub fn OmtIntake.take_video(mut r: OmtIntake) -> Option<OmtVideoFrame> { r.video.try_remove(0) }
+pub fn OmtIntake.take_audio(mut r: OmtIntake) -> Option<OmtAudioFrame> { r.audio.try_remove(0) }
+pub fn OmtIntake.take_text(mut r: OmtIntake) -> Option<str> { r.texts.try_remove(0) }
+pub fn OmtIntake.sender(r: OmtIntake) -> Option<OmtSenderInfo> { r.info.clone() }
+
+pub fn OmtIntake.status(r: OmtIntake) -> OmtIntakeStatus {
+    let s = r.counts
+    s.phase = r.wire.phase
+    s.fault = r.wire.fault
+    s.generation = r.wire.generation
+    s.attempts = r.wire.attempts
+    s.corrupt = r.state.corrupt_frames
+    s
+}
+
+pub fn OmtIntake.close(mut r: OmtIntake) needs { OmtLink } {
+    omt_wire_close(mut r.wire)
+    r.video.clear()
+    r.audio.clear()
+    r.texts.clear()
+}
+
+// ---------------------------------------------------------------- directory
+
+pub const OMT_MAX_LISTED: u64 = 256
+
+/// A client of one approved discovery server. It announces our outlets and
+/// lists everyone else's. Being listed grants nothing.
+pub struct OmtDirectory {
+    priv wire: OmtWire
+    priv ours: Vec<OmtAddress> = []
+    priv listed: Vec<OmtAddress> = []
+}
+
+pub fn OmtDirectory.new(server: std.sys.SocketAddr, retry: OmtRetry) -> OmtDirectory fails { OmtPeerFault } {
+    if server.port() == 0 || !omt_retry_ok(retry) { fail OmtPeerFault.Config }
+    OmtDirectory { wire: OmtWire { address: .Some(server), retry, inbox: OmtInbox { media: 0 } } }
+}
+
+/// Announces one outlet now and after every reconnect.
+pub fn OmtDirectory.announce(mut d: OmtDirectory, entry: OmtAddress) fails { OmtPeerFault } {
+    if !OmtAddress.name_is_valid(entry.name) || entry.port == 0 || d.ours.len() >= OMT_MAX_LISTED { fail OmtPeerFault.Config }
+    d.ours.retain { old => old.name != entry.name }
+    d.ours.push(entry.clone())
+    let _ = omt_wire_say(mut d.wire, entry.to_xml())
+}
+
+pub fn OmtDirectory.withdraw(mut d: OmtDirectory, name: str) {
+    for entry in d.ours {
+        if entry.name != name { continue }
+        let gone = entry.clone()
+        gone.removed = true
+        let _ = omt_wire_say(mut d.wire, gone.to_xml())
+    }
+    d.ours.retain { old => old.name != name }
+}
+
+priv fn omt_directory_note(mut d: OmtDirectory, entry: OmtAddress) {
+    d.listed.retain { old => old.name != entry.name }
+    if entry.removed || entry.port == 0 || entry.addresses.len() > 16 { return }
+    if d.listed.len() < OMT_MAX_LISTED { d.listed.push(entry.clone()) }
+}
+
+pub fn OmtDirectory.pump(mut d: OmtDirectory, now_ms: u64) needs { OmtLink } {
+    let frames: Vec<Vec<u8>> = []
+    let event = omt_wire_step(mut d.wire, now_ms, mut frames)
+    if event == .Opened {
+        for entry in d.ours { let _ = omt_wire_say(mut d.wire, entry.to_xml()) }
+    }
+    for bytes in frames {
+        if omt_frame_text(bytes.view_of()) is .Some(xml) {
+            if OmtAddress.from_xml(xml) is .Some(entry) { omt_directory_note(mut d, entry) }
+        }
+    }
+    // The server repeats its whole list to a new client.
+    if event == .Lost { d.listed.clear() }
+}
+
+pub fn OmtDirectory.sources(d: OmtDirectory) -> Vec<OmtAddress> { d.listed.clone() }
+pub fn OmtDirectory.phase(d: OmtDirectory) -> OmtPeerPhase { d.wire.phase }
+
+pub fn OmtDirectory.close(mut d: OmtDirectory) needs { OmtLink } {
+    omt_wire_close(mut d.wire)
+    d.listed.clear()
+}

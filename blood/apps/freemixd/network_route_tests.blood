@@ -1,0 +1,116 @@
+namespace freemixd_main
+
+test "network routing: OMT and SRT share admission and have private, distinct listeners" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8180", "--srt-input=3=caller:10.0.0.4:9000"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    args.push("--omt-input=2=192.0.2.3:6400")
+    args.push("--omt-output=program=127.0.0.1:6401")
+    args.push("--srt-output=5=listener:127.0.0.1:9001")
+    assert opt_error(args).contains("--allow-stream")
+    args.push("--allow-stream=5")
+    let opts = opt_serve(args)?
+    let summary = describe_runtime_options(opts)
+    assert !summary.contains("10.0.0.") && !summary.contains("192.0.2.") && !summary.contains("6401")
+    assert opts.omt.inputs.len() == 1 && opts.srt.outputs.len() == 1 && opts.srt.inputs.len() == 1
+    let ports = listener_ports(opts, Delivery {})
+    assert ports.contains(8180) && ports.contains(6401) && ports.contains(9001)
+    assert !ports.contains(6400) && !ports.contains(9000)
+    for conflict in ["--allow-network-input=2", "--allow-network-input=3", "--srt-input=2=caller:10.0.0.4:9003",
+        "--omt-input=3=192.0.2.4:6400", "--control-listen=127.0.0.1:6401",
+        "--srt-input=4=listener:127.0.0.1:8180", "--omt-output=1=127.0.0.1:9001", "--omt-output=1=[::1]:6402"] {
+        let bad = args.clone()
+        bad.push(conflict.clone())
+        let error = opt_error(bad)
+        assert !error.is_empty() && !error.contains("10.0.0.") && !error.contains("192.0.2.")
+    }
+}
+
+test "network routing: a dedicated input never opens the project URL after revocation" {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off, SrtFeeds.Off,
+        SimulatedOmt, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        p.settings.frame_rate = freemix.types.FPS_30
+        let id = p.inputs[2].id
+        p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://private.invalid/camera" } }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+        let .Ok(launch) = omt_args(["--omt-input", "${id.value}=192.0.2.3:6400", "--omt-output", "program=127.0.0.1:6401"])
+            else { assert false; return }
+        live.omt = prepare_omt(launch, show, p, .Some(config.clone()))?
+        live.omt_status = describe_omt(live.omt)
+        grant_network(mut live.roster, mut config, show, [id.value])?
+        assert (try grant_network(mut live.roster, mut config, show, [id.value])).is_err()
+        validate_grants(config, p)?
+        prepare_inputs(mut live, mut show, p, config)?
+        assert live.feeds.is_empty() && ReaderLog.opened() == 0
+        OmtBook.want([(0u64, true, true)])
+        OmtBook.health(OmtInputHealth { connected: true, generation: 1, pictures: 1 })
+        OmtBook.picture(id.value, omt_sample(77))
+        show.switcher.mixes[0].program = .Input(id)
+        show.current_frame = 1
+        let _ = source_tick(mut live, show, p, 33)
+        publish_omt(mut live, show, p)
+        assert OmtBook.shown().len() == 1 && OmtBook.played().len() == 1 && live.frames.len() == 1
+        let status = describe_media(live)
+        assert status.inputs.len() == 1 && status.inputs[0].kind == "omt" && status.inputs[0].state == "playing"
+        assert status.omt is .Some(report) && report.inputs[0].pictures == 1 && report.outputs.len() == 1
+        let printed = std.json.encode(status)
+        assert !printed.contains("private.invalid") && !printed.contains("192.0.2.")
+        show.inputs[2].generation += 1
+        retire_network(mut live, show)
+        retire_network(mut live, show)
+        assert OmtBook.revoked() == [id.value].to_vec() && live.frames.is_empty()
+        let next = input_ticket(show.inputs[2])
+        assert (try register_input(mut live, show, p.inputs[2], next, native_canvas(p)?, p.settings.video)).is_err()
+        assert ReaderLog.opened() == 0 && live.feeds.is_empty()
+        close_omt(mut live.omt)
+    }
+}
+
+test "network routing: SRT sound and picture reach one mixer tick and close reaps the child" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SrtPipes, CountedReader, freemix.discovery.Responder.Unavailable,
+        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Live } {
+        let p = srt_project(.Caller)?
+        let config = srt_native(p)
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let id = p.inputs[2].id
+        let launch = srt_args(["--srt-input", "${id.value}=caller:10.0.0.4:9000"])?
+        live.srt = prepare_srt(launch, show, p, .Some(config.clone()), 0)?
+        live.srt_started = true
+        grant_network(mut live.roster, mut config, show, [id.value])?
+        validate_grants(config, p)?
+        for n in 0..100 { poll_network(mut live, n) }
+        for n in 0..2 {
+            SrtStage.give(1, srt_pixels(7), srt_tone(1_600, 0.25))
+            poll_network(mut live, 100 + n * 33)
+        }
+        let (samples, blocks, _) = gather_sources(mut live, show, p, 150)
+        assert samples == 1_600 && blocks.len() == 1 && blocks[0].input == id && blocks[0].samples[0] == 0.25
+        assert live.frames.len() == 1 && live.frames[0].frame.data[0] == 7
+        let status = describe_media(live)
+        assert status.srt.is_some() && status.inputs.len() == 1 && status.inputs[0].kind == "srt"
+        let text = std.json.encode(status)
+        assert !text.contains(SRT_PASS) && !text.contains(SRT_ID) && !text.contains("10.0.0.")
+        show.inputs[2].lifecycle.closed = true
+        retire_network(mut live, show)
+        assert live.frames.is_empty() && SrtStage.child(1).gone && live.srt.feeds.is_empty()
+        close_srt(mut live.srt)
+    }
+}
+
+test "network routing: only the approved SRT address and mode reach the destination" {
+    let p = srt_project(.Caller)?
+    let config = srt_native(p)
+    let target = freemix.model.StreamTarget { id: 5, protocol: .Srt, endpoint: "srt://10.0.0.5:9001",
+        key: .Some(SRT_ID.clone()), srt_passphrase: .Some(SRT_PASS.clone()) }
+    let approved = srt_args(["--srt-output", "5=listener:10.0.0.5:9001"])?
+    let out = publishing_spec(p, config, target, approved)?
+    assert out.target is .Srt { mode: .Listener, stream_id: .None, passphrase: .Some(_), .. }
+    assert !std.text.show(out).contains(SRT_PASS)
+    target.endpoint = "srt://10.0.0.5:9002"
+    assert (try publishing_spec(p, config, target, approved)).is_err()
+}

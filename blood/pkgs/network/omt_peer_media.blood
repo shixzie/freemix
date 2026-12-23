@@ -1,0 +1,211 @@
+namespace freemix.network
+
+// Between OMT frames and the engine's own: straight RGBA8 pictures and
+// interleaved 32-bit float sound. OMT time runs at 10 MHz.
+
+/// The widest preview picture we make.
+pub const OMT_PREVIEW_WIDTH: u32 = 480
+
+pub fn omt_ticks(pts_ns: i64) -> i64 { pts_ns / 100 }
+
+/// Every `step`th pixel of a BGRA picture, marked as a preview.
+pub fn omt_preview_picture(v: OmtVideoFrame) -> Option<OmtVideoFrame> {
+    if v.codec != .Bgra { return .None }
+    let step = (v.width + OMT_PREVIEW_WIDTH - 1) / OMT_PREVIEW_WIDTH
+    let width = std.num.max<u32>(v.width / step, 1)
+    let height = std.num.max<u32>(v.height / step, 1)
+    let data: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let stride = v.width.to_u64() * 4
+    let skip = step.to_u64()
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let at = y * skip * stride + x * skip * 4
+            data.push_bytes(v.data[at..at + 4])
+        }
+    }
+    .Some(OmtVideoFrame {
+        timestamp: v.timestamp, codec: .Bgra, width, height,
+        frame_rate_num: v.frame_rate_num, frame_rate_den: v.frame_rate_den, aspect_ratio: v.aspect_ratio,
+        flags: OmtVideoFlags { bits: v.flags.bits | OmtVideoFlags.preview().bits },
+        color_space: v.color_space, data: move data, metadata: v.metadata.clone(),
+    })
+}
+
+/// One straight RGBA8 picture as BGRA. `alpha` keeps its transparency;
+/// without it the picture is sent opaque.
+pub fn omt_from_picture(p: freemix.types.RawVideo, alpha: bool) -> OmtVideoFrame fails { OmtPeerFault } {
+    let d = p.format.dims
+    let rate = p.format.rate
+    if d.width == 0 || d.height == 0 || d.width > 16_384 || d.height > 16_384 || p.format.pixel != .Rgba8
+        || p.data.len() != d.width * d.height * 4 || p.data.len() > OMT_MAX_FRAME_BYTES - OMT_VIDEO_EXTENDED_HEADER_BYTES
+        || rate.num == 0 || rate.den == 0 || rate.num > 1_000_000 || rate.den > 1_000_000
+    {
+        fail OmtPeerFault.Frame
+    }
+    let data = p.data.clone()
+    let at: u64 = 0
+    while at < data.len() {
+        let red = data[at]
+        data[at] = data[at + 2]
+        data[at + 2] = red
+        if !alpha { data[at + 3] = 255 }
+        at += 4
+    }
+    let height = d.height.to_u32()
+    OmtVideoFrame {
+        timestamp: omt_ticks(p.pts_ns), codec: .Bgra, width: d.width.to_u32(), height,
+        frame_rate_num: rate.num.to_u32(), frame_rate_den: rate.den.to_u32(),
+        aspect_ratio: d.width.to_f32() / d.height.to_f32(),
+        flags: if alpha { OmtVideoFlags.alpha() } else { OmtVideoFlags.none() },
+        color_space: OmtColorSpace.for_height(height), data: move data, metadata: [],
+    }
+}
+
+/// Interleaved sound as one planar OMT block.
+pub fn omt_from_sound(samples: [f32], channels: u64, rate: u32, pts_ns: i64) -> OmtAudioFrame fails { OmtPeerFault } {
+    if channels == 0 || channels > OMT_MAX_AUDIO_CHANNELS || samples.is_empty() || samples.len() % channels != 0 {
+        fail OmtPeerFault.Frame
+    }
+    let planes: Vec<Vec<f32>> = []
+    for c in 0..channels {
+        let plane: Vec<f32> = Vec.with_capacity(samples.len() / channels)
+        let at = c
+        while at < samples.len() {
+            plane.push(samples[at])
+            at += channels
+        }
+        planes.push(move plane)
+    }
+    let frame = OmtAudioFrame { timestamp: omt_ticks(pts_ns), sample_rate: rate, channels: move planes, metadata: [] }
+    frame.validate() catch { _ => fail OmtPeerFault.Frame }
+    frame
+}
+
+// ---------------------------------------------------------------- receiving
+
+@derive(Copy)
+priv struct OmtYuv { y: i64, u: i64, v: i64, a: u8 }
+
+priv fn omt_byte(value: i64) -> u8 { if value < 0 { 0 } else if value > 255 { 255 } else { value.to_u8() } }
+
+/// The sample at `x`, `y`. The frame's length was checked against its codec.
+priv fn omt_yuv(v: OmtVideoFrame, x: u64, y: u64) -> OmtYuv {
+    let w = v.width.to_u64()
+    let h = v.height.to_u64()
+    let pixels = w * h
+    let d = v.data.view_of()
+    match v.codec {
+        .Nv12 => {
+            let c = pixels + y / 2 * w + x / 2 * 2
+            OmtYuv { y: d[y * w + x].to_i64(), u: d[c].to_i64(), v: d[c + 1].to_i64(), a: 255 }
+        }
+        .Yv12 => {
+            let c = pixels + y / 2 * (w / 2) + x / 2
+            OmtYuv { y: d[y * w + x].to_i64(), u: d[c + pixels / 4].to_i64(), v: d[c].to_i64(), a: 255 }
+        }
+        .Yuy2 => {
+            let pair = (y * w + x / 2 * 2) * 2
+            OmtYuv { y: d[(y * w + x) * 2].to_i64(), u: d[pair + 1].to_i64(), v: d[pair + 3].to_i64(), a: 255 }
+        }
+        _ => {
+            let pair = (y * w + x / 2 * 2) * 2
+            let a: u8 = if v.codec == .Uyva && v.flags.contains(OmtVideoFlags.alpha()) { d[pixels * 2 + y * w + x] } else { 255 }
+            OmtYuv { y: d[(y * w + x) * 2 + 1].to_i64(), u: d[pair].to_i64(), v: d[pair + 2].to_i64(), a }
+        }
+    }
+}
+
+/// Limited-range YCbCr to RGBA8, in 1/65536 steps.
+priv fn omt_yuv_picture(v: OmtVideoFrame) -> Vec<u8> {
+    let sd = match v.color_space {
+        .Bt601 => true,
+        .Bt709 => false,
+        .Undefined => v.height < 720,
+    }
+    let (rv, gu, gv, bu): (i64, i64, i64, i64) = if sd { (104_597, 25_675, 53_279, 132_201) } else { (117_489, 13_975, 34_925, 138_438) }
+    let out: Vec<u8> = Vec.with_capacity(v.width.to_u64() * v.height.to_u64() * 4)
+    for y in 0..v.height.to_u64() {
+        for x in 0..v.width.to_u64() {
+            let s = omt_yuv(v, x, y)
+            let luma = (s.y - 16) * 76_309 + 32_768
+            let cb = s.u - 128
+            let cr = s.v - 128
+            out.push(omt_byte((luma + rv * cr) >> 16))
+            out.push(omt_byte((luma - gu * cb - gv * cr) >> 16))
+            out.push(omt_byte((luma + bu * cb) >> 16))
+            out.push(s.a)
+        }
+    }
+    out
+}
+
+priv fn omt_bgra_picture(v: OmtVideoFrame) -> Vec<u8> {
+    let data = v.data.clone()
+    let alpha = v.flags.contains(OmtVideoFlags.alpha())
+    let at: u64 = 0
+    while at < data.len() {
+        let blue = data[at]
+        data[at] = data[at + 2]
+        data[at + 2] = blue
+        // Without the flag the fourth byte is padding, often zero.
+        if !alpha { data[at + 3] = 255 }
+        at += 4
+    }
+    data
+}
+
+/// The engine wants colour that is not multiplied by alpha.
+priv fn omt_straighten(mut data: Vec<u8>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let a = data[at + 3].to_u64()
+        if a > 0 && a < 255 {
+            for c in 0..3 { data[at + c] = std.num.min<u64>((data[at + c].to_u64() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        at += 4
+    }
+}
+
+/// Whether `omt_to_picture` can decode it. VMX and the 16-bit formats need a
+/// decoder this build does not have.
+pub fn omt_displayable(codec: OmtVideoCodec) -> bool {
+    match codec {
+        .Bgra | .Uyvy | .Yuy2 | .Nv12 | .Yv12 | .Uyva => true,
+        _ => false,
+    }
+}
+
+/// A received picture as straight RGBA8, at its own size.
+pub fn omt_to_picture(v: OmtVideoFrame) -> Option<freemix.types.RawVideo> {
+    if !omt_displayable(v.codec) || (v.width % 2 != 0 && v.codec != .Bgra) { return .None }
+    let data = if v.codec == .Bgra { omt_bgra_picture(v) } else { omt_yuv_picture(v) }
+    if v.flags.contains(OmtVideoFlags.pre_multiplied()) { omt_straighten(mut data) }
+    let rate = freemix.types.FrameRate { num: v.frame_rate_num.to_u64(), den: v.frame_rate_den.to_u64() }
+    .Some(freemix.types.RawVideo {
+        data: move data
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: v.width.to_u64(), height: v.height.to_u64() }
+            rate, pixel: .Rgba8
+            scan: if v.flags.contains(OmtVideoFlags.interlaced()) { .InterlacedTff } else { .Progressive }
+            color: freemix.types.ColorMetadata { primaries: .Rec709, transfer: .Rec709, matrix: .Bt709, range: .Full }
+        }
+        pts_ns: v.timestamp.saturating_mul(100)
+        duration_ns: 1_000_000_000 * rate.den / rate.num
+    })
+}
+
+/// A received block as interleaved sound. A damaged sample becomes silence.
+pub fn omt_to_sound(a: OmtAudioFrame) -> freemix.types.RawAudio {
+    let count = a.samples_per_channel()
+    let samples: Vec<f32> = Vec.with_capacity(count * a.channels.len())
+    for i in 0..count {
+        for plane in a.channels {
+            let s = plane[i]
+            samples.push(if s >= -16.0 && s <= 16.0 { s } else { 0.0 })
+        }
+    }
+    freemix.types.RawAudio {
+        samples: move samples, channels: a.channels.len(), sample_rate: a.sample_rate.to_u64(),
+        pts_ns: a.timestamp.saturating_mul(100),
+    }
+}

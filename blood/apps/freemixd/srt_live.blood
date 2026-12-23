@@ -1,0 +1,542 @@
+namespace freemixd_main
+
+// Live SRT inputs of the native driver, each one FFmpeg child. Pipes move in
+// `SrtFeeds.pump_once`; the frame tick only takes from bounded queues.
+// Outputs run in the existing encoder supervisor: see `srt_output_spec`.
+
+priv const SRT_BUFFER_FRAMES: u64 = 8
+/// Whole pictures held before a new connection starts to play.
+priv const SRT_PRIME_FRAMES: u64 = 2
+priv const SRT_RATE: u64 = 48_000
+/// All queued pictures of all SRT inputs together.
+priv const SRT_MAX_BYTES: u64 = 1_073_741_824
+
+@derive(Eq, Show)
+pub struct SrtInputHealth {
+    pub state: str = "off"
+    pub fault: Option<str> = .None
+    /// Rises with each connection.
+    pub generation: u64 = 0
+    pub retries: u64 = 0
+    pub connected_ms: u64 = 0
+    pub pictures: u64 = 0
+    /// Sample frames.
+    pub samples: u64 = 0
+    /// Ticks discarded because the show fell behind the stream.
+    pub dropped: u64 = 0
+    /// Ticks the show wanted before the stream had them.
+    pub underruns: u64 = 0
+    pub buffered: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct SrtTick {
+    pub picture: Option<freemix.types.RawVideo> = .None
+    /// Interleaved at 48 kHz, as wide as the grant.
+    pub sound: Option<Vec<f32>> = .None
+}
+
+/// The SRT inputs approved for this launch. Only killing a stuck child can wait.
+pub service SrtFeeds {
+    fn start(plans: Vec<SrtInputPlan>, now_ms: u64) fails { MediaError }
+    fn pump_once(now_ms: u64)
+    /// The next picture and `samples` sample frames, or nothing yet.
+    fn take(input: u64, samples: u64) -> Option<SrtTick>
+    /// Ends one input for the rest of the launch.
+    fn revoke(input: u64)
+    fn health(input: u64, now_ms: u64) -> SrtInputHealth
+    fn close()
+}
+
+pub layer SrtFeeds.Off: SrtFeeds {
+    fn start(_plans: Vec<SrtInputPlan>, _now_ms: u64) fails { MediaError } {}
+    fn pump_once(_now_ms: u64) {}
+    fn take(_input: u64, _samples: u64) -> Option<SrtTick> { .None }
+    fn revoke(_input: u64) {}
+    fn health(_input: u64, _now_ms: u64) -> SrtInputHealth { SrtInputHealth {} }
+    fn close() {}
+}
+
+priv struct SrtReader {
+    plan: SrtInputPlan
+    life: freemix.network.SrtLiveLife
+    child: Option<u64> = .None
+    /// What is left of the private script for the child's standard input.
+    script: Vec<u8> = []
+    script_open: bool = false
+    moved_ms: u64 = 0
+    partial: Vec<u8> = []
+    filled: u64 = 0
+    frames: Vec<Vec<u8>> = []
+    sound: Vec<u8> = []
+    /// Sound still to arrive that belongs to ticks already played or dropped.
+    debt: u64 = 0
+    primed: bool = false
+    /// This connection's clock, counting what has left the queues.
+    frames_out: u64 = 0
+    samples_out: u64 = 0
+    pictures: u64 = 0
+    sound_bytes: u64 = 0
+    dropped: u64 = 0
+    underruns: u64 = 0
+}
+
+priv struct SrtTable {
+    readers: Vec<SrtReader> = []
+    /// Killed children the system had not ended yet.
+    dead: Vec<u64> = []
+}
+
+priv fn srt_frame_bytes(p: SrtInputPlan) -> u64 { p.canvas.width * p.canvas.height * 4 }
+priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
+
+/// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
+priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2"]
+    let more = freemix.network.srt_live_receive_args()
+    let c = p.canvas
+    if p.grant.video {
+        let size = "${c.width}:${c.height}"
+        for a in ["-map", "0:V:0", "-vf",
+            "fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0",
+            "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"] { more.push(a.clone()) }
+    }
+    if p.grant.audio {
+        // `pan` leaves a channel the stream lacks silent.
+        let n = p.grant.channels
+        let filter = "aresample=48000:async=1:first_pts=0".clone()
+        if n != 2 {
+            let map = "pan=${n}c".clone()
+            for i in 0..n { map.push("|c${i}=c${i}") }
+            filter = "${map},${filter}"
+        }
+        for a in ["-map", "0:a:0", "-af", filter, "-ar", "48000"] { more.push(a.clone()) }
+        if n == 2 { for a in ["-ac", "2"] { more.push(a.clone()) } }
+        for a in ["-c:a", "pcm_f32le", "-f", "f32le", "pipe:3"] { more.push(a.clone()) }
+    }
+    for a in more { args.push(a.clone()) }
+    args
+}
+
+/// A small fixed environment. FFREPORT, which writes logs, stays behind.
+priv fn srt_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "AV_LOG_FORCE_NOCOLOR=1"]
+    for name in ["PATH", "HOME", "TMPDIR"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("${name}=${v}") }
+    }
+    env
+}
+
+priv fn srt_flush(mut r: SrtReader) {
+    r.script = []
+    r.script_open = false
+    r.partial = []
+    r.filled = 0
+    r.frames = []
+    r.sound = []
+    r.debt = 0
+    r.primed = false
+    r.frames_out = 0
+    r.samples_out = 0
+}
+
+priv fn srt_kill(mut r: SrtReader, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if r.child.take() is .Some(id) {
+        if (try freemix.process.Processes.abort(id)) is .Err(.StillRunning { .. }) { dead.push(id) }
+    }
+}
+
+priv fn srt_lose(mut r: SrtReader, mut dead: Vec<u64>, fault: freemix.network.SrtLiveFault, now_ms: u64)
+    needs { freemix.process.Processes } {
+    srt_kill(mut r, mut dead)
+    srt_flush(mut r)
+    r.life.lost(fault, now_ms)
+}
+
+priv fn srt_launch_child(mut r: SrtReader, now_ms: u64) needs { freemix.process.Processes, std.sys.Env }
+    fails { freemix.network.SrtLiveFault } {
+    let spec = freemix.process.ProcSpec {
+        program: "ffmpeg", args: srt_decode_args(r.plan), env: .Some(srt_child_env()), stdin: true,
+        stdout: r.plan.grant.video, extra: if r.plan.grant.audio { .FromChild } else { .Off },
+    }
+    let id = freemix.process.Processes.start(spec) catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => {
+            fail freemix.network.SrtLiveFault.MissingTool
+        }
+        _ => fail freemix.network.SrtLiveFault.Process,
+    }
+    srt_flush(mut r)
+    r.child = .Some(id)
+    r.moved_ms = now_ms
+    r.script = std.bytes.of_str(r.plan.link.receive_script())
+    r.script_open = true
+}
+
+/// Hands over the script, then ends the input: FFmpeg reads all of it before it connects.
+priv fn srt_feed_script(mut r: SrtReader, id: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    if !r.script_open { return }
+    if !r.script.is_empty() {
+        match freemix.process.Processes.write(id, .Stdin, r.script.view_of())? {
+            .Moved { bytes } => r.script.consume(bytes),
+            .Blocked => return,
+            .Closed => r.script = [],
+        }
+    }
+    if r.script.is_empty() {
+        freemix.process.Processes.close(id, .Stdin)?
+        r.script_open = false
+    }
+}
+
+/// The first sample of this connection's tick `n`, exact for rational rates.
+priv fn srt_tick_at(p: SrtInputPlan, n: u64) -> u64 { n * SRT_RATE * p.canvas.rate.den / p.canvas.rate.num }
+
+/// Removes `n` sample frames, or notes what has yet to arrive.
+priv fn srt_skip_sound(mut r: SrtReader, n: u64) {
+    let want = n * srt_stride(r.plan)
+    let have = std.num.min<u64>(want, r.sound.len())
+    r.sound.consume(have)
+    r.debt += want - have
+    r.samples_out += n
+}
+
+/// Drops the oldest picture together with its sound, so the two stay in step.
+priv fn srt_drop_tick(mut r: SrtReader) {
+    r.dropped += 1
+    let _ = r.frames.try_remove(0)
+    r.frames_out += 1
+    let until = srt_tick_at(r.plan, r.frames_out)
+    if r.plan.grant.audio && until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
+}
+
+priv fn srt_alive(mut r: SrtReader, now_ms: u64) {
+    r.moved_ms = now_ms
+    r.life.media(now_ms)
+}
+
+priv fn srt_read_video(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let size = srt_frame_bytes(r.plan)
+    for _ in 0..SRT_BUFFER_FRAMES * 4 {
+        if r.partial.is_empty() { r.partial = Vec.zeroed_u8(size) }
+        let .Moved { bytes } = freemix.process.Processes.read(id, .Stdout, mut r.partial[r.filled..])? else { return }
+        srt_alive(mut r, now_ms)
+        r.filled += bytes
+        if r.filled < size { continue }
+        r.filled = 0
+        r.pictures += 1
+        let done: Vec<u8> = []
+        std.mem.swap(mut done, mut r.partial)
+        r.frames.push(move done)
+        if r.frames.len() > SRT_BUFFER_FRAMES { srt_drop_tick(mut r) }
+    }
+}
+
+priv fn srt_read_audio(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    let buf: [u8; 32768] = [0u8; 32768]
+    let stride = srt_stride(r.plan)
+    for _ in 0..32 {
+        let .Moved { bytes } = freemix.process.Processes.read(id, .Extra, mut buf)? else { return }
+        srt_alive(mut r, now_ms)
+        let owed = std.num.min<u64>(bytes, r.debt)
+        r.debt -= owed
+        r.sound.push_bytes(buf[owed..bytes])
+        r.sound_bytes = r.sound_bytes.saturating_add(bytes)
+        // With pictures their queue sets the pace; half a second more covers uneven muxing.
+        let cap = (srt_tick_at(r.plan, SRT_BUFFER_FRAMES) + SRT_RATE / 2) * stride
+        while r.sound.len() > cap {
+            if r.plan.grant.video { srt_drop_tick(mut r) } else {
+                r.dropped += 1
+                srt_skip_sound(mut r, SRT_RATE / 100)
+            }
+        }
+    }
+}
+
+priv fn srt_drain(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
+    fails { freemix.process.ProcError } {
+    if r.plan.grant.video { srt_read_video(mut r, id, now_ms)? }
+    if r.plan.grant.audio { srt_read_audio(mut r, id, now_ms)? }
+}
+
+/// The fault that ended this run, if any.
+priv fn srt_step(mut r: SrtReader, id: u64, now_ms: u64) -> Option<freemix.network.SrtLiveFault>
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    srt_feed_script(mut r, id)?
+    srt_drain(mut r, id, now_ms)?
+    if freemix.process.Processes.poll_once(id)?.phase is .Exited { .. } {
+        let tail = freemix.process.Processes.stderr(id)?
+        return .Some(freemix.network.srt_live_classify(std.text.from_utf8_lossy(tail.bytes.view_of())))
+    }
+    if !r.life.is_listening() && now_ms.saturating_sub(r.moved_ms) > r.plan.stall_ms { return .Some(.Stalled) }
+    .None
+}
+
+priv fn srt_pump(mut r: SrtReader, mut dead: Vec<u64>, now_ms: u64) needs { freemix.process.Processes, std.sys.Env } {
+    if r.child is .None {
+        if !r.life.due(now_ms) { return }
+        if (try srt_launch_child(mut r, now_ms)) is .Err(fault) {
+            r.life.lost(fault, now_ms)
+            return
+        }
+    }
+    let .Some(id) = r.child else { return }
+    let result = try srt_step(mut r, id, now_ms)
+    match result {
+        .Ok(.None) => (),
+        .Ok(.Some(fault)) => srt_lose(mut r, mut dead, fault, now_ms),
+        .Err(_) => srt_lose(mut r, mut dead, .Process, now_ms),
+    }
+}
+
+/// NaN and infinity become silence, as does sound that has not arrived.
+priv fn srt_take_sound(mut r: SrtReader, n: u64) -> Vec<f32> {
+    let width = r.plan.grant.channels
+    let have = std.num.min<u64>(n, r.sound.len() / srt_stride(r.plan))
+    let out: Vec<f32> = Vec.with_capacity(n * width)
+    for i in 0..have * width {
+        let bits = std.bytes.load_u32_le(r.sound, i * 4)
+        out.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
+    }
+    while out.len() < n * width { out.push(0.0) }
+    srt_skip_sound(mut r, n)
+    out
+}
+
+priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
+    if !r.life.is_connected() || samples > SRT_RATE / 2 { return .None }
+    let video = r.plan.grant.video
+    let need = if video && !r.primed { SRT_PRIME_FRAMES } else { 1u64 }
+    // Sound that stopped while pictures pile up must not hold them back.
+    let heard = !r.plan.grant.audio || r.sound.len() >= samples * srt_stride(r.plan) ||
+        (video && r.frames.len() >= SRT_BUFFER_FRAMES)
+    if (video && r.frames.len() < need) || !heard {
+        if r.primed { r.underruns += 1 }
+        return .None
+    }
+    r.primed = true
+    let tick = SrtTick {}
+    if r.plan.grant.audio { tick.sound = .Some(srt_take_sound(mut r, samples)) }
+    if video && r.frames.try_remove(0) is .Some(data) {
+        let c = r.plan.canvas
+        let pts = c.rate.pts_ns(r.frames_out)
+        r.frames_out += 1
+        tick.picture = .Some(freemix.types.RawVideo {
+            data: move data
+            format: freemix.types.VideoFormat {
+                dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+                rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+            }
+            pts_ns: pts
+            duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
+        })
+    }
+    .Some(tick)
+}
+
+priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
+    SrtInputHealth {
+        state: r.life.state(), fault: if r.life.fault is .Some(f) { .Some(f.token()) } else { .None },
+        generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
+        pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
+    }
+}
+
+priv fn srt_end_all(mut t: SrtTable) needs { freemix.process.Processes } {
+    for r in mut t.readers { srt_kill(mut r, mut t.dead) }
+    t.readers = []
+}
+
+priv fn srt_shut(state: std.sync.Mutex<SrtTable>) needs { freemix.process.Processes } {
+    state.with { mut t => srt_end_all(mut t) }
+}
+
+/// Leaving the scope kills every child.
+pub layer SrtFeeds.Live: SrtFeeds needs { freemix.process.Processes, std.sys.Env } {
+    let state: std.sync.Mutex<SrtTable> = std.sync.Mutex.new(SrtTable {})
+    defer srt_shut(state)
+
+    fn start(plans: Vec<SrtInputPlan>, now_ms: u64) fails { MediaError } {
+        let readers: Vec<SrtReader> = []
+        let bytes: u64 = 0
+        for p in plans {
+            if p.grant.video { bytes += srt_frame_bytes(p) * (SRT_BUFFER_FRAMES + 1) }
+            if bytes > SRT_MAX_BYTES { fail MediaError { message: "SRT inputs need too much memory" } }
+            let life = freemix.network.SrtLiveLife.new(p.link, now_ms) catch {
+                _ => fail MediaError { message: "SRT settings were refused" }
+            }
+            readers.push(SrtReader { plan: p.clone(), life: move life })
+        }
+        state.with { mut t =>
+            srt_end_all(mut t)
+            t.readers = move readers
+        }
+    }
+    fn pump_once(now_ms: u64) {
+        state.with { mut t =>
+            for r in mut t.readers { srt_pump(mut r, mut t.dead, now_ms) }
+            let i: u64 = 0
+            while i < t.dead.len() {
+                if (try freemix.process.Processes.abort(t.dead[i])) is .Err(.StillRunning { .. }) { i += 1 }
+                else { let _ = t.dead.try_remove(i) }
+            }
+        }
+    }
+    fn take(input: u64, samples: u64) -> Option<SrtTick> {
+        state.with { mut t =>
+            for r in mut t.readers { if r.plan.grant.input == input { return srt_take(mut r, samples) } }
+            .None
+        }
+    }
+    fn revoke(input: u64) {
+        state.with { mut t =>
+            for i in 0..t.readers.len() {
+                if t.readers[i].plan.grant.input != input { continue }
+                srt_kill(mut t.readers[i], mut t.dead)
+                let _ = t.readers.try_remove(i)
+                break
+            }
+        }
+    }
+    fn health(input: u64, now_ms: u64) -> SrtInputHealth {
+        state.with { mut t =>
+            for r in t.readers { if r.plan.grant.input == input { return srt_health(r, now_ms) } }
+            SrtInputHealth {}
+        }
+    }
+    fn close() { state.with { mut t => srt_end_all(mut t) } }
+}
+
+// ---------------------------------------------------------------- the desk
+
+priv struct SrtFeed {
+    id: freemix.types.InputId
+    /// The input row this approval was given for.
+    owner: u64
+    channels: u64
+    generation: u64 = 0
+    queue: PictureDelay = PictureDelay {}
+    fault: Option<str> = .None
+    health: SrtInputHealth = SrtInputHealth {}
+}
+
+/// One launch's SRT inputs, kept beside the driver's media state.
+pub struct SrtDesk { feeds: Vec<SrtFeed> = [] }
+
+/// Checks every input approval against the project, then lets them connect.
+pub fn prepare_srt(
+    launch: SrtLaunch, show: freemix.engine.ShowState, project: freemix.model.Project,
+    native: Option<freemix.daemon_arguments.DaemonConfig>, now_ms: u64,
+) -> SrtDesk needs { SrtFeeds } fails { MediaError } {
+    let desk = SrtDesk {}
+    let plans = plan_srt_inputs(launch, native, project)?
+    for p in plans {
+        let id = freemix.types.InputId { value: p.grant.input }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown SRT grant") }
+        desk.feeds.push(SrtFeed { id, owner: show.inputs[i].generation, channels: p.grant.channels })
+    }
+    if !plans.is_empty() { SrtFeeds.start(plans, now_ms)? }
+    move desk
+}
+
+/// A closed or replaced input loses its approval for good.
+priv fn srt_still_ours(feed: SrtFeed, show: freemix.engine.ShowState) -> bool {
+    let .Some(i) = show.input_index(feed.id) else { return false }
+    let row = show.inputs[i]
+    !row.lifecycle.closed && row.generation == feed.owner && row.source is .Network { .. }
+}
+
+priv fn srt_feed_tick(
+    mut feed: SrtFeed, show: freemix.engine.ShowState, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { SrtFeeds } {
+    let id = feed.id
+    // Taken even while unused, so the stream stays live and in step.
+    let tick = SrtFeeds.take(id.value, samples)
+    feed.health = SrtFeeds.health(id.value, now_ms)
+    feed.fault = feed.health.fault.clone()
+    if feed.health.generation != feed.generation {
+        feed.generation = feed.health.generation
+        feed.queue.pending.clear()
+    }
+    let .Some(i) = show.input_index(id) else { return }
+    let input = show.inputs[i]
+    if !freemix.live_video.acquisition_needed(show, id) { return }
+    if feed.health.state != "connected" {
+        feed.queue.pending.clear()
+        if !freezes_slot(show, input) { clear_picture(mut frames, id.value) }
+        return
+    }
+    let .Some(got) = tick else { return }
+    if got.sound is .Some(pcm) {
+        blocks.push(freemix.live_audio.SourceBlock { input: id, samples: pcm.clone(), channels: feed.channels })
+    }
+    if freezes_slot(show, input) { return }
+    if got.picture is .Some(p) {
+        if (try deliver_picture(mut feed.queue, mut frames, input, p.clone())).is_err() { feed.fault = .Some("delay_capacity") }
+    }
+}
+
+/// Once per show frame, after the other sources and `SrtFeeds.pump_once`: publishes
+/// each input's next picture and `samples` sample frames of sound.
+pub fn srt_receive_tick(
+    mut desk: SrtDesk, show: freemix.engine.ShowState, samples: u64, now_ms: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
+) needs { SrtFeeds } {
+    let i: u64 = 0
+    while i < desk.feeds.len() {
+        if srt_still_ours(desk.feeds[i], show) {
+            srt_feed_tick(mut desk.feeds[i], show, samples, now_ms, mut frames, mut blocks)
+            i += 1
+            continue
+        }
+        SrtFeeds.revoke(desk.feeds[i].id.value)
+        clear_picture(mut frames, desk.feeds[i].id.value)
+        let _ = desk.feeds.try_remove(i)
+    }
+}
+
+/// Holds no address, peer or secret.
+@derive(Eq, Show, std.Json)
+pub struct SrtInputReport {
+    pub input: u64
+    pub state: str
+    pub fault: Option<str> = .None
+    pub generation: u64 = 0
+    pub retries: u64 = 0
+    pub connected_ms: u64 = 0
+    pub pictures: u64 = 0
+    pub samples: u64 = 0
+    pub dropped: u64 = 0
+    pub underruns: u64 = 0
+    pub buffered: u64 = 0
+}
+
+/// `transport` is false: FFmpeg does not report SRT's round trip, loss or retransmissions.
+@derive(Eq, Show, std.Json)
+pub struct SrtReport {
+    pub inputs: Vec<SrtInputReport> = []
+    pub transport: bool = false
+}
+
+pub fn describe_srt(desk: SrtDesk) -> Option<SrtReport> {
+    if desk.feeds.is_empty() { return .None }
+    let report = SrtReport {}
+    for feed in desk.feeds {
+        let h = feed.health
+        report.inputs.push(SrtInputReport {
+            input: feed.id.value, state: h.state.clone(), fault: feed.fault.clone(), generation: h.generation,
+            retries: h.retries, connected_ms: h.connected_ms, pictures: h.pictures, samples: h.samples,
+            dropped: h.dropped, underruns: h.underruns, buffered: h.buffered,
+        })
+    }
+    .Some(report)
+}
+
+/// Ends every connection. Repeating it is harmless.
+pub fn close_srt(mut desk: SrtDesk) needs { SrtFeeds } {
+    SrtFeeds.close()
+    desk.feeds = []
+}

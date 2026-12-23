@@ -61,6 +61,13 @@ pub struct MediaState {
     sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}
     device_ports: DevicePorts = DevicePorts {}
+    relay: Option<RelayHost> = .None
+    omt: OmtDesk = OmtDesk {}
+    omt_status: Option<OmtReport> = .None
+    omt_follow_ms: u64 = 0
+    srt: SrtDesk = SrtDesk {}
+    srt_started: bool = false
+    browser: BrowserDesk = BrowserDesk {}
     ptz_granted: bool = false
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0

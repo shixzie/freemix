@@ -1,0 +1,125 @@
+namespace freemixd_main
+
+/// These ports are also reserved when checking the relay approval file.
+/// Check again after opening the viewer listeners to include OS-assigned ports.
+priv fn check_media_listeners(options: DaemonRuntimeOptions, delivery: Delivery) fails { freemix.daemon_arguments.ArgError } {
+    let ports = listener_ports(options, delivery)
+    for i in 0..ports.len() {
+        if ports[i] == 0 { continue }
+        for j in 0..i {
+            if ports[j] == ports[i] {
+                fail freemix.daemon_arguments.ArgError { message: "each control, viewer, OMT and SRT listener needs a separate port" }
+            }
+        }
+    }
+}
+
+priv fn omt_launch_name(launch: OmtLaunch) -> str needs { freemix.discovery.Responder } {
+    if launch.advertise || launch.discovery.is_some() {
+        if (try freemix.discovery.Responder.local_host()) is .Ok(host) {
+            let name = host[0..std.text.find(host, ".") ?? host.len()].clone()
+            if omt_name_ok(name) { return name }
+        }
+    }
+    "FreeMix"
+}
+
+/// Fold an explicitly granted provider into the catalogue and capture its
+/// generation. A provider may only claim an open, previously unclaimed row.
+priv fn grant_network(mut roster: InputRoster, mut config: freemix.daemon_arguments.DaemonConfig,
+    show: freemix.engine.ShowState, ids: [u64]) fails { MediaError } {
+    for number in ids {
+        let id = freemix.types.InputId { value: number }
+        let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown network input") }
+        if show.inputs[i].lifecycle.closed || !(show.inputs[i].source is .Network { .. }) {
+            fail input_error(id, "open the network input before granting it a provider")
+        }
+        if config.network_inputs.contains(number) { fail input_error(id, "two providers cannot open the same network input") }
+        config.network_inputs.push(number)
+        roster.dedicated.push(input_ticket(show.inputs[i]))
+    }
+}
+
+priv fn dedicated_network(roster: InputRoster, ticket: InputTicket) -> bool fails { MediaError } {
+    for granted in roster.dedicated {
+        if granted.input != ticket.input { continue }
+        if granted != ticket { fail input_error(ticket.input, "the network provider grant ended with the previous input") }
+        return true
+    }
+    false
+}
+
+priv fn omt_statuses(desk: OmtDesk, mut inputs: Vec<FeedStatus>) {
+    for feed in desk.feeds {
+        let row = FeedStatus {
+            input: feed.id.value, kind: "omt", state: feed.state.clone(), generation: feed.generation, fault: feed.fault.clone(),
+        }
+        if feed.state == "failed" || feed.state == "recovering" {
+            row.offline = if feed.fault == .Some("unsupported_codec") { .Some(.Unsupported) } else { .Some(.NetworkUnavailable) }
+        }
+        inputs.push(move row)
+    }
+}
+
+priv fn srt_statuses(desk: SrtDesk, mut inputs: Vec<FeedStatus>) {
+    for feed in desk.feeds {
+        let h = feed.health
+        let row = FeedStatus {
+            input: feed.id.value, kind: "srt", generation: feed.generation, fault: feed.fault.clone(),
+            state: match h.state {
+                "connected" => "playing", "reconnecting" => "recovering", "failed" => "failed", _ => "buffering",
+            },
+            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.retries,
+            sound_channels: if h.samples > 0 { feed.channels } else { 0 },
+        }
+        if row.state == "failed" || row.state == "recovering" {
+            row.offline = if row.fault == .Some("missing_tool") { .Some(.ToolUnavailable) } else { .Some(.NetworkUnavailable) }
+        }
+        inputs.push(move row)
+    }
+}
+
+priv fn retire_network(mut live: MediaState, show: freemix.engine.ShowState) needs { OmtPeers, SrtFeeds } {
+    if live.roster.dedicated.is_empty() { return }
+    let i: u64 = 0
+    while i < live.omt.feeds.len() {
+        if omt_still_ours(live.omt.feeds[i], show) { i += 1; continue }
+        let id = live.omt.feeds[i].id.value
+        OmtPeers.revoke(id)
+        clear_picture(mut live.frames, id)
+        let _ = live.omt.feeds.try_remove(i)
+    }
+    if live.omt_status.is_some() { live.omt_status = describe_omt(live.omt) }
+    i = 0
+    while i < live.srt.feeds.len() {
+        if srt_still_ours(live.srt.feeds[i], show) { i += 1; continue }
+        let id = live.srt.feeds[i].id.value
+        SrtFeeds.revoke(id)
+        clear_picture(mut live.frames, id)
+        let _ = live.srt.feeds.try_remove(i)
+    }
+}
+
+priv fn poll_network(mut live: MediaState, now_ms: u64)
+    needs { OmtPeers, SrtFeeds, freemix.discovery.Responder } {
+    if live.omt_status.is_some() {
+        OmtPeers.pump_once(now_ms)
+        if now_ms >= live.omt_follow_ms {
+            omt_follow_adverts(mut live.omt)
+            live.omt_follow_ms = now_ms.saturating_add(500)
+        }
+    }
+    // Keep reaping children which were still running at revocation.
+    if live.srt_started { SrtFeeds.pump_once(now_ms) }
+}
+
+priv fn publish_omt(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    needs { OmtPeers, PictureRenderer } {
+    if live.omt_status.is_none() { return }
+    if !live.omt.sends.is_empty() {
+        let desk = std.mem.replace<OmtDesk>(mut live.omt, OmtDesk {})
+        omt_send_tick(mut desk, mut live, show, project)
+        live.omt = move desk
+    }
+    live.omt_status = describe_omt(live.omt)
+}

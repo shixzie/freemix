@@ -1,0 +1,306 @@
+namespace freemixd_main
+
+// `OmtPeers` answers from memory here. Nothing opens a socket or announces.
+
+priv struct OmtScript {
+    pictures: Vec<(u64, freemix.types.RawVideo)> = []
+    sounds: Vec<(u64, freemix.types.RawAudio)> = []
+    health: OmtInputHealth = OmtInputHealth { connected: true, generation: 1 }
+    tallies: Vec<(u64, bool, bool)> = []
+    wanted: Vec<(u64, bool, bool)> = []
+    shown: Vec<(u64, i64, u64)> = []
+    played: Vec<(u64, i64, u64)> = []
+    revoked: Vec<u64> = []
+    started: u64 = 0
+    closed: u64 = 0
+}
+
+priv service OmtBook {
+    fn picture(input: u64, picture: freemix.types.RawVideo)
+    fn sound(input: u64, block: freemix.types.RawAudio)
+    fn health(h: OmtInputHealth)
+    fn want(rows: Vec<(u64, bool, bool)>)
+    fn tallies() -> Vec<(u64, bool, bool)>
+    fn shown() -> Vec<(u64, i64, u64)>
+    fn played() -> Vec<(u64, i64, u64)>
+    fn revoked() -> Vec<u64>
+    fn started() -> u64
+    fn take_picture(input: u64) -> Option<freemix.types.RawVideo>
+    fn take_sound(input: u64) -> Option<freemix.types.RawAudio>
+    fn note_tally(input: u64, preview: bool, program: bool)
+    fn note_revoke(input: u64)
+    fn note_start()
+    fn wants(output: u64) -> (bool, bool)
+    fn note_show(output: u64, pts: i64, bytes: u64)
+    fn note_play(output: u64, pts: i64, count: u64)
+    fn current() -> OmtInputHealth
+}
+
+priv layer OmtBook.Memory: OmtBook {
+    let state: std.sync.Mutex<OmtScript> = std.sync.Mutex.new(OmtScript {})
+    fn picture(input: u64, picture: freemix.types.RawVideo) { state.with { mut s => s.pictures.push((input, picture.clone())) } }
+    fn sound(input: u64, block: freemix.types.RawAudio) { state.with { mut s => s.sounds.push((input, block.clone())) } }
+    fn health(h: OmtInputHealth) { state.with { mut s => s.health = h.clone() } }
+    fn want(rows: Vec<(u64, bool, bool)>) { state.with { mut s => s.wanted = rows.clone() } }
+    fn tallies() -> Vec<(u64, bool, bool)> { state.with { mut s => std.mem.take(mut s.tallies) } }
+    fn shown() -> Vec<(u64, i64, u64)> { state.with { mut s => std.mem.take(mut s.shown) } }
+    fn played() -> Vec<(u64, i64, u64)> { state.with { mut s => std.mem.take(mut s.played) } }
+    fn revoked() -> Vec<u64> { state.with { s => s.revoked.clone() } }
+    fn started() -> u64 { state.with { s => s.started } }
+    fn take_picture(input: u64) -> Option<freemix.types.RawVideo> {
+        state.with { mut s =>
+            for i in 0..s.pictures.len() {
+                if s.pictures[i].0 == input && s.pictures.try_remove(i) is .Some(row) { return .Some(row.1.clone()) }
+            }
+            .None
+        }
+    }
+    fn take_sound(input: u64) -> Option<freemix.types.RawAudio> {
+        state.with { mut s =>
+            for i in 0..s.sounds.len() {
+                if s.sounds[i].0 == input && s.sounds.try_remove(i) is .Some(row) { return .Some(row.1.clone()) }
+            }
+            .None
+        }
+    }
+    fn note_tally(input: u64, preview: bool, program: bool) { state.with { mut s => s.tallies.push((input, preview, program)) } }
+    fn note_revoke(input: u64) { state.with { mut s => s.revoked.push(input) } }
+    fn note_start() { state.with { mut s => s.started += 1 } }
+    fn wants(output: u64) -> (bool, bool) {
+        state.with { s =>
+            for (id, video, audio) in s.wanted { if id == output { return (video, audio) } }
+            (false, false)
+        }
+    }
+    fn note_show(output: u64, pts: i64, bytes: u64) { state.with { mut s => s.shown.push((output, pts, bytes)) } }
+    fn note_play(output: u64, pts: i64, count: u64) { state.with { mut s => s.played.push((output, pts, count)) } }
+    fn current() -> OmtInputHealth { state.with { s => s.health.clone() } }
+}
+
+priv layer OmtScripted: OmtPeers needs { OmtBook } {
+    fn start(_launch: OmtLaunch) fails { OmtStartError } { OmtBook.note_start() }
+    fn pump_once(_now_ms: u64) {}
+    fn picture(input: u64) -> Option<freemix.types.RawVideo> { OmtBook.take_picture(input) }
+    fn sound(input: u64) -> Option<freemix.types.RawAudio> { OmtBook.take_sound(input) }
+    fn tally(input: u64, preview: bool, program: bool) { OmtBook.note_tally(input, preview, program) }
+    fn revoke(input: u64) { OmtBook.note_revoke(input) }
+    fn wanted(output: u64) -> (bool, bool) { OmtBook.wants(output) }
+    fn show(output: u64, picture: freemix.types.RawVideo) -> bool {
+        OmtBook.note_show(output, picture.pts_ns, picture.data.len())
+        true
+    }
+    fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
+        OmtBook.note_play(output, pts_ns, samples.len())
+        true
+    }
+    fn input_health(_input: u64) -> OmtInputHealth { OmtBook.current() }
+    fn output_health(_output: u64) -> OmtOutputHealth { OmtOutputHealth { port: 6_400, receivers: 1, program: true } }
+    fn close() {}
+}
+
+priv bundle SimulatedOmt = { OmtBook.Memory, OmtScripted }
+
+priv fn omt_args(words: [str]) -> Result<OmtLaunch, str> {
+    match (try take_omt_options(opt_strings(words))) {
+        .Ok((_, launch)) => .Ok(launch.clone()),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+test "omt peer: launch options approve exact endpoints and never repeat them" {
+    let (rest, l) = take_omt_options(opt_strings([
+        "serve", "--omt-input-quality", "3=high", "--omt-input", "3=192.168.1.20:6400", "--omt-input=4=cam@work (One)@192.168.1.21",
+        "--omt-input-preview", "4", "--omt-discovery", "192.168.1.5:6399", "--omt-output", "program=0.0.0.0:6410",
+        "--omt-output=2=127.0.0.1:6411", "--omt-output-mode", "2=audio", "--omt-output-name", "program=Main = One",
+        "--omt-allow-peer", "192.168.1.9", "--omt-advertise", "--port", "8123",
+    ]))?
+    assert rest == opt_strings(["serve", "--port", "8123"])
+    assert l.inputs[0].port == .Some(6400) && l.inputs[0].quality == .High && !l.inputs[0].preview
+    assert l.inputs[1].name == .Some("cam@work (One)") && l.inputs[1].port.is_none() && l.inputs[1].preview
+    assert l.outputs[0].output == 0 && l.outputs[0].name == "Main = One" && l.outputs[0].mode == .Opaque
+    assert l.outputs[1].name == "Output 2" && l.outputs[1].mode == .Audio && l.advertise && l.allow.len() == 1
+    assert omt_input_ids(l) == [3u64, 4]
+    for bad in [
+        ["--omt-input", "3=camera.local:6400"], ["--omt-input", "3=10.9.8.7:0"], ["--omt-input", "0=10.9.8.7:1"],
+        ["--omt-input", "3=0.0.0.0:6400"], ["--omt-input", "3=224.0.0.1:6400"], ["--omt-input", "3=cam@10.9.8.7"],
+        ["--omt-output", "1=10.9.8.7:6400"], ["--omt-output", "1=127.0.0.1"], ["--omt-allow-peer", "10.9.8.7"],
+        ["--omt-input-preview", "3"], ["--omt-output-mode", "1=loud"], ["--omt-discovery", "10.9.8.7:6399"],
+        ["--omt-input", "--port"], ["--omt-advertise=yes", "x"],
+    ] {
+        assert omt_args(bad) is .Err(message) && !message.contains("10.9.8.7") && !message.contains("camera.local")
+    }
+    let twice = opt_strings(["--omt-output", "1=127.0.0.1:6400", "--omt-output", "2=127.0.0.1:6400"])
+    assert (try take_omt_options(twice)).is_err()
+    let nine: Vec<str> = []
+    for n in 1..=9 {
+        nine.push("--omt-input")
+        nine.push("${n}=10.0.0.1:6400")
+    }
+    assert (try take_omt_options(nine)).is_err()
+}
+
+priv fn omt_sample(red: u8) -> freemix.types.RawVideo { iso_picture(16, red) }
+
+priv fn omt_tone(count: u64, channels: u64, value: f32, pts_ns: i64) -> freemix.types.RawAudio {
+    freemix.types.RawAudio { samples: Vec.filled(count * channels, value), channels, sample_rate: 48_000, pts_ns }
+}
+
+priv fn omt_native(p: freemix.model.Project) -> freemix.daemon_arguments.DaemonConfig {
+    let c = iso_config(p)
+    c.network_inputs = []
+    c
+}
+
+test "omt peer: a project alone opens nothing and approvals must match it" {
+    provide { OmtBook.Memory } { provide { OmtScripted } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let none = prepare_omt(OmtLaunch {}, show, p, .Some(omt_native(p)))?
+        assert none.feeds.is_empty() && OmtBook.started() == 0 && describe_omt(none) is .None
+        let .Ok(launch) = omt_args(["--omt-input", "${id}=10.0.0.4:6400"]) else { assert false; return }
+        assert (try prepare_omt(launch, show, p, .None)).is_err()
+        // The same input may not also be opened from the project's URL.
+        assert (try prepare_omt(launch, show, p, .Some(iso_config(p)))).is_err()
+        let .Ok(camera) = omt_args(["--omt-input", "${p.inputs[0].id.value}=10.0.0.4:6400"]) else { assert false; return }
+        assert (try prepare_omt(camera, show, p, .Some(omt_native(p)))).is_err()
+        let .Ok(output) = omt_args(["--omt-output", "99=127.0.0.1:6400"]) else { assert false; return }
+        assert (try prepare_omt(output, show, p, .Some(omt_native(p)))).is_err()
+        assert OmtBook.started() == 0
+        let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+        assert desk.feeds.len() == 1 && OmtBook.started() == 1
+    } }
+}
+
+test "omt peer: received pictures, sound and tally follow the show and a lost link" {
+    provide { OmtBook.Memory } { provide { OmtScripted } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-input", "${id.value}=10.0.0.4:6400"]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let heard: u64 = 0
+        for n in 0..12 {
+            OmtBook.health(OmtInputHealth { connected: true, generation: 1, pictures: n + 1, sounds: n + 1 })
+            OmtBook.picture(id.value, omt_sample(n.to_u8()))
+            OmtBook.sound(id.value, omt_tone(1_600, 1, 0.5, (n * 33_333_300).to_i64()))
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+            assert frames.len() == 1 && frames[0].frame.data[0] == n.to_u8()
+            for b in blocks {
+                assert b.input == id && b.samples.len() == 3_200 && b.samples[3_199] == b.samples[3_198]
+                heard += 1
+            }
+        }
+        assert heard >= 8 && desk.feeds[0].state == "playing"
+        assert OmtBook.tallies()[0] == (id.value, false, false)
+        // On air through the bus, then only through a cue.
+        show.switcher.mixes[0].program = .Input(id)
+        let quiet: Vec<freemix.live_audio.SourceBlock> = []
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert OmtBook.tallies() == [(id.value, false, true)]
+        show.switcher.mixes[0].program = .Input(p.inputs[0].id)
+        show.switcher.mixes[0].preview = .Some(.Input(id))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert OmtBook.tallies() == [(id.value, true, false)]
+        OmtBook.health(OmtInputHealth { connected: false, generation: 1, fault: .Some("closed"), pictures: 12 })
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert frames.is_empty() && desk.feeds[0].state == "recovering"
+        OmtBook.health(OmtInputHealth { connected: true, generation: 2, pictures: 9, unsupported: 9 })
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert desk.feeds[0].clock is .None && desk.feeds[0].fault == .Some("unsupported_codec")
+        let .Some(report) = describe_omt(desk) else { assert false; return }
+        assert !std.json.encode(report).contains("10.0.0.4") && report.inputs[0].generation == 2
+        // Another source under the same ID was never approved.
+        show.inputs[2].generation += 1
+        OmtBook.picture(id.value, omt_sample(200))
+        omt_receive_tick(mut desk, show, 1_600, mut frames, mut quiet)
+        assert desk.feeds.is_empty() && frames.is_empty() && OmtBook.revoked() == [id.value]
+    } }
+}
+
+test "omt peer: the sound clock rides out jitter and restarts on a jump" {
+    let rate = freemix.types.FPS_30
+    let clock: Option<OmtClock> = .None
+    for n in 0..20 {
+        let wobble: i64 = if n % 2 == 0 { 0 } else { 3_000_000 }
+        omt_push(mut clock, omt_tone(1_600, 6, 0.25, (n * 33_333_333).to_i64() + wobble), rate)
+        let _ = omt_pull(mut clock, 1_600)
+    }
+    assert clock is .Some(c) && c.next == 32_000 && c.left.telemetry().resyncs == 0
+    omt_push(mut clock, omt_tone(1_600, 2, 0.25, -5), rate)
+    assert clock is .Some(d) && d.next == 1_600 && d.anchor_ns == -5
+    omt_push(mut clock, omt_tone(1_600, 2, 0.25, 9_223_372_036_854_775_807), rate)
+    assert clock is .Some(e) && e.next == 1_600
+    let odd = omt_tone(10, 2, 0.5, 0)
+    odd.samples.push(0.5)
+    omt_push(mut clock, odd, rate)
+    assert clock is .Some(f) && f.next == 1_600
+}
+
+test "omt peer: outputs send only what receivers want and keep their own routes" {
+    provide { OmtBook.Memory } { provide { OmtScripted, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        let show = freemix.engine.from_project(p)?
+        p.outputs = [freemix.model.Output {}]
+        p.logical_outputs = [freemix.model.LogicalOutputConfig {
+            slot: freemix.model.LogicalOutputSlot(1), source: .Program, overlays: .Clean,
+        }]
+        let id = p.outputs[0].id.value
+        let .Ok(launch) = omt_args([
+            "--omt-output", "program=127.0.0.1:6400", "--omt-output", "${id}=127.0.0.1:6401", "--omt-output-mode", "${id}=audio",
+        ]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(freemix.daemon_arguments.DaemonConfig.new("show.freemix")))?
+        let live = new_media()
+        omt_send_tick(mut desk, mut live, show, p)
+        assert OmtBook.shown().is_empty() && OmtBook.played().is_empty() && desk.samples == 1_600
+        render_audio(mut live, show, p, [])?
+        OmtBook.want([(0, true, true), (id, true, true)])
+        omt_send_tick(mut desk, mut live, show, p)
+        // The audio-only output never sends a picture, even when asked.
+        assert OmtBook.shown() == [(0, 33_333_333, 1_024)]
+        let played = OmtBook.played()
+        assert played.len() == 2 && played[0].1 == 33_333_333 && played[0].2 == 3_200 && played[1].0 == id
+        assert describe_omt(desk) is .Some(r) && r.outputs.len() == 2 && r.outputs[0].program && !r.outputs[0].advertised
+        close_omt(mut desk)
+        assert describe_omt(desk) is .None
+    } } }
+}
+
+priv layer OmtResponder: freemix.discovery.Responder {
+    let gone: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn local_host() -> str { "MixRoom.local" }
+    fn register(record: freemix.discovery.ServiceRecord) -> u64 fails { freemix.discovery.DiscoveryError } {
+        if record.instance != "MixRoom (Program)" || record.kind != "_omt._tcp" || record.port != 6_400 || !record.txt.is_empty() {
+            fail freemix.discovery.DiscoveryError.InvalidPort
+        }
+        7
+    }
+    fn poll_once(_id: u64) -> freemix.discovery.RecordState {
+        let n = gone.with { mut n => n += 1; n }
+        if n == 1 { .Registered { host: .None } } else { .Failed { error: .Conflict { instance: "taken" } } }
+    }
+    fn withdraw(_id: u64) {}
+}
+
+test "omt peer: only consented outputs beyond this machine are announced" {
+    provide { OmtBook.Memory } { provide { OmtScripted, OmtResponder } {
+        let desk = OmtDesk { sends: [
+            OmtSend { output: 0, route: .Bus(.Program), mode: .Opaque }, OmtSend { output: 2, route: .Bus(.Program), mode: .Opaque },
+        ] }
+        let .Ok(launch) = omt_args([
+            "--omt-output", "program=0.0.0.0:6400", "--omt-output", "2=127.0.0.1:6401", "--omt-allow-peer", "10.0.0.9",
+        ]) else { assert false; return }
+        omt_advertise(mut desk, launch)
+        assert desk.sends[0].advert.is_none()
+        launch.advertise = true
+        omt_advertise(mut desk, launch)
+        assert desk.sends[0].advert == .Some(7) && desk.sends[1].advert.is_none()
+        omt_follow_adverts(mut desk)
+        assert desk.sends[0].advert == .Some(7)
+        omt_follow_adverts(mut desk)
+        assert desk.sends[0].advert.is_none()
+    } }
+}

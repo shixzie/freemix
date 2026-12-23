@@ -1,0 +1,158 @@
+namespace freemixd_main
+
+// The live layer, both hooks and the real hub over byte vectors.
+
+priv struct OmtPipe { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true }
+priv struct OmtPort { id: u64, port: u16, waiting: Vec<u64> = [] }
+priv struct OmtCable { next: u64 = 1, pipes: Vec<OmtPipe> = [], ports: Vec<OmtPort> = [], blocked: u16 = 0 }
+
+priv fn omt_pipe(c: OmtCable, id: u64) -> u64 fails { freemix.network.OmtLinkError } {
+    for i in 0..c.pipes.len() { if c.pipes[i].id == id { return i } }
+    fail freemix.network.OmtLinkError.NotOpen
+}
+
+priv shareable service OmtCables {
+    fn open() -> (u64, u64)
+    fn block(port: u16)
+    fn dial(port: u16) -> u64 fails { freemix.network.OmtLinkError }
+    fn listen(port: u16) -> u64 fails { freemix.network.OmtLinkError }
+    fn port(id: u64) -> u16
+    fn accept(id: u64) -> Option<u64>
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.network.OmtLinkError }
+    fn recv(id: u64, max: u64) -> freemix.network.OmtLinkRead fails { freemix.network.OmtLinkError }
+    fn close(id: u64)
+}
+
+priv layer OmtCables.Memory: OmtCables {
+    let state: std.sync.Mutex<OmtCable> = std.sync.Mutex.new(OmtCable {})
+    /// Open connections' ends, then open listeners.
+    fn open() -> (u64, u64) { state.with { mut c => (c.pipes.len(), c.ports.len()) } }
+    fn block(port: u16) { state.with { mut c => c.blocked = port } }
+    fn dial(port: u16) -> u64 fails { freemix.network.OmtLinkError } {
+        state.with_try { mut c =>
+            for i in 0..c.ports.len() {
+                if c.ports[i].port != port { continue }
+                let id = c.next
+                c.next += 2
+                c.pipes.push(OmtPipe { id, other: id + 1 })
+                c.pipes.push(OmtPipe { id: id + 1, other: id })
+                c.ports[i].waiting.push(id + 1)
+                return id
+            }
+            fail freemix.network.OmtLinkError.Failed
+        }
+    }
+    fn listen(port: u16) -> u64 fails { freemix.network.OmtLinkError } {
+        state.with_try { mut c =>
+            if c.blocked == port { fail freemix.network.OmtLinkError.Failed }
+            let id = c.next
+            c.next += 1
+            c.ports.push(OmtPort { id, port })
+            id
+        }
+    }
+    fn port(id: u64) -> u16 {
+        state.with { mut c =>
+            for p in c.ports { if p.id == id { return p.port } }
+            0
+        }
+    }
+    fn accept(id: u64) -> Option<u64> {
+        state.with { mut c =>
+            for i in 0..c.ports.len() { if c.ports[i].id == id { return c.ports[i].waiting.try_remove(0) } }
+            .None
+        }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.network.OmtLinkError } {
+        state.with_try { mut c =>
+            let i = omt_pipe(c, id)?
+            let to = omt_pipe(c, c.pipes[i].other)?
+            let n = std.num.min<u64>(bytes.len(), 700)
+            c.pipes[to].rx.push_bytes(bytes[0..n])
+            n
+        }
+    }
+    fn recv(id: u64, max: u64) -> freemix.network.OmtLinkRead fails { freemix.network.OmtLinkError } {
+        state.with_try { mut c =>
+            let i = omt_pipe(c, id)?
+            if c.pipes[i].rx.is_empty() { return if c.pipes[i].open { .Idle } else { .Closed } }
+            let n = std.num.min<u64>(max, c.pipes[i].rx.len())
+            let bytes = c.pipes[i].rx[0..n].to_vec()
+            c.pipes[i].rx = c.pipes[i].rx[n..c.pipes[i].rx.len()].to_vec()
+            .Data { bytes }
+        }
+    }
+    fn close(id: u64) {
+        state.with { mut c =>
+            c.pipes.retain { p => p.id != id }
+            c.ports.retain { p => p.id != id }
+            for p in mut c.pipes { if p.other == id { p.open = false } }
+        }
+    }
+}
+
+priv layer OmtCabled: freemix.network.OmtLink needs { OmtCables } {
+    fn dial(address: std.sys.SocketAddr) -> u64 fails { freemix.network.OmtLinkError } { OmtCables.dial(address.port())? }
+    fn connected(_id: u64) -> bool fails { freemix.network.OmtLinkError } { true }
+    fn listen(address: std.sys.SocketAddr) -> u64 fails { freemix.network.OmtLinkError } { OmtCables.listen(address.port())? }
+    fn port(listener: u64) -> u16 fails { freemix.network.OmtLinkError } { OmtCables.port(listener) }
+    fn accept(listener: u64) -> Option<freemix.network.OmtArrival> fails { freemix.network.OmtLinkError } {
+        let .Some(id) = OmtCables.accept(listener) else { return .None }
+        .Some(freemix.network.OmtArrival { id, peer: .None })
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { freemix.network.OmtLinkError } { OmtCables.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> freemix.network.OmtLinkRead fails { freemix.network.OmtLinkError } { OmtCables.recv(id, max_bytes)? }
+    fn close(id: u64) { OmtCables.close(id) }
+}
+
+test "omt peer: the live layer carries Program back into an input with sound and tally" {
+    provide { OmtCables.Memory, freemix.metal.MetalCompositor.Unavailable } {
+        provide { OmtCabled, PictureRenderer.Local } {
+            provide { OmtPeers.Live("studio") } {
+                let p = iso_project()?
+                let show = freemix.engine.from_project(p)?
+                let id = p.inputs[2].id
+                let .Ok(launch) = omt_args([
+                    "--omt-input", "${id.value}=127.0.0.1:6400", "--omt-output", "program=127.0.0.1:6400",
+                ]) else { assert false; return }
+                let desk = prepare_omt(launch, show, p, .Some(omt_native(p)))?
+                // Bars need no camera, so Program can be rendered here.
+                show.switcher.mixes[0].program = .Input(p.inputs[3].id)
+                show.switcher.mixes[0].preview = .Some(.Input(id))
+                let live = new_media()
+                render_audio(mut live, show, p, [])?
+                let frames: Vec<freemix.render.SourceFrame> = []
+                let heard: u64 = 0
+                for n in 0..12 {
+                    for k in 0..3 { OmtPeers.pump_once(n * 33 + k) }
+                    omt_send_tick(mut desk, mut live, show, p)
+                    for k in 3..6 { OmtPeers.pump_once(n * 33 + k) }
+                    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+                    omt_receive_tick(mut desk, show, 1_600, mut frames, mut blocks)
+                    heard += blocks.len()
+                }
+                assert frames.len() == 1 && frames[0].input == id.value && frames[0].frame.data.len() == 1_024
+                assert heard >= 6 && desk.feeds[0].state == "playing"
+                let .Some(report) = describe_omt(desk) else { assert false; return }
+                assert report.outputs[0].receivers == 1 && report.outputs[0].preview && !report.outputs[0].program
+                assert report.inputs[0].generation == 1 && report.inputs[0].corrupt == 0
+                close_omt(mut desk)
+            }
+            assert OmtCables.open() == (0, 0)
+        }
+    }
+}
+
+test "omt peer: one refused listener closes the others" {
+    provide { OmtCables.Memory } { provide { OmtCabled } { provide { OmtPeers.Live("studio") } {
+        let .Ok(launch) = omt_args(["--omt-output", "1=127.0.0.1:6400", "--omt-output", "2=127.0.0.1:6401"]) else { assert false; return }
+        OmtCables.block(6_401)
+        assert (try OmtPeers.start(launch)) is .Err(.Listen)
+        assert OmtCables.open() == (0, 0)
+        OmtCables.block(0)
+        OmtPeers.start(launch)?
+        assert OmtPeers.output_health(2).port == 6_401 && OmtCables.open() == (0, 2)
+        OmtPeers.close()
+        assert OmtCables.open() == (0, 0)
+    } } }
+}

@@ -1,0 +1,305 @@
+namespace freemix.browser
+
+// Everything that decides which program runs, for which input, and what its
+// page may reach. All of it comes from the operator's launch options. Nothing
+// here is read from a project, and errors never repeat a URL or a path.
+
+pub const BROWSER_MAX_ISOLATES: u64 = 8
+/// Pictures queued or arriving across all isolates.
+pub const BROWSER_MAX_PICTURE_BYTES: u64 = 536_870_912
+priv const PICTURES_HELD: u64 = 3
+/// Further hosts one page may be granted.
+pub const BROWSER_MAX_HOSTS: u64 = 16
+
+@derive(Eq, Show)
+pub enum BrowserIsolateError {
+    /// Not an absolute, regular, executable file that only its owner can change.
+    Program
+    Duplicate { input: u64 }
+    Unknown { input: u64 }
+    Capacity
+    InvalidGrant { input: u64, reason: str }
+    /// The network policy refuses this URL or the custom CSS.
+    Policy { input: u64 }
+    InteractionDisabled
+    OutOfBounds
+    InvalidEvent
+    /// The page is not running.
+    NotReady
+    /// The helper is not reading its input.
+    Busy
+}
+
+/// A checked executable. Only `grant_browser_program` makes one.
+@derive(Eq)
+pub struct BrowserProgram {
+    priv path: str
+    priv stamp: std.sys.Stat
+}
+
+priv fn trusted_program(path: str, stamp: std.sys.Stat) -> bool {
+    // No set-id bits, and not writable by group or others.
+    path.starts_with("/") && !path.contains("/../") && stamp.kind == .File && stamp.file_id().is_some() &&
+        stamp.mode & 0o111 != 0 && stamp.mode & 0o6022 == 0
+}
+
+/// Pins the executable the operator named. Its directories must be trusted too.
+pub fn grant_browser_program(path: str) -> BrowserProgram needs { std.sys.Fs } fails { BrowserIsolateError } {
+    let .Ok(stamp) = (try std.sys.Fs.lstat(path)) else { fail BrowserIsolateError.Program }
+    if !trusted_program(path, stamp) { fail BrowserIsolateError.Program }
+    BrowserProgram { path: path.clone(), stamp }
+}
+
+/// One page for one input. It can hold access tokens, so it has no Show.
+@derive(Eq)
+pub struct BrowserGrant {
+    pub input: u64
+    pub url: str
+    pub config: SurfaceConfig
+    pub rate: freemix.types.FrameRate
+    pub audio: bool = false
+    /// Further hosts the page may use, as `HostPattern` text. Its own is implied.
+    pub hosts: Vec<str> = []
+    /// Lets the page reach this machine and the local network.
+    pub allow_private: bool = false
+    /// Per navigation, and again every minute after it.
+    pub network: NetworkLimits = NetworkLimits {
+        max_requests_per_navigation: 1024, max_response_bytes: 268_435_456, max_redirects: 8
+    }
+}
+
+priv fn web_document(url: NormalizedUrl) -> bool { url.scheme() == "https" || url.scheme() == "http" }
+
+/// Local files, script URLs and unlisted hosts stay refused under every grant.
+priv fn grant_policy(grant: BrowserGrant) -> NetworkPolicy fails { NetworkPolicyError } {
+    let navigation = NavigationPolicy.new()
+    navigation.grant(.Scheme("wss"))
+    if grant.hosts.len() > BROWSER_MAX_HOSTS { fail NetworkPolicyError.HostRuleLimit { maximum: BROWSER_MAX_HOSTS } }
+    if grant.allow_private {
+        navigation.grant(.PrivateNetwork)
+        navigation.grant(.Scheme("ws"))
+    }
+    let hosts = HostRules.new(HOST_RULES_DEFAULT_MAX)
+    let url = NormalizedUrl.parse(grant.url, DEFAULT_MAX_URL_BYTES)?
+    if url.host() is .Some(host) { let _ = hosts.allow(UrlHost.text(host))? }
+    for pattern in grant.hosts { let _ = hosts.allow(pattern)? }
+    NetworkPolicy.new(navigation, hosts)
+}
+
+priv fn picture_bytes(config: SurfaceConfig) -> u64 { config.dimensions.width * config.dimensions.height * 4 }
+
+priv fn check_grant(grant: BrowserGrant, limits: BrowserLimits) -> NetworkPolicy fails { BrowserIsolateError } {
+    let input = grant.input
+    if input == 0 { fail BrowserIsolateError.InvalidGrant { input, reason: "input" } }
+    let d = grant.config.dimensions
+    if d.width == 0 || d.height == 0 || (try grant.config.validate(limits)).is_err() {
+        fail BrowserIsolateError.InvalidGrant { input, reason: "size or CSS" }
+    }
+    let r = grant.rate
+    if r.num == 0 || r.den == 0 || r.num > 1_000_000 || r.den > 1_000_000 {
+        fail BrowserIsolateError.InvalidGrant { input, reason: "frame rate" }
+    }
+    let policy = grant_policy(grant) catch { _ => fail BrowserIsolateError.Policy { input } }
+    let url = policy.check(grant.url) catch { _ => fail BrowserIsolateError.Policy { input } }
+    if !web_document(url) { fail BrowserIsolateError.Policy { input } }
+    check_look(policy, grant.config, limits, input)?
+    policy
+}
+
+/// The config may have been decoded rather than built, so its CSS is parsed again.
+priv fn check_look(policy: NetworkPolicy, config: SurfaceConfig, limits: BrowserLimits, input: u64)
+    fails { BrowserIsolateError } {
+    let .Some(text) = config.custom_css() else { return }
+    let css = CustomCss.parse(text, limits) catch { _ => fail BrowserIsolateError.InvalidGrant { input, reason: "CSS" } }
+    let _ = policy.check_css(css) catch { _ => fail BrowserIsolateError.Policy { input } }
+}
+
+@derive(Eq, Show)
+pub struct BrowserOptionError { pub message: str }
+
+@derive(Eq)
+priv struct BrowserPage {
+    input: u64
+    /// What the command line shows: no credentials, query or fragment.
+    url: str = ""
+    file: Option<str> = .None
+    /// The whole address read from `file`.
+    secret: Option<str> = .None
+    css: Option<str> = .None
+    hosts: Vec<str> = []
+    chosen: bool = false
+    audio: bool = false
+    interactive: bool = false
+    solid: bool = false
+    refresh: bool = false
+    lan: bool = false
+    zoom: u16 = 100
+}
+
+/// Launch options for browser inputs. It has no Show, because it holds URLs.
+@derive(Eq)
+pub struct BrowserLaunch {
+    priv helper: Option<str>
+    priv pages: Vec<BrowserPage>
+}
+
+pub fn BrowserLaunch.new() -> BrowserLaunch { BrowserLaunch { helper: .None, pages: [] } }
+
+pub fn BrowserLaunch.is_empty(launch: BrowserLaunch) -> bool { launch.helper.is_none() && launch.pages.is_empty() }
+
+pub fn BrowserLaunch.inputs(launch: BrowserLaunch) -> Vec<u64> { launch.pages.map { p => p.input } }
+
+pub fn BrowserLaunch.helper(launch: BrowserLaunch) -> Option<str> { launch.helper.clone() }
+
+/// The public address of an input's page, without anything its page file adds.
+pub fn BrowserLaunch.page_url(launch: BrowserLaunch, input: u64) -> Option<str> {
+    for page in launch.pages { if page.input == input { return .Some(page.url.clone()) } }
+    .None
+}
+
+/// The file that holds an input's whole address. The caller checks who can read
+/// it, then passes its text to `set_page_address`.
+pub fn BrowserLaunch.page_file(launch: BrowserLaunch, input: u64) -> Option<str> {
+    for page in launch.pages { if page.input == input { return page.file.clone() } }
+    .None
+}
+
+pub fn BrowserLaunch.style_file(launch: BrowserLaunch, input: u64) -> Option<str> {
+    for page in launch.pages { if page.input == input { return page.css.clone() } }
+    .None
+}
+
+/// Adds the private query or fragment. The rest must be the public address exactly.
+pub fn BrowserLaunch.set_page_address(mut launch: BrowserLaunch, input: u64, full: str) fails { BrowserIsolateError } {
+    for i in 0..launch.pages.len() {
+        if launch.pages[i].input != input { continue }
+        let public = launch.pages[i].url.clone()
+        let extra = strip_prefix_opt(full, public) ?? ""
+        if public.len() == 0 || !(extra.starts_with("?") || extra.starts_with("#")) {
+            fail BrowserIsolateError.InvalidGrant { input, reason: "the page file does not match --allow-browser" }
+        }
+        launch.pages[i].secret = .Some(full.clone())
+        return
+    }
+    fail BrowserIsolateError.Unknown { input }
+}
+
+pub const BROWSER_OPTION_HELP: str = "  --browser-helper FILE          absolute path of a FreeMix browser helper to run for browser inputs\n  --allow-browser ID=URL         show this http or https page as input ID, without credentials or a query\n  --browser-page-file ID=FILE    private file (mode 0600) with the whole address, for a page whose\n                                query or fragment holds a secret\n  --browser-options ID=LIST      any of audio, interactive, opaque, refresh, private and zoom=25..500\n                                (private lets the page reach this machine and the local network)\n  --browser-allow-host ID=HOST   another host the page may use, or *.example.com (repeatable)\n  --browser-css ID=FILE          custom CSS for the page\n"
+
+pub fn is_browser_option(name: str) -> bool {
+    name == "--browser-helper" || name == "--allow-browser" || name == "--browser-options" || name == "--browser-page-file" ||
+        name == "--browser-allow-host" || name == "--browser-css"
+}
+
+priv fn bad_option(message: str) fails { BrowserOptionError } { fail BrowserOptionError { message: message.clone() } }
+
+/// The page of `input`, added if an earlier option has not named it yet.
+priv fn page_index(mut launch: BrowserLaunch, input: u64) -> u64 fails { BrowserOptionError } {
+    for i in 0..launch.pages.len() { if launch.pages[i].input == input { return i } }
+    if launch.pages.len() >= BROWSER_MAX_ISOLATES { bad_option("at most ${BROWSER_MAX_ISOLATES} browser inputs")? }
+    launch.pages.push(BrowserPage { input })
+    launch.pages.len() - 1
+}
+
+priv fn page_options(mut page: BrowserPage, list: str) fails { BrowserOptionError } {
+    if page.chosen { bad_option("duplicate --browser-options for input ${page.input}")? }
+    page.chosen = true
+    for word in split_char(list, 44) {
+        match word {
+            "audio" => page.audio = true,
+            "interactive" => page.interactive = true,
+            "opaque" => page.solid = true,
+            "refresh" => page.refresh = true,
+            "private" => page.lan = true,
+            _ => {
+                let percent = parse_u16_opt(strip_prefix_opt(word, "zoom=") ?? "") ?? 0
+                if (try Zoom.new(percent)).is_err() {
+                    bad_option("--browser-options takes audio, interactive, opaque, refresh, private and zoom=25..500")?
+                }
+                page.zoom = percent
+            }
+        }
+    }
+}
+
+/// One `is_browser_option` with its value, which no error repeats.
+pub fn browser_option(mut launch: BrowserLaunch, name: str, value: str) fails { BrowserOptionError } {
+    if name == "--browser-helper" {
+        if launch.helper.is_some() { bad_option("duplicate --browser-helper")? }
+        if !value.starts_with("/") || value.ends_with("/") { bad_option("--browser-helper needs an absolute file path")? }
+        launch.helper = .Some(value.clone())
+        return
+    }
+    let at = find_byte(value, 61) ?? 0
+    if at == 0 || at + 1 >= value.len() { bad_option("${name} needs ID=VALUE")? }
+    let input = parse_u64_opt(slice_owned(value, 0, at)) ?? 0
+    let rest = slice_owned(value, at + 1, value.len())
+    if input == 0 || input > 4_294_967_295 || rest.len() == 0 { bad_option("${name} needs ID=VALUE")? }
+    let i = page_index(mut launch, input)?
+    if name == "--allow-browser" {
+        if launch.pages[i].url.len() > 0 { bad_option("duplicate --allow-browser for input ${input}")? }
+        // Other local users can read a process's arguments.
+        if rest.contains("@") || rest.contains("?") || rest.contains("#") {
+            bad_option("--allow-browser takes no credentials, query or fragment; use --browser-page-file")?
+        }
+        launch.pages[i].url = rest
+    } else if name == "--browser-page-file" {
+        if launch.pages[i].file.is_some() { bad_option("duplicate --browser-page-file for input ${input}")? }
+        if !rest.starts_with("/") { bad_option("--browser-page-file needs an absolute path")? }
+        launch.pages[i].file = .Some(rest)
+    } else if name == "--browser-options" {
+        page_options(mut launch.pages[i], rest)?
+    } else if name == "--browser-allow-host" {
+        if (try HostPattern.parse(rest)).is_err() { bad_option("--browser-allow-host needs a host or *.example.com")? }
+        if launch.pages[i].hosts.len() >= BROWSER_MAX_HOSTS { bad_option("at most ${BROWSER_MAX_HOSTS} more hosts for input ${input}")? }
+        launch.pages[i].hosts.push(rest)
+    } else if name == "--browser-css" {
+        if launch.pages[i].css.is_some() { bad_option("duplicate --browser-css for input ${input}")? }
+        launch.pages[i].css = .Some(rest)
+    } else { bad_option("unknown browser option")? }
+}
+
+/// After every option is known. `native` is whether real media was requested.
+pub fn check_browser_launch(launch: BrowserLaunch, native: bool) fails { BrowserOptionError } {
+    if launch.is_empty() { return }
+    if !native { bad_option("browser inputs require --native-media")? }
+    if launch.helper.is_none() { bad_option("--allow-browser requires --browser-helper")? }
+    if launch.pages.is_empty() { bad_option("--browser-helper requires --allow-browser")? }
+    for page in launch.pages {
+        if page.url.len() == 0 { bad_option("browser input ${page.input} needs --allow-browser")? }
+    }
+}
+
+priv fn page_grant(page: BrowserPage, size: freemix.types.VideoDimensions, rate: freemix.types.FrameRate)
+    -> BrowserGrant needs { std.sys.Fs } fails { BrowserIsolateError } {
+    let input = page.input
+    if page.file.is_some() && page.secret.is_none() {
+        fail BrowserIsolateError.InvalidGrant { input, reason: "the page file has not been read" }
+    }
+    let limits = default_browser_limits()
+    let config = SurfaceConfig.new(size)
+    config.transparent_background = !page.solid
+    config.refresh_on_activate = page.refresh
+    config.interaction = if page.interactive { .Enabled } else { .Disabled }
+    config.zoom = Zoom.new(page.zoom) catch { _ => fail BrowserIsolateError.InvalidGrant { input, reason: "zoom" } }
+    if page.css is .Some(path) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limits.max_css_bytes) catch {
+            _ => fail BrowserIsolateError.InvalidGrant { input, reason: "cannot read CSS" },
+        }
+        let text = bytes.to_str() catch { _ => fail BrowserIsolateError.InvalidGrant { input, reason: "CSS" } }
+        config.set_custom_css(.Some(text), limits) catch { _ => fail BrowserIsolateError.InvalidGrant { input, reason: "CSS" } }
+    }
+    BrowserGrant {
+        input, url: if page.secret is .Some(full) { full.clone() } else { page.url.clone() }, config, rate, audio: page.audio, hosts: page.hosts.clone(), allow_private: page.lan,
+    }
+}
+
+/// Checks the program and admits every page. No process starts until `update`
+/// asks for an input. None when there are no browser options.
+pub fn open_browser_isolates(launch: BrowserLaunch, size: freemix.types.VideoDimensions, rate: freemix.types.FrameRate)
+    -> Option<BrowserIsolates> needs { std.sys.Fs } fails { BrowserIsolateError } {
+    let .Some(path) = launch.helper else { return .None }
+    let out = BrowserIsolates.new(grant_browser_program(path)?)
+    for page in launch.pages { out.admit(page_grant(page, size, rate)?)? }
+    .Some(move out)
+}
