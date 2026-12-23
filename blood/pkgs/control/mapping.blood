@@ -90,6 +90,7 @@ fn playlist_operation_to_engine(
     now_frame: u64,
 ) -> Result<freemix.engine.PlaylistOperation, ControlRefusal> {
     match operation {
+        .Set { .. } => .Err(ControlRefusal.invalid("operation", "playlist_edit", "expected a playlist transport command")),
         .Start { at, from } => match at {
             .Now => match from {
                 .None => .Ok(freemix.engine.PlaylistOperation.Start),
@@ -452,6 +453,9 @@ pub fn command_payload_to_engine_plan(
             "paged_unsupported",
             "paged input navigation is not supported by this engine",
         )),
+        .Playlist { operation: .Set { loop_mode, entries } } => {
+            .Ok(ControlCommandPlan { commands: [playlist_edit(loop_mode, entries)?] })
+        }
         .Playlist { operation } => {
             match playlist_operation_to_engine(operation.clone(), now_frame) {
                 .Err(error) => return .Err(error),
@@ -638,6 +642,7 @@ pub fn payload_required_action(
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,

@@ -1,0 +1,59 @@
+namespace freemix.protocol
+
+priv fn playlist_wire_row(id: u64) -> WirePlaylistEntry {
+    WirePlaylistEntry { id, input: WireInputId { value: std.u64.MAX }, duration_frames: MAX_PLAYLIST_ENTRY_FRAMES,
+        effect: .Stinger { slot: 8 }, transition_frames: 3600 }
+}
+
+test "playlist wire: widest complete sheet fits the edit, follow-up record and escaped durable batch" {
+    let rows: Vec<WirePlaylistEntry> = []
+    for i in 0..256 { rows.push(playlist_wire_row(std.u64.MAX - i)) }
+    let cmd = media_command(.Playlist { operation: .Set { loop_mode: .One, entries: rows.clone() } })
+    let client = ClientMessage.Command(cmd)
+    assert decode_client_line(encode_client_line(client)?)? == client
+    let playlist = PlaylistStatus { entries: rows.clone(), loop_mode: .All, frame: 8_000_000_000,
+        state: .Playing { entry: std.u64.MAX, take: std.u64.MAX - 1, cycle: std.u64.MAX - 2, started_frame: 7_999_999_999 } }
+    let state = ServerMessage.PlaylistState(PlaylistStateMessage { revision: std.u64.MAX, playlist: playlist.clone() })
+    assert decode_server_line(encode_server_line(state)?)? == state
+    let event = EventPayload.PlaylistChanged { playlist, program: id1(), preview: id2() }
+    let batch = ServerMessage.DurableEventBatch(DurableEventBatch {
+        cursor: ResumeCursor { server: test_server(), revision: std.u64.MAX },
+        events: [DurableEvent { sequence: 0, event_type: event.kind(), payload: std.json.encode(event) }],
+    })
+    let record = encode_server_line(batch)?
+    assert record.len() < MAX_LINE_BYTES - 4_096
+    assert decode_server_line(record)? == batch
+    rows.push(playlist_wire_row(1))
+    assert (try validate_playlist_entries(rows)).is_err()
+}
+
+test "playlist wire: reject duplicate or zero ids, time overflow, invalid effects and forged positions" {
+    let row = playlist_wire_row(7)
+    let bad: Vec<WirePlaylistEntry> = [
+        playlist_wire_row(0), WirePlaylistEntry { input: WireInputId { value: 0 }, ..row },
+        WirePlaylistEntry { duration_frames: 0, ..row }, WirePlaylistEntry { duration_frames: 604800001, ..row },
+        WirePlaylistEntry { transition_frames: 3601, ..row }, WirePlaylistEntry { transition_frames: 0, ..row },
+        WirePlaylistEntry { duration_frames: 3599, ..row }, WirePlaylistEntry { effect: .Cut, ..row },
+        WirePlaylistEntry { effect: .Stinger { slot: 9 }, ..row }, WirePlaylistEntry { effect: .Stinger { slot: 0 }, ..row },
+    ]
+    for entry in bad {
+        let op = PlaylistOperation.Set { loop_mode: .Off, entries: [entry] }
+        assert (try media_command(.Playlist { operation: op }).validate()).is_err()
+    }
+    assert (try validate_playlist_entries([row, row])).is_err()
+    for op in [PlaylistOperation.Jump { entry: 0 }, .Start { at: .Now, from: .Some(0) },
+        .Start { at: .At { frame: std.u64.MAX }, from: .None }, .Start { at: .After { frames: std.u64.MAX }, from: .None }] {
+        assert (try op.validate()).is_err()
+    }
+    for state in [PlaylistRunState.Playing { entry: 7, take: 3, cycle: 0, started_frame: 0 },
+        .Playing { entry: 7, take: 0, cycle: 0, started_frame: 1 }, .Finished { last: .Some(8) },
+        .Paused { entry: 7, take: 1, cycle: 0, elapsed_frames: row.duration_frames },
+        .Armed { start_frame: row.duration_frames, from: .None }] {
+        let p = PlaylistStatus { frame: row.duration_frames, entries: [row], state }
+        assert (try p.validate()).is_err()
+        let event = EventPayload.PlaylistChanged { playlist: p, program: id1(), preview: id2() }
+        let batch = DurableEventBatch { cursor: ResumeCursor { server: test_server(), revision: 1 },
+            events: [DurableEvent { sequence: 0, event_type: "playlist_changed", payload: std.json.encode(event) }] }
+        assert (try batch.validate()).is_err()
+    }
+}

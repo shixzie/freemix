@@ -255,6 +255,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         .MultiviewFrame(f) => .Telemetry(.MultiviewFrame(f.slot, f.view == .Confidence))
         .HandshakeResponse(_)
         | .Snapshot(_)
+        | .PlaylistState(_)
         | .Event(_)
         | .RevisionDelta(_)
         | .DurableEventBatch(_)

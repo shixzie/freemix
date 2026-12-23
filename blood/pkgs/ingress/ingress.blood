@@ -26,6 +26,7 @@ pub enum InitialSync {
 pub struct HandshakeReply {
     pub response: freemix.protocol.HandshakeResponse,
     pub initial: Option<InitialSync>,
+    pub playlist: Option<freemix.protocol.PlaylistStateMessage> = .None,
 }
 
 /// Bounded pull page of retained durable event batches after a client revision.

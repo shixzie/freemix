@@ -200,6 +200,7 @@ pub struct CommandRecord {
 @derive(Copy, Eq, Show)
 pub enum Intake {
     Handshake
+    SnapshotPending
     SnapshotApplied
     EventApplied
     DeltaApplied

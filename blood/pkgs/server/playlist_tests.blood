@@ -1,0 +1,34 @@
+namespace freemix.server
+
+test "playlist handshake: announce exactly one reliable playlist after a matching snapshot" {
+    for i in 0..4 {
+        let core = ready_core(test_config())?
+        let admission = admit_session(mut core, .Some(RoleGrant { principal_id: 7, max_role: .Viewer }), 0)?
+        let index = find_session_index(core, admission.session_id) ?? 0
+        let _ = prepare_handshake(mut core, index, test_handshake_request(.Viewer), 1)
+        let snapshot = test_snapshot()
+        snapshot.playlist_follows = i != 3
+        let message = freemix.protocol.PlaylistStateMessage {
+            revision: if i == 2 { 9 } else { 7 }, playlist: freemix.protocol.PlaylistStatus { loop_mode: .All },
+        }
+        let reply = freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: .Viewer, permissions: [],
+                capabilities: test_caps(), server: test_server_identity(), current_revision: 7,
+                outcome: .Snapshot { reason: .NoCursor },
+            },
+            initial: .Some(.SnapshotData(snapshot.clone())),
+            playlist: if i == 1 { .None } else { .Some(message.clone()) },
+        }
+        let state = complete_handshake(mut core, index, reply, 2)
+        let batch = take_outbound(mut core, admission.session_id)
+        if i == 0 {
+            assert state == .Active && batch.lines.len() == 3
+            assert decode_server_message_line(batch.lines[1]) == .Snapshot(snapshot)
+            assert decode_server_message_line(batch.lines[2]) == .PlaylistState(message)
+        } else {
+            assert state != .Active && batch.lines.len() == 1
+            assert decode_server_message_line(batch.lines[0]) is .HandshakeResponse(r) && r.outcome is .Rejected { .. }
+        }
+    }
+}

@@ -172,6 +172,9 @@ pub fn engine_event_to_payload_in(
     event: freemix.engine.EngineEvent,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
+        .PlaylistChanged | .PlaylistEntryChanged { .. } => .Some(.PlaylistChanged {
+            playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
+        }),
         .SecondaryMixChanged { number } => .Some(bank_change(show, number)),
         .Switcher(.StingerConfigured { .. }) | .Switcher(.StingerRemoved { .. }) | .Switcher(.StingerPreloadChanged { .. }) =>
             .Some(.StingerSlotsChanged { stingers: stinger_statuses(show), states: secondary_states(show) }),

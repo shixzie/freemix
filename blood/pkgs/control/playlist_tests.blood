@@ -11,7 +11,69 @@ priv fn scheduled_project() -> freemix.model.Project fails { freemix.model.Model
 }
 
 priv fn pl_command(id: str, operation: freemix.protocol.PlaylistOperation) -> freemix.protocol.CommandMessage {
-    pc_cmd(id, id, .Playlist { operation })
+    pc_cmd(id, id, .Playlist { operation: operation.clone() })
+}
+
+test "playlist control: editors replace a complete stopped sheet, operators take it and viewers resume changes" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = pc_config("sheet.freemix")
+        let core = ControlCore.from_project(config, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let viewer = pc_caller(.Viewer)
+        let editor = pc_caller(.Graphics)
+        let operator = pc_caller(.Operator)
+        let empty = control_handshake_core(core, viewer, at_request(.Viewer))
+        assert empty.playlist.is_none() && empty.initial is .Some(.SnapshotData(s)) && !s.playlist_follows
+        let entries: Vec<freemix.protocol.WirePlaylistEntry> = []
+        for effect in [freemix.protocol.PlaylistEffect.Cut, .Fade, .AlphaFade, .Zoom, .Slide, .Wipe, .Stinger { slot: 7 }] {
+            entries.push(freemix.protocol.WirePlaylistEntry {
+                id: std.u64.MAX - entries.len(), input: pc_id(3), duration_frames: 4,
+                transition_frames: if effect == .Cut { 0 } else { 3 }, effect,
+            })
+        }
+        let edit = pl_command("edit", .Set { loop_mode: .All, entries: entries.clone() })
+        assert refusal_of(control_submit_at(mut core, operator, edit, 0)?) == "forbidden"
+        assert refusal_of(control_submit_at(mut core, viewer, edit, 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, editor, edit, 2)?) == 1
+        assert core.show().history.undo.is_empty()
+        let late = control_handshake_core(core, viewer, at_request(.Viewer))
+        let .Some(.SnapshotData(snapshot)) = late.initial else { assert false; return }
+        let .Some(message) = late.playlist else { assert false; return }
+        assert message.matches(snapshot) && message.playlist.entries == entries && message.playlist.loop_mode == .All
+        assert message.playlist == playlist_status(core.project_template.playlist)
+        let source = pc_cmd("remove", "remove", .RemoveInput { input: pc_id(3) })
+        assert control_submit_at(mut core, editor, source, 3)? is .Rejected { .. }
+        let start = pl_command("go", .Start { at: .Now, from: .Some(std.u64.MAX) })
+        assert control_submit_at(mut core, operator, start, 4)? is .Accepted { revision: 2, scheduled_frame: .Some(1), .. }
+        let clear = pl_command("clear", .Set { loop_mode: .Off, entries: [] })
+        assert control_submit_at(mut core, editor, clear, 5)? is .Rejected { .. }
+        let req = at_request(.Viewer)
+        req.resume_cursor = .Some(freemix.protocol.ResumeCursor { server: core.server.clone(), revision: 1 })
+        let resume = control_handshake_core(core, viewer, req)
+        assert resume.playlist.is_none()
+        let .Some(.ResumeBatches(batches)) = resume.initial else { assert false; return }
+        assert batches.len() == 1
+        batches[0].validate()?
+        let found = 0u64
+        for event in batches[0].events {
+            if event.event_type != "playlist_changed" { continue }
+            let .PlaylistChanged { playlist, program, preview } = std.json.decode<freemix.protocol.EventPayload>(event.payload)?
+                else { assert false; return }
+            assert playlist.entries == entries && playlist.frame == 1
+            assert playlist.state == .Playing { entry: std.u64.MAX, take: 1, cycle: 0, started_frame: 1 }
+            assert program == pc_id(3) && preview == pc_id(1)
+            found += 1
+        }
+        assert found == 1
+        let _ = tick_control(mut core, 5, 165)
+        assert core.revision() == 3 && core.batches[2].events[0].event_type == "playlist_changed"
+        let restarted = recover_control_core(config, "sheet.freemix")?
+        assert restarted.show().playlist == core.show().playlist
+        assert pc_accepted_revision(control_submit_at(mut restarted, operator, pl_command("stop", .Stop), 166)?) == 4
+        assert pc_accepted_revision(control_submit_at(mut restarted, editor,
+            pl_command("clear-again", .Set { loop_mode: .Off, entries: [] }), 167)?) == 5
+        assert !restarted.snapshot().playlist_follows
+    }
 }
 
 test "playlist clock: a journal failure holds Program, retries at the scheduled offset and recovers the intended fade" {

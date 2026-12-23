@@ -744,9 +744,12 @@ pub fn fail_handshake(
 priv fn initial_sync_is_valid(
     initial: freemix.ingress.InitialSync,
     response: freemix.protocol.HandshakeResponse,
+    playlist: Option<freemix.protocol.PlaylistStateMessage>,
 ) -> bool {
     match initial {
         .SnapshotData(snapshot) => {
+            if !(response.outcome is .Snapshot { .. }) || snapshot.playlist_follows != playlist.is_some() { return false }
+            if playlist is .Some(message) && !message.matches(snapshot) { return false }
             if !snapshot.engine.matches_server(response.server) {
                 return false
             }
@@ -762,6 +765,7 @@ priv fn initial_sync_is_valid(
             valid
         }
         .ResumeBatches(batches) => {
+            if playlist.is_some() || !(response.outcome is .Resume { .. }) { return false }
             for batch in batches {
                 if batch.cursor.revision > response.current_revision {
                     return false
@@ -813,7 +817,7 @@ pub fn complete_handshake(
         .Snapshot { .. } | .Resume { .. } => {
             match reply.initial.clone() {
                 .Some(initial) => {
-                    if !initial_sync_is_valid(initial, reply.response.clone()) {
+                    if !initial_sync_is_valid(initial, reply.response.clone(), reply.playlist) {
                         let error = freemix.protocol.StructuredError.new(
                             "invalid_authority_reply",
                             "authority returned an inconsistent initial sync",
@@ -822,7 +826,12 @@ pub fn complete_handshake(
                         return reject_handshake_at(mut core, index, effective, error, now_ms)
                     }
                 }
-                .None => ()
+                .None => if reply.playlist.is_some() {
+                    let error = freemix.protocol.StructuredError.new(
+                        "invalid_authority_reply", "unexpected playlist without a snapshot", false,
+                    )
+                    return reject_handshake_at(mut core, index, effective, error, now_ms)
+                }
             }
             let response = freemix.protocol.HandshakeResponse {
                 protocol: reply.response.protocol,
@@ -875,6 +884,9 @@ pub fn complete_handshake(
                         freemix.protocol.ServerMessage.Snapshot(snapshot.clone()),
                         now_ms,
                     )
+                    if reply.playlist is .Some(message) && core.sessions[index].state == .Active {
+                        let _ = enqueue_server_message_at(mut core, index, .PlaylistState(message.clone()), now_ms)
+                    }
                 }
                 .Some(.ResumeBatches(batches)) => {
                     for batch in batches {

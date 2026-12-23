@@ -837,6 +837,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     for i in 0..delta.events.len() {
         let event = delta.events[i]
         validate_bank_event(event.payload)?
+        validate_playlist_event(event.payload)?
         if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
         if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         if event.cursor.revision != delta.from_revision + 1 + i {
@@ -899,8 +900,9 @@ pub enum PlaylistStart {
     At { frame: u64 },
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub enum PlaylistOperation {
+    Set { loop_mode: PlaylistLoop, entries: Vec<WirePlaylistEntry> }
     Start { at: PlaylistStart, from: Option<u64> }
     Stop
     Pause
@@ -1102,6 +1104,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .StreamStart { .. } => "stream_start",
         .StreamStop { .. } => "stream_stop",
         .PageNavigate { .. } => "page_navigate",
+        .Playlist { operation: .Set { .. } } => "playlist_set",
         .Playlist { .. } => "playlist",
         .Replay { .. } => "replay",
         .Reel { .. } => "reel",
@@ -1152,6 +1155,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     }
     match command.payload {
         .Bank { operation } => operation.validate()?,
+        .Playlist { operation } => operation.validate()?,
         .Replay { operation } => if !operation.is_valid() {
             fail WireError.InvalidField { field: "replay", value: operation.token() }
         },
@@ -1301,6 +1305,7 @@ pub enum EventPayload {
     SecondaryMixChanged { number: WireMixNumber, config: Option<WireSecondaryMixConfig>, states: Vec<WireSecondaryMixState> }
     SecondaryMixLive { states: Vec<WireSecondaryMixState> }
     StingerSlotsChanged { stingers: Vec<StingerStatus>, states: Vec<WireSecondaryMixState> }
+    PlaylistChanged { playlist: PlaylistStatus, program: WireInputId, preview: WireInputId }
     LogicalOutputChanged { slots: Vec<WireLogicalOutputConfig> }
     DisplayOutputChanged { slots: Vec<DisplayRoute> }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
@@ -1330,6 +1335,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .SecondaryMixChanged { .. } => "secondary_mix_changed",
         .SecondaryMixLive { .. } => "secondary_mix_live",
         .StingerSlotsChanged { .. } => "stinger_slots_changed",
+        .PlaylistChanged { .. } => "playlist_changed",
         .LogicalOutputChanged { .. } => "logical_output_changed",
         .DisplayOutputChanged { .. } => "display_output_changed",
         .ReplayChanged { .. } => "replay_changed",
@@ -1379,6 +1385,11 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
         }
         let kind = batch.events[i].event_type
+        if kind == "playlist_changed" {
+            let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_playlist() }
+            if payload.kind() != kind { fail bad_playlist() }
+            validate_playlist_event(payload)?
+        }
         if kind == "secondary_mix_changed" || kind == "secondary_mix_live" || kind == "stinger_slots_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_bank() }
             if payload.kind() != kind { fail bad_bank() }
@@ -1701,6 +1712,7 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     HandshakeResponse(HandshakeResponse)
     Snapshot(SnapshotMessage)
+    PlaylistState(PlaylistStateMessage)
     Event(EventMessage)
     RevisionDelta(RevisionDelta)
     DurableEventBatch(DurableEventBatch)

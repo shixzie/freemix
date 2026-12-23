@@ -133,6 +133,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } => .EditProject,
+        .Playlist { operation: .Set { .. } } => .EditProject,
         .Playlist { .. } => .PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => .ReplayConfigure,

@@ -1,0 +1,46 @@
+namespace freemix.control
+
+priv fn playlist_edit(mode: freemix.protocol.PlaylistLoop, rows: [freemix.protocol.WirePlaylistEntry])
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if (try freemix.protocol.validate_playlist_entries(rows)).is_err() {
+        return .Err(ControlRefusal.invalid("entries", "invalid_playlist", "check the playlist entries and durations"))
+    }
+    let loop_mode: freemix.model.PlaylistLoop = match mode { .Off => .Off, .One => .One, .All => .All }
+    let entries: Vec<freemix.model.PlaylistEntry> = []
+    for row in rows {
+        let kind: freemix.model.PlaylistTransitionKind = match row.effect {
+            .Cut => .Cut, .Fade => .Fade, .AlphaFade => .AlphaFade, .Wipe => .Wipe,
+            .Slide => .Slide, .Zoom => .Zoom, .Stinger { .. } => .Stinger,
+        }
+        let stinger_slot: Option<u64> = if row.effect is .Stinger { slot } { .Some(slot.to_u64()) } else { .None }
+        entries.push(freemix.model.PlaylistEntry {
+            id: row.id, input: wire_input(row.input)?, duration_frames: row.duration_frames,
+            enabled: row.enabled, follow_media: row.follow_media,
+            transition: freemix.model.PlaylistTransition { kind, duration_frames: row.transition_frames, stinger_slot },
+        })
+    }
+    .Ok(.SetPlaylist { loop_mode, entries })
+}
+
+pub fn playlist_status(p: freemix.model.Playlist) -> freemix.protocol.PlaylistStatus {
+    let state: freemix.protocol.PlaylistRunState = match p.state {
+        .Stopped => .Stopped,
+        .Armed { start_frame, from } => .Armed { start_frame, from },
+        .Playing { entry, take, cycle, started_frame } => .Playing { entry, take, cycle, started_frame },
+        .Paused { entry, take, cycle, elapsed_frames } => .Paused { entry, take, cycle, elapsed_frames },
+        .Finished { last } => .Finished { last },
+    }
+    let loop_mode: freemix.protocol.PlaylistLoop = match p.loop_mode { .Off => .Off, .One => .One, .All => .All }
+    let entries: Vec<freemix.protocol.WirePlaylistEntry> = []
+    for row in p.entries {
+        let effect: freemix.protocol.PlaylistEffect = match row.transition.kind {
+            .Cut => .Cut, .Fade => .Fade, .AlphaFade => .AlphaFade, .Wipe => .Wipe,
+            .Slide => .Slide, .Zoom => .Zoom, .Stinger => .Stinger { slot: (row.transition.stinger_slot ?? 0).to_u8() },
+        }
+        entries.push(freemix.protocol.WirePlaylistEntry {
+            id: row.id, input: snapshot_wire_input(row.input), duration_frames: row.duration_frames,
+            enabled: row.enabled, follow_media: row.follow_media, effect, transition_frames: row.transition.duration_frames,
+        })
+    }
+    freemix.protocol.PlaylistStatus { state, loop_mode, entries, frame: p.observed_frame }
+}

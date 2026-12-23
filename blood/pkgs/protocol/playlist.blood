@@ -1,0 +1,141 @@
+namespace freemix.protocol
+
+/// The sheet is bounded independently of the input catalogue. The compact
+/// transition carries a slot only for a Stinger. Even an escaped 256-row
+/// projection inside a durable batch fits in one 64 KiB wire record.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistLoop { Off, All, One }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistEffect { Cut, Fade, AlphaFade, Wipe, Slide, Zoom, Stinger { slot: u8 } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WirePlaylistEntry {
+    pub id: u64
+    pub input: WireInputId
+    pub duration_frames: u64
+    pub effect: PlaylistEffect = .Cut
+    pub transition_frames: u32 = 0
+    pub enabled: bool = true
+    pub follow_media: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistStatus {
+    /// Frame at which this cursor was observed. During a delayed take it
+    /// stays immediately before the boundary until the authority commits.
+    pub frame: u64 = 0
+    pub loop_mode: PlaylistLoop = .Off
+    pub entries: Vec<WirePlaylistEntry> = []
+    pub state: PlaylistRunState = .Stopped
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistStateMessage {
+    pub revision: u64
+    pub playlist: PlaylistStatus
+}
+
+pub const MAX_PLAYLIST_FRAME: u64 = 8_000_000_000
+pub const MAX_PLAYLIST_ENTRY_FRAMES: u64 = 604_800_000
+pub const MAX_PLAYLIST_TRANSITION_FRAMES: u32 = 3_600
+
+priv fn bad_playlist() -> WireError {
+    .InvalidField { field: "playlist", value: "invalid playlist entry, command or playback position" }
+}
+
+pub fn validate_playlist_entries(entries: [WirePlaylistEntry]) fails { WireError } {
+    if entries.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems { field: "entries", count: entries.len(), maximum: MAX_LIST_ITEMS }
+    }
+    for i in 0..entries.len() {
+        let row = entries[i]
+        let frames = row.transition_frames
+        if row.id == 0 || row.input.value == 0 || row.duration_frames == 0 || row.duration_frames > MAX_PLAYLIST_ENTRY_FRAMES ||
+            frames > MAX_PLAYLIST_TRANSITION_FRAMES || frames.to_u64() > row.duration_frames ||
+            (row.effect == .Cut) != (frames == 0) { fail bad_playlist() }
+        if row.effect is .Stinger { slot } && (slot < 1 || slot > 8) { fail bad_playlist() }
+        for j in 0..i { if entries[j].id == row.id { fail bad_playlist() } }
+    }
+}
+
+pub fn PlaylistOperation.validate(op: PlaylistOperation) fails { WireError } {
+    match op {
+        .Set { entries, .. } => validate_playlist_entries(entries)?,
+        .Start { at, from } => {
+            if from == .Some(0) { fail bad_playlist() }
+            match at {
+                .Now => (),
+                .At { frame } => if frame > MAX_PLAYLIST_FRAME { fail bad_playlist() },
+                .After { frames } => if frames > MAX_PLAYLIST_FRAME { fail bad_playlist() },
+            }
+        }
+        .Jump { entry } => if entry == 0 { fail bad_playlist() },
+        _ => (),
+    }
+}
+
+pub fn PlaylistStatus.announced(p: PlaylistStatus) -> bool {
+    !p.entries.is_empty() || p.loop_mode != .Off || p.state != .Stopped
+}
+
+pub fn PlaylistStatus.entry(p: PlaylistStatus, id: u64) -> Option<WirePlaylistEntry> {
+    for row in p.entries { if row.id == id { return .Some(row) } }
+    .None
+}
+
+pub fn PlaylistStatus.validate(p: PlaylistStatus) fails { WireError } {
+    validate_playlist_entries(p.entries)?
+    if p.frame > MAX_PLAYLIST_FRAME { fail bad_playlist() }
+    let id: Option<u64> = match p.state {
+        .Stopped => return,
+        .Finished { last } => last,
+        .Armed { start_frame, from } => {
+            if start_frame <= p.frame || start_frame > MAX_PLAYLIST_FRAME ||
+                !(p.entries.any { row => row.enabled }) { fail bad_playlist() }
+            from
+        }
+        .Playing { entry, take, started_frame, .. } => {
+            if take == 0 || started_frame > p.frame { fail bad_playlist() }
+            .Some(entry)
+        }
+        .Paused { entry, take, elapsed_frames, .. } => {
+            if take == 0 || elapsed_frames > p.frame { fail bad_playlist() }
+            .Some(entry)
+        }
+    }
+    let .Some(current) = id else { return }
+    let .Some(row) = p.entry(current) else { fail bad_playlist() }
+    if !row.enabled { fail bad_playlist() }
+    let elapsed = match p.state {
+        .Playing { started_frame, .. } => p.frame - started_frame,
+        .Paused { elapsed_frames, .. } => elapsed_frames,
+        _ => 0u64,
+    }
+    if !row.follow_media && elapsed >= row.duration_frames { fail bad_playlist() }
+}
+
+pub fn PlaylistStatus.references_exist(p: PlaylistStatus, inputs: [InputStatus]) -> bool {
+    for row in p.entries {
+        if !(inputs.any { item => item.input == row.input }) { return false }
+    }
+    true
+}
+
+pub fn PlaylistStateMessage.validate(message: PlaylistStateMessage) fails { WireError } {
+    if !message.playlist.announced() { fail bad_playlist() }
+    message.playlist.validate()?
+}
+
+pub fn PlaylistStateMessage.matches(message: PlaylistStateMessage, snapshot: SnapshotMessage) -> bool {
+    snapshot.playlist_follows && message.revision == snapshot.revision &&
+        message.playlist.frame <= snapshot.frame.saturating_add(1) &&
+        (try message.validate()).is_ok() && message.playlist.references_exist(snapshot.inputs)
+}
+
+pub fn validate_playlist_event(payload: EventPayload) fails { WireError } {
+    if payload is .PlaylistChanged { playlist, program, preview } {
+        if program.value == 0 || preview.value == 0 { fail bad_playlist() }
+        playlist.validate()?
+    }
+}

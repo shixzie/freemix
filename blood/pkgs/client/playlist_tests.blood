@@ -1,0 +1,80 @@
+namespace freemix.client
+
+priv fn sheet_snapshot() -> ClientSession fails { ClientError } {
+    let s = ClientSession.new(ts_config())?
+    s.start_connect(0)?
+    let _ = s.transport_connected(0)?
+    s.accept_handshake(ts_handshake_snapshot(7, .NoCursor), 0)?
+    let snapshot = ts_snapshot(7)
+    snapshot.frame = 37
+    snapshot.playlist_follows = true
+    assert s.intake_server(.Snapshot(snapshot), 1)? == .SnapshotPending
+    assert !s.replica.is_installed() && s.last_applied_cursor().is_none()
+    assert s.state is .Synchronizing { mode: .Snapshot, target_revision: 7 }
+    move s
+}
+
+priv fn sheet_record() -> freemix.protocol.PlaylistStateMessage {
+    freemix.protocol.PlaylistStateMessage { revision: 7, playlist: freemix.protocol.PlaylistStatus {
+        frame: 37, entries: [freemix.protocol.WirePlaylistEntry { id: 9, input: ts_id(2), duration_frames: 45 }],
+        state: .Armed { start_frame: 40, from: .Some(9) },
+    } }
+}
+
+test "playlist client: only a complete snapshot can resume, and a resumed take changes both buses atomically" {
+    let s = sheet_snapshot()?
+    let msg = sheet_record()
+    assert s.intake_server(.PlaylistState(msg.clone()), 2)? == .SnapshotApplied
+    assert s.state == .Ready && s.replica.playlist == msg.playlist
+    let _ = s.transport_disconnected(3)
+    s.start_connect(500)?
+    assert s.transport_connected(501)?.resume_cursor == .Some(ts_cursor(7))
+    s.accept_handshake(ts_handshake_resume(8, ts_cursor(7)), 502)?
+    let p = msg.playlist.clone()
+    p.frame = 40
+    p.state = .Playing { entry: 9, take: 1, cycle: 0, started_frame: 40 }
+    let batch = ts_batch(8, "playlist_changed")
+    batch.events[0].payload = std.json.encode(freemix.protocol.EventPayload.PlaylistChanged {
+        playlist: p.clone(), program: ts_id(2), preview: ts_id(1),
+    })
+    s.apply_durable_batch(batch, 503)?
+    assert s.state == .Ready && s.replica.revision == 8 && s.replica.playlist == p
+    let .Some(snapshot) = s.replica.snapshot.clone() else { assert false; return }
+    assert snapshot.frame == 40 && snapshot.desired_program == ts_id(2) && snapshot.desired_preview == ts_id(1)
+    assert (try s.replica.apply_event(ts_event(9, .InputRemoved { input: ts_id(2) }))).is_err()
+    assert s.replica.revision == 8
+    let next = ts_batch(9, "desired_switcher")
+    next.events[0].payload = std.json.encode(freemix.protocol.EventPayload.DesiredSwitcher {
+        program: ts_id(1), preview: ts_id(2), manual_transition: .Inactive,
+        fade_to_black: snapshot.desired_fade_to_black, overlays: [],
+    })
+    p.entries[0].input = ts_id(3)
+    next.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: "playlist_changed",
+        payload: std.json.encode(freemix.protocol.EventPayload.PlaylistChanged {
+            playlist: p, program: ts_id(1), preview: ts_id(2),
+        }) })
+    assert (try s.apply_durable_batch(next, 504)).is_err()
+    assert s.replica.revision == 8 && s.replica.playlist.entries[0].input == ts_id(2)
+    assert s.replica.snapshot is .Some(after) && after.desired_program == ts_id(2)
+    assert s.force_snapshot
+}
+
+test "playlist client: disconnected, early, late, unannounced or mismatched records require a fresh snapshot" {
+    let s = sheet_snapshot()?
+    let _ = s.transport_disconnected(2)
+    s.start_connect(500)?
+    assert s.transport_connected(501)?.resume_cursor.is_none()
+    let good = sheet_record()
+    for i in 0..6 {
+        let other = if i == 0 { ts_ready_session(7)? } else { sheet_snapshot()? }
+        let msg = good.clone()
+        if i == 1 { msg.revision = 6 }
+        if i == 2 { msg.playlist.entries[0].input = ts_id(8) }
+        if i == 3 { msg.playlist.frame = 39 }
+        if i == 4 { msg.playlist.entries[0].enabled = false }
+        let frame: freemix.protocol.ServerMessage = if i == 5 { .DurableEventBatch(ts_batch(8, "outcome")) }
+            else { .PlaylistState(msg) }
+        assert (try other.intake_server(frame, 20)).is_err()
+        assert other.state is .ResyncRequired { .. } && other.force_snapshot
+    }
+}

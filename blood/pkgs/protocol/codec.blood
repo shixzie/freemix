@@ -125,9 +125,11 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
     match message {
         .HandshakeResponse(response) => validate_handshake_response(response)?,
         .Snapshot(snapshot) => SnapshotMessage.validate(snapshot)?,
+        .PlaylistState(message) => message.validate()?,
         .Event(event) => {
             validate_edit_history(event.edit_history, event.cursor.revision)?
             validate_bank_event(event.payload)?
+            validate_playlist_event(event.payload)?
             if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
             if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         },

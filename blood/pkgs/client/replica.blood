@@ -34,6 +34,7 @@ pub struct ScriptReplica {
 pub struct Replica {
     pub project_id: freemix.types.ProjectId
     pub snapshot: Option<freemix.protocol.SnapshotMessage>
+    pub playlist: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {}
     pub server: Option<freemix.protocol.ServerIdentity>
     pub engine: Option<freemix.protocol.EngineIdentity>
     pub revision: u64
@@ -127,6 +128,7 @@ pub fn Replica.install_snapshot(
     replica.engine = Option.Some(engine)
     replica.server = Option.Some(server)
     replica.snapshot = Option.Some(snapshot.clone())
+    replica.playlist = freemix.protocol.PlaylistStatus {}
     replica.optimistic_preview = Option.None
     replica.optimistic_command_id = Option.None
     replica.overlays = snapshot.overlays.clone()
@@ -315,6 +317,9 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             })
         }
         .InputRemoved { input } => {
+            if (replica.playlist.entries.any { row => row.input == input }) {
+                fail ClientError.InvalidEvent { reason: "input still in use by the playlist" }
+            }
             let found = false
             let remaining: Vec<freemix.protocol.InputStatus> = Vec.new()
             for status in snapshot.inputs {
@@ -353,6 +358,18 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 fail ClientError.InvalidEvent { reason: "input still in use by an output" }
             }
             let _ = replica.input_audio.remove(input.value)
+        }
+        .PlaylistChanged { playlist, program, preview } => {
+            if (try playlist.validate()).is_err() || !playlist.references_exist(snapshot.inputs) ||
+                !(snapshot.inputs.any { i => i.input == program }) || !(snapshot.inputs.any { i => i.input == preview }) ||
+                playlist.frame < replica.playlist.frame {
+                fail ClientError.InvalidEvent { reason: "playlist cursor or bus references do not match this show" }
+            }
+            snapshot.playlist_follows = playlist.announced()
+            snapshot.desired_program = program
+            snapshot.desired_preview = preview
+            snapshot.frame = std.num.max(snapshot.frame, playlist.frame)
+            replica.playlist = playlist.clone()
         }
         .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } => {
             snapshot.desired_program = program
@@ -540,7 +557,7 @@ priv fn is_projection(kind: str) -> bool {
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
-        | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed"
+        | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
         | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" => true,
         _ => false,
     }

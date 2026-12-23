@@ -218,6 +218,9 @@ pub fn bridge_dispatch_line(
                                 mut lines,
                                 freemix.protocol.ServerMessage.Snapshot(snapshot),
                             )?
+                            if reply.playlist is .Some(message) {
+                                bridge_server_line(mut lines, .PlaylistState(message.clone()))?
+                            }
                         }
                         .Some(freemix.ingress.InitialSync.ResumeBatches(batches)) => {
                             for batch in batches {

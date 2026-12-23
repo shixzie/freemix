@@ -15,6 +15,8 @@ pub struct ClientSession {
     pub next_command_id: u64
     pub reconnect_attempt: u32
     pub force_snapshot: bool
+    /// Keep partial snapshots off the replica, even on a reconnect.
+    priv awaiting_playlist: Option<freemix.protocol.SnapshotMessage> = .None
     pub last_snapshot_reason: Option<freemix.protocol.SnapshotReason>
     pub last_server_message_ms: Option<u64>
     pub last_heartbeat_ms: Option<u64>
@@ -113,6 +115,7 @@ priv fn ClientSession.enter_resync(
     received_revision: u64,
 ) -> () {
     session.force_snapshot = true
+    session.awaiting_playlist = .None
     session.state = ConnectionState.ResyncRequired { expected_revision, received_revision }
 }
 
@@ -161,6 +164,7 @@ pub fn ClientSession.transport_disconnected(
     mut session: ClientSession,
     now_ms: u64,
 ) -> ReconnectBackoff {
+    session.awaiting_playlist = .None
     session.session = Option.None
     session.last_heartbeat_sequence = Option.None
     session.heartbeat_pending_ack = Option.None
@@ -354,8 +358,9 @@ pub fn ClientSession.apply_snapshot(
     snapshot: freemix.protocol.SnapshotMessage,
     now_ms: u64,
 ) -> () fails { ClientError } {
+    session.check_complete_snapshot()?
     let target_revision = match session.state {
-        .Synchronizing { target_revision, .. } => target_revision,
+        .Synchronizing { mode: .Snapshot, target_revision } => target_revision,
         _ => fail session.invalid_state("apply a snapshot"),
     }
     let active_session = match session.session.clone() {
@@ -373,8 +378,39 @@ pub fn ClientSession.apply_snapshot(
         .Ok(()) => (),
         .Err(_) => fail ClientError.InvalidSnapshot { reason: "snapshot failed validation" },
     }
+    if snapshot.playlist_follows {
+        session.force_snapshot = true
+        session.awaiting_playlist = .Some(snapshot.clone())
+        session.last_server_message_ms = .Some(now_ms)
+        return
+    }
     session.replica.install_snapshot(snapshot)
     session.last_server_message_ms = Option.Some(now_ms)
+    session.finish_sync(now_ms)
+}
+
+priv fn ClientSession.check_complete_snapshot(mut session: ClientSession) fails { ClientError } {
+    if session.awaiting_playlist is .Some(snapshot) {
+        let revision = snapshot.revision
+        session.enter_resync(revision, revision)
+        fail ClientError.InvalidSnapshot { reason: "expected playlist immediately after the snapshot" }
+    }
+}
+
+pub fn ClientSession.apply_playlist_state(mut session: ClientSession,
+    message: freemix.protocol.PlaylistStateMessage, now_ms: u64) fails { ClientError } {
+    let .Some(snapshot) = session.awaiting_playlist.take() else {
+        let current = session.replica.revision
+        session.enter_resync(current, message.revision)
+        fail ClientError.InvalidSnapshot { reason: "unannounced playlist" }
+    }
+    if !(session.state is .Synchronizing { mode: .Snapshot, .. }) || !message.matches(snapshot) {
+        session.enter_resync(snapshot.revision, message.revision)
+        fail ClientError.InvalidSnapshot { reason: "playlist does not match the pending snapshot" }
+    }
+    session.replica.install_snapshot(snapshot)
+    session.replica.playlist = message.playlist.clone()
+    session.last_server_message_ms = .Some(now_ms)
     session.finish_sync(now_ms)
 }
 
@@ -384,6 +420,7 @@ pub fn ClientSession.apply_event(
     event: freemix.protocol.EventMessage,
     now_ms: u64,
 ) -> () fails { ClientError } {
+    session.check_complete_snapshot()?
     let target_revision: Option<u64> = match session.state {
         .Ready => Option.None,
         .Synchronizing { mode, target_revision } => match mode {
@@ -448,6 +485,7 @@ pub fn ClientSession.apply_revision_delta(
     delta: freemix.protocol.RevisionDelta,
     now_ms: u64,
 ) -> () fails { ClientError } {
+    session.check_complete_snapshot()?
     let target_revision: Option<u64> = match session.state {
         .Ready => Option.None,
         .Synchronizing { mode, target_revision } => match mode {
@@ -538,6 +576,7 @@ pub fn ClientSession.apply_durable_batch(
     batch: freemix.protocol.DurableEventBatch,
     now_ms: u64,
 ) -> () fails { ClientError } {
+    session.check_complete_snapshot()?
     let target_revision: Option<u64> = match session.state {
         .Ready => Option.None,
         .Synchronizing { mode, target_revision } => match mode {
@@ -1101,6 +1140,7 @@ pub fn ClientSession.intake_server(
     message: freemix.protocol.ServerMessage,
     now_ms: u64,
 ) -> Intake fails { ClientError } {
+    if !(message is .PlaylistState(_)) { session.check_complete_snapshot()? }
     match message {
         .HandshakeResponse(response) => {
             session.accept_handshake(response, now_ms)?
@@ -1108,6 +1148,10 @@ pub fn ClientSession.intake_server(
         }
         .Snapshot(snapshot) => {
             session.apply_snapshot(snapshot, now_ms)?
+            if snapshot.playlist_follows { Intake.SnapshotPending } else { Intake.SnapshotApplied }
+        }
+        .PlaylistState(playlist) => {
+            session.apply_playlist_state(playlist, now_ms)?
             Intake.SnapshotApplied
         }
         .Event(event) => {
