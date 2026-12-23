@@ -1,0 +1,99 @@
+namespace freemix_studio_main
+
+// The selectors that `OutputKit` lacks, and the calls that use them.
+// Main thread only, like `OutputKit`.
+@target(os: "macos")
+pub extern service KeyKit {
+    @objc_class("NSText")
+    priv fn text_class() -> Ref;
+    @objc_class("NSControl")
+    priv fn control_class() -> Ref;
+    @objc("isKindOfClass:")
+    priv fn is_a(obj: Ref, cls: Ref) -> bool;
+    @objc("isKeyWindow")
+    priv fn is_key(win: Ref) -> bool;
+    @objc("firstResponder")
+    priv fn responder(win: Ref) -> Option<Ref>;
+    @objc("makeFirstResponder:")
+    priv fn focus(win: Ref, view: Option<Ref>) -> bool;
+    // Any event.
+    @objc("modifierFlags")
+    priv fn flags(event: Ref) -> u64;
+    // Key events only.
+    @objc("keyCode")
+    priv fn code(event: Ref) -> u16;
+    @objc("isARepeat")
+    priv fn repeated(event: Ref) -> bool;
+    @objc("characters")
+    priv fn typed(event: Ref) -> Option<Ref>;
+    @objc("charactersIgnoringModifiers")
+    priv fn plain(event: Ref) -> Option<Ref>;
+    // Mouse events only.
+    @objc("buttonNumber")
+    priv fn button(event: Ref) -> i64;
+}
+
+priv fn window_responder(win: Ref) -> Responder needs { OutputKit, KeyKit } {
+    let .Some(who) = KeyKit.responder(win) else { return .Nobody }
+    if who.raw == win.raw { return .Window }
+    responder_kind(false, KeyKit.is_a(who, KeyKit.text_class()), KeyKit.is_a(who, OutputKit.field_class()),
+        KeyKit.is_a(who, KeyKit.control_class()))
+}
+
+/// Where typed keys go in this window, for `KeymapSource.focus`.
+priv fn keymap_focus(win: Ref) -> KeyFocus needs { OutputKit, KeyKit } {
+    if std.os.target() is .MacOs {
+        if win.raw == 0 || OutputKit.main_thread() == 0 { return .Text }
+        focus_for(window_responder(win))
+    } else { .Text }
+}
+
+/// Ends typing and leaves the window itself focused. The field keeps its text.
+/// False when no text had focus or the field refused to let go.
+priv fn leave_text_field(win: Ref) -> bool needs { OutputKit, KeyKit } {
+    if std.os.target() is .MacOs {
+        if win.raw == 0 || OutputKit.main_thread() == 0 || window_responder(win) != .Text { return false }
+        KeyKit.focus(win, .None)
+    } else { false }
+}
+
+// Text too long for one key press names no key.
+priv fn event_text(text: Option<Ref>) -> str needs { OutputKit } {
+    let .Some(from) = text else { return "" }
+    let buffer: [u8; 32] = [0; 32]
+    if !OutputKit.copy_text(from, mut buffer, 32, 4) { return "" }
+    let out = std.bytes.Bytes.new()
+    for b in buffer {
+        if b == 0 { break }
+        out.push_byte(b)
+    }
+    match (try out.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
+}
+
+/// The press an event holds, if it is one that a shortcut can use.
+priv fn event_press(event: Ref) -> Option<KeyPress> needs { OutputKit, KeyKit } {
+    match event_reading(OutputKit.kind(event)) {
+        .Nothing => .None,
+        .Key => .Some(key_from_facts(KeyFacts { code: KeyKit.code(event), flags: KeyKit.flags(event), repeated: KeyKit.repeated(event),
+            typed: event_text(KeyKit.typed(event)), plain: event_text(KeyKit.plain(event)) })),
+        .Button => button_from_facts(KeyKit.button(event), KeyKit.flags(event)),
+    }
+}
+
+/// Give this every event from `next_event` before `OutputKit.send`, on every
+/// page. Send the event on only for `Pass`. The focus is read here, so
+/// `source.focus` may be from the last paint.
+priv fn keymap_event(mut p: KeymapPage, win: Ref, page: OutputPage, source: KeymapSource, event: Ref, now: u64) -> KeyAnswer
+    needs { OutputKit, KeyKit } {
+    if std.os.target() is .MacOs {
+        if win.raw == 0 || event.raw == 0 || OutputKit.main_thread() == 0 { return .Pass }
+        if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }
+        // Another window, sheet or panel keeps its own keys.
+        let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+        if !ours || !KeyKit.is_key(win) { return .Pass }
+        let .Some(press) = event_press(event) else { return .Pass }
+        let s = source.clone()
+        s.focus = focus_for(window_responder(win))
+        keymap_key(mut p, s, press, keymap_scope(page), now)
+    } else { .Pass }
+}

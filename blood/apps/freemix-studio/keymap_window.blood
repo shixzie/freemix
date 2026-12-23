@@ -1,0 +1,271 @@
+namespace freemix_studio_main
+
+priv struct KeymapLine { button: Ref, name: TextLine, key: TextLine, run: TextLine, state: TextLine, spoken: str = "" }
+
+// AppKit controls around a `KeymapForm`. Main thread only.
+priv struct KeymapPage {
+    root: Ref
+    summary: TextLine
+    lines: Vec<KeymapLine>
+    range: TextLine
+    detail: TextLine
+    name: Ref
+    enabled: Ref
+    key: Ref
+    scope: Picker<str>
+    osc: Ref
+    clash: TextLine
+    mode: Picker<ActionMode>
+    kind: Picker<StepKind>
+    target: Picker<str>
+    number: Ref
+    text: Ref
+    number_help: TextLine
+    steps: TextLine
+    list: Ref
+    cue_kind: Picker<CueKind>
+    cue: Ref
+    script: Ref
+    hint: TextLine
+    // In tag order from KM_FIRST to KM_DROP.
+    buttons: Vec<Ref>
+    titles: Vec<str>
+    menus: Vec<MenuRow>
+    form: KeymapForm = KeymapForm {}
+}
+
+/// `extra` adds menu keys that `keymap_menus` does not know.
+priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> KeymapPage needs { OutputKit } {
+    let made: Vec<(i64, Ref, str)> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let lines: Vec<KeymapLine> = []
+    for i in 0..KM_ROWS {
+        let y = 92.0 + i.to_f64() * 21.0
+        lines.push(KeymapLine { button: push_button(root, picks, "", KM_ROW + i.to_i64(), spot(15.0, y - 2.0, 56.0, 22.0)),
+            name: text_line(root, 76.0, y, 174.0), key: text_line(root, 256.0, y, 150.0),
+            run: text_line(root, 412.0, y, 122.0), state: text_line(root, 540.0, y, 122.0) })
+    }
+    made.push((KM_BACK, push_button(root, picks, "Page Back", KM_BACK, spot(15.0, 239.0, 104.0, 28.0)), "Page Back"))
+    made.push((KM_MORE, push_button(root, picks, "Page Forward", KM_MORE, spot(119.0, 239.0, 122.0, 28.0)), "Page Forward"))
+    let range = text_line(root, 248.0, 244.0, 270.0)
+    made.push((KM_NEW, push_button(root, picks, "New Shortcut", KM_NEW, spot(530.0, 239.0, 134.0, 28.0)), "New Shortcut"))
+    let detail = text_line(root, 20.0, 276.0, 640.0, true)
+    caption(root, 302.0, "Name")
+    let name = input_field(root, "Shortcut name", "Shown to every operator. / Visible para todos.", 90.0, 300.0, 330.0)
+    let enabled = check_box(root, picks, "Enabled", spot(436.0, 300.0, 100.0, 22.0))
+    caption(root, 332.0, "Key")
+    let key = input_field(root, "Shortcut key", "For example F9 or Cmd+Shift+K. Empty for none. / Vacío para ninguna.", 90.0, 330.0, 150.0)
+    made.push((KM_RECORD, push_button(root, picks, "Record Key", KM_RECORD, spot(243.0, 327.0, 112.0, 28.0)), "Record Key"))
+    made.push((KM_CLEAR_KEY, push_button(root, picks, "Clear Key", KM_CLEAR_KEY, spot(355.0, 327.0, 94.0, 28.0)), "Clear Key"))
+    let scope = picker<str>(root, "Where the key works", "Page or panel where this key fires. / Dónde funciona la tecla.", 450.0, 328.0, 212.0)
+    caption(root, 362.0, "OSC name")
+    let osc = input_field(root, "OSC name", "Answers /freemix/user/NAME. Empty for none. / Vacío para ninguno.", 90.0, 360.0, 150.0)
+    made.push((KM_CLEAR_OSC, push_button(root, picks, "Clear OSC", KM_CLEAR_OSC, spot(243.0, 357.0, 112.0, 28.0)), "Clear OSC"))
+    let clash = text_line(root, 362.0, 362.0, 298.0)
+    heading(root, 394.0, "Action")
+    let mode = picker<ActionMode>(root, "Shortcut action", "Keep the hidden saved action, or replace all of it. / Conservar o reemplazar.", 87.0, 390.0, 210.0)
+    let kind = picker<StepKind>(root, "Step", "What this step does. / Qué hace este paso.", 16.0, 420.0, 150.0)
+    fill_picker(mut kind, [(StepKind.Cut, "Cut to Preview"), (.Take, "Take input"), (.Fade, "Fade to input"), (.Overlay, "Overlay on"),
+        (.Title, "Title text"), (.Play, "Play media"), (.Pause, "Pause media"), (.Restart, "Restart media"), (.Seek, "Seek media"),
+        (.Script, "Run script")].to_vec())
+    let target = picker<str>(root, "Step input", "Input this step acts on. / Entrada del paso.", 168.0, 420.0, 200.0)
+    let number = input_field(root, "Step number", "Frames, channel, field, frame or script. / Número del paso.", 374.0, 422.0, 80.0)
+    let number_help = text_line(root, 460.0, 424.0, 200.0)
+    let text = input_field(root, "Title text", "Text this step writes. It is not shown again after saving. / Texto del título.", 20.0, 452.0, 348.0)
+    made.push((KM_ADD, push_button(root, picks, "Add Step", KM_ADD, spot(371.0, 449.0, 110.0, 28.0)), "Add Step"))
+    made.push((KM_DROP, push_button(root, picks, "Remove Last Step", KM_DROP, spot(481.0, 449.0, 150.0, 28.0)), "Remove Last Step"))
+    let steps = text_line(root, 20.0, 482.0, 640.0)
+    caption_at(root, 20.0, 512.0, 60.0, "Cue list")
+    let list = input_field(root, "Cue list number", "Number of the cue list. / Número de la lista.", 80.0, 510.0, 60.0)
+    let cue_kind = picker<CueKind>(root, "Cue operation", "What the cue list does. / Qué hace la lista.", 146.0, 508.0, 100.0)
+    fill_picker(mut cue_kind, [(CueKind.Go, "GO"), (.Stop, "Stop"), (.Back, "Back"), (.Skip, "Skip"), (.Reset, "Reset")].to_vec())
+    caption_at(root, 254.0, 512.0, 34.0, "Cue")
+    let cue = input_field(root, "Cue number", "Empty for the next cue. / Vacío para la siguiente.", 288.0, 510.0, 60.0)
+    caption_at(root, 372.0, 512.0, 46.0, "Script")
+    let script = input_field(root, "Script number", "Number of the script. / Número del guion.", 418.0, 510.0, 80.0)
+    made.push((KM_SAVE, push_button(root, picks, "Save", KM_SAVE, spot(15.0, 548.0, 110.0, 28.0)), "Save"))
+    made.push((KM_RELOAD, push_button(root, picks, "Reload", KM_RELOAD, spot(125.0, 548.0, 100.0, 28.0)), "Reload"))
+    made.push((KM_REMOVE, push_button(root, picks, "Remove", KM_REMOVE, spot(225.0, 548.0, 100.0, 28.0)), "Remove"))
+    made.push((KM_FIRE, push_button(root, picks, "Fire Now", KM_FIRE, spot(544.0, 548.0, 120.0, 28.0)), "Fire Now"))
+    let hint = text_line(root, 20.0, 586.0, 640.0)
+    let buttons: Vec<Ref> = []
+    let titles: Vec<str> = []
+    for tag in KM_FIRST.to_u64()..=KM_DROP.to_u64() {
+        for row in made { if row.0.to_u64() == tag { buttons.push(row.1); titles.push(row.2.clone()) } }
+    }
+    let menus = keymap_menus()
+    for row in extra { menus.push(row.clone()) }
+    let page = KeymapPage { root, summary, lines, range, detail, name, enabled, key, scope, osc, clash, mode, kind, target, number, text,
+        number_help, steps, list, cue_kind, cue, script, hint, buttons, titles, menus }
+    // The controls are read before they are painted, so start them empty.
+    write_keymap(mut page, KeymapSource {})
+    page
+}
+
+priv fn keymap_button_at(p: KeymapPage, tag: i64) -> Ref { p.buttons[(tag - KM_FIRST).to_u64()] }
+
+priv fn read_keymap(mut p: KeymapPage) needs { OutputKit } {
+    let d = p.form.draft.clone()
+    d.name = exact_text(p.name)
+    d.enabled = OutputKit.state(p.enabled) == 1
+    d.key = exact_text(p.key)
+    d.scope = selected(p.scope) ?? d.scope
+    d.osc = exact_text(p.osc)
+    p.form.draft = d
+    let a = p.form.action.clone()
+    a.mode = selected(p.mode) ?? a.mode
+    a.kind = selected(p.kind) ?? a.kind
+    a.target = selected(p.target) ?? a.target
+    a.number = exact_text(p.number)
+    a.text = exact_text(p.text)
+    a.list = exact_text(p.list)
+    a.cue_kind = selected(p.cue_kind) ?? a.cue_kind
+    a.cue = exact_text(p.cue)
+    a.script = exact_text(p.script)
+    p.form.action = a
+}
+
+// Popup choices follow the form, so filling one never changes a choice.
+priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
+    let d = p.form.draft.clone()
+    put_field(p.name, d.name)
+    OutputKit.set_state(p.enabled, if d.enabled { 1 } else { 0 })
+    put_field(p.key, d.key)
+    put_field(p.osc, d.osc)
+    let scopes: Vec<(str, str)> = []
+    for token in ["", "transitions", "outputs", "inputs", "stingers", "playlist", "preview", "program", "mixer", "overlays", "titles",
+        "media", "cues", "replay", "color", "animation", "designer", "scopes"] { scopes.push((token.clone(), scope_title(token))) }
+    if !(scopes.any { row => row.0 == d.scope }) { scopes.push((d.scope.clone(), scope_title(d.scope))) }
+    fill_picker(mut p.scope, scopes)
+    pick_value(p.scope, d.scope)
+    let a = p.form.action.clone()
+    let modes: Vec<(ActionMode, str)> = []
+    if p.form.loaded != 0 { modes.push((.Keep, "Keep Saved Action")) }
+    let verb = if p.form.loaded != 0 { "Replace with" } else { "Run" }
+    modes.push((.Steps, "${verb} steps"))
+    modes.push((.Cue, "${verb} a cue"))
+    modes.push((.Script, "${verb} a script"))
+    fill_picker(mut p.mode, modes)
+    pick_value(p.mode, a.mode)
+    let targets: Vec<(str, str)> = [("preview", "Preview"), ("program", "Program"), ("selected", "Selected input")]
+    for row in s.inputs { targets.push(("${row.id}", "${row.name}  (${row.id})")) }
+    if !(targets.any { row => row.0 == a.target }) { targets.push((a.target.clone(), "Removed input  (${a.target})")) }
+    fill_picker(mut p.target, targets)
+    pick_value(p.target, a.target)
+    pick_value(p.kind, a.kind)
+    pick_value(p.cue_kind, a.cue_kind)
+    put_field(p.number, a.number)
+    put_field(p.text, a.text)
+    put_field(p.list, a.list)
+    put_field(p.cue, a.cue)
+    put_field(p.script, a.script)
+}
+
+priv fn retitle(mut p: KeymapPage, tag: i64, title: str) needs { OutputKit } {
+    let i = (tag - KM_FIRST).to_u64()
+    if p.titles[i] == title { return }
+    p.titles[i] = title.clone()
+    OutputKit.title(p.buttons[i], words(title))
+}
+
+priv fn paint_keymap_rows(mut p: KeymapPage, s: KeymapSource) needs { OutputKit } {
+    tool_line(mut p.summary, keymap_summary(s))
+    for i in 0..KM_ROWS {
+        let row = row_on_line(p.form, s, i)
+        OutputKit.hide(p.lines[i].button, row.is_none())
+        OutputKit.enable(p.lines[i].button, s.online)
+        let .Some(entry) = row else {
+            put(mut p.lines[i].name, "")
+            put(mut p.lines[i].key, "")
+            put(mut p.lines[i].run, "")
+            put(mut p.lines[i].state, "")
+            continue
+        }
+        let state = if s.online { row_state(s, entry, p.menus) } else { "Unknown" }
+        let place = p.form.page * KM_ROWS + i + 1
+        let title = if entry.id == p.form.loaded { "▸ ${place}" } else { "${place}" }
+        let spoken = "Select ${entry.name}, ${row_key_title(entry)}, ${state}"
+        if p.lines[i].spoken != "${title} ${spoken}" {
+            p.lines[i].spoken = "${title} ${spoken}"
+            OutputKit.title(p.lines[i].button, words(title))
+            OutputKit.speak(p.lines[i].button, words(spoken))
+        }
+        tool_line(mut p.lines[i].name, entry.name)
+        tool_line(mut p.lines[i].key, row_key_title(entry))
+        tool_line(mut p.lines[i].run, run_title(entry.run))
+        tool_line(mut p.lines[i].state, state)
+    }
+    let first = p.form.page * KM_ROWS
+    let last = std.num.min(first + KM_ROWS, s.rows.len())
+    tool_line(mut p.range, if s.rows.is_empty() { if s.count > 0 { "List too large to show" } else { "No shortcuts yet" } }
+        else { "${first + 1} to ${last} of ${s.rows.len()}   ·   Page ${p.form.page + 1} of ${page_count(s)}" })
+}
+
+/// Call each pass while the page is visible.
+priv fn paint_keymap(mut p: KeymapPage, s: KeymapSource, now: u64) needs { OutputKit } {
+    read_keymap(mut p)
+    sync_form(mut p.form, s, now)
+    write_keymap(mut p, s)
+    paint_keymap_rows(mut p, s)
+    let loaded = p.form.loaded
+    let mode = p.form.action.mode
+    if shortcut_row(s, loaded) is .Some(row) { tool_line(mut p.detail, "Shortcut ${row.id}   ·   Runs: ${run_title(row.run)}") }
+    else { tool_line(mut p.detail, if loaded == 0 { "New shortcut" } else { "Shortcut ${loaded} was removed" }) }
+    tool_line(mut p.clash, draft_clash(s, p.form, p.menus))
+    tool_line(mut p.steps, steps_text(s, p.form))
+    let edit = s.online && s.edit_refusal.is_none() && keymap_complete(s)
+    for item in [p.name, p.enabled, p.key, p.scope.view, p.osc, p.mode.view] { OutputKit.enable(item, edit) }
+    let stepping = edit && mode == .Steps
+    let kind = p.form.action.kind
+    OutputKit.enable(p.kind.view, stepping)
+    OutputKit.enable(p.target.view, stepping && step_needs_target(kind))
+    let help = step_number_help(kind)
+    OutputKit.enable(p.number, stepping && !help.is_empty())
+    tool_line(mut p.number_help, if stepping { help } else { "" })
+    OutputKit.enable(p.text, stepping && kind == .Title)
+    let cueing = edit && mode == .Cue
+    OutputKit.enable(p.list, cueing)
+    OutputKit.enable(p.cue_kind.view, cueing)
+    OutputKit.enable(p.cue, cueing && p.form.action.cue_kind == .Go)
+    OutputKit.enable(p.script, edit && mode == .Script)
+    OutputKit.enable(keymap_button_at(p, KM_ADD), stepping)
+    OutputKit.enable(keymap_button_at(p, KM_DROP), stepping && !p.form.action.steps.is_empty())
+    OutputKit.enable(keymap_button_at(p, KM_RECORD), edit)
+    OutputKit.enable(keymap_button_at(p, KM_CLEAR_KEY), edit && (!p.form.draft.key.is_empty() || !p.form.draft.scope.is_empty()))
+    OutputKit.enable(keymap_button_at(p, KM_CLEAR_OSC), edit && !p.form.draft.osc.is_empty())
+    OutputKit.enable(keymap_button_at(p, KM_NEW), edit && (loaded != 0 || form_dirty(p.form)))
+    OutputKit.enable(keymap_button_at(p, KM_BACK), p.form.page > 0)
+    OutputKit.enable(keymap_button_at(p, KM_MORE), p.form.page + 1 < page_count(s))
+    OutputKit.enable(keymap_button_at(p, KM_SAVE), plan_save(s, p.form, p.menus).is_ok())
+    OutputKit.enable(keymap_button_at(p, KM_REMOVE), plan_remove(s, p.form).is_ok())
+    OutputKit.enable(keymap_button_at(p, KM_FIRE), plan_fire_form(s, p.form).is_ok())
+    OutputKit.enable(keymap_button_at(p, KM_RELOAD), s.online && (form_dirty(p.form) || p.form.conflict))
+    retitle(mut p, KM_RECORD, if p.form.recording_until > 0 { "Press a Key…" } else { "Record Key" })
+    retitle(mut p, KM_SAVE, if p.form.armed == KM_SAVE { "Confirm" } else { "Save" })
+    retitle(mut p, KM_REMOVE, if p.form.armed == KM_REMOVE { "Confirm" } else { "Remove" })
+    tool_line(mut p.hint, keymap_hint(s, p.form, p.menus))
+}
+
+/// For every tag from KM_FIRST to KM_LAST while the page is visible.
+priv fn keymap_button(mut p: KeymapPage, s: KeymapSource, tag: i64, now: u64) -> Option<KeymapRequest> needs { OutputKit } {
+    read_keymap(mut p)
+    let request = press_form(mut p.form, s, tag, now, p.menus)
+    write_keymap(mut p, s)
+    request
+}
+
+/// Give this every key-down and extra mouse button of the window before
+/// `sendEvent:`, on every page. Send the event on only for `Pass`.
+priv fn keymap_key(mut p: KeymapPage, s: KeymapSource, press: KeyPress, scope: Option<str>, now: u64) -> KeyAnswer needs { OutputKit } {
+    let recording = p.form.recording_until > 0
+    if recording { read_keymap(mut p) }
+    let answer = key_form(mut p.form, s, press, scope, now, p.menus)
+    if recording { write_keymap(mut p, s) }
+    answer
+}
+
+/// Call when another page is shown. The draft stays.
+priv fn leave_keymap(mut p: KeymapPage) {
+    p.form.recording_until = 0
+    p.form.armed = 0
+}

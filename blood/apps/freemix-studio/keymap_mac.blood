@@ -1,0 +1,45 @@
+namespace freemix_studio_main
+
+// What a Mac event may be asked and what the answers mean, without AppKit.
+// AppKit raises when a mouse event is asked for its key or a key event for
+// its button, so `keymap_mac_kit.blood` reads only what `event_reading` allows.
+
+/// Which facts an event has.
+@derive(Copy, Eq, Show)
+priv enum EventReading { Nothing, Key, Button }
+
+/// `kind` is the NSEvent type: 10 is key down, 25 a press of an extra mouse
+/// button. Releases, the main buttons and modifier changes are never read.
+priv fn event_reading(kind: u64) -> EventReading {
+    match kind { 10 => .Key, 25 => .Button, _ => .Nothing }
+}
+
+/// `typed` includes modifiers and is empty for a dead key. `plain` ignores
+/// every modifier but Shift.
+@derive(Eq, Show)
+priv struct KeyFacts { code: u16 = 0, flags: u64 = 0, repeated: bool = false, typed: str = "", plain: str = "" }
+
+/// A dead key begins an accent, so it names no letter even when the key
+/// without its accent would.
+priv fn key_from_facts(k: KeyFacts) -> KeyPress {
+    KeyPress { code: k.code, text: if k.typed.is_empty() { "" } else { k.plain.clone() }, flags: k.flags, repeated: k.repeated }
+}
+
+/// The main and secondary buttons never count, whatever the event says.
+priv fn button_from_facts(number: i64, flags: u64) -> Option<KeyPress> {
+    if number < 2 || number > 4 { return .None }
+    .Some(KeyPress { button: number.to_u64(), flags })
+}
+
+@derive(Copy, Eq, Show)
+priv enum Responder { Nobody, Window, Text, Control, Other }
+
+/// An unknown view may take typing, so it keeps every key.
+priv fn focus_for(who: Responder) -> KeyFocus {
+    match who { .Nobody | .Window => .Free, .Control => .Control, .Text | .Other => .Text }
+}
+
+/// A text field is also a control, so text goes first.
+priv fn responder_kind(is_window: bool, is_text: bool, is_field: bool, is_control: bool) -> Responder {
+    if is_window { .Window } else if is_text || is_field { .Text } else if is_control { .Control } else { .Other }
+}

@@ -1,0 +1,61 @@
+namespace freemix_studio_main
+
+test "studio keymap: only a key press is asked for its key, and only an extra button for its number" {
+    for kind in 0u64..40 {
+        let want: EventReading = if kind == 10 { .Key } else if kind == 25 { .Button } else { .Nothing }
+        assert event_reading(kind) == want
+    }
+    assert event_reading(std.u64.MAX) == .Nothing
+    for number in [-1i64, 0, 1, 5, 31] { assert button_from_facts(number, 0).is_none() }
+    let names = ["MouseMiddle", "MouseBack", "MouseForward"]
+    for i in 0..3 {
+        let .Some(press) = button_from_facts(i.to_i64() + 2, 0x100000) else { assert false; return }
+        let .Some(key) = pressed_key(press) else { assert false; return }
+        assert key.key == names[i] && key.command && !key.shift
+    }
+}
+
+test "studio keymap: dead keys and punctuation name no key, named keys need no text" {
+    let k = KeyFacts { code: 14, flags: 0x80000, typed: "´", plain: "e" }
+    assert pressed_key(key_from_facts(k)) is .Some(key) && key.key == "E" && key.alt
+    k.typed = ""
+    assert pressed_key(key_from_facts(k)).is_none()
+    assert pressed_key(key_from_facts(KeyFacts { code: 33, typed: "", plain: "´" })).is_none()
+    assert pressed_key(key_from_facts(KeyFacts { code: 43, typed: ",", plain: "," })).is_none()
+    // Option turns K into a symbol, and Shift changes a digit. Neither renames the key.
+    assert pressed_key(key_from_facts(KeyFacts { code: 40, flags: 0x80000, typed: "˚", plain: "k" })) is .Some(k2) && k2.key == "K"
+    assert pressed_key(key_from_facts(KeyFacts { code: 18, flags: 0x20000, typed: "!", plain: "!" })) is .Some(one) && one.key == "1" && one.shift
+    assert pressed_key(key_from_facts(KeyFacts { code: 101, typed: "\u{F70C}", plain: "\u{F70C}" })) is .Some(f9) && f9.key == "F9"
+    let held = key_from_facts(KeyFacts { code: 101, repeated: true })
+    assert held.repeated && pressed_key(held).is_some()
+}
+
+test "studio keymap: focus is free only when the window itself has it" {
+    assert focus_for(.Nobody) == .Free && focus_for(responder_kind(true, false, false, false)) == .Free
+    // The editor inside a field, and a field, which is a control too.
+    assert focus_for(responder_kind(false, true, false, false)) == .Text && focus_for(responder_kind(false, false, true, true)) == .Text
+    assert focus_for(responder_kind(false, false, false, true)) == .Control
+    assert focus_for(responder_kind(false, false, false, false)) == .Text
+}
+
+test "studio keymap: converted events respect typing, traversal, menus and dead keys" {
+    let s = t_source()
+    let menus = keymap_menus()
+    s.rows[0].key = t_key("Alt+E")
+    s.rows[1].key = t_key("Space")
+    let accent = key_from_facts(KeyFacts { code: 14, flags: 0x80000, plain: "e" })
+    let space = key_from_facts(KeyFacts { code: 49, typed: " ", plain: " " })
+    let leave = key_from_facts(KeyFacts { code: 38, flags: 0x180000, typed: "j", plain: "j" })
+    let tab = key_from_facts(KeyFacts { code: 48, flags: 0x20000, typed: "\t", plain: "\t" })
+    for who in [Responder.Window, .Control, .Text, .Other] {
+        s.focus = focus_for(who)
+        for press in [accent.clone(), leave.clone(), tab.clone()] { assert resolve_key(s, press, .None, menus) == .Pass }
+        assert t_fired(resolve_key(s, space, .None, menus)) == (if who == .Window { 2 } else { 0 })
+    }
+    // Leaving a field is for every role and does not disturb the form.
+    let f = t_loaded(s)
+    f.draft.name = "Mine"
+    f.local = "note"
+    s.edit_refusal = .Some("viewer")
+    assert press_form(mut f, s, KM_LEAVE, 2, menus).is_none() && f.draft.name == "Mine" && f.local == "note"
+}

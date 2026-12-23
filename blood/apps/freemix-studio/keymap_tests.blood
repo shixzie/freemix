@@ -1,0 +1,327 @@
+namespace freemix_studio_main
+
+priv fn t_key(text: str, scope: str = "") -> Option<freemix.protocol.WireShortcutKey> {
+    let key = freemix.protocol.parse_shortcut_key(text)?
+    if !scope.is_empty() { key.scope = .Some(scope.clone()) }
+    .Some(key)
+}
+
+priv fn t_short(id: u64, name: str, key: Option<freemix.protocol.WireShortcutKey>) -> freemix.protocol.ShortcutEntry {
+    freemix.protocol.ShortcutEntry { id, name: name.clone(), key: key.clone(), run: .Actions { steps: [.TitleText] } }
+}
+
+priv fn t_source() -> KeymapSource {
+    KeymapSource { online: true, revision: 20, changed_at: 12, accepted_revision: 5, count: 3,
+        rows: [t_short(1, "Cut", t_key("F9")), t_short(2, "Lower", t_key("K", "inputs")), t_short(4, "Go", .None)],
+        inputs: [freemix.studio_admin.OutputChoice { id: 7, name: "Host" }] }
+}
+
+priv fn t_down(code: u16, text: str = "", flags: u64 = 0) -> KeyPress { KeyPress { code, text: text.clone(), flags } }
+
+priv fn t_fired(answer: KeyAnswer) -> u64 {
+    if answer is .Fire(request) && request.command is .Invoke { shortcut, .. } { shortcut } else { 0 }
+}
+
+priv fn t_loaded(s: KeymapSource) -> KeymapForm {
+    let f = KeymapForm {}
+    sync_form(mut f, s, 1)
+    f
+}
+
+test "studio keymap: a press fires once with its revision, and only where its scope is shown" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f9 = resolve_key(s, t_down(101), .None, menus)
+    assert f9 == .Fire(KeymapRequest { command: .Invoke { shortcut: 1, selected: .None }, revision: 20 })
+    let held = t_down(101)
+    held.repeated = true
+    assert resolve_key(s, held, .None, menus) == .Used
+    assert resolve_key(s, t_down(101, "", 0x20000), .None, menus) == .Pass && resolve_key(s, t_down(101, "", 0x40000), .None, menus) == .Pass
+    // Caps Lock and the function flag are not modifiers.
+    assert t_fired(resolve_key(s, t_down(101, "", 0x810000), .None, menus)) == 1
+    assert t_fired(resolve_key(s, t_down(40, "k"), keymap_scope(.Inputs), menus)) == 2
+    assert resolve_key(s, t_down(40, "k"), keymap_scope(.Mixes), menus) == .Pass && resolve_key(s, t_down(40, "k"), .None, menus) == .Pass
+    // The same key position on a Cyrillic layout, and a mouse button.
+    assert t_fired(resolve_key(s, t_down(40, "л"), .Some("inputs"), menus)) == 2
+    s.rows[0].key = t_key("MouseBack")
+    assert t_fired(resolve_key(s, KeyPress { button: 3 }, .None, menus)) == 1
+    s.rows[0].key = t_key("ArrowUp")
+    assert t_fired(resolve_key(s, t_down(126), .None, menus)) == 1
+}
+
+test "studio keymap: text fields, focused controls, menus and macOS keep their keys" {
+    let s = t_source()
+    let menus = keymap_menus()
+    for key in ["F9", "Ctrl+F9", "Space"] {
+        s.rows[0].key = t_key(key)
+        s.focus = .Text
+        assert resolve_key(s, t_down(101), .None, menus) == .Pass && resolve_key(s, t_down(49, " "), .None, menus) == .Pass
+        assert resolve_key(s, t_down(101, "", 0x100000), .None, menus) == .Pass
+    }
+    s.focus = .Control
+    assert resolve_key(s, t_down(49, " "), .None, menus) == .Pass
+    s.focus = .Free
+    assert t_fired(resolve_key(s, t_down(49, " "), .None, menus)) == 1
+    // Saved by another console, but owned here.
+    s.rows[0].key = t_key("Ctrl+Q")
+    assert resolve_key(s, t_down(12, "q", 0x100000), .None, menus) == .Pass && row_state(s, s.rows[0], menus) == "Key taken on Mac"
+    for text in ["Tab", "Escape", "Ctrl+Tab", "Ctrl+W", "Ctrl+Shift+4", "Ctrl+Alt+Left", "Ctrl+Alt+Enter", "Ctrl+Shift+Z", "Ctrl+O", "Ctrl+Alt+S"] {
+        assert !key_owner(t_key(text) ?? key_only(""), menus).is_empty()
+    }
+    for text in ["F9", "Q", "Shift+K", "Ctrl+Shift+J", "Alt+1"] {
+        let .Some(key) = t_key(text) else { assert false; return }
+        assert key_owner(key, menus).is_empty()
+    }
+    let own = keymap_menu()
+    for i in 0..own.len() {
+        for row in input_menu() { assert own[i].key.is_empty() || own[i].key != row.key || own[i].flags != row.flags }
+        for j in 0..i { assert own[i].key.is_empty() || own[i].key != own[j].key || own[i].flags != own[j].flags }
+    }
+}
+
+test "studio keymap: roles, selection, disabled rows and ambiguous keys never fire" {
+    let menus = keymap_menus()
+    let press = t_down(101)
+    let s = t_source()
+    s.fire_refusal = .Some("viewer")
+    assert resolve_key(s, press, .None, menus) is .Refused(_)
+    s = t_source()
+    s.rows[0].needs_audio = true
+    assert t_fired(resolve_key(s, press, .None, menus)) == 1
+    s.fire_audio_refusal = .Some("audio")
+    assert resolve_key(s, press, .None, menus) is .Refused(_)
+    s = t_source()
+    s.rows[0].needs_edit = true
+    // A project padlock stops edits, not a permitted fire.
+    s.edit_refusal = .Some("locked")
+    assert t_fired(resolve_key(s, press, .None, menus)) == 1
+    s.fire_edit_refusal = .Some("operator")
+    assert resolve_key(s, press, .None, menus) is .Refused(_)
+    s = t_source()
+    s.rows[0].needs_selection = true
+    s.selected = .Some(99)
+    assert resolve_key(s, press, .None, menus) is .Refused(_)
+    s.selected = .Some(7)
+    assert resolve_key(s, press, .None, menus) == .Fire(KeymapRequest { command: .Invoke { shortcut: 1, selected: .Some(input_wire(7)) }, revision: 20 })
+    for block in 0..2 {
+        let shut = t_source()
+        if block == 0 { shut.online = false } else { shut.busy = true }
+        assert resolve_key(shut, press, .None, menus) is .Refused(_)
+    }
+    s = t_source()
+    s.rows[2].key = t_key("F9")
+    assert resolve_key(s, press, .None, menus) is .Refused(_) && row_state(s, s.rows[0], menus) == "KEY CONFLICT"
+    s.rows[0].enabled = false
+    assert t_fired(resolve_key(s, press, .None, menus)) == 4
+    s.rows[2].enabled = false
+    assert resolve_key(s, press, .None, menus) == .Pass
+}
+
+test "studio keymap: an edit patches only what changed and never the hidden action" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    assert f.loaded == 1 && !form_dirty(f) && plan_save(s, f, menus) == .Err("Nothing to save.")
+    f.draft.name = "Hard cut"
+    assert plan_save(s, f, menus) == .Ok(KeymapRequest { revision: 20,
+        command: .Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { name: .Some("Hard cut") } } })
+    f.draft.name = "Cut"
+    let _ = press_form(mut f, s, KM_CLEAR_KEY, 2, menus)
+    f.draft.osc = "cut-1"
+    f.draft.enabled = false
+    assert plan_save(s, f, menus) == .Ok(KeymapRequest { revision: 20, command: .Update { shortcut: 1,
+        patch: freemix.protocol.ShortcutPatch { enabled: .Some(false), key: .Some(.Clear), osc: .Some(.Bind("cut-1")) } } })
+    f.draft.key = "cmd + shift+j"
+    f.draft.scope = "playlist"
+    f.draft.osc = ""
+    let .Ok(request) = plan_save(s, f, menus) else { assert false; return }
+    assert request.command is .Update { patch, .. } && patch.key == .Some(.Bind(t_key("Ctrl+Shift+J", "playlist") ?? key_only(""))) && patch.action.is_none() && patch.osc.is_none()
+}
+
+test "studio keymap: conflicts, reserved keys and bad values are named before saving" {
+    let s = t_source()
+    s.rows[2].osc = .Some("go")
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    f.draft.key = "k"
+    assert plan_save(s, f, menus) is .Err(why) && why.contains("Lower") && draft_clash(s, f, menus).contains("Lower")
+    f.draft.scope = "playlist"
+    assert plan_save(s, f, menus).is_ok() && draft_clash(s, f, menus).is_empty()
+    f.draft.osc = "go"
+    assert plan_save(s, f, menus) is .Err(text) && text.contains("OSC")
+    f.draft.osc = "Not Valid"
+    assert plan_save(s, f, menus).is_err()
+    f.draft.osc = ""
+    for bad in ["Cmd+Q", "Cmd+K", "Cmd+Cmd+J", "K+Cmd", "Foo", "f25", "Cmd+", "[", "Hyper+J", "F25", "F0"] {
+        f.draft.key = bad.clone()
+        assert plan_save(s, f, menus).is_err()
+    }
+    f.draft.key = "F12"
+    for bad in ["", "  ", "a\nb"] {
+        f.draft.name = bad.clone()
+        assert plan_save(s, f, menus).is_err()
+    }
+    f.draft.name = "x"
+    let shut = t_source()
+    shut.rows = []
+    assert !keymap_complete(shut) && plan_save(shut, f, menus).is_err()
+    s.edit_refusal = .Some("viewer")
+    assert plan_save(s, f, menus).is_err() && plan_remove(s, f).is_err()
+}
+
+test "studio keymap: actions are explicit steps, cues or scripts that the show can run" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    let _ = press_form(mut f, s, KM_NEW, 2, menus)
+    assert f.loaded == 0 && f.action.mode == .Steps
+    f.draft.name = "Open"
+    assert plan_save(s, f, menus).is_err()
+    let _ = press_form(mut f, s, KM_ADD, 2, menus)
+    f.action.kind = .Title
+    f.action.target = "7"
+    f.action.number = "3"
+    f.action.text = "Private"
+    let _ = press_form(mut f, s, KM_ADD, 2, menus)
+    assert f.action.steps.len() == 2 && f.action.text.is_empty() && !steps_text(s, f).contains("Private")
+    // One take only, and only inputs of this show.
+    f.action.kind = .Take
+    let _ = press_form(mut f, s, KM_ADD, 2, menus)
+    assert f.action.steps.len() == 2 && !f.local.is_empty()
+    f.action.kind = .Play
+    f.action.target = "8"
+    let _ = press_form(mut f, s, KM_ADD, 2, menus)
+    assert f.action.steps.len() == 2
+    let .Some(request) = press_form(mut f, s, KM_SAVE, 3, menus) else { assert false; return }
+    assert request.command is .Create { shortcut: 3, spec } && spec.key.is_none() && spec.action == .Actions([
+        .Take { input: .None, effect: .Cut, duration_frames: 0 },
+        .TitleText { input: .Input(input_wire(7)), field: freemix.protocol.WireTitleFieldId { value: 3 }, text: "Private" }])
+    let gone = t_source()
+    gone.inputs = []
+    assert plan_save(gone, f, menus).is_err()
+    f.action.mode = .Cue
+    f.action.cue = "0"
+    assert plan_action(s, f).is_err()
+    f.action.cue = ""
+    assert plan_action(s, f) == .Ok(.Some(.Cue { list: 1, operation: .Go { cue: .None } }))
+    f.action.mode = .Script
+    assert plan_action(s, f).is_err()
+    for kind in [StepKind.Fade, .Overlay, .Title, .Seek, .Script] {
+        assert plan_step(s, ActionDraft { kind, number: "x" }).is_err() && !step_number_help(kind).is_empty()
+    }
+    assert plan_step(s, ActionDraft { kind: .Overlay, number: "9" }).is_err()
+}
+
+test "studio keymap: drafts survive other edits, and real conflicts block until reload" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    f.draft.name = "Mine"
+    let _ = press_form(mut f, s, KM_ROW + 1, 2, menus)
+    assert f.loaded == 1 && f.draft.name == "Mine" && !f.local.is_empty()
+    assert press_form(mut f, s, KM_FIRE, 2, menus).is_none()
+    s.changed_at = 21
+    s.revision = 21
+    s.rows[0].osc = .Some("theirs")
+    sync_form(mut f, s, 3)
+    assert !f.conflict && f.draft.name == "Mine" && f.draft.osc == "theirs"
+    assert plan_save(s, f, menus) is .Ok(request) && request.command is .Update { patch, .. } && patch.osc.is_none()
+    s.changed_at = 22
+    s.rows[0].name = "Theirs"
+    // The form has not caught up yet.
+    assert plan_save(s, f, menus).is_err()
+    sync_form(mut f, s, 4)
+    assert f.conflict && f.draft.name == "Mine" && plan_save(s, f, menus).is_err() && plan_remove(s, f).is_err()
+    let _ = press_form(mut f, s, KM_RELOAD, 5, menus)
+    assert !f.conflict && f.draft.name == "Theirs"
+    // Replacing an action that may have changed unseen needs a second press.
+    f.action.mode = .Script
+    f.action.script = "2"
+    s.changed_at = 23
+    sync_form(mut f, s, 6)
+    assert f.action_stale && press_form(mut f, s, KM_SAVE, 7, menus).is_none() && f.armed == KM_SAVE
+    assert press_form(mut f, s, KM_SAVE, 8, menus) is .Some(sent) && sent.command is .Update { patch, .. } && patch.action == .Some(.Script { script: 2 })
+    s.rows = [s.rows[1].clone(), s.rows[2].clone()].to_vec()
+    s.count = 2
+    s.changed_at = 30
+    sync_form(mut f, s, 9)
+    assert f.conflict && f.action.script == "2"
+}
+
+test "studio keymap: this window's own saves settle the form and keep later typing" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    let _ = press_form(mut f, s, KM_NEW, 2, menus)
+    f.draft = KeyDraft { name: "New", key: "f5" }
+    let _ = press_form(mut f, s, KM_ADD, 2, menus)
+    assert press_form(mut f, s, KM_SAVE, 3, menus).is_some()
+    f.draft.name = "New name"
+    s.rows.push(t_short(3, "New", t_key("F5")))
+    s.count = 4
+    s.changed_at = 21
+    s.busy = true
+    sync_form(mut f, s, 4)
+    assert f.loaded == 0
+    s.busy = false
+    s.accepted_revision = 21
+    s.revision = 21
+    sync_form(mut f, s, 5)
+    assert f.loaded == 3 && f.action.mode == .Keep && !f.conflict && f.draft.name == "New name" && f.draft.key == "F5"
+    assert plan_save(s, f, menus) == .Ok(KeymapRequest { revision: 21,
+        command: .Update { shortcut: 3, patch: freemix.protocol.ShortcutPatch { name: .Some("New name") } } })
+    // More typing after an update is not a conflict with it.
+    assert press_form(mut f, s, KM_SAVE, 6, menus).is_some()
+    f.draft.name = "Newest"
+    s.rows[3].name = "New name"
+    s.changed_at = 22
+    s.accepted_revision = 22
+    s.revision = 22
+    sync_form(mut f, s, 7)
+    assert !f.conflict && f.draft.name == "Newest" && f.base.name == "New name"
+    let _ = press_form(mut f, s, KM_RELOAD, 8, menus)
+    // Removal takes two presses in time.
+    assert press_form(mut f, s, KM_REMOVE, 10, menus).is_none() && press_form(mut f, s, KM_REMOVE, 10 + CONFIRM_NS, menus).is_none()
+    assert press_form(mut f, s, KM_REMOVE, 11 + CONFIRM_NS, menus) is .Some(r) && r.command == .Remove { shortcut: 3 }
+}
+
+test "studio keymap: recording sets a draft key, fires nothing and leaves menu keys alone" {
+    let s = t_source()
+    let menus = keymap_menus()
+    let f = t_loaded(s)
+    let _ = press_form(mut f, s, KM_RECORD, 10, menus)
+    s.focus = .Text
+    assert key_form(mut f, s, t_down(40, "k", 0x120000), .None, 11, menus) == .Used && f.draft.key == "Cmd+Shift+K" && f.recording_until == 0
+    assert key_form(mut f, s, t_down(40, "k"), .Some("inputs"), 12, menus) == .Pass
+    let _ = press_form(mut f, s, KM_RECORD, 13, menus)
+    assert key_form(mut f, s, t_down(12, "q", 0x100000), .None, 14, menus) == .Pass && f.draft.key == "Cmd+Shift+K" && f.local.contains("Choose another")
+    let _ = press_form(mut f, s, KM_RECORD, 15, menus)
+    assert key_form(mut f, s, t_down(43, ","), .None, 16, menus) == .Used && f.recording_until > 0
+    assert key_form(mut f, s, t_down(53), .None, 17, menus) == .Used && f.recording_until == 0 && f.draft.key == "Cmd+Shift+K"
+    let _ = press_form(mut f, s, KM_RECORD, 18, menus)
+    s.online = false
+    sync_form(mut f, s, 19)
+    assert f.recording_until == 0
+}
+
+test "studio keymap: all 64 shortcuts can be reached by page" {
+    let s = t_source()
+    let menus = keymap_menus()
+    s.rows = []
+    for i in 1..=64 { s.rows.push(t_short(i, "Row ${i}", .None)) }
+    s.count = 64
+    let f = t_loaded(s)
+    let seen = 0u64
+    for page in 0..page_count(s) {
+        assert f.page == page
+        for line in 0..KM_ROWS { if row_on_line(f, s, line).is_some() { seen += 1 } }
+        let _ = press_form(mut f, s, KM_MORE, 2, menus)
+    }
+    assert seen == 64 && f.page == 9
+    let _ = press_form(mut f, s, KM_ROW, 3, menus)
+    assert f.loaded == 64
+    let _ = press_form(mut f, s, KM_NEW, 4, menus)
+    f.draft.name = "65"
+    let _ = press_form(mut f, s, KM_ADD, 5, menus)
+    assert plan_save(s, f, menus) is .Err(why) && why.contains("64")
+}

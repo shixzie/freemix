@@ -1,0 +1,532 @@
+namespace freemix_studio_main
+
+// The shortcut form without AppKit. A new shortcut has ID zero until saved.
+
+@derive(Eq, Show)
+priv struct KeyDraft { name: str = "", enabled: bool = true, key: str = "", scope: str = "", osc: str = "" }
+
+/// `Keep` leaves the saved action alone. It is hidden, so nothing else may
+/// touch it unless the operator chooses to replace it.
+@derive(Copy, Eq, Show)
+priv enum ActionMode { Keep, Steps, Cue, Script }
+
+@derive(Copy, Eq, Show)
+priv enum StepKind { Cut, Take, Fade, Overlay, Title, Play, Pause, Restart, Seek, Script }
+
+@derive(Copy, Eq, Show)
+priv enum CueKind { Go, Stop, Back, Skip, Reset }
+
+// Not Show: step text can be private.
+@derive(Eq)
+priv struct ActionDraft {
+    mode: ActionMode = .Keep
+    steps: Vec<freemix.protocol.WireCueAction> = []
+    kind: StepKind = .Cut
+    target: str = "preview"
+    number: str = ""
+    text: str = ""
+    list: str = "1"
+    cue_kind: CueKind = .Go
+    cue: str = ""
+    script: str = ""
+}
+
+priv struct KeymapSent { request: KeymapRequest, draft: KeyDraft, action: ActionDraft }
+
+priv struct KeymapForm {
+    loaded: u64 = 0
+    base: KeyDraft = KeyDraft {}
+    draft: KeyDraft = KeyDraft {}
+    action: ActionDraft = ActionDraft {}
+    conflict: bool = false
+    // The saved action may have changed since its replacement was begun.
+    action_stale: bool = false
+    seen: Option<u64> = .None
+    rows: Vec<freemix.protocol.ShortcutEntry> = []
+    sent: Option<KeymapSent> = .None
+    page: u64 = 0
+    recording_until: u64 = 0
+    // The button that must be pressed again, and until when.
+    armed: i64 = 0
+    armed_until: u64 = 0
+    local: str = ""
+    local_until: u64 = 0
+}
+
+priv fn saved_draft(row: freemix.protocol.ShortcutEntry) -> KeyDraft {
+    let out = KeyDraft { name: row.name.clone(), enabled: row.enabled, osc: row.osc.clone() ?? "" }
+    if row.key is .Some(key) {
+        out.key = key_text(key)
+        out.scope = key.scope.clone() ?? ""
+    }
+    out
+}
+
+/// Compares only what a save would send. A half-made step counts as work.
+priv fn form_dirty(f: KeymapForm) -> bool {
+    let a = f.action
+    f.draft != f.base || (a.mode != .Keep && (f.loaded != 0 || !a.steps.is_empty() || !a.text.is_empty() || a.mode != .Steps))
+}
+
+priv fn say_local(mut f: KeymapForm, why: str, now: u64) {
+    f.local = why.clone()
+    f.local_until = now.saturating_add(2 * CONFIRM_NS)
+}
+
+priv fn free_shortcut_id(s: KeymapSource) -> u64 {
+    let id = 1u64
+    while (s.rows.any { row => row.id == id }) { id += 1 }
+    id
+}
+
+priv fn load_form(mut f: KeymapForm, s: KeymapSource, id: u64) {
+    let row = shortcut_row(s, id)
+    f.loaded = if row.is_some() { id } else { 0 }
+    f.base = if row is .Some(saved) { saved_draft(saved) } else { KeyDraft {} }
+    f.draft = f.base.clone()
+    f.action = ActionDraft { mode: if f.loaded == 0 { .Steps } else { .Keep } }
+    f.conflict = false
+    f.action_stale = false
+    f.armed = 0
+    f.recording_until = 0
+    show_row(mut f, s)
+}
+
+priv fn show_row(mut f: KeymapForm, s: KeymapSource) {
+    for i in 0..s.rows.len() { if s.rows[i].id == f.loaded { f.page = i / KM_ROWS } }
+}
+
+priv fn page_count(s: KeymapSource) -> u64 { std.num.max(1u64, (s.rows.len() + KM_ROWS - 1) / KM_ROWS) }
+
+/// The shortcut on a list line of the visible page.
+priv fn row_on_line(f: KeymapForm, s: KeymapSource, line: u64) -> Option<freemix.protocol.ShortcutEntry> {
+    s.rows.get_cloned(f.page * KM_ROWS + line)
+}
+
+/// Selects another shortcut, or a new one for zero, unless that would lose work.
+priv fn choose_form(mut f: KeymapForm, s: KeymapSource, id: u64, now: u64) {
+    if id == f.loaded && id != 0 { return }
+    if form_dirty(f) {
+        say_local(mut f, "Save this shortcut, or press Reload to discard the changes, first.", now)
+        show_row(mut f, s)
+        return
+    }
+    load_form(mut f, s, id)
+}
+
+priv fn finish_form(mut f: KeymapForm, s: KeymapSource, sent: KeymapSent) {
+    match sent.request.command {
+        .Create { shortcut, .. } => if f.loaded == 0 && shortcut_row(s, shortcut).is_some() {
+            f.loaded = shortcut
+            f.base = sent.draft.clone()
+            show_row(mut f, s)
+        },
+        // What was typed after the save was sent is a new change, not a conflict.
+        .Update { shortcut, .. } => if f.loaded == shortcut { f.base = sent.draft.clone() },
+        _ => (),
+    }
+    // Steps added after the save was sent stay in the form.
+    let replaced = sent.request.command is .Create { .. } || (sent.request.command is .Update { patch, .. } && patch.action.is_some())
+    if replaced && f.action == sent.action && f.loaded == sent.request.command.shortcut() {
+        f.action = ActionDraft {}
+        f.action_stale = false
+    }
+}
+
+/// Follows the show. Untouched fields take the new value; a field that both
+/// sides changed is a conflict and nothing is overwritten.
+priv fn sync_form(mut f: KeymapForm, s: KeymapSource, now: u64) {
+    if now >= f.local_until { f.local = "" }
+    if now >= f.armed_until { f.armed = 0 }
+    if now >= f.recording_until { f.recording_until = 0 }
+    if !s.online {
+        f.armed = 0
+        f.recording_until = 0
+        return
+    }
+    if f.seen == .Some(s.changed_at) && f.rows == s.rows { return }
+    if f.sent.is_some() && s.busy { return }
+    if f.seen.is_none() {
+        f.seen = .Some(s.changed_at)
+        f.rows = s.rows.clone()
+        if !form_dirty(f) { load_form(mut f, s, if s.rows.is_empty() { 0 } else { s.rows[0].id }) }
+        return
+    }
+    let ours = f.sent is .Some(sent) && s.changed_at == sent.request.revision + 1 && s.accepted_revision == s.changed_at
+    f.seen = .Some(s.changed_at)
+    f.rows = s.rows.clone()
+    f.armed = 0
+    if ours {
+        if f.sent.take() is .Some(sent) {
+            let removed = sent.request.command is .Remove { .. } && f.loaded == sent.request.command.shortcut()
+            if removed {
+                let at = std.num.min(f.page * KM_ROWS, s.rows.len().saturating_sub(1))
+                load_form(mut f, s, if s.rows.is_empty() { 0 } else { s.rows[at].id })
+                return
+            }
+            finish_form(mut f, s, sent)
+        }
+    } else {
+        f.sent = .None
+        if f.loaded != 0 && f.action.mode != .Keep { f.action_stale = true }
+    }
+    f.page = std.num.min(f.page, page_count(s) - 1)
+    if f.loaded == 0 { return }
+    let .Some(row) = shortcut_row(s, f.loaded) else {
+        if form_dirty(f) { f.conflict = true } else { load_form(mut f, s, if s.rows.is_empty() { 0 } else { s.rows[0].id }) }
+        return
+    }
+    let saved = saved_draft(row)
+    let (name, a) = merge_field(f.base.name, f.draft.name, saved.name)
+    let (enabled, b) = merge_field(f.base.enabled, f.draft.enabled, saved.enabled)
+    // A key and its place are one setting.
+    let (key, c) = merge_field((f.base.key.clone(), f.base.scope.clone()), (f.draft.key.clone(), f.draft.scope.clone()),
+        (saved.key.clone(), saved.scope.clone()))
+    let (osc, d) = merge_field(f.base.osc, f.draft.osc, saved.osc)
+    f.draft = KeyDraft { name, enabled, key: key.0.clone(), scope: key.1.clone(), osc }
+    f.base = saved
+    f.conflict = f.conflict || a || b || c || d
+}
+
+priv fn draft_key(d: KeyDraft) -> Result<Option<freemix.protocol.WireShortcutKey>, str> {
+    match read_key(d.key) {
+        .Err(why) => .Err(why),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(key)) => {
+            let out = key.clone()
+            if !d.scope.is_empty() { out.scope = .Some(d.scope.clone()) }
+            .Ok(.Some(out))
+        }
+    }
+}
+
+/// Conflicts of the unsaved key and OSC name, or why a key cannot be used.
+priv fn draft_clash(s: KeymapSource, f: KeymapForm, menus: [MenuRow]) -> str {
+    let .Ok(key) = draft_key(f.draft) else { return "" }
+    let osc: Option<str> = if f.draft.osc.trim().is_empty() { .None } else { .Some(f.draft.osc.trim().clone()) }
+    let users = shortcut_users(s, f.loaded, key, osc)
+    if !users.is_empty() { return users }
+    if key is .Some(k) { key_owner(k, menus) } else { "" }
+}
+
+priv fn whole(text: str, low: u64, high: u64) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(text.trim())
+    match value { .Some(n) if n >= low && n <= high => .Some(n), _ => .None }
+}
+
+priv fn check_step_input(s: KeymapSource, target: freemix.protocol.WireInputTarget) -> bool {
+    match target { .Input(id) => s.inputs.any { row => row.id == id.value }, _ => true }
+}
+
+priv fn step_needs_target(kind: StepKind) -> bool { kind != .Cut && kind != .Script }
+
+/// What the number field means for a step, or empty text when it is unused.
+priv fn step_number_help(kind: StepKind) -> str {
+    match kind {
+        .Fade => "Frames, 1 to 3600", .Overlay => "Channel, 1 to 8", .Title => "Title field number", .Seek => "Frame",
+        .Script => "Script number", _ => "",
+    }
+}
+
+priv fn plan_step(s: KeymapSource, a: ActionDraft) -> Result<freemix.protocol.WireCueAction, str> {
+    let target = freemix.protocol.WireInputTarget.Preview
+    if step_needs_target(a.kind) {
+        let .Some(chosen) = freemix.protocol.WireInputTarget.from_token(a.target) else { return .Err("Choose an input for this step.") }
+        if !check_step_input(s, chosen) { return .Err("The input chosen for this step is no longer in the show.") }
+        target = chosen
+    }
+    match a.kind {
+        .Cut => .Ok(.Take { input: .None, effect: .Cut, duration_frames: 0 }),
+        .Take => .Ok(.Take { input: .Some(target), effect: .Cut, duration_frames: 0 }),
+        .Fade => match whole(a.number, 1, 3_600) {
+            .Some(frames) => .Ok(.Take { input: .Some(target), effect: .Mix(.Fade), duration_frames: frames.to_u32() }),
+            .None => .Err("Enter the fade length, 1 to 3600 frames."),
+        },
+        .Overlay => match whole(a.number, 1, 8) {
+            .Some(number) => .Ok(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: number.to_u8() }, input: target }),
+            .None => .Err("Enter the overlay channel, 1 to 8."),
+        },
+        .Title => match whole(a.number, 1, std.u64.MAX) {
+            .Some(value) => {
+                if !freemix.protocol.no_control_bytes(a.text) || a.text.len() > freemix.protocol.MAX_SHORTCUT_TEXT_BYTES {
+                    return .Err("Title text must be one line of up to 512 bytes.")
+                }
+                .Ok(.TitleText { input: target, field: freemix.protocol.WireTitleFieldId { value }, text: a.text.clone() })
+            }
+            .None => .Err("Enter the title field number, 1 or more."),
+        },
+        .Play => .Ok(.Media { input: target, operation: .Play }),
+        .Pause => .Ok(.Media { input: target, operation: .Pause }),
+        .Restart => .Ok(.Media { input: target, operation: .Restart }),
+        .Seek => match whole(a.number, 0, std.u64.MAX) {
+            .Some(frame) => .Ok(.Media { input: target, operation: .Seek { frame } }),
+            .None => .Err("Enter the frame to go to."),
+        },
+        .Script => match whole(a.number, 1, std.u64.MAX) {
+            .Some(script) => .Ok(.RunScript { script }),
+            .None => .Err("Enter the script number, 1 or more."),
+        },
+    }
+}
+
+priv fn step_input(step: freemix.protocol.WireCueAction) -> Option<freemix.protocol.WireInputTarget> {
+    match step {
+        .Take { input, .. } => input.clone(),
+        .OverlayOn { input, .. } | .TitleText { input, .. } | .Media { input, .. } => .Some(input.clone()),
+        _ => .None,
+    }
+}
+
+/// None keeps the saved action.
+priv fn plan_action(s: KeymapSource, f: KeymapForm) -> Result<Option<freemix.protocol.WireShortcutAction>, str> {
+    let a = f.action
+    let action: freemix.protocol.WireShortcutAction = match a.mode {
+        .Keep => {
+            if f.loaded == 0 { return .Err("Choose what this shortcut does.") }
+            return .Ok(.None)
+        }
+        .Steps => {
+            if a.steps.is_empty() { return .Err("Add at least one step.") }
+            for step in a.steps {
+                if step_input(step) is .Some(target) && !check_step_input(s, target) { return .Err("A step uses an input that is no longer in the show.") }
+            }
+            .Actions(a.steps.clone())
+        }
+        .Cue => {
+            let .Some(list) = whole(a.list, 1, std.u64.MAX) else { return .Err("Enter the cue list number, 1 or more.") }
+            let cue: Option<u64> = .None
+            if a.cue_kind == .Go && !a.cue.trim().is_empty() {
+                cue = whole(a.cue, 1, std.u64.MAX)
+                if cue.is_none() { return .Err("Enter a cue number of 1 or more, or leave it empty for the next cue.") }
+            }
+            .Cue { list, operation: match a.cue_kind { .Go => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset } }
+        }
+        .Script => {
+            let .Some(script) = whole(a.script, 1, std.u64.MAX) else { return .Err("Enter the script number, 1 or more.") }
+            .Script { script }
+        }
+    }
+    if (try action.validate()).is_err() { return .Err("Use at most 16 steps, one take, and 512 bytes of title text.") }
+    .Ok(.Some(action))
+}
+
+priv fn edit_block(s: KeymapSource) -> str {
+    if !s.online { return "Waiting for the daemon." }
+    if s.edit_refusal is .Some(why) { return "Read-only: ${why}" }
+    if !keymap_complete(s) { return "This show's shortcut list is too large to send here. Edit it with the command line." }
+    if s.busy { return "The last command still waits for its answer." }
+    ""
+}
+
+/// Create for a new shortcut, otherwise a patch with only the changed fields.
+priv fn plan_save(s: KeymapSource, f: KeymapForm, menus: [MenuRow]) -> Result<KeymapRequest, str> {
+    let block = edit_block(s)
+    if !block.is_empty() { return .Err(block) }
+    if f.conflict { return .Err("Another operator changed or removed this shortcut. Reload to see it.") }
+    if f.seen != .Some(s.changed_at) || f.rows != s.rows { return .Err("The shortcuts just changed. Check them and try again.") }
+    let d = f.draft
+    let fresh = f.loaded == 0
+    if (fresh || d.name != f.base.name) && !freemix.protocol.shortcut_name_is_valid(d.name) { return .Err("Enter a name of up to 64 bytes on one line.") }
+    let key: Option<freemix.protocol.WireShortcutKey> = .None
+    let rebound = d.key != f.base.key || d.scope != f.base.scope
+    if fresh || rebound {
+        match draft_key(d) { .Ok(read) => key = read, .Err(why) => return .Err(why) }
+        if key is .Some(k) {
+            let owner = key_owner(k, menus)
+            if !owner.is_empty() { return .Err("${owner} Choose another key.") }
+            if k.scope is .Some(scope) && !freemix.protocol.shortcut_scope_is_valid(scope) { return .Err("Choose where this key works.") }
+        } else if !d.scope.is_empty() && d.key == f.base.key { return .Err("Enter a key, or choose Everywhere.") }
+    }
+    let typed = d.osc.trim()
+    let osc: Option<str> = if typed.is_empty() { .None } else { .Some(typed.clone()) }
+    let renamed = typed != f.base.osc
+    if (fresh || renamed) && !typed.is_empty() && !freemix.protocol.shortcut_osc_is_valid(typed) {
+        return .Err("An OSC name has up to 32 of a-z, 0-9, - and _.")
+    }
+    let users = shortcut_users(s, f.loaded, if fresh || rebound { key.clone() } else { .None }, if fresh || renamed { osc.clone() } else { .None })
+    if !users.is_empty() { return .Err(users) }
+    let action: Option<freemix.protocol.WireShortcutAction> = .None
+    match plan_action(s, f) { .Ok(made) => action = move made, .Err(why) => return .Err(why) }
+    let command: freemix.protocol.ShortcutCommand = if fresh {
+        if s.rows.len() >= freemix.protocol.MAX_SHORTCUTS { return .Err("A show holds up to 64 shortcuts. Remove one first.") }
+        let .Some(run) = action else { return .Err("Choose what this shortcut does.") }
+        .Create { shortcut: free_shortcut_id(s), spec: freemix.protocol.ShortcutSpec { name: d.name.clone(), enabled: d.enabled, key, osc, action: run } }
+    } else {
+        let patch = freemix.protocol.ShortcutPatch { action }
+        if d.name != f.base.name { patch.name = .Some(d.name.clone()) }
+        if d.enabled != f.base.enabled { patch.enabled = .Some(d.enabled) }
+        if rebound { patch.key = .Some(if key is .Some(k) { .Bind(k.clone()) } else { .Clear }) }
+        if renamed { patch.osc = .Some(if osc is .Some(name) { .Bind(name.clone()) } else { .Clear }) }
+        if patch == (freemix.protocol.ShortcutPatch {}) { return .Err("Nothing to save.") }
+        .Update { shortcut: f.loaded, patch }
+    }
+    if (try command.validate()).is_err() { return .Err("Check the name, key, OSC name and action.") }
+    .Ok(KeymapRequest { command, revision: s.revision })
+}
+
+priv fn plan_remove(s: KeymapSource, f: KeymapForm) -> Result<KeymapRequest, str> {
+    let block = edit_block(s)
+    if !block.is_empty() { return .Err(block) }
+    if f.loaded == 0 || shortcut_row(s, f.loaded).is_none() { return .Err("Select a saved shortcut to remove.") }
+    if f.conflict || f.seen != .Some(s.changed_at) { return .Err("Another operator changed this shortcut. Reload to see it.") }
+    .Ok(KeymapRequest { command: .Remove { shortcut: f.loaded }, revision: s.revision })
+}
+
+/// The button fires what is saved, so it waits until the form shows that.
+priv fn plan_fire_form(s: KeymapSource, f: KeymapForm) -> Result<KeymapRequest, str> {
+    if f.loaded == 0 { return .Err("Save this shortcut before firing it.") }
+    if f.conflict || form_dirty(f) { return .Err("Save or reload first: Fire runs the saved shortcut.") }
+    plan_fire(s, f.loaded)
+}
+
+/// Whether this press is the second one in time.
+priv fn confirmed(mut f: KeymapForm, tag: i64, now: u64) -> bool {
+    let yes = f.armed == tag && now < f.armed_until
+    f.armed = if yes { 0 } else { tag }
+    f.armed_until = now.saturating_add(CONFIRM_NS)
+    yes
+}
+
+priv fn press_form(mut f: KeymapForm, s: KeymapSource, tag: i64, now: u64, menus: [MenuRow]) -> Option<KeymapRequest> {
+    // The window handles this one: it changes focus, not the shortcut.
+    if tag == KM_LEAVE { return .None }
+    f.local = ""
+    if tag != KM_RECORD { f.recording_until = 0 }
+    if tag != f.armed { f.armed = 0 }
+    if tag >= KM_ROW && tag <= KM_LAST {
+        if row_on_line(f, s, (tag - KM_ROW).to_u64()) is .Some(row) { choose_form(mut f, s, row.id, now) }
+        return .None
+    }
+    let locked = s.edit_refusal.is_some() || !s.online
+    let plan: Result<KeymapRequest, str> = match tag {
+        KM_BACK => { f.page = f.page.saturating_sub(1); return .None }
+        KM_MORE => { f.page = std.num.min(f.page + 1, page_count(s) - 1); return .None }
+        KM_NEW => { choose_form(mut f, s, 0, now); return .None }
+        KM_RELOAD => { if s.online { load_form(mut f, s, f.loaded) }; return .None }
+        KM_SAVE => plan_save(s, f, menus),
+        KM_REMOVE => plan_remove(s, f),
+        KM_FIRE => plan_fire_form(s, f),
+        _ => {
+            if locked { say_local(mut f, edit_block(s), now); return .None }
+            match tag {
+                KM_RECORD => f.recording_until = if f.recording_until > 0 { 0 } else { now.saturating_add(10_000_000_000) },
+                KM_CLEAR_KEY => { f.draft.key = ""; f.draft.scope = "" }
+                KM_CLEAR_OSC => f.draft.osc = "",
+                KM_DROP => {
+                    let kept: Vec<freemix.protocol.WireCueAction> = []
+                    for i in 0..f.action.steps.len().saturating_sub(1) { kept.push(f.action.steps[i].clone()) }
+                    f.action.steps = move kept
+                }
+                KM_ADD => {
+                    if f.action.mode != .Steps { return .None }
+                    match plan_step(s, f.action) {
+                        .Err(why) => say_local(mut f, why, now),
+                        .Ok(step) => {
+                            let next = f.action.steps.clone()
+                            next.push(step)
+                            if (try (freemix.protocol.WireShortcutAction.Actions(next.clone())).validate()).is_err() {
+                                say_local(mut f, "Use at most 16 steps, one take, and 512 bytes of title text.", now)
+                            } else {
+                                f.action.steps = move next
+                                f.action.text = ""
+                            }
+                        }
+                    }
+                }
+                _ => (),
+            }
+            return .None
+        }
+    }
+    match plan {
+        .Err(why) => {
+            f.armed = 0
+            say_local(mut f, why, now)
+            .None
+        }
+        .Ok(request) => {
+            if tag == KM_REMOVE && !confirmed(mut f, tag, now) { return .None }
+            if tag == KM_SAVE && f.action_stale && f.action.mode != .Keep && !confirmed(mut f, tag, now) { return .None }
+            if tag != KM_FIRE { f.sent = .Some(KeymapSent { request: request.clone(), draft: f.draft.clone(), action: f.action.clone() }) }
+            .Some(request)
+        }
+    }
+}
+
+/// Every key-down goes here before AppKit. While recording, a press sets the
+/// draft's key instead of firing.
+priv fn key_form(mut f: KeymapForm, s: KeymapSource, press: KeyPress, scope: Option<str>, now: u64, menus: [MenuRow]) -> KeyAnswer {
+    if f.recording_until == 0 || now >= f.recording_until {
+        f.recording_until = 0
+        let answer = resolve_key(s, press, scope, menus)
+        if answer is .Refused(why) { say_local(mut f, why, now) }
+        return answer
+    }
+    if press.repeated { return .Used }
+    let .Some(key) = pressed_key(press) else {
+        say_local(mut f, "A show cannot save that key. Use a letter, digit or named key without Control.", now)
+        return .Used
+    }
+    f.recording_until = 0
+    if key.key == "Escape" { return .Used }
+    let owner = key_owner(key, menus)
+    if !owner.is_empty() {
+        // The menu or macOS still gets its key.
+        say_local(mut f, "${owner} Choose another key.", now)
+        return .Pass
+    }
+    f.draft.key = key_text(key)
+    .Used
+}
+
+priv fn step_text(s: KeymapSource, step: freemix.protocol.WireCueAction) -> str {
+    let target = match step_input(step) {
+        .None => "", .Some(.Preview) => "Preview", .Some(.Program) => "Program", .Some(.Selected) => "selected input",
+        .Some(.Input(id)) => {
+            let name = "input ${id.value} (removed)"
+            for row in s.inputs { if row.id == id.value { name = row.name.clone() } }
+            name
+        }
+    }
+    match step {
+        .Take { input: .None, .. } => "Cut",
+        .Take { effect: .Cut, .. } => "Take ${target}",
+        .Take { duration_frames, .. } => "Fade to ${target} in ${duration_frames}",
+        .OverlayOn { channel, .. } => "Overlay ${channel.number}: ${target}",
+        .TitleText { field, .. } => "Title ${target}, field ${field.value}",
+        .Media { operation, .. } => match operation {
+            .Play => "Play ${target}", .Pause => "Pause ${target}", .Restart => "Restart ${target}", .Seek { frame } => "Seek ${target} to ${frame}",
+        },
+        .RunScript { script } => "Script ${script}",
+        _ => "Other step",
+    }
+}
+
+priv fn steps_text(s: KeymapSource, f: KeymapForm) -> str {
+    if f.action.mode != .Steps { return "" }
+    if f.action.steps.is_empty() { return "No steps yet. Set one up and press Add Step." }
+    let parts: Vec<str> = []
+    for i in 0..f.action.steps.len() { parts.push("${i + 1}. ${step_text(s, f.action.steps[i])}") }
+    std.text.join(parts, "   ")
+}
+
+priv fn keymap_summary(s: KeymapSource) -> str {
+    if !s.online { return "Shortcuts are unknown while offline" }
+    let keys = if s.fire_refusal is .Some(why) { "Keys off: ${why}" }
+        else if s.focus == .Text { "Keys paused while you type: Cmd+Option+J leaves the field" }
+        else { "Keys ready" }
+    "${s.count} of 64 shortcuts   ·   ${keys}"
+}
+
+priv fn keymap_hint(s: KeymapSource, f: KeymapForm, menus: [MenuRow]) -> str {
+    if f.recording_until > 0 { return "Press the key now. Escape stops recording." }
+    if !f.local.is_empty() { return f.local.clone() }
+    if f.armed == KM_REMOVE { return "Press Confirm to remove this shortcut. Undo Show Edit restores it." }
+    if f.armed == KM_SAVE { return "Shortcuts changed while you edited. Press Confirm to replace the saved action with yours." }
+    if !s.online || s.edit_refusal.is_some() || !keymap_complete(s) { return edit_block(s) }
+    if f.conflict || form_dirty(f) {
+        return match plan_save(s, f, menus) { .Ok(_) => "Not saved yet. Save sends only what you changed.", .Err(why) => why }
+    }
+    if f.loaded == 0 { return "Name the shortcut, give it a key or OSC name, and add its steps." }
+    "The saved action's text and settings are not shown. Keep Saved Action leaves them as they are."
+}

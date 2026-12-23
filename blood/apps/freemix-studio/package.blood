@@ -24,6 +24,8 @@ Package {
         symbols: [
             "pthread_main_np", "readpassphrase", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
             "NSView", "setToolTip:",
+            "NSText", "NSControl", "isKindOfClass:", "isKeyWindow", "firstResponder", "makeFirstResponder:",
+            "modifierFlags", "keyCode", "isARepeat", "characters", "charactersIgnoringModifiers", "buttonNumber",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",
             "NSSecureTextField", "NSButton", "NSPopUpButton", "NSMutableArray", "NSMenu", "NSMenuItem", "NSDate",
             "NSSlider", "sliderWithValue:minValue:maxValue:target:action:", "setContinuous:", "setIntegerValue:", "integerValue",

@@ -1,0 +1,368 @@
+namespace freemix_studio_main
+
+// Show shortcuts (RC-004) without AppKit: which key press runs which shortcut,
+// and what an edit sends. The daemon never sends the text or settings of a
+// saved action, so an edit names only the fields that changed.
+
+priv const KM_FIRST: i64 = 501
+priv const KM_SAVE: i64 = 501
+priv const KM_RELOAD: i64 = 502
+priv const KM_REMOVE: i64 = 503
+priv const KM_FIRE: i64 = 504
+priv const KM_NEW: i64 = 505
+priv const KM_BACK: i64 = 506
+priv const KM_MORE: i64 = 507
+priv const KM_RECORD: i64 = 508
+priv const KM_CLEAR_KEY: i64 = 509
+priv const KM_CLEAR_OSC: i64 = 510
+priv const KM_ADD: i64 = 511
+priv const KM_DROP: i64 = 512
+// Only in the menu: gives the keys back to the shortcuts.
+priv const KM_LEAVE: i64 = 513
+priv const KM_ROW: i64 = 520
+priv const KM_ROWS: u64 = 7
+priv const KM_LAST: i64 = 526
+
+/// Where typed keys go. A button or list keeps the keys that operate it.
+@derive(Copy, Eq, Show)
+priv enum KeyFocus { Free, Control, Text }
+
+/// One key-down or extra mouse button, as AppKit reports it. `text` ignores
+/// modifiers. `button` is zero for a key.
+@derive(Eq, Show)
+priv struct KeyPress {
+    code: u16 = 0
+    text: str = ""
+    flags: u64 = 0
+    repeated: bool = false
+    button: u64 = 0
+}
+
+/// Everything the page needs from the session. `changed_at` is the last
+/// revision that may have changed a shortcut. A refusal is the reason shown.
+priv struct KeymapSource {
+    online: bool = false
+    busy: bool = false
+    revision: u64 = 0
+    changed_at: u64 = 0
+    accepted_revision: u64 = 0
+    rows: Vec<freemix.protocol.ShortcutEntry> = []
+    count: u16 = 0
+    inputs: Vec<freemix.studio_admin.OutputChoice> = []
+    selected: Option<u64> = .None
+    fire_refusal: Option<str> = .None
+    edit_refusal: Option<str> = .None
+    // For firing: the padlock does not matter, only the permission.
+    fire_edit_refusal: Option<str> = .None
+    fire_audio_refusal: Option<str> = .None
+    focus: KeyFocus = .Free
+}
+
+// Not Show: a command can hold private title text.
+@derive(Eq)
+priv struct KeymapRequest { command: freemix.protocol.ShortcutCommand, revision: u64 }
+
+/// `Pass`: AppKit handles the event as usual. Every other answer uses it up.
+@derive(Eq)
+priv enum KeyAnswer { Pass, Used, Refused(str), Fire(KeymapRequest) }
+
+priv fn key_code_name(code: u16) -> str {
+    match code {
+        18 | 83 => "1", 19 | 84 => "2", 20 | 85 => "3", 21 | 86 => "4", 23 | 87 => "5", 22 | 88 => "6", 26 | 89 => "7",
+        28 | 91 => "8", 25 | 92 => "9", 29 | 82 => "0",
+        36 | 76 => "Enter", 48 => "Tab", 49 => "Space", 51 => "Backspace", 53 => "Escape", 114 => "Insert", 117 => "Delete",
+        115 => "Home", 119 => "End", 116 => "PageUp", 121 => "PageDown", 123 => "Left", 124 => "Right", 125 => "Down", 126 => "Up",
+        122 => "F1", 120 => "F2", 99 => "F3", 118 => "F4", 96 => "F5", 97 => "F6", 98 => "F7", 100 => "F8", 101 => "F9", 109 => "F10",
+        103 => "F11", 111 => "F12", 105 => "F13", 107 => "F14", 113 => "F15", 106 => "F16", 64 => "F17", 79 => "F18", 80 => "F19",
+        90 => "F20", _ => "",
+    }
+}
+
+// The US letter at a key position, for keyboards without Latin letters.
+priv fn key_code_letter(code: u16) -> str {
+    match code {
+        0 => "A", 1 => "S", 2 => "D", 3 => "F", 4 => "H", 5 => "G", 6 => "Z", 7 => "X", 8 => "C", 9 => "V", 11 => "B", 12 => "Q",
+        13 => "W", 14 => "E", 15 => "R", 16 => "Y", 17 => "T", 31 => "O", 32 => "U", 34 => "I", 35 => "P", 37 => "L", 38 => "J",
+        40 => "K", 45 => "N", 46 => "M", _ => "",
+    }
+}
+
+priv fn lower_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    match (try out.to_str()) { .Ok(value) => value.clone(), .Err(_) => "" }
+}
+
+/// One spelling for each key, whatever another console or an operator wrote.
+priv fn key_spelling(name: str) -> str {
+    let low = lower_text(name)
+    if low.len() == 1 { return key_only(low).normalized().key.clone() }
+    match low {
+        "up" | "arrowup" => "Up", "down" | "arrowdown" => "Down", "left" | "arrowleft" => "Left", "right" | "arrowright" => "Right",
+        "enter" | "return" => "Enter", "escape" | "esc" => "Escape", "space" => "Space", "tab" => "Tab", "backspace" => "Backspace",
+        "delete" => "Delete", "insert" => "Insert", "home" => "Home", "end" => "End", "pageup" => "PageUp", "pagedown" => "PageDown",
+        "mousemiddle" => "MouseMiddle", "mouseback" => "MouseBack", "mouseforward" => "MouseForward",
+        _ => {
+            for i in 1..=24 { if low == "f${i}" { return "F${i}" } }
+            name.clone()
+        }
+    }
+}
+
+priv fn function_key(name: str) -> bool {
+    for i in 1..=24 { if name == "F${i}" { return true } }
+    false
+}
+
+priv fn key_only(name: str) -> freemix.protocol.WireShortcutKey {
+    freemix.protocol.WireShortcutKey { key: name.clone(), command: false, shift: false, alt: false, scope: .None }
+}
+
+priv fn spelled(key: freemix.protocol.WireShortcutKey) -> freemix.protocol.WireShortcutKey {
+    let out = key.clone()
+    out.key = key_spelling(key.key)
+    out
+}
+
+/// The project key of a press. None for punctuation, dead keys and the
+/// Control key, which show shortcuts cannot name.
+priv fn pressed_key(press: KeyPress) -> Option<freemix.protocol.WireShortcutKey> {
+    if (press.flags & 0x40000) != 0 { return .None }
+    let name = match press.button { 0 => key_code_name(press.code), 2 => "MouseMiddle", 3 => "MouseBack", 4 => "MouseForward", _ => "" }
+    if name.is_empty() && press.button == 0 && !press.text.is_empty() {
+        let b = press.text.byte(0)
+        if b >= 128 { name = key_code_letter(press.code) }
+        else if press.text.len() == 1 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { name = key_spelling(press.text) }
+    }
+    if name.is_empty() { return .None }
+    .Some(freemix.protocol.WireShortcutKey { key: name, command: (press.flags & 0x100000) != 0, shift: (press.flags & 0x20000) != 0,
+        alt: (press.flags & 0x80000) != 0, scope: .None })
+}
+
+/// Mac names. The scope has its own control.
+priv fn key_text(key: freemix.protocol.WireShortcutKey) -> str {
+    let text = ""
+    if key.command { text.push("Cmd+") }
+    if key.shift { text.push("Shift+") }
+    if key.alt { text.push("Option+") }
+    text.push(key_spelling(key.key))
+    text
+}
+
+/// Reads `Cmd+Shift+Option+K`. Empty text is no key.
+priv fn read_key(text: str) -> Result<Option<freemix.protocol.WireShortcutKey>, str> {
+    if text.trim().is_empty() { return .Ok(.None) }
+    let help = "Write the key as Cmd+Shift+Option+K, with only the parts you need, or press Record Key."
+    if text.len() > 64 { return .Err(help) }
+    let parts = text.split("+")
+    let key = freemix.protocol.WireShortcutKey { key: key_spelling(parts[parts.len() - 1].trim()), command: false, shift: false, alt: false, scope: .None }
+    for i in 0..parts.len() - 1 {
+        match lower_text(parts[i].trim()) {
+            "cmd" | "command" | "ctrl" if !key.command => key.command = true,
+            "shift" if !key.shift => key.shift = true,
+            "option" | "opt" | "alt" if !key.alt => key.alt = true,
+            _ => return .Err(help),
+        }
+    }
+    let known = key.key.len() == 1 || key.is_mouse() || function_key(key.key) ||
+        focus_key(key_only(key.key)) || (match key.key { "Escape" | "Tab" | "Backspace" | "Delete" | "Insert" => true, _ => false })
+    if !known || !freemix.protocol.shortcut_key_is_valid(key.key) {
+        return .Err("This key has no name a show can save. Use a letter, digit, F key or a named key.")
+    }
+    .Ok(.Some(key))
+}
+
+/// Menu keys of the Outputs window. The wiring may add more.
+priv fn keymap_menus() -> Vec<MenuRow> {
+    let rows = input_menu()
+    for key in ["m", "q", "z", "c", "v", "a", "o", "d", "k", "g", "p", "i", "s", "r", "1", "2"] { rows.push(menu_row("a menu command", 0, key)) }
+    rows.push(menu_row("Redo Show Edit", 0, "z", 0x120000))
+    for key in ["\u{F700}", "\u{F701}", "\u{F702}", "\u{F703}", "t", "\r"] { rows.push(menu_row("a T-bar command", 0, key, 0x180000)) }
+    for key in ["\u{F702}", "\u{F703}"] { rows.push(menu_row("a T-bar command", 0, key, 0x1A0000)) }
+    for row in keymap_menu() { rows.push(row.clone()) }
+    rows
+}
+
+/// This page's own menu. Firing has no menu key: a shortcut has its own.
+priv fn keymap_menu() -> Vec<MenuRow> {
+    [menu_row("New Shortcut", KM_NEW, "n", 0x180000), menu_row("Save Shortcut", KM_SAVE, "s", 0x180000),
+        menu_row("Reload Shortcut", KM_RELOAD, "r", 0x180000), menu_row("Record Key", KM_RECORD, "k", 0x180000),
+        menu_row("Leave Text Field", KM_LEAVE, "j", 0x180000),
+        menu_row("Fire Shortcut", KM_FIRE, "", 0), menu_row("Remove Shortcut…", KM_REMOVE, "", 0)].to_vec()
+}
+
+priv fn menu_key_name(key: str) -> str {
+    match key {
+        "\u{F700}" => "Up", "\u{F701}" => "Down", "\u{F702}" => "Left", "\u{F703}" => "Right",
+        "\r" => "Enter", "\t" => "Tab", " " => "Space", "\u{1b}" => "Escape", _ => key_spelling(key),
+    }
+}
+
+/// Who owns this key on a Mac, or empty text. Such a key never fires.
+priv fn key_owner(key: freemix.protocol.WireShortcutKey, menus: [MenuRow]) -> str {
+    let name = key_spelling(key.key)
+    if name == "Tab" { return "Tab moves between controls." }
+    if name == "Escape" { return "Escape cancels." }
+    for row in menus {
+        if row.key.is_empty() || menu_key_name(row.key) != name { continue }
+        // An upper-case menu letter means Shift.
+        let shift = (row.flags & 0x20000) != 0 || (row.key.len() == 1 && row.key.byte(0) >= 'A' && row.key.byte(0) <= 'Z')
+        if key.command == ((row.flags & 0x100000) != 0) && key.alt == ((row.flags & 0x80000) != 0) && key.shift == shift {
+            return "${key_text(key)} belongs to ${row.title} in the menus."
+        }
+    }
+    if !key.command { return "" }
+    let system = match name {
+        "Q" | "Space" => true,
+        "W" | "H" | "M" => !key.shift,
+        "C" | "V" | "X" | "A" => !key.shift && !key.alt,
+        "Z" => !key.alt,
+        "3" | "4" | "5" | "6" => key.shift,
+        "D" => key.alt && !key.shift,
+        "F5" => true,
+        _ => false,
+    }
+    if system { "${key_text(key)} belongs to macOS." } else { "" }
+}
+
+// Keys that press, move or scroll a focused control.
+priv fn focus_key(key: freemix.protocol.WireShortcutKey) -> bool {
+    if key.command { return false }
+    match key_spelling(key.key) {
+        "Space" | "Enter" | "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "PageUp" | "PageDown" => true,
+        _ => false,
+    }
+}
+
+/// The panel a page stands for in a shortcut's scope.
+priv fn keymap_scope(page: OutputPage) -> Option<str> {
+    if page == .Mixes { return .Some("transitions") }
+    if page == .Stingers { return .Some("stingers") }
+    if page == .Playlist { return .Some("playlist") }
+    if page == .Inputs { return .Some("inputs") }
+    if page == .Controls || page == .Routing { return .Some("outputs") }
+    .None
+}
+
+priv fn scope_title(scope: str) -> str {
+    match scope {
+        "" => "Everywhere", "transitions" => "Transitions (Mixes page)", "outputs" => "Outputs and Routing pages",
+        "inputs" => "Inputs page", "stingers" => "Stingers page", "playlist" => "Playlist page",
+        "preview" => "Preview panel", "program" => "Program panel", "mixer" => "Audio mixer panel", "overlays" => "Overlays panel",
+        "titles" => "Titles panel", "media" => "Media panel", "cues" => "Cues panel", "replay" => "Replay panel",
+        "color" => "Color panel", "animation" => "Animation panel", "designer" => "Designer panel", "scopes" => "Scopes panel",
+        _ => "Saved panel: ${scope}",
+    }
+}
+
+/// The snapshot leaves the rows out when they do not fit. Then nothing can be
+/// checked or edited here.
+priv fn keymap_complete(s: KeymapSource) -> bool { s.rows.len() == s.count.to_u64() }
+
+priv fn shortcut_row(s: KeymapSource, id: u64) -> Option<freemix.protocol.ShortcutEntry> {
+    for row in s.rows { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn chosen_input(s: KeymapSource) -> Option<freemix.protocol.WireInputId> {
+    let .Some(id) = s.selected else { return .None }
+    for row in s.inputs { if row.id == id { return .Some(input_wire(id)) } }
+    .None
+}
+
+/// Fires the saved shortcut, for a key or the button.
+priv fn plan_fire(s: KeymapSource, id: u64) -> Result<KeymapRequest, str> {
+    if !s.online { return .Err("Not fired: waiting for the daemon.") }
+    let .Some(row) = shortcut_row(s, id) else { return .Err("Not fired: this shortcut is not in the show.") }
+    if !row.enabled { return .Err("Not fired: “${row.name}” is disabled.") }
+    if s.fire_refusal is .Some(why) { return .Err("Not fired: ${why}") }
+    if row.needs_edit && s.fire_edit_refusal is .Some(why) { return .Err("Not fired: ${why}") }
+    if row.needs_audio && s.fire_audio_refusal is .Some(why) { return .Err("Not fired: ${why}") }
+    let selected: Option<freemix.protocol.WireInputId> = .None
+    if row.needs_selection {
+        selected = chosen_input(s)
+        if selected.is_none() { return .Err("Not fired: “${row.name}” acts on the selected input. Select one on the Inputs page.") }
+    }
+    if s.busy { return .Err("Not fired: the last command still waits for its answer.") }
+    .Ok(KeymapRequest { command: .Invoke { shortcut: id, selected }, revision: s.revision })
+}
+
+/// What a key press does. A shortcut for the visible panel goes before one
+/// for everywhere. Two equal matches fire neither.
+priv fn resolve_key(s: KeymapSource, press: KeyPress, scope: Option<str>, menus: [MenuRow]) -> KeyAnswer {
+    if s.focus == .Text { return .Pass }
+    let .Some(key) = pressed_key(press) else { return .Pass }
+    if !key_owner(key, menus).is_empty() || (s.focus == .Control && focus_key(key)) { return .Pass }
+    let here: Vec<u64> = []
+    let general: Vec<u64> = []
+    for row in s.rows {
+        let .Some(saved) = row.key else { continue }
+        if !row.enabled || !freemix.protocol.WireShortcutKey.same_stroke(spelled(saved), key) { continue }
+        if saved.scope is .Some(panel) {
+            if scope is .Some(now) && freemix.protocol.shortcut_scopes_overlap(.Some(panel.clone()), .Some(now.clone())) { here.push(row.id) }
+        } else { general.push(row.id) }
+    }
+    let found = if here.is_empty() { move general } else { move here }
+    if found.is_empty() { return .Pass }
+    // A held key keeps its shortcut, but fires once.
+    if press.repeated { return .Used }
+    if found.len() > 1 { return .Refused("Not fired: ${found.len()} shortcuts use ${key_text(key)}.") }
+    match plan_fire(s, found[0]) { .Ok(request) => .Fire(request), .Err(why) => .Refused(why) }
+}
+
+priv fn step_title(step: freemix.protocol.ShortcutStep) -> str {
+    match step {
+        .Take => "Take", .Cut => "Cut", .Fade => "Fade", .TitleOn => "Title on", .TitleOff => "Title off", .TitleText => "Title text",
+        .TitleNumber => "Title number", .Media => "Media", .Page => "Page", .Stream => "Stream", .Overlay => "Overlay",
+        .AudioMute => "Mute", .AudioGain => "Gain", .Script => "Script", .Cue => "Cue", .Wait => "Wait",
+    }
+}
+
+priv fn run_title(run: freemix.protocol.ShortcutRun) -> str {
+    match run {
+        .Actions { steps } => std.text.join(steps.map { step => step_title(step) }, ", "),
+        .Cue { list, operation } => {
+            let what = match operation {
+                .Go { cue: .Some(cue) } => "GO ${cue}", .Go { .. } => "GO", .Stop => "Stop", .Back => "Back", .Skip => "Skip", .Reset => "Reset",
+            }
+            "Cue list ${list}: ${what}"
+        }
+        .Script { script } => "Script ${script}",
+    }
+}
+
+priv fn row_key_title(row: freemix.protocol.ShortcutEntry) -> str {
+    let .Some(key) = row.key else { return if row.osc.is_some() { "OSC only" } else { "No key" } }
+    if key.scope is .Some(scope) { "${key_text(key)} · ${scope}" } else { key_text(key) }
+}
+
+priv fn row_state(s: KeymapSource, row: freemix.protocol.ShortcutEntry, menus: [MenuRow]) -> str {
+    if !row.enabled { return "Disabled" }
+    if row.key is .Some(key) {
+        if !shortcut_users(s, row.id, row.key, .None).is_empty() { return "KEY CONFLICT" }
+        if !key_owner(key, menus).is_empty() { return "Key taken on Mac" }
+    }
+    if row.needs_selection { "Uses selected input" } else { "Ready" }
+}
+
+/// Who else answers this key or OSC name, or empty text.
+priv fn shortcut_users(s: KeymapSource, id: u64, key: Option<freemix.protocol.WireShortcutKey>, osc: Option<str>) -> str {
+    let mine: Option<freemix.protocol.WireShortcutKey> = if key is .Some(k) { .Some(spelled(k)) } else { .None }
+    // Compare under one spelling: another console may have saved "ArrowUp".
+    let rows = s.rows.map { row => {
+        let out = row.clone()
+        if row.key is .Some(k) { out.key = .Some(spelled(k)) }
+        out
+    } }
+    let clashes = freemix.protocol.shortcut_clashes(rows, id, mine, osc)
+    if clashes.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for clash in clashes {
+        let where_used = if clash.field == .Osc { "OSC name" } else { "key" }
+        parts.push("${where_used} used by “${clash.name}” (${clash.shortcut})")
+    }
+    "Conflict: ${std.text.join(parts, ", ")}"
+}
