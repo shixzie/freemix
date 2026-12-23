@@ -102,6 +102,7 @@ priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
         .Device { stable_key } => .Device { stable_key: stable_key.clone(), capture: freemix.model.CaptureConfig {} },
         .Network { config } => .NetworkStream { config: config.clone() },
         .Image { config } => .Image { config: config.clone() },
+        .Slideshow { config } => .Slideshow { config: config.clone() },
         .SystemAudio { config } => .SystemAudio { config: config.clone() },
         .Replay => .Replay,
         _ => return .Err(reject_unavailable("source", "runtime_unsupported", "this input type cannot be created live")),
@@ -130,7 +131,7 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     }
     match show.inputs[i].saved_kind {
         .None | .Some(.Color) | .Some(.Simulated { .. }) | .Some(.Media { .. }) | .Some(.Image { .. })
-        | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. }) => {},
+        | .Some(.Slideshow { .. }) | .Some(.NetworkStream { .. }) | .Some(.SystemAudio { .. }) | .Some(.Device { .. }) => {},
         _ => return .Err(reject_invalid("source", "not_replaceable", "this source needs its own settings")),
     }
     if definition.playback.is_none() && (show.playlist.entries.any { entry => entry.input == input && entry.follow_media }) {

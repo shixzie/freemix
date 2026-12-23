@@ -467,6 +467,10 @@ pub fn SlideshowConfig.validate(config: SlideshowConfig) -> () fails { ModelErro
             if folder.is_empty() || folder.len() > 256 {
                 fail ModelError.OutOfRange { field: "kind.slideshow.folder" }
             }
+            let path = if folder.ends_with("/") { folder[0..folder.len() - 1].clone() } else { folder.clone() }
+            if !validate_asset_uri(path, 256) {
+                fail ModelError.FormatMismatch { field: "kind.slideshow.folder" }
+            }
         },
         .List { items } => {
             if items.is_empty() || items.len() > 64 {

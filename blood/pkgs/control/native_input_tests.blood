@@ -1,5 +1,28 @@
 namespace freemix.control
 
+test "image admission: the native cache holds two pictures per open reel including reopened inputs" {
+    assert timed_images_fit(4096, 2160, 7) && !timed_images_fit(4096, 2160, 8)
+    assert timed_images_fit(3840, 2160, 8) && !timed_images_fit(3840, 2160, 9)
+    assert !timed_images_fit(0, 10, 1) && !timed_images_fit(9_000_000_000, 9_000_000_000, 1)
+    let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+    let draft = freemix.engine.authority_show(core.engine)
+    draft.canvas = freemix.types.VideoDimensions { width: 8192, height: 8192 }
+    draft.inputs[2].saved_kind = .Some(.Image { config: freemix.model.ImageInputConfig {
+        asset_uri: "asset://seq/p001.png", sequence: .Some(freemix.model.ImageSequenceConfig {}),
+    } })
+    draft.inputs[3].saved_kind = .Some(.Slideshow { config: freemix.model.SlideshowConfig {
+        source: .Folder { folder: "asset://slides/" },
+    } })
+    assert native_input_restriction(core, draft).is_none()
+    assert core.bind_native_inputs([], [])
+    assert native_input_restriction(core, draft) is .Some(refusal) && refusal.reason == .Some(.ResourceExhausted)
+    draft.inputs[2].lifecycle.closed = true
+    assert native_input_restriction(core, draft).is_none()
+    draft.inputs[2].lifecycle.closed = false
+    draft.inputs[3].lifecycle.paused = true
+    assert native_input_restriction(core, draft).is_some()
+}
+
 test "native input grants are scoped to the original source and do not survive restart" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "native-inputs.freemix"

@@ -107,6 +107,26 @@ test "catalogue: duplicate title gets an independent off-air runtime and a list 
     let _ = refused(next, .Catalogue { edit: .Replace { input: input6(), source: .Generator {} } })
 }
 
+test "image admission: folder slideshows and sequences survive guarded replacement and history" {
+    let input = input5()
+    let cfg = freemix.model.SlideshowConfig { source: .Folder { folder: "asset://gallery/" },
+        motions: [freemix.model.SlideshowMotion { to: freemix.model.SlideshowFocus { size: 6000 } }] }
+    let show = ok(ShowState.demo(), .Catalogue { edit: .Create { input, name: "Photos", source: .Slideshow { config: cfg.clone() } } }).show
+    let seq = freemix.model.ImageInputConfig { asset_uri: "asset://frames/f001.png",
+        sequence: .Some(freemix.model.ImageSequenceConfig { gaps: .Skip }) }
+    let cmd = EngineCommand.Catalogue { edit: .Replace { input, source: .Image { config: seq.clone() } } }
+    let second = ok(show, cmd).show
+    assert second.inputs[4].saved_kind == .Some(.Image { config: seq })
+    let first = ok(second, .Undo { expected_edit: .None }).show
+    assert first.inputs[4].saved_kind == .Some(.Slideshow { config: cfg.clone() })
+    assert first.inputs[4].generation != show.inputs[4].generation
+    for bad in ["/private/photos", "asset://../private", "asset://a//", "https://example.test/gallery"] {
+        cfg.source = .Folder { folder: bad.clone() }
+        let _ = refused(first, .Catalogue { edit: .Replace { input, source: .Slideshow { config: cfg.clone() } } })
+    }
+    let _ = refused(ok(first, .TakeInput { input }).show, cmd)
+}
+
 test "catalogue: replacement retains live faders and guards assignments, private settings and movie eligibility" {
     let show = movie()
     let input = input5()

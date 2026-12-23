@@ -2,6 +2,14 @@ namespace freemix.control
 
 /// This limit also bounds the per-frame strip and source arrays in LiveAudio.
 pub const MAX_NATIVE_INPUTS: u64 = 64
+/// Two decoded pictures must fit per timed input, including both ends of
+/// a slide transition. The daemon splits this pool across all open reels.
+pub const TIMED_IMAGE_CACHE_BYTES: u64 = 536_870_912
+
+pub fn timed_images_fit(width: u64, height: u64, count: u64) -> bool {
+    count == 0 || (width > 0 && height > 0 && width <= 8192 && height <= 8192 &&
+        count <= TIMED_IMAGE_CACHE_BYTES / (width * height * 8))
+}
 
 priv fn needs_grant(row: freemix.engine.ShowInput) -> bool {
     if row.source is .Device { .. } | .Network { .. } { return true }
@@ -45,6 +53,15 @@ priv fn native_input_restriction(core: ControlCore, draft: freemix.engine.ShowSt
     let current = freemix.engine.authority_show_view(core.engine)
     if draft.inputs.len() > MAX_NATIVE_INPUTS {
         return .Some(catalogue_limit("native playback supports at most 64 input strips"))
+    }
+    let images = 0u64
+    for row in draft.inputs {
+        if row.lifecycle.closed { continue }
+        if row.saved_kind is .Some(.Slideshow { .. }) ||
+            (row.saved_kind is .Some(.Image { config }) && config.sequence.is_some()) { images += 1 }
+    }
+    if !timed_images_fit(draft.canvas.width, draft.canvas.height, images) {
+        return .Some(catalogue_limit("the timed image cache has no room at this canvas size"))
     }
     for id in ids {
         if current.input_index(id) is .Some(a) && draft.input_index(id) is .Some(b) &&
