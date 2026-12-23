@@ -65,15 +65,61 @@ test "replay records pre-fader audio at the generator's exact fractional sample 
     let id = show.inputs[0].id
     show.inputs[0].strip.muted = true
     for i in 0..8 {
-        let block = a.source_samples(id, [])?
+        let block = a.source_samples(show, id, [])?
         let reported = a.render(show, [])?
         let expected = std.f64.sin(6.283185307179586 * (reported.first_sample % 48).to_f64() / 48.0).to_f32() * 0.125
         assert block.len() == 2 * reported.frames && std.f32.abs(block[0] - expected) < 0.00001
         assert stereo_peaks(a.master()).left == 0.0 && stereo_peaks(block.view_of()).right > 0.12
-        let silence = a.source_samples(show.inputs[1].id, [])?
+        let silence = a.source_samples(show, show.inputs[1].id, [])?
         let external = [SourceBlock { input: id, samples: silence.clone() }]
-        assert a.source_samples(id, external)? == silence
+        assert a.source_samples(show, id, external)? == silence
     }
+}
+
+test "held strips silence generators, delayed audio, replay, solo and pre-fader sends without consuming the delay" {
+    let show = tiny()
+    let p = tone_project()
+    let id = show.inputs[0].id
+    show.inputs[0].strip.delay_samples = 4
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    show.inputs[0].lifecycle.paused = true
+    show.inputs[0].strip.soloed = true
+    for _ in 0..3 {
+        let _ = a.render(show, [constant(1, 0.2)])?
+        assert stereo_peaks(a.monitor()).left == 0.0 && stereo_peaks(a.master()).left == 0.0
+        assert a.aux(1) is .Some(samples) && stereo_peaks(samples).left == 0.0
+        assert a.strip_peaks(id) is .Some(peaks) && peaks.left == 0.0
+        assert a.source_samples(show, id, [])? == zeros(8)
+        assert a.source_samples(show, id, [constant(1, 0.8)])? == zeros(8)
+    }
+    show.inputs[0].lifecycle.paused = false
+    show.inputs[0].strip.soloed = false
+    let _ = a.render(show, [constant(1, 0.75)])?
+    assert a.aux(1) is .Some(samples) && samples[0] == 0.5
+    show.inputs[0].lifecycle.closed = true
+    let _ = a.render(show, [])?
+    assert stereo_peaks(a.master()).left == 0.0
+}
+
+test "replacement resets only the old generation while a reorder preserves other strip delays" {
+    let show = tiny()
+    let p = tone_project()
+    for row in mut show.inputs { row.strip.delay_samples = 4 }
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    show.inputs[0].generation += 1
+    assert !a.matches_inputs(show)
+    assert (try a.render(show, [])) is .Err(.Topology)
+    assert (try a.source_samples(show, show.inputs[0].id, [])) is .Err(.Topology)
+    p.inputs.clear()
+    show.inputs.swap(0, 1)
+    a = a.rebuild(p, show)?
+    assert a.render(show, [])?.first_sample == 4
+    assert a.strip_peaks(show.inputs[0].id) is .Some(peak) && peak.left > 0.3
+    assert a.strip_peaks(show.inputs[1].id) is .Some(peak) && peak.left == 0.0
+    assert a.source_samples(show, show.inputs[1].id, [])? == zeros(8)
 }
 
 test "changing strip order keeps the encoder sample clock at fractional frame rates" {

@@ -73,6 +73,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             let now = core.now_ms
             let before = core.revision()
             let reply = freemix.control.control_submit_at(mut core, caller, scoped, now)?
+            if core.revision() != before && cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } {
+                update_holds(media, core)
+            }
             // A generator or a shared resident clip can be fired by the very
             // next command. Decoder work itself runs only at a frame or I/O turn.
             if core.revision() != before && cmd.payload is .Bank { operation: .ConfigureStinger { .. } } |

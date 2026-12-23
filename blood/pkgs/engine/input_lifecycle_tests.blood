@@ -13,6 +13,7 @@ test "lifecycle: a held movie does not tick, close drops transport and undo reop
     assert first.media[0].playback.position().value == 1
     let held = ok(first, .SetInputLifecycle { edit: .SetPaused { input, paused: true } }).show
     let later = tick_frame(held, EngineRuntime.new(), 2, 66).show
+    assert later.inputs[4].held_at == 1
     assert later.media == held.media && later.media[0].playback.state == .Playing
     let closed = ok(later, close_row(input))
     assert closed.show.media.is_empty() && closed.events.len() == 2
@@ -20,11 +21,13 @@ test "lifecycle: a held movie does not tick, close drops transport and undo reop
     assert closed.show.inputs[4].generation > held.inputs[4].generation
     let back = ok(closed.show, .Undo { expected_edit: .None }).show
     assert back.inputs[4].lifecycle == held.inputs[4].lifecycle && back.media.is_empty()
+    assert back.inputs[4].held_at == 2
     assert back.inputs[4].generation > closed.show.inputs[4].generation
     let redone = ok(back, .Redo { expected_edit: .None }).show
     assert redone.inputs[4].lifecycle == closed.show.inputs[4].lifecycle
     let reopened = ok(redone, .SetInputLifecycle { edit: .SetClosed { input, closed: false } }).show
     assert !reopened.input_held(input)
+    assert reopened.inputs[4].held_at == 0
     let removed = ok(reopened, .RemoveInput { input }).show
     let reused = ok(removed, .AddInput { input, name: "Movie", source: .Bars }).show
     assert reused.inputs[4].generation > reopened.inputs[4].generation

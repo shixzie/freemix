@@ -79,7 +79,15 @@ priv fn update_media(
     media: std.sync.Mutex<MediaState>, show: freemix.engine.ShowState, project: freemix.model.Project,
     now_ms: u64,
 ) -> Vec<MediaStep> needs { MediaDriver } {
-    media.with { mut live => MediaDriver.advance(mut live, show, project, now_ms) }
+    media.with { mut live =>
+        live.video.reconcile_holds(show, project, live.frames)
+        MediaDriver.advance(mut live, show, project, now_ms)
+    }
+}
+
+priv fn update_holds(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore) {
+    let show = freemix.engine.authority_show_view(core.engine)
+    media.with { mut live => live.video.reconcile_holds(show, core.project_template, live.frames) }
 }
 
 priv fn read_monitor(

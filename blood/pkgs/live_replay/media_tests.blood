@@ -94,6 +94,26 @@ test "camera capture, both deck routes and stereo playback share the show clock 
     }
 }
 
+test "lifecycle: paused replay input holds the live image and drops queued sound even across a deck reset" {
+    let show = freemix.engine.ShowState.demo()
+    let input = show.inputs[0].id
+    let format = freemix.model.default_video_format()
+    let deck = MonitorDeck { input: .Some(input), extra: [0.1f32, 0.2] }
+    let first = blank_deck(format)
+    first.data[0] = 123
+    let frames = [freemix.render.SourceFrame.new(input.value, first)].to_vec()
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    let lost = 0u64
+    show.inputs[0].lifecycle.paused = true
+    present_deck(mut deck, DeckPosition {}, .None, show, format, 4, mut frames, mut blocks, mut lost)
+    assert deck.extra.is_empty() && deck_red(frames, input.value) == 123
+    assert mirror(mut deck, blank_deck(format), [0.5f32, 0.5], show, mut frames, mut blocks)
+    assert blocks.is_empty() && deck_red(frames, input.value) == 123
+    show.inputs[0].lifecycle.paused = false
+    assert mirror(mut deck, blank_deck(format), [0.5f32, 0.5], show, mut frames, mut blocks)
+    assert blocks.len() == 1 && deck_red(frames, input.value) == 0
+}
+
 test "replay timestamps preserve rational spacing across catch-up ticks and the sound queue stays bounded" {
     let media = ReplayMedia {}
     let rate = TickRate { num: 30000, den: 1001 }

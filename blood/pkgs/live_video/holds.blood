@@ -1,0 +1,66 @@
+namespace freemix.live_video
+
+// A scene can include a live child that continues to move on another bus.
+// Retain one straight-alpha raster, before input grading, for the paused
+// parent. Output caches share it at every monitor and encoder resolution.
+priv struct PausedPicture {
+    input: freemix.types.InputId
+    generation: u64
+    at: u64
+    image: Result<freemix.types.RawVideo, VideoError>
+}
+
+priv fn same_pause(held: PausedPicture, row: freemix.engine.ShowInput) -> bool {
+    held.input == row.id && held.generation == row.generation && held.at == row.held_at &&
+        row.lifecycle.paused && !row.lifecycle.closed
+}
+
+priv fn paused_picture(holds: [PausedPicture], row: freemix.engine.ShowInput, c: Canvas)
+    -> Option<freemix.types.RawVideo> fails { VideoError } {
+    for held in holds {
+        if !same_pause(held, row) { continue }
+        match held.image {
+            .Ok(frame) => return .Some(scaled(c, frame)?),
+            .Err(error) => fail error.clone(),
+        }
+    }
+    .None
+}
+
+priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput)
+    -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let d = project.settings.video.dims
+    let c = begin(mut cache, show, project, d.width, d.height)?
+    c.frame = std.num.min(row.held_at, c.frame)
+    if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
+    let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
+    title_picture(mut cache, c, show.titles[i].runtime.scene, show.titles[i].runtime.playback)?
+}
+
+/// Call while the preceding acquisition is still visible. Retiring a
+/// generation also retires its holds, even if the input ID was reused.
+pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame]) {
+    let i = 0u64
+    let left = 134_217_728u64
+    while i < cache.paused.len() {
+        if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show.inputs[k]) {
+            if cache.paused[i].image is .Ok(f) { left = left.saturating_sub(f.data.len()) }
+            i += 1
+        } else { let _ = cache.paused.try_remove(i) }
+    }
+    for row in show.inputs {
+        if !row.lifecycle.paused || row.lifecycle.closed || !(row.source is .Scene { .. } | .Title) { continue }
+        if (cache.paused.any { h => same_pause(h, row) }) { continue }
+        let d = project.settings.video.dims
+        let size = d.width.saturating_mul(d.height).saturating_mul(4)
+        let image: Result<freemix.types.RawVideo, VideoError> = if size > left {
+            .Err(.GraphLimit)
+        } else {
+            provide { Raster.Cpu } { try hold_picture(mut cache, show, project, sources, row) }
+        }
+        if image.is_ok() { left -= size }
+        cache.paused.push(PausedPicture { input: row.id, at: row.held_at, generation: row.generation, image: move image })
+    }
+}

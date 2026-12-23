@@ -19,23 +19,23 @@ priv fn synth(mut block: [f32], tone: u64, first: u64) {
 /// Pre-fader stereo for the upcoming video frame. A replay camera records
 /// its own decoder (or the exact generator phase the mixer will use), even
 /// if the director has muted that strip on the master bus.
-pub fn LiveAudio.source_samples(a: LiveAudio, input: freemix.types.InputId, sources: [SourceBlock]) -> Vec<f32>
+pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, input: freemix.types.InputId,
+    sources: [SourceBlock]) -> Vec<f32>
     fails { RenderError } {
     let n = a.next_frames() * 2
+    let .Some(i) = show.input_index(input) else { fail RenderError.Source { input } }
+    if i >= a.channels.len() || a.channels[i].id != input ||
+        a.channels[i].generation != show.inputs[i].generation { fail RenderError.Topology }
+    if show.inputs[i].lifecycle.state() != .Active { return zeros(n) }
     for block in sources {
         if block.input == input {
             if block.samples.len() != n { fail RenderError.Source { input } }
             return block.samples.clone()
         }
     }
-    for ch in a.channels {
-        if ch.id == input {
-            let samples = zeros(n)
-            synth(mut samples[0..n], ch.tone, a.position)
-            return move samples
-        }
-    }
-    fail RenderError.Source { input }
+    let samples = zeros(n)
+    synth(mut samples[0..n], a.channels[i].tone, a.position)
+    move samples
 }
 
 priv fn observe(m: freemix.audio.MeterState, block: [f32]) -> freemix.audio.MeterState {
@@ -66,13 +66,13 @@ priv fn check_sources(a: LiveAudio, sources: [SourceBlock], n: u64) -> [u64; 64]
 
 priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool fails { RenderError } {
     if show.switcher.mixes.len() > BANK { fail RenderError.Capacity }
-    if show.frame_rate != a.rate || show.inputs.len() != a.channels.len() { fail RenderError.Topology }
     check_controls(show)?
     project_gains(mut a.project, show.buses)?
     let solo = false
     for i in 0..a.channels.len() {
-        if a.channels[i].id != show.inputs[i].id { fail RenderError.Topology }
-        solo = solo || show.inputs[i].strip.soloed || a.channels[i].group_solo
+        if show.inputs[i].lifecycle.state() == .Active {
+            solo = solo || show.inputs[i].strip.soloed || a.channels[i].group_solo
+        }
     }
     for i in 0..a.channels.len() {
         let controls = show.inputs[i].strip.dsp
@@ -179,6 +179,7 @@ pub fn LiveAudio.render_with_stingers(mut a: LiveAudio, show: freemix.engine.Sho
 
 priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources: [SourceBlock],
     tracks: [StingerSound], generated: bool) -> RenderReport fails { RenderError } {
+    if !a.matches_inputs(show) { fail RenderError.Topology }
     let frames = a.next_frames()
     let n = frames * 2
     let indices = check_sources(a, sources, n)?
@@ -197,6 +198,13 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     let main = freemix.switcher.mix_index(show.switcher, 1)
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
     for k in 0..a.channels.len() {
+        // Hold the delay and DSP cursors as well as the decoder. Neither
+        // delayed audio nor pre-fader monitor sends escape a paused strip.
+        if show.inputs[k].lifecycle.state() != .Active {
+            a.channels[k].stereo = StereoPeaks {}
+            a.channels[k].meter = a.channels[k].meter.observed(0.0, 0.0, 0.9, 15)
+            continue
+        }
         if indices[k] == 64 {
             synth(mut a.block[0..n], a.channels[k].tone, a.position)
         } else {

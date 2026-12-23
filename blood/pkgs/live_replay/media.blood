@@ -143,6 +143,7 @@ priv fn present_deck(
     let .Some(input) = deck.input else { return }
     let .Some(index) = show.input_index(input) else { return }
     let row = show.inputs[index]
+    if row.lifecycle.paused && !row.lifecycle.closed { deck.extra.clear(); return }
     if row.lifecycle.closed || position.event.is_none() {
         black(mut deck, mut frames, format)
         return
@@ -162,7 +163,7 @@ priv fn present_deck(
             deck.blank = false
         }
     }
-    if !row.lifecycle.paused && (position.playing || (position.ended && (!audio.is_empty() || !deck.extra.is_empty()))) {
+    if position.playing || (position.ended && (!audio.is_empty() || !deck.extra.is_empty())) {
         let sound = fit_block(mut deck, move audio, 2 * samples, mut lost)
         blocks.push(freemix.live_audio.SourceBlock { input, samples: move sound })
     } else { deck.extra.clear() }
@@ -176,12 +177,13 @@ priv fn mirror(
     let .Some(index) = show.input_index(input) else { return false }
     let row = show.inputs[index]
     if row.lifecycle.closed { return false }
+    if row.lifecycle.paused { deck.extra.clear(); return true }
     if !row.frozen {
         replace_picture(mut frames, input.value, frame.clone())
         deck.blank = false
     }
     deck.extra.clear()
-    if !row.lifecycle.paused { blocks.push(freemix.live_audio.SourceBlock { input, samples: audio.clone() }) }
+    blocks.push(freemix.live_audio.SourceBlock { input, samples: audio.clone() })
     true
 }
 
@@ -226,7 +228,7 @@ pub fn ReplaySession.frame(
                     continue
                 }
             }
-            let audio = mixer.source_samples(input, blocks.view_of()) catch {
+            let audio = mixer.source_samples(show, input, blocks.view_of()) catch {
                 _ => {
                     s.media.unavailable = s.media.unavailable.saturating_add(1)
                     continue

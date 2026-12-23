@@ -92,6 +92,51 @@ test "keyed provider validates layout and uses fresh pixels and show time" {
     assert (try render(mut cache, show, project, frames, .Program, 64, 32)).is_err()
 }
 
+test "lifecycle: closed sources override stale providers with transparent pixels and opaque black on the bus" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    let cache = Cache.new()
+    let input = show.inputs[1].id
+    let c = begin(mut cache, show, project, 64, 32)?
+    let frames = [freemix.render.SourceFrame.new(input.value, solid(c, 255, 0, 0, 255))]
+    show.inputs[1].lifecycle.closed = true
+    show.scenes[0].background.blue = 171
+    show.scenes[0].background.alpha = 255
+    let out = render(mut cache, show, project, frames, .Scene(show.scenes[0].id), 64, 32)?
+    assert out.data[2] == 171 && out.data[0] == 0
+    let preview = render(mut cache, show, project, frames, .Preview, 64, 32)?
+    assert preview.data[0] == 0 && preview.data[2] == 0 && preview.data[3] == 255
+    show.inputs[1].lifecycle.closed = false
+    assert render(mut cache, show, project, frames, .Preview, 64, 32)?.data[0] == 255
+}
+
+test "lifecycle: paused generators hold counters and nested scenes keep their own last acquisition until resume" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    let cache = Cache.new()
+    show.inputs[0].source = .Scene { scene: show.scenes[0].id }
+    show.inputs[1].source = .Bars
+    show.current_frame = 14
+    let scene = render(mut cache, show, project, [], .Program, 64, 32)?
+    let bars = render(mut cache, show, project, [], .Preview, 64, 32)?
+    for i in 0..2 {
+        show.inputs[i].held_at = 14
+        show.inputs[i].lifecycle.paused = true
+    }
+    cache.reconcile_holds(show, project, [])
+    show.current_frame = 29
+    let held = render(mut cache, show, project, [], .Preview, 64, 32)?
+    assert held.data == bars.data && held.pts_ns > bars.pts_ns
+    show.inputs[1].lifecycle.paused = false
+    show.current_frame += 1
+    cache.reconcile_holds(show, project, [])
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data == scene.data
+    assert render(mut cache, show, project, [], .Preview, 64, 32)?.data != bars.data
+    assert cache.paused.len() == 1
+    show.inputs[0].lifecycle.paused = false
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+    assert render(mut cache, show, project, [], .Program, 64, 32)?.data != scene.data
+}
+
 test "overlay opacity and placement precede program fade to black" {
     let cache = Cache.new()
     let show = test_show()

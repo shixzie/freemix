@@ -1479,6 +1479,7 @@ fn apply_lifecycle_edit(
                 _ => return .Err(reject_conflict("paused", "invalid_lifecycle_transition", "input cannot change pause state from its current lifecycle"))
             }
             show.inputs[index].lifecycle = next
+            show.inputs[index].held_at = if paused { show.current_frame } else { 0 }
             events.push(EngineEvent.InputLifecycleChanged {
                 input
                 paused: next.paused

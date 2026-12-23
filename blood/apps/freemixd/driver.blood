@@ -304,6 +304,13 @@ priv fn receive(
             feed.status.state = "waiting"
         }
     }
+    if input.lifecycle.paused {
+        // Sources.read can return the next buffered picture while stopped.
+        // Hold the one already on screen, including the exact delay queue.
+        if feed.video && !input.frozen && !(frames.any { f => f.input == id.value }) &&
+            block.image.take() is .Some(first) { put_picture(mut frames, id.value, move first) }
+        return
+    }
     if block.audio.take() is .Some(data) {
         audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })
     }
@@ -318,6 +325,11 @@ priv fn receive(
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
     -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs, freemix.process.Processes } {
+    // Replay borrows pre-fader strips before render_audio. Give it the
+    // current roster, including generation changes that preserve ID/order.
+    if live.audio is .Some(previous) && !previous.matches_inputs(show) {
+        if (try previous.rebuild(project, show)) is .Ok(next) { live.audio = .Some(move next) }
+    }
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []

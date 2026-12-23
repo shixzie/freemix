@@ -284,6 +284,9 @@ pub struct ShowInput {
     pub saved_strip: Option<freemix.model.InputAudioStrip> = .None
     /// A reader may outlive a close and reopen between successive frames.
     pub generation: u64 = 0
+    /// Last acquired picture at the pause boundary. Generator clocks use
+    /// this ordinal without changing the PTS of the enclosing output.
+    pub held_at: u64 = 0
     pub lifecycle: freemix.model.InputLifecycle
     pub strip: EngineStrip
     pub video_delay_frames: u32

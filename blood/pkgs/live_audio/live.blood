@@ -40,6 +40,7 @@ pub struct StereoPeaks {
 
 priv struct Channel {
     id: freemix.types.InputId
+    generation: u64
     tone: u64
     group_gain: f32
     group_mute: bool
@@ -202,7 +203,7 @@ priv fn make_channel(p: freemix.model.Project, row: freemix.engine.ShowInput) ->
     let controls = row.strip.dsp
     let processor = prepare(effective(dsp, controls), plugins)?
     Channel {
-        id: row.id, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
+        id: row.id, generation: row.generation, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
         alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
     }
 }
@@ -403,6 +404,18 @@ pub fn LiveAudio.reconcile_outputs(mut a: LiveAudio, p: freemix.model.Project) f
 
 pub fn LiveAudio.next_frames(a: LiveAudio) -> u64 { (a.remainder + RATE * a.rate.den) / a.rate.num }
 
+/// An ID alone cannot identify a strip. A replacement, or a close and
+/// reopen between ticks, must not inherit queued samples from the old take.
+pub fn LiveAudio.matches_inputs(a: LiveAudio, show: freemix.engine.ShowState) -> bool {
+    if show.frame_rate != a.rate || show.inputs.len() != a.channels.len() { return false }
+    for i in 0..a.channels.len() {
+        if a.channels[i].id != show.inputs[i].id || a.channels[i].generation != show.inputs[i].generation {
+            return false
+        }
+    }
+    true
+}
+
 /// Rebuild after a topology edit without resetting the fractional block clock.
 /// Encoder queues that straddle the edit retain sample-exact A/V alignment.
 pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState)
@@ -414,6 +427,21 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
         next.remainder = a.remainder
         next.position = a.position
         next.bank.bars = a.bank.bars.clone()
+        next.meters = a.meters
+        next.loudness = a.loudness.clone()
+        for ch in mut next.channels {
+            for old in a.channels {
+                if ch.id != old.id || ch.generation != old.generation { continue }
+                if ch.alignment.delay_frames == old.alignment.delay_frames {
+                    ch.alignment = old.alignment.clone()
+                }
+                if ch.controls == old.controls && ch.dsp == old.dsp && ch.plugins == old.plugins {
+                    ch.processor = old.processor.clone()
+                }
+                ch.meter = old.meter
+                break
+            }
+        }
         for group in mut next.mixes {
             for before in a.mixes {
                 if before.minus != group.minus { continue }

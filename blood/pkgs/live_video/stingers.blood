@@ -143,6 +143,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
         return grade_source(mut cache, show, input, move frame)?
     }
     let local = c
+    local.clip_local = true
     if show.inputs[i].source is .Bars { local.frame = ordinal.to_u64() }
     source_frame(mut cache, local, show, project, sources, input, depth)?
 }

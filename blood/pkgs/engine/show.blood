@@ -339,6 +339,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
             required_capabilities: model_input.required_capabilities.clone()
             saved_strip
             lifecycle
+            held_at: if lifecycle.paused { project.playlist.observed_frame } else { 0 }
             strip
             video_delay_frames: delay
             frozen: false

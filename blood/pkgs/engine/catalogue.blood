@@ -139,6 +139,7 @@ priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, de
     drop_transport(mut show, input, mut events)
     show.input_generation = show.input_generation.wrapping_add(1)
     show.inputs[i].generation = show.input_generation
+    show.inputs[i].held_at = if show.inputs[i].lifecycle.paused { show.current_frame } else { 0 }
     show.inputs[i].frozen = false
     set_definition(mut show.inputs[i], definition)
     events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
@@ -151,6 +152,7 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
     copy.row.id = input
     copy.row.name = name.clone()
     copy.row.lifecycle.paused = false
+    copy.row.held_at = 0
     copy.row.lifecycle.closed = false
     copy.row.frozen = false
     copy.row.locked = false
