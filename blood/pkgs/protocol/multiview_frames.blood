@@ -1,0 +1,55 @@
+namespace freemix.protocol
+
+/// One reader per requested view. A new part zero supersedes a partial
+/// picture. A gap or a changed header discards the entire partial picture.
+pub struct MultiviewAssembler {
+    priv current: Option<MultiviewFrameMessage> = .None
+}
+
+pub fn MultiviewAssembler.new() -> MultiviewAssembler { MultiviewAssembler {} }
+
+pub struct MultiviewImage {
+    pub server: ServerIdentity
+    pub request_id: str
+    pub slot: u8
+    pub view: WireMultiviewView
+    pub frame: u64
+    pub width: u16
+    pub height: u16
+    pub data: Vec<u8>
+}
+
+pub fn MultiviewAssembler.push(
+    mut reader: MultiviewAssembler, move part: MultiviewFrameMessage,
+) -> Option<MultiviewImage> fails { WireError } {
+    let previous = reader.current.take()
+    validate_multiview_frame(part)?
+    let complete = part.part + 1 == part.parts
+    let combined = if part.part == 0 { move part } else {
+        let .Some(first) = previous else {
+            fail WireError.InvalidStructure { detail: "missing first multiview part" }
+        }
+        if first.server != part.server || first.request_id != part.request_id || first.frame != part.frame ||
+            first.slot != part.slot || first.view != part.view || first.width != part.width || first.height != part.height ||
+            first.parts != part.parts || first.part + 1 != part.part {
+            fail WireError.InvalidStructure { detail: "inconsistent multiview parts" }
+        }
+        first.part = part.part
+        first.data.raw.append_copy(part.data.raw)
+        move first
+    }
+    if !complete {
+        reader.current = .Some(move combined)
+        return .None
+    }
+    .Some(MultiviewImage {
+        server: move combined.server, request_id: move combined.request_id, slot: combined.slot, view: combined.view,
+        frame: combined.frame, width: combined.width, height: combined.height, data: move combined.data.raw,
+    })
+}
+
+priv fn validate_multiview_frame(msg: MultiviewFrameMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.slot < 1 || msg.slot > 2 { fail WireError.InvalidField { field: "slot", value: "${msg.slot}" } }
+    validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
+}

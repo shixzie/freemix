@@ -1,5 +1,34 @@
 namespace freemix.protocol
 
+test "multiview: partial pictures never span a gap, request, view, frame or process" {
+    let reader = MultiviewAssembler.new()
+    let start = MultiviewFrameMessage {
+        server: test_server(), request_id: "one", slot: 1, view: .Multiview, frame: 3,
+        width: 320, height: 180, part: 0, parts: 3, data: MonitorBytes { raw: [1u8, 2] },
+    }
+    let next = MultiviewFrameMessage { part: 1, data: MonitorBytes { raw: [3u8] }, ..start.clone() }
+    let last = MultiviewFrameMessage { part: 2, data: MonitorBytes { raw: [4u8] }, ..start.clone() }
+    let changed = next.clone()
+    changed.server.log_id = "another"
+    for invalid in [
+        last.clone(), changed, MultiviewFrameMessage { slot: 2, ..next.clone() },
+        MultiviewFrameMessage { request_id: "two", ..next.clone() },
+        MultiviewFrameMessage { frame: 5, ..next.clone() },
+        MultiviewFrameMessage { parts: 2, ..next.clone() },
+        MultiviewFrameMessage { width: 640, ..next.clone() },
+        MultiviewFrameMessage { view: .Confidence, ..next.clone() },
+    ] {
+        assert reader.push(start.clone())? is .None
+        assert (try reader.push(invalid.clone())).is_err()
+        assert (try reader.push(next.clone())).is_err()
+    }
+    assert reader.push(start.clone())? is .None
+    assert reader.push(move start)? is .None
+    assert reader.push(move next)? is .None
+    let .Some(picture) = reader.push(move last)? else { assert false; return }
+    assert picture.data == [1u8, 2, 3, 4].to_vec() && picture.frame == 3 && picture.slot == 1
+}
+
 test "monitor: each full part fits one line and binary encoding is strict unpadded base64url" {
     let payload = MonitorBytes { raw: [251u8, 255] }
     assert std.json.encode(payload) == "\"-_8\""

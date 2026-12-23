@@ -161,11 +161,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
             validate_request_id(msg.request_id)?
             validate_multiview_slots(msg.slots)?
         },
-        .MultiviewFrame(msg) => {
-            validate_request_id(msg.request_id)?
-            if msg.slot < 1 || msg.slot > 2 { fail WireError.InvalidField { field: "slot", value: "${msg.slot}" } }
-            validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
-        },
+        .MultiviewFrame(msg) => validate_multiview_frame(msg)?,
         .LiveLanStatus(status) => {
             if (status.url.is_empty() && status.state == .Live) ||
                 (!status.url.is_empty() && !live_lan_url_is_valid(status.url)) {

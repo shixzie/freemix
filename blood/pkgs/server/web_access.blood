@@ -137,7 +137,7 @@ priv fn session_submit_managed(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost } {
     state.with { mut core => dispatch_managed_line(mut core, session_id, line, now_ms) }
 }
 
@@ -159,7 +159,7 @@ priv fn session_connect_managed(
 /// `SessionServer.MemoryWith` plus the attached host services.
 /// Mount as `SessionServer.Managed(ServerCore.default())`.
 pub layer SessionServer.Managed(core: ServerCore): SessionServer needs {
-    freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog,
+    freemix.ingress.Authority, RolePolicy, WebAccessManager, DisplayCatalog, MultiviewHost,
 } {
     let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
 

@@ -79,6 +79,7 @@ pub struct ServerSession {
     pub overflowed_durable: bool,
     pub outbound: OutboundQueue,
     pub command_limiter: ratelimit.Limiter,
+    pub picture_limiter: ratelimit.Limiter,
 }
 
 /// Read-only snapshot of one live session for transports and tests.

@@ -118,7 +118,7 @@ pub fn dispatch_managed_line(
     session_id: u64,
     line: str,
     now_ms: u64,
-) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog } {
+) -> SubmitReport needs { freemix.ingress.Authority, WebAccessManager, DisplayCatalog, MultiviewHost } {
     let index = match find_session_index(core, session_id) {
         .Some(value) => value,
         .None => {
@@ -406,22 +406,10 @@ pub fn dispatch_managed_line(
             dispatch_web_access(mut core, index, session_id, request, now_ms)
         }
         .MultiviewRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_multiview(mut core, index, session_id, request, now_ms)
         }
         .MultiviewFrameRequest(request) => {
-            refuse_unsupported(
-                mut core,
-                index,
-                session_id,
-                Option.Some(request.request_id.clone()),
-                now_ms,
-            )
+            dispatch_multiview_frame(mut core, index, session_id, request, now_ms)
         }
         .PtzPresetsRequest(request) => {
             refuse_unsupported(

@@ -272,6 +272,7 @@ pub fn admit_session(
         overflowed_durable: false,
         outbound: OutboundQueue.new(),
         command_limiter: limiter,
+        picture_limiter: ratelimit.Limiter.new(RateLimit.new(12, 2).to_limiter_config()),
     }
     core.sessions.push(session)
     core.metrics.sessions_admitted_total = core.metrics.sessions_admitted_total.saturating_add(1)
@@ -369,7 +370,10 @@ pub fn enqueue_server_message_at(
     now_ms: u64,
 ) -> EnqueueStatus {
     let _ = now_ms
-    let kind = classify_server_message(message.clone())
+    // Multipart pictures must be admitted as one complete sample.
+    if message is .MultiviewFrame(f) && f.parts > 1 { return .InvalidMessage }
+    if message is .MonitorFrame(f) && f.parts > 1 { return .InvalidMessage }
+    let kind = classify_server_message(message)
     let encoded: Result<str, freemix.protocol.WireError> = try freemix.protocol.encode_server_line(message)
     match encoded {
         .Err(_) => .InvalidMessage,

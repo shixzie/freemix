@@ -1,0 +1,104 @@
+namespace freemix.server
+
+priv layer TestWall: MultiviewHost {
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
+        -> Option<MultiviewAnswer> {
+        .Some(MultiviewAnswer {
+            revision: 11,
+            response: freemix.protocol.MultiviewResponse {
+                request_id: request.request_id.clone(), protocol: request.protocol, slots: [],
+                selected: .None, error: .None,
+            },
+        })
+    }
+
+    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> {
+        if request.slot == 2 { return .None }
+        let qoi: Vec<u8> = []
+        for i in 0..65_539 { qoi.push((i % 256).to_u8()) }
+        .Some(MultiviewPixels { frame: 15, qoi: move qoi })
+    }
+}
+
+priv fn wall_request(op: freemix.protocol.MultiviewOperation) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.MultiviewRequest(freemix.protocol.MultiviewRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "edit", operation: op.clone(),
+    }))?
+}
+
+priv fn wall_frame(id: str, slot: u8, view: freemix.protocol.WireMultiviewView) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.MultiviewFrameRequest(freemix.protocol.MultiviewFrameRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), slot, view, width: 640, height: 360,
+    }))?
+}
+
+test "multiview: separate preview and edit permissions on authenticated sessions" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, DisplayCatalog.Unavailable, TestWall } {
+        for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Viewer, .Replay, .Audio] {
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, role, role, 0)?
+            let _ = take_outbound(mut core, id)
+            let edit = wall_request(.Clear { slot: 1 })?
+            let click = wall_request(.Preview { slot: 1, view: .Confidence, x: 0, y: 0, width: 96, height: 54 })?
+            for (req, allowed) in [(wall_request(.Status)?, true), (edit, role.allows_edit()), (click, role.allows_transition())] {
+                let report = dispatch_managed_line(mut core, id, req, 1)
+                let message = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+                if allowed {
+                    assert report.outcome is .Handled && report.authority_invoked
+                    assert message is .MultiviewResponse(r) && r.request_id == "edit"
+                } else {
+                    assert report.outcome == .Refused { code: "permission_denied" } && !report.authority_invoked
+                    assert message is .Error(e) && e.request_id == .Some("edit")
+                }
+            }
+            assert core.sessions[0].current_revision == 11
+        }
+    }
+}
+
+test "multiview: coalesce complete frames per view, preserve wire order and throttle rendering" {
+    provide { freemix.ingress.Authority.Unavailable, WebAccessManager.Unavailable, DisplayCatalog.Unavailable, TestWall } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Viewer, .Viewer, 0)?
+        let _ = take_outbound(mut core, id)
+        let line = wall_frame("old", 1, .Multiview)?
+        assert dispatch_managed_line(mut core, id, line, 1).queued_messages == 3
+        let other = wall_frame("other", 1, .Confidence)?
+        assert dispatch_managed_line(mut core, id, other, 1).queued_messages == 6
+        assert dispatch_managed_line(mut core, id, line, 1).outcome is .RateLimited { .. }
+        let latest = wall_frame("new", 1, .Multiview)?
+        assert dispatch_managed_line(mut core, id, latest, 105).queued_messages == 7
+        assert core.sessions[0].outbound.bytes_match()
+        assert core.metrics.telemetry_coalesced_total == 1
+        let lines = take_outbound(mut core, id).lines
+        let reader = freemix.protocol.MultiviewAssembler.new()
+        for n in 0..6 {
+            let .MultiviewFrame(part) = freemix.protocol.decode_server_line(lines[n])? else { assert false; return }
+            assert part.part.to_u64() == n % 3 && part.parts == 3
+            assert part.request_id == (if n < 3 { "new" } else { "other" })
+            let result = reader.push(move part)?
+            if n % 3 == 2 {
+                assert result is .Some(pic) && pic.data.len() == 65_539 && pic.data[65_538] == 2
+            } else { assert result is .None }
+        }
+        assert freemix.protocol.decode_server_line(lines[6])? is .Error(_)
+        let missing = wall_frame("missing", 2, .Multiview)?
+        assert dispatch_managed_line(mut core, id, missing, 210).outcome == .Refused { code: "unavailable" }
+    }
+}
+
+test "multiview: queue pressure evicts all parts together and preserves accepted commands" {
+    let q = OutboundQueue.new()
+    let kind = TelemetryKind.MultiviewFrame(1, false)
+    assert q.enqueue_durable("ack", 4, 10) == .Queued
+    assert q.enqueue_sample(kind, "1", ["2", "3"], 4, 10) == .Queued
+    assert q.count == 4 && q.bytes == 6 && q.bytes_match()
+    assert q.enqueue_sample(kind, "123456789", ["abc"], 4, 10) == .Dropped
+    assert q.count == 4 && q.bytes == 6 && q.bytes_match()
+    assert q.enqueue_sample(kind, "ab", ["cd"], 4, 10) == .Replaced
+    assert q.count == 3 && q.bytes == 7 && q.bytes_match()
+    assert q.enqueue_durable("ack2", 4, 10) == .Queued
+    assert q.count == 2 && q.bytes == 7 && q.bytes_match()
+    assert q.drain() == ["ack", "ack2"].to_vec()
+    assert q.count == 0 && q.bytes_match()
+}

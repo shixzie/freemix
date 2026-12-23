@@ -1,0 +1,122 @@
+namespace freemix.server
+
+pub struct MultiviewAnswer {
+    pub response: freemix.protocol.MultiviewResponse
+    pub revision: u64
+}
+
+pub struct MultiviewPixels {
+    pub frame: u64
+    pub qoi: Vec<u8>
+}
+
+/// The host resolves clicks and submits the resulting command under the
+/// same authority lock. The session supplies the caller, never the client.
+pub service MultiviewHost default MultiviewHost.Unavailable {
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
+        -> Option<MultiviewAnswer>
+    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels>
+}
+
+pub layer MultiviewHost.Unavailable: MultiviewHost {
+    fn request(caller: freemix.ingress.CallerContext, request: freemix.protocol.MultiviewRequest)
+        -> Option<MultiviewAnswer> { .None }
+    fn picture(request: freemix.protocol.MultiviewFrameRequest) -> Option<MultiviewPixels> { .None }
+}
+
+priv fn media_refusal(
+    mut core: ServerCore, index: u64, session_id: u64, id: str, code: str, detail: str, now_ms: u64,
+) -> SubmitReport {
+    enqueue_error_message(mut core, index, .Some(id.clone()), code, detail,
+        code == "resource_exhausted" || code == "unavailable", now_ms)
+    dispatch_report(core, session_id, .Refused { code: code.clone() }, false)
+}
+
+priv fn dispatch_multiview(
+    mut core: ServerCore, index: u64, session_id: u64, request: freemix.protocol.MultiviewRequest, now_ms: u64,
+) -> SubmitReport needs { MultiviewHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(refusal) {
+        return dispatch_report(core, session_id, refusal, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session_id, id, "session_invalid", "no caller", now_ms)
+    }
+    let allowed = match request.operation {
+        .Status => true,
+        .Set { .. } | .Clear { .. } => caller.role.allows_edit(),
+        .Preview { .. } => caller.role.allows_transition(),
+    }
+    if !allowed {
+        return media_refusal(mut core, index, session_id, id, "permission_denied", "multiview operation denied", now_ms)
+    }
+    let .Some(answer) = MultiviewHost.request(caller, request) else {
+        return media_refusal(mut core, index, session_id, id, "unavailable", "no multiview service", now_ms)
+    }
+    core.sessions[index].current_revision = answer.revision
+    if answer.response.request_id != id ||
+        enqueue_server_message_at(mut core, index, .MultiviewResponse(answer.response), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session_id, id, "internal", "invalid multiview response", now_ms)
+    }
+    dispatch_report(core, session_id, .Handled, true)
+}
+
+priv fn queue_multiview(
+    mut core: ServerCore, index: u64, server: freemix.protocol.ServerIdentity,
+    request: freemix.protocol.MultiviewFrameRequest, pixels: MultiviewPixels,
+) -> OutboundEnqueue {
+    let size = freemix.protocol.MAX_MONITOR_FRAME_PART_BYTES
+    let length = pixels.qoi.len()
+    if length == 0 || length > size * freemix.protocol.MAX_MONITOR_FRAME_PARTS.to_u64() { return .Dropped }
+    let parts = (length + size - 1) / size
+    if parts > core.config.max_outbound_messages || length > core.config.max_outbound_bytes { return .Dropped }
+    let first = ""
+    let following: Vec<str> = []
+    for part in 0..parts {
+        let end = std.num.min(length, (part + 1) * size)
+        let frame = freemix.protocol.MultiviewFrameMessage {
+            server: server.clone(), request_id: request.request_id.clone(), slot: request.slot, view: request.view,
+            frame: pixels.frame, width: request.width, height: request.height,
+            part: part.to_u16(), parts: parts.to_u16(),
+            data: freemix.protocol.MonitorBytes { raw: pixels.qoi[part * size..end].to_vec() },
+        }
+        let .Ok(line) = (try freemix.protocol.encode_server_line(.MultiviewFrame(frame))) else { return .Dropped }
+        if line.len() > core.config.max_line_bytes { return .Dropped }
+        if part == 0 { first = move line } else { following.push(move line) }
+    }
+    let kind = TelemetryKind.MultiviewFrame(request.slot, request.view == .Confidence)
+    core.sessions[index].outbound.enqueue_sample(kind, first, move following,
+        core.config.max_outbound_messages, core.config.max_outbound_bytes)
+}
+
+priv fn dispatch_multiview_frame(
+    mut core: ServerCore, index: u64, session_id: u64, request: freemix.protocol.MultiviewFrameRequest, now_ms: u64,
+) -> SubmitReport needs { MultiviewHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(refusal) {
+        return dispatch_report(core, session_id, refusal, false)
+    }
+    let .Some(server) = core.sessions[index].server.clone() else {
+        return media_refusal(mut core, index, session_id, id, "session_invalid", "missing server identity", now_ms)
+    }
+    if core.sessions[index].caller is .None {
+        return media_refusal(mut core, index, session_id, id, "session_invalid", "no caller", now_ms)
+    }
+    if !(core.sessions[index].picture_limiter.check(ns_from_ms(now_ms)) is .Allowed) {
+        core.metrics.commands_rate_limited_total += 1
+        enqueue_error_message(mut core, index, .Some(id.clone()), "resource_exhausted", "picture rate exceeded", true, now_ms)
+        return dispatch_report(core, session_id, .RateLimited { retryable: true }, false)
+    }
+    let .Some(pixels) = MultiviewHost.picture(request) else {
+        return media_refusal(mut core, index, session_id, id, "unavailable", "multiview picture unavailable", now_ms)
+    }
+    match queue_multiview(mut core, index, server, request, pixels) {
+        .Queued => core.metrics.telemetry_queued_total += 1,
+        .Replaced => core.metrics.telemetry_coalesced_total += 1,
+        _ => {
+            core.metrics.telemetry_dropped_total += 1
+            return media_refusal(mut core, index, session_id, id, "resource_exhausted", "picture exceeds queue budget", now_ms)
+        },
+    }
+    dispatch_report(core, session_id, .Handled, true)
+}

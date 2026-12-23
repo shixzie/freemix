@@ -1,8 +1,8 @@
 namespace freemix.server
 
 /// Latest-wins telemetry slots, mirroring fm-server / freemixd's lossy
-/// side-channel slots. Each slot holds at most one queued record; a newer
-/// record of the same kind replaces the older one in place.
+/// side-channel slots. Each slot holds one complete sample; a multipart
+/// picture is replaced or evicted as a unit, never one chunk at a time.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum TelemetryKind {
     PreviewFrame,
@@ -17,7 +17,7 @@ pub enum TelemetryKind {
     HealthStatus,
     ReplayStatus,
     ReelStatus,
-    MultiviewFrame,
+    MultiviewFrame(u8, bool),
 }
 
 /// Whether a server record is durable/control-critical (never silently
@@ -33,6 +33,7 @@ pub enum OutboundKind {
 pub struct OutboundRecord {
     pub kind: OutboundKind,
     pub line: str,
+    pub following: Vec<str> = [],
     pub bytes: u64,
 }
 
@@ -56,10 +57,11 @@ pub fn OutboundQueue.is_empty(q: OutboundQueue) -> bool {
 /// Removes every queued record and returns its encoded lines in order.
 pub fn OutboundQueue.drain(mut q: OutboundQueue) -> Vec<str> {
     let lines: Vec<str> = Vec.with_capacity(q.count)
-    for record in q.records {
-        lines.push(record.line.clone())
+    let records = std.mem.take(mut q.records)
+    for record in move records {
+        lines.push(move record.line)
+        for line in move record.following { lines.push(move line) }
     }
-    q.records.clear()
     q.count = 0
     q.bytes = 0
     lines
@@ -67,10 +69,15 @@ pub fn OutboundQueue.drain(mut q: OutboundQueue) -> Vec<str> {
 
 pub fn OutboundQueue.bytes_match(q: OutboundQueue) -> bool {
     let total: u64 = 0
+    let count: u64 = 0
     for record in q.records {
-        total += record.bytes
+        let size = record.line.len()
+        for line in record.following { size += line.len() }
+        if size != record.bytes { return false }
+        total += size
+        count += 1 + record.following.len()
     }
-    total == q.bytes && q.records.len() == q.count
+    total == q.bytes && count == q.count
 }
 
 /// Outcome of appending one record to an `OutboundQueue`.
@@ -107,7 +114,7 @@ priv fn telemetry_index_of(q: OutboundQueue, kind: TelemetryKind) -> Option<u64>
 priv fn remove_record(mut q: OutboundQueue, index: u64) {
     match q.records.try_remove(index) {
         .Some(record) => {
-            q.count -= 1
+            q.count -= 1 + record.following.len()
             q.bytes -= record.bytes
         }
         .None => ()
@@ -125,20 +132,34 @@ pub fn OutboundQueue.enqueue_telemetry(
     max_messages: u64,
     max_bytes: u64,
 ) -> OutboundEnqueue {
+    q.enqueue_sample(kind, line, [], max_messages, max_bytes)
+}
+
+/// The message budget counts individual lines even when their lifetime is
+/// shared. If the new sample alone cannot fit, keep the previous picture.
+pub fn OutboundQueue.enqueue_sample(
+    mut q: OutboundQueue, kind: TelemetryKind, line: str, move following: Vec<str>,
+    max_messages: u64, max_bytes: u64,
+) -> OutboundEnqueue {
     let bytes = line.len()
-    if bytes > max_bytes {
+    for part in following { bytes = bytes.saturating_add(part.len()) }
+    let count = following.len() + 1
+    if bytes > max_bytes || count > max_messages {
         return .Dropped
     }
     match telemetry_index_of(q, kind) {
         .Some(index) => {
             let old_bytes = q.records[index].bytes
-            if q.bytes - old_bytes + bytes <= max_bytes {
+            let old_count = q.records[index].following.len() + 1
+            if q.bytes - old_bytes <= max_bytes - bytes && q.count - old_count <= max_messages - count {
                 q.records[index] = OutboundRecord {
                     kind: .Telemetry(kind),
                     line: line.clone(),
+                    following: move following,
                     bytes,
                 }
                 q.bytes = q.bytes - old_bytes + bytes
+                q.count = q.count - old_count + count
                 return .Replaced
             }
             // The replacement would exceed the byte cap: retire the older
@@ -147,7 +168,7 @@ pub fn OutboundQueue.enqueue_telemetry(
         }
         .None => ()
     }
-    while q.count >= max_messages || q.bytes + bytes > max_bytes {
+    while q.count > max_messages - count || q.bytes > max_bytes - bytes {
         match first_telemetry_index(q) {
             .Some(index) => remove_record(mut q, index),
             .None => return .Dropped,
@@ -156,9 +177,10 @@ pub fn OutboundQueue.enqueue_telemetry(
     q.records.push(OutboundRecord {
         kind: .Telemetry(kind),
         line: line.clone(),
+        following: move following,
         bytes,
     })
-    q.count += 1
+    q.count += count
     q.bytes += bytes
     .Queued
 }
@@ -226,7 +248,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         .HealthStatus(_) => .Telemetry(.HealthStatus)
         .ReplayStatus(_) => .Telemetry(.ReplayStatus)
         .ReelStatus(_) => .Telemetry(.ReelStatus)
-        .MultiviewFrame(_) => .Telemetry(.MultiviewFrame)
+        .MultiviewFrame(f) => .Telemetry(.MultiviewFrame(f.slot, f.view == .Confidence))
         .HandshakeResponse(_)
         | .Snapshot(_)
         | .Event(_)
