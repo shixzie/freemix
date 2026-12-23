@@ -1,0 +1,359 @@
+namespace freemix.replay
+
+// Two cameras, 10 fps, 1 s segments over [0, 4 s), reusing the event fixtures.
+priv fn pr_catalog() -> RollingSegmentCatalog fails { ReplayError } {
+    let catalog = ev_catalog()?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(7, 1, 3_000_000_000, 4_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(8, 2, 3_000_000_000, 4_000_000_000, 100))?
+    catalog
+}
+
+priv fn pr_timeline() -> SourceTimeline fails { ReplayError } {
+    let sources: Vec<CameraSource> = Vec.new()
+    for i in 1..3 {
+        sources.push(CameraSource {
+            id: ev_cam(i),
+            name: "cam${i}",
+            storage_root_id: ev_root_id(1),
+            recorder_id: i,
+            clock_domain: 1,
+            audio_channels: 2,
+        })
+    }
+    let timeline = SourceTimeline.new(SourceCatalog.new(sources)?, 1000)
+    for frame in 0..40 {
+        let at = frame.to_i64() * 100_000_000
+        let _ = SourceTimeline.observe(mut timeline, ev_cam(1), at, frame + 1, frame)?
+        let _ = SourceTimeline.observe(mut timeline, ev_cam(2), at, frame + 1, frame)?
+    }
+    timeline
+}
+
+priv fn pr_state() -> ReplayState fails { ReplayError } {
+    let state = ReplayState.new(pr_catalog()?)
+    let timeline = pr_timeline()?
+    let _ = EventDatabase.capture_event(mut state.events, ev_event(1, 0, 1_000_000_000, ev_two_cameras(), 1), mut state.catalog, timeline)?
+    let _ = EventDatabase.capture_event(mut state.events, ev_event(2, 2_000_000_000, 3_000_000_000, ev_two_cameras(), 2), mut state.catalog, timeline)?
+    state
+}
+
+priv fn pr_clip(id: u64, event: u64, camera: u64, num: u64, den: u64, dissolve: u64) -> ReelClipSpec fails { ReelError } {
+    ReelClipSpec {
+        id: ev_highlight_id(id),
+        event_id: ev_event_id(event),
+        angle: ev_cam(camera),
+        trim_in_nanos: 0,
+        trim_out_nanos: 0,
+        speed: ReelSpeed.new(num, den)?,
+        reverse: false,
+        transition_in: if dissolve == 0 { ReelClipTransition.Cut } else { ReelClipTransition.Dissolve { frames: dissolve } },
+        program_audio: true,
+    }
+}
+
+priv fn pr_reel(state: ReplayState) -> CompiledReel fails { ReelError } {
+    let reel = ReelTimeline.new(ReelFrameRate.new(30_000, 1_001)?)
+    ReelTimeline.push(mut reel, pr_clip(1, 1, 1, 1, 1, 0)?)?
+    ReelTimeline.push(mut reel, pr_clip(2, 2, 2, 1, 2, 4)?)?
+    ReelTimeline.set_fades(mut reel, 2, 3)?
+    ReelTimeline.compile(reel, state.events)?
+}
+
+test "reel timing is exact at 29.97 with dissolve slow motion and fades" {
+    let state = pr_state()?
+    let reel = pr_reel(state)?
+    // 1 s at 30000/1001 is 29.97 -> 30 frames; half speed is 59.94 -> 60.
+    assert reel.clips[0].frame_count == 30
+    assert reel.clips[1].frame_count == 60 && reel.clips[1].output_start == 26
+    assert reel.total_frames == 86
+    // floor(29 * 1001e9 / 30000) and half of floor for the slow clip.
+    assert CompiledClip.source_time(reel.clips[0], 29, reel.frame_rate) == 967_633_333
+    assert CompiledClip.source_time(reel.clips[1], 1, reel.frame_rate) == 2_016_683_333
+    let mix = CompiledReel.layers_at(reel, 27)?
+    assert mix.len() == 2
+    assert mix[0].camera_id.value == 1 && mix[0].local_frame == 27
+    assert mix[0].weight.numerator == 3 && mix[1].weight.numerator == 2 && mix[1].weight.denominator == 5
+    assert CompiledReel.layers_at(reel, 30)?.len() == 1
+    assert CompiledReel.fade_weight_at(reel, 0)? == MixWeight { numerator: 1, denominator: 3 }
+    assert CompiledReel.fade_weight_at(reel, 2)? == MIX_WEIGHT_FULL
+    assert CompiledReel.fade_weight_at(reel, 85)? == MixWeight { numerator: 1, denominator: 4 }
+    assert CompiledReel.frame_start_sample(reel, 30_000, 48_000) == 48_048_000
+    let audio = CompiledReel.program_audio_frames(reel)
+    assert audio.len() == 1 && audio[0] == ReelFrameRange { start: 0, end: 86 }
+    validate_compiled_reel(reel)?
+    let forged = reel.clone()
+    forged.clips[1].output_start = 27
+    assert (try validate_compiled_reel(forged)).is_err()
+    assert (try CompiledReel.layers_at(reel, 86)).is_err()
+}
+
+test "reverse clips and wide division stay exact" {
+    let state = pr_state()?
+    let reel = ReelTimeline.new(ReelFrameRate.new(10, 1)?)
+    let clip = pr_clip(1, 1, 1, 1, 1, 0)?
+    clip.reverse = true
+    ReelTimeline.push(mut reel, clip)?
+    let compiled = ReelTimeline.compile(reel, state.events)?
+    let frame = CompiledReel.resolve_frame(compiled, 0, pr_timeline()?, state.catalog)?
+    assert frame.layers[0].observation.source_frame == 9
+    assert frame.layers[0].offset_nanos == 99_999_999
+    let q = wide128_div_floor_u64(Wide128 { hi: 5, lo: 7 }, wide128_from_u64(10))
+    assert q == Option.Some(9_223_372_036_854_775_808)
+    assert wide128_div_floor_u64(Wide128 { hi: 5, lo: 0 }, Wide128 { hi: 2, lo: 0 }) == Option.Some(2)
+    assert (try ReelFrameRate.new(240_001, 1_000)).is_err()
+    let _ = ReelFrameRate.new(240, 1)?
+}
+
+test "reel duration property covers the source and never overshoots a frame" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let duration = t.uint_span(1, 3_600_000_000_000)
+        let rate = ReelFrameRate.new(t.uint_span(24, 240) * 1_000, t.uint_span(1_000, 1_001))?
+        let speed = ReelSpeed.new(t.uint_span(100, 1_600), 1_000)?
+        let frames = reel_output_frames(duration, rate, speed) ?? 0
+        let clip = CompiledClip {
+            id: ev_highlight_id(1), event_id: ev_event_id(1), angle: ev_cam(1),
+            source: TimelineRange { start_ns: 0, end_ns: 9_000_000_000_000_000_000 },
+            speed, reverse: false, output_start: 0, frame_count: frames, transition_in_frames: 0, program_audio: false,
+        }
+        assert frames > 0
+        assert CompiledClip.source_time(clip, frames, rate).to_u64() >= duration
+        assert CompiledClip.source_time(clip, frames - 1, rate).to_u64() < duration
+    }
+}
+
+test "event search edits lists and retiming keep protection consistent" {
+    let state = pr_state()?
+    let timeline = pr_timeline()?
+    EventDatabase.rename_event(mut state.events, ev_event_id(1), "Opening GOAL")?
+    EventDatabase.add_tag(mut state.events, ev_event_id(1), "home")?
+    let search = EventSearch.all()
+    search.text = Option.Some("goal")
+    let hits = EventDatabase.search(state.events, search, 10)
+    assert hits.len() == 1 && hits[0].value == 1
+    search.tag = Option.Some("away")
+    assert EventDatabase.search(state.events, search, 10).len() == 0
+    assert EventDatabase.search(state.events, EventSearch.all(), 1).len() == 1
+
+    EventDatabase.retime_event(mut state.events, ev_event_id(1), TimelineRange.new(1_200_000_000, 1_800_000_000)?, mut state.catalog, timeline)?
+    assert !RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(1))
+    assert RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(2))
+    assert (try EventDatabase.retime_event(mut state.events, ev_event_id(1), TimelineRange { start_ns: 0, end_ns: 5_000_000_000 }, mut state.catalog, timeline)).is_err()
+    assert RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(2))
+
+    let ids: Vec<EventId> = Vec.new()
+    ids.push(ev_event_id(2))
+    ids.push(ev_event_id(1))
+    let list = ListId { value: 1 }
+    EventDatabase.add_list(mut state.events, EventList { id: list, name: "Best", events: ids })?
+    EventDatabase.set_list_override(mut state.events, list, ev_event_id(2), EventListOverride {
+        angle: Option.Some(ev_cam(1)),
+        marks: Option.Some(TimelineRange.new(2_500_000_000, 3_000_000_000)?),
+        speed: Option.Some(RATE_REVERSE_1X),
+    })?
+    let reel = ReelTimeline.from_event_list(state.events, list, ReelFrameRate.new(10, 1)?)?
+    let compiled = ReelTimeline.compile(reel, state.events)?
+    assert compiled.total_frames == 11
+    assert compiled.clips[0].reverse && compiled.clips[0].angle.value == 1
+    assert compiled.clips[0].source.start_ns == 2_500_000_000
+    assert (try EventDatabase.retime_event(mut state.events, ev_event_id(2), TimelineRange { start_ns: 2_000_000_000, end_ns: 2_900_000_000 }, mut state.catalog, timeline)).is_err()
+    ReplayState.validate(state)?
+}
+
+test "playlist converts to an exact reel" {
+    let state = pr_state()?
+    let _ = EventDatabase.capture_highlight(mut state.events, mut state.playlist, mut state.catalog, ev_highlight_id(5), ev_event_id(1), ev_cam(1), 0, 500_000_000, 500, ReelTransition.Dissolve { duration_ns: 1 })?
+    let _ = EventDatabase.capture_highlight(mut state.events, mut state.playlist, mut state.catalog, ev_highlight_id(6), ev_event_id(2), ev_cam(2), 2_100_000_000, 2_600_000_000, -1_000, ReelTransition.Dissolve { duration_ns: 150_000_000 })?
+    let reel = ReelTimeline.from_highlights(state.playlist, state.events, ReelFrameRate.new(10, 1)?)?
+    assert reel.clips[0].transition_in == ReelClipTransition.Cut
+    assert reel.clips[1].transition_in == ReelClipTransition.Dissolve { frames: 2 }
+    let compiled = ReelTimeline.compile(reel, state.events)?
+    assert compiled.total_frames == 13
+    assert compiled.clips[1].source == TimelineRange { start_ns: 2_100_000_000, end_ns: 2_600_000_000 }
+}
+
+test "export holds protection until the final commit" {
+    let state = pr_state()?
+    let timeline = pr_timeline()?
+    let id = ExportJobId { value: 9 }
+    RecordExportQueue.submit(mut state.exports, id, "out.mp4", pr_reel(state)?, mut state.catalog, timeline)?
+    let _ = EventDatabase.remove_event(mut state.events, ev_event_id(1), mut state.catalog)?
+    let _ = EventDatabase.remove_event(mut state.events, ev_event_id(2), mut state.catalog)?
+    let swept = RollingSegmentCatalog.apply_retention(mut state.catalog, 100_000_000_000, ev_root_id(1), 0)?
+    // Segments 1 and 6 back the two clips; everything else is reclaimed.
+    assert RollingSegmentCatalog.segment_count(state.catalog) == 2
+    assert swept.deleted.len() == 6 && swept.deleted_files.len() == 6 && swept.protected_segments.len() == 2
+    assert ReplayState.source_prune_cutoff(state, 100_000_000_000) == 0
+
+    let first = RecordExportQueue.prepare(mut state.exports, id, 50, mut state.catalog, timeline)?
+    assert first.resolved.len() == 50 && first.segments.len() == 2
+    let retry = RecordExportQueue.prepare(mut state.exports, id, 50, mut state.catalog, timeline)?
+    assert retry == first
+    assert (try RecordExportQueue.commit(mut state.exports, id, 51, mut state.catalog)).is_err()
+    let progress = RecordExportQueue.commit(mut state.exports, id, 50, mut state.catalog)?
+    assert RecordExportProgress.permille(progress) == 581
+    let last = RecordExportQueue.prepare(mut state.exports, id, 1_024, mut state.catalog, timeline)?
+    assert last.frames == ReelFrameRange { start: 50, end: 86 }
+    assert RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(6))
+    let done = RecordExportQueue.commit(mut state.exports, id, 86, mut state.catalog)?
+    assert RecordExportProgress.permille(done) == 1_000
+    assert !RollingSegmentCatalog.segment_is_protected(state.catalog, ev_seg_id(6))
+    assert (try RecordExportQueue.cancel(mut state.exports, id, mut state.catalog)).is_err()
+    let job = RecordExportQueue.forget(mut state.exports, id)?
+    assert job.state is RecordExportState.Completed
+}
+
+test "export cancel sink failure and lost media release protection" {
+    let state = pr_state()?
+    let timeline = pr_timeline()?
+    let reel = pr_reel(state)?
+    for n in 1..4 {
+        RecordExportQueue.submit(mut state.exports, ExportJobId { value: n }, "out-${n}.mp4", reel, mut state.catalog, timeline)?
+    }
+    assert (try RecordExportQueue.submit(mut state.exports, ExportJobId { value: 1 }, "x", reel, mut state.catalog, timeline)).is_err()
+    RecordExportQueue.cancel(mut state.exports, ExportJobId { value: 1 }, mut state.catalog)?
+    RecordExportQueue.fail_sink(mut state.exports, ExportJobId { value: 2 }, "disk full", mut state.catalog)?
+    let segment = RollingSegmentCatalog.segment(state.catalog, ev_seg_id(1)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert !segment.protects(ProtectionRef.Export(ExportJobId { value: 1 }))
+    assert !segment.protects(ProtectionRef.Export(ExportJobId { value: 2 }))
+    assert segment.protects(ProtectionRef.Export(ExportJobId { value: 3 }))
+    let _ = SourceTimeline.prune_before(mut timeline, 2_500_000_000)
+    let failures = RecordExportQueue.revalidate(mut state.exports, mut state.catalog, timeline)
+    assert failures.len() == 1 && failures[0].job.value == 3
+    assert failures[0].failure is RecordExportFailure.SourceFramesPruned(_)
+    ReplayState.validate(state)?
+
+    // An open segment cannot be exported and nothing is protected by the attempt.
+    let live = pr_state()?
+    live.catalog.segments[5].state = SegmentState.Open
+    assert (try RecordExportQueue.submit(mut live.exports, ExportJobId { value: 4 }, "x", reel, mut live.catalog, pr_timeline()?)).is_err()
+    assert live.exports.jobs.len() == 0
+    ReplayState.validate(live)?
+}
+
+priv fn pr_surface() -> ControllerSurface fails { BindingError } {
+    let left: Vec<ControllerBinding> = Vec.new()
+    left.push(ControllerBinding { input: ControlInput.Button(1), action: ReplayAction.ToggleLive })
+    left.push(ControllerBinding { input: ControlInput.Button(2), action: ReplayAction.SelectAngle(2) })
+    left.push(ControllerBinding { input: ControlInput.Button(3), action: ReplayAction.Jog(-5) })
+    left.push(ControllerBinding { input: ControlInput.Button(4), action: ReplayAction.SelectChannel(ReplayChannelId.B) })
+    left.push(ControllerBinding { input: ControlInput.Button(5), action: ReplayAction.SelectAngle(8) })
+    let right: Vec<ControllerBinding> = Vec.new()
+    let none = ControlModifiers { shift: false, control: false, alt: false }
+    right.push(ControllerBinding { input: ControlInput.Key { code: 32, modifiers: none }, action: ReplayAction.Play(RATE_FORWARD_1X) })
+    right.push(ControllerBinding { input: ControlInput.MidiNote { channel: 0, note: 60 }, action: ReplayAction.MarkIn })
+    ControllerSurface.new(
+        ControllerProfile.new("Left", ReplayChannelId.A, left)?,
+        ControllerProfile.new("Right", ReplayChannelId.B, right)?,
+    )?
+}
+
+test "controller bindings drive independent channels" {
+    let state = pr_state()?
+    let surface = pr_surface()?
+    let controller = ReplayController.new()
+    let decks = ReplayDecks.new(ev_cam(1), ev_cam(1), 4_000_000_000)
+    let marks = ReplayMarks.new()
+    let bank: Vec<CameraId> = Vec.new()
+    bank.push(ev_cam(1))
+    bank.push(ev_cam(2))
+    let recall = Option.Some(ev_event_id(2))
+    for button in 1..3 {
+        let command = ControllerSurface.dispatch(mut surface, ControllerSlot.Primary, ControlInput.Button(button))
+        assert command is .Some(_)
+        if command is .Some(value) {
+            ControllerCommand.apply(value, mut controller, mut decks, mut marks, bank, 4_000_000_000, 100_000_000, state.events, recall)?
+        }
+    }
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).angle.value == 2
+    assert ReplayDecks.channel(decks, ReplayChannelId.B).mode is ChannelMode.Live
+    assert controller.mode == ControllerMode.ReplayOutput
+    let unassigned = ControllerCommand { slot: ControllerSlot.Primary, channel: ReplayChannelId.A, action: ReplayAction.SelectAngle(8) }
+    let refused = try {
+        ControllerCommand.apply(unassigned, mut controller, mut decks, mut marks, bank, 4_000_000_000, 100_000_000, state.events, recall)?
+        false
+    } catch { BindingError.UnassignedAngle(slot) => slot == 8, _ => false }
+    assert refused
+    let _ = ControllerSurface.dispatch(mut surface, ControllerSlot.Primary, ControlInput.Button(4))
+    assert ControllerSurface.target_channel(surface, ControllerSlot.Primary) == ReplayChannelId.B
+    assert ControllerSurface.dispatch(mut surface, ControllerSlot.Secondary, ControlInput.Button(1)) is Option.None
+    let shared = surface.secondary.clone()
+    assert (try ControllerSurface.new(shared, surface.secondary)).is_err()
+    let twice = surface.primary.bindings.clone()
+    twice.push(twice[0])
+    assert (try ControllerProfile.new("Dup", ReplayChannelId.A, twice)).is_err()
+}
+
+test "replay state survives restart and refuses damage" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/show")?
+        let path = "/show/replay.json"
+        let state = pr_state()?
+        let timeline = pr_timeline()?
+        let _ = EventDatabase.capture_highlight(mut state.events, mut state.playlist, mut state.catalog, ev_highlight_id(5), ev_event_id(1), ev_cam(1), 0, 500_000_000, 500, ReelTransition.Cut)?
+        let reel = ReelTimeline.new(ReelFrameRate.new(30_000, 1_001)?)
+        ReelTimeline.push(mut reel, pr_clip(1, 1, 1, 1, 1, 0)?)?
+        ReplayState.put_reel(mut state, NamedReel { id: ReelId { value: 1 }, name: "Half time", timeline: reel })?
+        state.controllers = Option.Some(pr_surface()?)
+        for n in 1..3 {
+            RecordExportQueue.submit(mut state.exports, ExportJobId { value: n }, "out-${n}.mp4", pr_reel(state)?, mut state.catalog, timeline)?
+        }
+        let _ = RecordExportQueue.prepare(mut state.exports, ExportJobId { value: 1 }, 10, mut state.catalog, timeline)?
+        let _ = RecordExportQueue.commit(mut state.exports, ExportJobId { value: 1 }, 10, mut state.catalog)?
+        RecordExportQueue.fail_sink(mut state.exports, ExportJobId { value: 2 }, "encoder \"lost\"", mut state.catalog)?
+        save_replay_state(path, state)?
+        let loaded = load_replay_state(path)?
+        assert loaded == state
+        assert std.sys.Fs.list("/show")?.len() == 1
+
+        // Restart with every file present: the running export starts over.
+        let files: Vec<ObservedFile> = Vec.new()
+        for segment in state.catalog.segments {
+            files.push(ObservedFile { key: segment.file_key.clone(), size_bytes: segment.bytes })
+        }
+        let report = ReplayState.recover(mut loaded, files)
+        assert report.failed_exports.len() == 0 && report.events_missing_media.len() == 0
+        assert loaded.exports.jobs[0].state is RecordExportState.Queued
+        assert loaded.exports.jobs[0].completed_frames == 0
+        // Then lose segment 1: its event, highlight, and export are reported.
+        let _ = files.try_remove(0)
+        let lossy = ReplayState.recover(mut loaded, files)
+        assert lossy.catalog.dropped_missing.len() == 1
+        assert lossy.failed_exports.len() == 1 && lossy.failed_exports[0].failure is RecordExportFailure.SegmentPruned(_)
+        assert lossy.events_missing_media.len() == 1 && lossy.highlights_missing_media.len() == 1
+        ReplayState.validate(loaded)?
+
+        // An invalid state is refused and leaves the last good file in place.
+        let broken = state.clone()
+        broken.events.events[0].timeline.end_ns = broken.events.events[0].timeline.start_ns
+        let invalid = try { save_replay_state(path, broken)?; false } catch { ReplayError.InvalidRange => true, _ => false }
+        assert invalid
+        assert load_replay_state(path)? == state
+        let dangling = state.clone()
+        dangling.catalog.segments[1].protections.push(ProtectionRef.Event(ev_event_id(77)))
+        let refused = try { save_replay_state(path, dangling)?; false } catch { ReplayError.UnknownProtection(_) => true, _ => false }
+        assert refused
+
+        std.sys.Fs.write_atomic("/show/future.json", b"{\"version\":2}")?
+        let future = try { let _ = load_replay_state("/show/future.json")?; false } catch { ReplayError.UnsupportedDocumentVersion { .. } => true, _ => false }
+        assert future
+        let text = std.sys.Fs.read_text(path)?
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic("/show/torn.json", bytes[0..bytes.len() / 2])?
+        let torn = try { let _ = load_replay_state("/show/torn.json")?; false } catch { std.json.Bad { .. } => true, _ => false }
+        assert torn
+    }
+}
+
+test "catalog refuses unsafe media keys and orders eviction" {
+    let catalog = pr_catalog()?
+    for key in ["../escape.mp4", "/abs.mp4", "a/../../b.mp4", ""] {
+        let segment = ev_segment(50, 1, 4_000_000_000, 5_000_000_000, 1)
+        segment.file_key = key.clone()
+        assert (try RollingSegmentCatalog.insert_segment(mut catalog, segment)).is_err()
+    }
+    let report = RollingSegmentCatalog.reclaim(mut catalog, ev_root_id(1), 150)?
+    assert report.deleted.len() == 2 && report.deleted[0].value == 1 && report.deleted[1].value == 4
+    assert report.deleted_files[1].file_key == "cam2/seg-4.mp4"
+    let extreme = TimelineRange { start_ns: 0 - 9_223_372_036_854_775_807 - 1, end_ns: 9_223_372_036_854_775_807 }
+    assert TimelineRange.duration_ns(extreme) == 18_446_744_073_709_551_615
+}

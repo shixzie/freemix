@@ -1,0 +1,850 @@
+namespace freemix.replay
+
+/// Exact rational highlight-reel compilation and frame resolution. Ported
+/// from `fm-replay/src/reel.rs` with u128-free wide arithmetic.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelFrameRate {
+    pub numerator: u64,
+    pub denominator: u64,
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let left = a
+    let right = b
+    while right != 0 {
+        let next = left % right
+        left = right
+        right = next
+    }
+    left
+}
+
+pub fn ReelFrameRate.new(
+    numerator: u64,
+    denominator: u64,
+) -> ReelFrameRate fails { ReelError } {
+    if numerator == 0 || denominator == 0 {
+        fail ReelError.InvalidFrameRate { numerator, denominator }
+    }
+    if numerator > MAX_RATIONAL_TERM || denominator > MAX_RATIONAL_TERM {
+        fail ReelError.InvalidFrameRate { numerator, denominator }
+    }
+    if numerator < denominator {
+        fail ReelError.InvalidFrameRate { numerator, denominator }
+    }
+    if numerator > denominator * MAX_REEL_FPS {
+        fail ReelError.InvalidFrameRate { numerator, denominator }
+    }
+    let divisor = gcd_u64(numerator, denominator)
+    ReelFrameRate { numerator: numerator / divisor, denominator: denominator / divisor }
+}
+
+pub fn ReelFrameRate.as_milli(rate: ReelFrameRate) -> i64 {
+    let num = rate.numerator.to_i64()
+    let den = rate.denominator.to_i64()
+    num * 1_000i64 / den
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelSpeed {
+    pub numerator: u64,
+    pub denominator: u64,
+}
+
+pub const REEL_SPEED_REAL_TIME: ReelSpeed = ReelSpeed { numerator: 1, denominator: 1 }
+
+pub fn ReelSpeed.new(numerator: u64, denominator: u64) -> ReelSpeed fails { ReelError } {
+    if numerator == 0 || denominator == 0 {
+        fail ReelError.InvalidSpeed { numerator, denominator }
+    }
+    if numerator > MAX_RATIONAL_TERM || denominator > MAX_RATIONAL_TERM {
+        fail ReelError.InvalidSpeed { numerator, denominator }
+    }
+    if numerator > denominator * MAX_REEL_SPEED_RATIO || denominator > numerator * MAX_REEL_SPEED_RATIO {
+        fail ReelError.InvalidSpeed { numerator, denominator }
+    }
+    let divisor = gcd_u64(numerator, denominator)
+    ReelSpeed { numerator: numerator / divisor, denominator: denominator / divisor }
+}
+
+pub fn ReelSpeed.is_real_time(speed: ReelSpeed) -> bool {
+    speed.numerator == speed.denominator
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReelClipTransition {
+    Cut
+    Dissolve { frames: u64 }
+}
+
+pub fn ReelClipTransition.frames(transition: ReelClipTransition) -> u64 {
+    match transition {
+        ReelClipTransition.Cut => 0u64,
+        ReelClipTransition.Dissolve { frames } => frames,
+    }
+}
+
+/// One requested clip in a modern compiled highlight reel.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelClipSpec {
+    pub id: HighlightId,
+    pub event_id: EventId,
+    pub angle: CameraId,
+    pub trim_in_nanos: u64,
+    pub trim_out_nanos: u64,
+    pub speed: ReelSpeed,
+    pub reverse: bool,
+    pub transition_in: ReelClipTransition,
+    pub program_audio: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixWeight {
+    pub numerator: u64,
+    pub denominator: u64,
+}
+
+pub const MIX_WEIGHT_FULL: MixWeight = MixWeight { numerator: 1u64, denominator: 1u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelLayerPlan {
+    pub clip_index: u64,
+    pub clip: HighlightId,
+    pub camera_id: CameraId,
+    pub local_frame: u64,
+    pub target_ns: i64,
+    pub weight: MixWeight,
+    pub speed: ReelSpeed,
+    pub reverse: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelLayer {
+    pub plan: ReelLayerPlan,
+    pub observation: SourceObservation,
+    pub segment_id: SegmentId,
+    pub offset_nanos: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReelFrame {
+    pub output_frame: u64,
+    pub fade: MixWeight,
+    pub layers: Vec<ReelLayer>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CompiledClip {
+    pub id: HighlightId,
+    pub event_id: EventId,
+    pub angle: CameraId,
+    pub source: TimelineRange,
+    pub speed: ReelSpeed,
+    pub reverse: bool,
+    pub output_start: u64,
+    pub frame_count: u64,
+    pub transition_in_frames: u64,
+    pub program_audio: bool,
+}
+
+pub fn CompiledClip.output_end(clip: CompiledClip) -> u64 {
+    clip.output_start + clip.frame_count
+}
+
+/// Exact synchronized source time for a clip-local output frame.
+pub fn CompiledClip.source_time(
+    clip: CompiledClip,
+    local_frame: u64,
+    rate: ReelFrameRate,
+) -> i64 {
+    let numerator_result = wide128_mul_four(
+        local_frame,
+        1_000_000_000u64,
+        rate.denominator,
+        clip.speed.numerator,
+    )
+    let denominator_result = wide128_mul_u64(
+        wide128_from_u64(rate.numerator),
+        clip.speed.denominator,
+    )
+    let offset_u = match numerator_result {
+        Option.Some(value) => match denominator_result {
+            Option.Some(den) => wide128_div_floor_u64(value, den) ?? 9_223_372_036_854_775_807u64,
+            Option.None => 9_223_372_036_854_775_807u64,
+        },
+        Option.None => 9_223_372_036_854_775_807u64,
+    }
+    let offset = if offset_u > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        offset_u.to_i64()
+    }
+    if clip.reverse {
+        let last = clip.source.end_ns - 1i64
+        let candidate = saturating_sub_i64(last, offset)
+        max_i64(clip.source.start_ns, candidate)
+    } else {
+        let candidate = saturating_add_i64(clip.source.start_ns, offset)
+        min_i64(clip.source.end_ns - 1i64, candidate)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompiledReel {
+    pub frame_rate: ReelFrameRate,
+    pub clips: Vec<CompiledClip>,
+    pub total_frames: u64,
+    pub fade_in_frames: u64,
+    pub fade_out_frames: u64,
+}
+
+/// Half-open output frame range.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelFrameRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Master level of `output_frame` for fades from and to black (and silence).
+/// Fade frame `k` of `n` weighs `(k + 1) / (n + 1)`, mirroring dissolves.
+pub fn CompiledReel.fade_weight_at(
+    reel: CompiledReel,
+    output_frame: u64,
+) -> MixWeight fails { ReelError } {
+    if output_frame >= reel.total_frames {
+        fail ReelError.FrameOutOfRange { frame: output_frame, total: reel.total_frames }
+    }
+    if output_frame < reel.fade_in_frames {
+        return MixWeight { numerator: output_frame + 1u64, denominator: reel.fade_in_frames + 1u64 }
+    }
+    let remaining = reel.total_frames - output_frame
+    if remaining <= reel.fade_out_frames {
+        return MixWeight { numerator: remaining, denominator: reel.fade_out_frames + 1u64 }
+    }
+    MIX_WEIGHT_FULL
+}
+
+pub fn CompiledReel.frame_start_sample(
+    reel: CompiledReel,
+    output_frame: u64,
+    sample_rate: u64,
+) -> u64 {
+    let numerator = wide128_mul_u64(
+        wide128_from_u64(output_frame),
+        sample_rate,
+    )
+    match numerator {
+        Option.Some(value) => match wide128_mul_u64(value, reel.frame_rate.denominator) {
+            Option.Some(scaled) => {
+                let den = wide128_from_u64(reel.frame_rate.numerator)
+                wide128_div_floor_u64(scaled, den) ?? 18_446_744_073_709_551_615u64
+            },
+            Option.None => 18_446_744_073_709_551_615u64,
+        },
+        Option.None => 18_446_744_073_709_551_615u64,
+    }
+}
+
+pub fn CompiledReel.total_samples(reel: CompiledReel, sample_rate: u64) -> u64 {
+    CompiledReel.frame_start_sample(reel, reel.total_frames, sample_rate)
+}
+
+/// Merged ascending output frame spans where a program-audio clip is on screen.
+pub fn CompiledReel.program_audio_frames(reel: CompiledReel) -> Vec<ReelFrameRange> {
+    let ranges: Vec<ReelFrameRange> = Vec.new()
+    for clip in reel.clips {
+        if !clip.program_audio { continue }
+        let end = CompiledClip.output_end(clip)
+        let count = ranges.len()
+        if count > 0 && clip.output_start <= ranges[count - 1].end {
+            ranges[count - 1].end = max_u64(ranges[count - 1].end, end)
+        } else {
+            ranges.push(ReelFrameRange { start: clip.output_start, end })
+        }
+    }
+    ranges
+}
+
+priv fn reel_layer_plan(
+    reel: CompiledReel,
+    clip_index: u64,
+    local_frame: u64,
+    weight: MixWeight,
+) -> ReelLayerPlan {
+    let clip = reel.clips[clip_index]
+    ReelLayerPlan {
+        clip_index,
+        clip: clip.id,
+        camera_id: clip.angle,
+        local_frame,
+        target_ns: CompiledClip.source_time(clip, local_frame, reel.frame_rate),
+        weight,
+        speed: clip.speed,
+        reverse: clip.reverse,
+    }
+}
+
+/// Plans one or two layers composing `output_frame` without touching media.
+pub fn CompiledReel.layers_at(
+    reel: CompiledReel,
+    output_frame: u64,
+) -> Vec<ReelLayerPlan> fails { ReelError } {
+    if output_frame >= reel.total_frames {
+        fail ReelError.FrameOutOfRange { frame: output_frame, total: reel.total_frames }
+    }
+    let current_index: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < reel.clips.len() {
+        if reel.clips[i].output_start <= output_frame {
+            current_index = i
+            found = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !found { fail ReelError.FrameOutOfRange { frame: output_frame, total: reel.total_frames } }
+    let current = reel.clips[current_index]
+    let layers: Vec<ReelLayerPlan> = Vec.new()
+    let local = output_frame - current.output_start
+    let current_weight = MIX_WEIGHT_FULL
+    if local < current.transition_in_frames && current_index > 0 {
+        let previous = reel.clips[current_index - 1]
+        let frames = current.transition_in_frames
+        let denominator = frames + 1u64
+        let step = local
+        current_weight = MixWeight { numerator: step + 1u64, denominator }
+        let previous_local = output_frame - previous.output_start
+        layers.push(reel_layer_plan(
+            reel,
+            current_index - 1u64,
+            previous_local,
+            MixWeight { numerator: frames - step, denominator },
+        ))
+    }
+    layers.push(reel_layer_plan(reel, current_index, local, current_weight))
+    layers
+}
+
+/// Resolves every layer of output_frame to its exact observation and segment.
+pub fn CompiledReel.resolve_frame(
+    reel: CompiledReel,
+    output_frame: u64,
+    timeline: SourceTimeline,
+    catalog: RollingSegmentCatalog,
+) -> ReelFrame fails { ReelError } {
+    let plans = CompiledReel.layers_at(reel, output_frame)?
+    let layers: Vec<ReelLayer> = Vec.new()
+    for plan in plans {
+        let observation = try { SourceTimeline.resolve(timeline, plan.camera_id, plan.target_ns)? } catch {
+            error => fail ReelError.Unresolved { clip: plan.clip, output_frame, error }
+        }
+        let at_ns = observation.synchronized_at_ns
+        let segment = match RollingSegmentCatalog.segment_at(catalog, plan.camera_id, at_ns) {
+            Option.Some(value) => value,
+            Option.None => fail ReelError.Unresolved {
+                clip: plan.clip,
+                output_frame,
+                error: ReplayError.SegmentUnavailable { camera: plan.camera_id, at_ns },
+            },
+        }
+        let offset = if plan.target_ns > observation.synchronized_at_ns {
+            (plan.target_ns - observation.synchronized_at_ns).to_u64()
+        } else { 0u64 }
+        layers.push(ReelLayer {
+            plan,
+            observation,
+            segment_id: segment.id,
+            offset_nanos: offset,
+        })
+    }
+    ReelFrame { output_frame, fade: CompiledReel.fade_weight_at(reel, output_frame)?, layers }
+}
+
+/// Ordered editable modern reel with exact rational timing.
+@derive(Eq, Show, std.Json)
+pub struct ReelTimeline {
+    pub frame_rate: ReelFrameRate,
+    pub clips: Vec<ReelClipSpec>,
+    pub fade_in_frames: u64,
+    pub fade_out_frames: u64,
+}
+
+pub fn ReelTimeline.new(frame_rate: ReelFrameRate) -> ReelTimeline {
+    ReelTimeline { frame_rate, clips: Vec.new(), fade_in_frames: 0, fade_out_frames: 0 }
+}
+
+pub fn ReelTimeline.clip_count(reel: ReelTimeline) -> u64 { reel.clips.len() }
+
+pub fn ReelTimeline.push(mut reel: ReelTimeline, clip: ReelClipSpec) -> () fails { ReelError } {
+    let i: u64 = 0
+    while i < reel.clips.len() {
+        if reel.clips[i].id == clip.id { fail ReelError.DuplicateClip(clip.id) }
+        i += 1
+    }
+    if reel.clips.len() >= MAX_REEL_CLIPS {
+        fail ReelError.TooManyClips { maximum: MAX_REEL_CLIPS }
+    }
+    check_clip_spec(clip)?
+    reel.clips.push(clip)
+}
+
+/// Sets reel-level fades from and to black. Zero disables one side.
+pub fn ReelTimeline.set_fades(
+    mut reel: ReelTimeline,
+    fade_in_frames: u64,
+    fade_out_frames: u64,
+) -> () fails { ReelError } {
+    check_fades(fade_in_frames, fade_out_frames)?
+    reel.fade_in_frames = fade_in_frames
+    reel.fade_out_frames = fade_out_frames
+}
+
+priv fn check_fades(fade_in: u64, fade_out: u64) -> () fails { ReelError } {
+    if fade_in > MAX_TRANSITION_FRAMES { fail ReelError.InvalidFade { frames: fade_in } }
+    if fade_out > MAX_TRANSITION_FRAMES { fail ReelError.InvalidFade { frames: fade_out } }
+}
+
+priv fn check_clip_spec(clip: ReelClipSpec) -> () fails { ReelError } {
+    let _speed = ReelSpeed.new(clip.speed.numerator, clip.speed.denominator)?
+    match clip.transition_in {
+        ReelClipTransition.Cut => {},
+        ReelClipTransition.Dissolve { frames } => {
+            if frames == 0 || frames > MAX_TRANSITION_FRAMES {
+                fail ReelError.InvalidTransition { clip: clip.id, frames }
+            }
+        },
+    }
+}
+
+/// Checks everything `new`, `push`, and `set_fades` enforce, for loaded reels.
+/// Event references are resolved by `compile`, not here.
+pub fn ReelTimeline.validate(reel: ReelTimeline) -> () fails { ReelError } {
+    let _rate = ReelFrameRate.new(reel.frame_rate.numerator, reel.frame_rate.denominator)?
+    check_fades(reel.fade_in_frames, reel.fade_out_frames)?
+    if reel.clips.len() > MAX_REEL_CLIPS { fail ReelError.TooManyClips { maximum: MAX_REEL_CLIPS } }
+    let seen = Set.new<u64>()
+    for clip in reel.clips {
+        if clip.id.value == 0 || clip.event_id.value == 0 || clip.angle.value == 0 {
+            fail ReelError.InvalidClipPlan(clip.id)
+        }
+        if !seen.insert(clip.id.value) { fail ReelError.DuplicateClip(clip.id) }
+        check_clip_spec(clip)?
+    }
+}
+
+/// Builds an exactly timed reel from the operator playlist. A dissolve lasts at
+/// least its requested duration in whole frames; the first item always cuts in.
+pub fn ReelTimeline.from_highlights(
+    playlist: HighlightReel,
+    events: EventDatabase,
+    frame_rate: ReelFrameRate,
+) -> ReelTimeline fails { ReelError } {
+    let reel = ReelTimeline.new(frame_rate)
+    for item in playlist.items {
+        let transition = match item.transition {
+            ReelTransition.Cut => ReelClipTransition.Cut,
+            ReelTransition.Dissolve { duration_ns } => {
+                if reel.clips.len() == 0 {
+                    ReelClipTransition.Cut
+                } else {
+                    match reel_output_frames(duration_ns, frame_rate, REEL_SPEED_REAL_TIME) {
+                        Option.Some(frames) => ReelClipTransition.Dissolve { frames },
+                        Option.None => fail ReelError.InvalidTransition { clip: item.id, frames: duration_ns },
+                    }
+                }
+            },
+        }
+        ReelTimeline.push(mut reel, clip_from_range(
+            item.id,
+            item.event_id,
+            item.angle,
+            item.timeline,
+            item.speed_permille,
+            transition,
+            item.program_audio,
+            events,
+        )?)?
+    }
+    reel
+}
+
+/// Builds a cut-only reel from a named event list with its overrides applied.
+/// Clip IDs are the one-based list positions.
+pub fn ReelTimeline.from_event_list(
+    events: EventDatabase,
+    list_id: ListId,
+    frame_rate: ReelFrameRate,
+) -> ReelTimeline fails { ReelError, ReplayError } {
+    let entries = EventDatabase.list_playback(events, list_id)?
+    if entries.len() > MAX_REEL_CLIPS { fail ReelError.TooManyClips { maximum: MAX_REEL_CLIPS } }
+    let reel = ReelTimeline.new(frame_rate)
+    for entry in entries {
+        ReelTimeline.push(mut reel, clip_from_range(
+            HighlightId { value: reel.clips.len() + 1 },
+            entry.event,
+            entry.angle,
+            entry.timeline,
+            entry.speed.permille,
+            ReelClipTransition.Cut,
+            false,
+            events,
+        )?)?
+    }
+    reel
+}
+
+priv fn clip_from_range(
+    id: HighlightId,
+    event_id: EventId,
+    angle: CameraId,
+    range: TimelineRange,
+    speed_permille: i64,
+    transition_in: ReelClipTransition,
+    program_audio: bool,
+    events: EventDatabase,
+) -> ReelClipSpec fails { ReelError } {
+    let event = match EventDatabase.event(events, event_id) {
+        Option.Some(value) => value,
+        Option.None => fail ReelError.UnknownEvent(event_id),
+    }
+    if range.start_ns < event.timeline.start_ns || range.end_ns > event.timeline.end_ns {
+        fail ReelError.RangeOutsideEvent { clip: id, event: event_id }
+    }
+    ReelClipSpec {
+        id,
+        event_id,
+        angle,
+        trim_in_nanos: span_ns(event.timeline.start_ns, range.start_ns),
+        trim_out_nanos: span_ns(range.end_ns, event.timeline.end_ns),
+        speed: ReelSpeed.new(abs_i64(speed_permille).to_u64(), 1_000u64)?,
+        reverse: speed_permille < 0,
+        transition_in,
+        program_audio,
+    }
+}
+
+priv fn span_ns(from_ns: i64, to_ns: i64) -> u64 {
+    TimelineRange.duration_ns(TimelineRange { start_ns: from_ns, end_ns: to_ns })
+}
+
+pub fn ReelTimeline.find_index(reel: ReelTimeline, id: HighlightId) -> Option<u64> {
+    let i: u64 = 0
+    while i < reel.clips.len() {
+        if reel.clips[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn ReelTimeline.remove(mut reel: ReelTimeline, id: HighlightId) -> ReelClipSpec fails { ReelError } {
+    let index = match ReelTimeline.find_index(reel, id) {
+        Option.Some(value) => value,
+        Option.None => fail ReelError.UnknownClip(id),
+    }
+    match reel.clips.try_remove(index) {
+        Option.Some(value) => value,
+        Option.None => fail ReelError.UnknownClip(id),
+    }
+}
+
+pub fn ReelTimeline.move_clip(
+    mut reel: ReelTimeline,
+    id: HighlightId,
+    index: u64,
+) -> () fails { ReelError } {
+    let from = match ReelTimeline.find_index(reel, id) {
+        Option.Some(value) => value,
+        Option.None => fail ReelError.UnknownClip(id),
+    }
+    let clip = match reel.clips.try_remove(from) {
+        Option.Some(value) => value,
+        Option.None => fail ReelError.UnknownClip(id),
+    }
+    let to = min_u64(index, reel.clips.len())
+    reel.clips.push(clip)
+    let cursor = reel.clips.len() - 1u64
+    while cursor > to {
+        std.Vec.swap(mut reel.clips, cursor, cursor - 1u64)
+        cursor -= 1u64
+    }
+}
+
+priv fn reel_output_frames(
+    duration_nanos: u64,
+    rate: ReelFrameRate,
+    speed: ReelSpeed,
+) -> Option<u64> {
+    let numerator = wide128_mul_u64(
+        match wide128_mul_u64(wide128_from_u64(duration_nanos), rate.numerator) {
+            Option.Some(value) => value,
+            Option.None => return Option.None,
+        },
+        speed.denominator,
+    )
+    let num = match numerator { Option.Some(value) => value, Option.None => return Option.None }
+    let denom = match wide128_mul_u64(
+        match wide128_mul_u64(wide128_from_u64(1_000_000_000u64), rate.denominator) {
+            Option.Some(value) => value,
+            Option.None => return Option.None,
+        },
+        speed.numerator,
+    ) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    match wide128_div_rem(num, denom) {
+        Option.Some(pair) => {
+            let (q, rem) = pair
+            if q.hi != 0 { return Option.None }
+            if rem.hi != 0 || rem.lo != 0 {
+                if q.lo == 18_446_744_073_709_551_615u64 { return Option.None }
+                Option.Some(q.lo + 1u64)
+            } else {
+                Option.Some(q.lo)
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Compiles clips against current captured events into exact output frames.
+pub fn ReelTimeline.compile(
+    reel: ReelTimeline,
+    events: EventDatabase,
+) -> CompiledReel fails { ReelError } {
+    ReelTimeline.validate(reel)?
+    if reel.clips.len() == 0 { fail ReelError.EmptyReel }
+    let compiled: Vec<CompiledClip> = Vec.new()
+    for spec in reel.clips {
+        let event = match EventDatabase.event(events, spec.event_id) {
+            Option.Some(value) => value,
+            Option.None => fail ReelError.UnknownEvent(spec.event_id),
+        }
+        if !ReplayEvent.has_angle(event, spec.angle) {
+            fail ReelError.AngleNotInEvent { event: spec.event_id, camera: spec.angle }
+        }
+        if spec.trim_in_nanos > 9_223_372_036_854_775_807u64 || spec.trim_out_nanos > 9_223_372_036_854_775_807u64 {
+            fail ReelError.TrimLeavesNoMedia(spec.id)
+        }
+        let start_opt: Option<i64> = try { Option.Some(std.i64.checked_add(event.timeline.start_ns, spec.trim_in_nanos.to_i64())?) } catch { _ => Option.None }
+        let end_opt: Option<i64> = try { Option.Some(std.i64.checked_sub(event.timeline.end_ns, spec.trim_out_nanos.to_i64())?) } catch { _ => Option.None }
+        let start = match start_opt { Option.Some(value) => value, Option.None => fail ReelError.TrimLeavesNoMedia(spec.id) }
+        let end = match end_opt { Option.Some(value) => value, Option.None => fail ReelError.TrimLeavesNoMedia(spec.id) }
+        if start >= end { fail ReelError.TrimLeavesNoMedia(spec.id) }
+        let source = TimelineRange { start_ns: start, end_ns: end }
+        let duration = TimelineRange.duration_ns(source)
+        let frame_count_opt = reel_output_frames(duration, reel.frame_rate, spec.speed)
+        let frame_count = match frame_count_opt {
+            Option.Some(value) => value,
+            Option.None => fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES },
+        }
+        if frame_count > MAX_REEL_FRAMES {
+            fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES }
+        }
+        let transition = ReelClipTransition.frames(spec.transition_in)
+        let output_start = if compiled.len() == 0 {
+            match spec.transition_in {
+                ReelClipTransition.Cut => {},
+                ReelClipTransition.Dissolve { .. } => fail ReelError.FirstClipTransition(spec.id),
+            }
+            0u64
+        } else {
+            let previous = compiled[compiled.len() - 1u64]
+            match spec.transition_in {
+                ReelClipTransition.Cut => {},
+                ReelClipTransition.Dissolve { frames } => {
+                    if frames == 0 || frames > MAX_TRANSITION_FRAMES {
+                        fail ReelError.InvalidTransition { clip: spec.id, frames }
+                    }
+                },
+            }
+            let previous_available = previous.frame_count - previous.transition_in_frames
+            let available = min_u64(previous_available, frame_count)
+            if transition > available {
+                fail ReelError.TransitionTooLong { clip: spec.id, frames: transition, available }
+            }
+            CompiledClip.output_end(previous) - transition
+        }
+        if output_start > MAX_REEL_FRAMES || frame_count > MAX_REEL_FRAMES - output_start {
+            fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES }
+        }
+        compiled.push(CompiledClip {
+            id: spec.id,
+            event_id: spec.event_id,
+            angle: spec.angle,
+            source,
+            speed: spec.speed,
+            reverse: spec.reverse,
+            output_start,
+            frame_count,
+            transition_in_frames: transition,
+            program_audio: spec.program_audio,
+        })
+    }
+    let total_frames = if compiled.len() == 0 { 0u64 } else {
+        CompiledClip.output_end(compiled[compiled.len() - 1u64])
+    }
+    if reel.fade_in_frames + reel.fade_out_frames > total_frames {
+        fail ReelError.FadesTooLong { available: total_frames }
+    }
+    CompiledReel {
+        frame_rate: reel.frame_rate,
+        clips: compiled,
+        total_frames,
+        fade_in_frames: reel.fade_in_frames,
+        fade_out_frames: reel.fade_out_frames,
+    }
+}
+
+/// Verifies that a persisted compiled reel is exactly what `compile` could
+/// have produced: every frame count and placement is recomputed.
+pub fn validate_compiled_reel(reel: CompiledReel) -> () fails { ReelError } {
+    let _rate = ReelFrameRate.new(reel.frame_rate.numerator, reel.frame_rate.denominator)?
+    if reel.clips.len() == 0 { fail ReelError.EmptyReel }
+    if reel.clips.len() > MAX_REEL_CLIPS { fail ReelError.TooManyClips { maximum: MAX_REEL_CLIPS } }
+    check_fades(reel.fade_in_frames, reel.fade_out_frames)?
+    let seen = Set.new<u64>()
+    let end: u64 = 0
+    let previous_available: u64 = 0
+    for clip in reel.clips {
+        if clip.id.value == 0 || clip.event_id.value == 0 || clip.angle.value == 0 {
+            fail ReelError.InvalidClipPlan(clip.id)
+        }
+        let first = seen.len() == 0
+        if !seen.insert(clip.id.value) { fail ReelError.DuplicateClip(clip.id) }
+        let _speed = ReelSpeed.new(clip.speed.numerator, clip.speed.denominator)?
+        if clip.source.start_ns >= clip.source.end_ns { fail ReelError.TrimLeavesNoMedia(clip.id) }
+        let duration = TimelineRange.duration_ns(clip.source)
+        let expected = match reel_output_frames(duration, reel.frame_rate, clip.speed) {
+            Option.Some(value) => value,
+            Option.None => fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES },
+        }
+        if expected > MAX_REEL_FRAMES { fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES } }
+        if clip.frame_count != expected { fail ReelError.InvalidClipPlan(clip.id) }
+        let transition = clip.transition_in_frames
+        if transition > MAX_TRANSITION_FRAMES {
+            fail ReelError.InvalidTransition { clip: clip.id, frames: transition }
+        }
+        if first && transition != 0 { fail ReelError.FirstClipTransition(clip.id) }
+        let available = min_u64(previous_available, expected)
+        if transition > available {
+            fail ReelError.TransitionTooLong { clip: clip.id, frames: transition, available }
+        }
+        if clip.output_start != end - transition { fail ReelError.InvalidClipPlan(clip.id) }
+        end = clip.output_start + expected
+        if end > MAX_REEL_FRAMES { fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES } }
+        previous_available = expected - transition
+    }
+    if end != reel.total_frames { fail ReelError.FrameOutOfRange { frame: reel.total_frames, total: end } }
+    if reel.fade_in_frames + reel.fade_out_frames > end { fail ReelError.FadesTooLong { available: end } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReelError {
+    EmptyReel
+    TooManyClips { maximum: u64 }
+    DuplicateClip(HighlightId)
+    UnknownClip(HighlightId)
+    UnknownEvent(EventId)
+    AngleNotInEvent { event: EventId, camera: CameraId }
+    InvalidFrameRate { numerator: u64, denominator: u64 }
+    InvalidSpeed { numerator: u64, denominator: u64 }
+    TrimLeavesNoMedia(HighlightId)
+    FirstClipTransition(HighlightId)
+    InvalidTransition { clip: HighlightId, frames: u64 }
+    TransitionTooLong { clip: HighlightId, frames: u64, available: u64 }
+    ReelTooLong { maximum: u64 }
+    InvalidFade { frames: u64 }
+    FadesTooLong { available: u64 }
+    InvalidClipPlan(HighlightId)
+    RangeOutsideEvent { clip: HighlightId, event: EventId }
+    FrameOutOfRange { frame: u64, total: u64 }
+    Unresolved { clip: HighlightId, output_frame: u64, error: ReplayError }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Wide128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn wide128_from_u64(value: u64) -> Wide128 {
+    Wide128 { hi: 0u64, lo: value }
+}
+
+priv fn wide128_mul_u64(a: Wide128, factor: u64) -> Option<Wide128> {
+    let lo = a.lo.wrapping_mul(factor)
+    let carry = a.lo.mul_hi(factor)
+    if factor != 0 && a.hi > 18_446_744_073_709_551_615u64 / factor {
+        return Option.None
+    }
+    let high_product = a.hi * factor
+    if high_product > 18_446_744_073_709_551_615u64 - carry {
+        return Option.None
+    }
+    Option.Some(Wide128 { hi: high_product + carry, lo })
+}
+
+priv fn wide128_mul_four(a: u64, b: u64, c: u64, d: u64) -> Option<Wide128> {
+    let step1 = match wide128_mul_u64(wide128_from_u64(a), b) { Option.Some(v) => v, Option.None => return Option.None }
+    let step2 = match wide128_mul_u64(step1, c) { Option.Some(v) => v, Option.None => return Option.None }
+    wide128_mul_u64(step2, d)
+}
+
+priv fn wide128_cmp(a: Wide128, b: Wide128) -> i64 {
+    if a.hi < b.hi { return -1i64 }
+    if a.hi > b.hi { return 1i64 }
+    if a.lo < b.lo { return -1i64 }
+    if a.lo > b.lo { return 1i64 }
+    0i64
+}
+
+priv fn wide128_sub(a: Wide128, b: Wide128) -> Wide128 {
+    let (lo, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0u64)
+    let hi = a.hi - b.hi - borrow
+    Wide128 { hi, lo }
+}
+
+/// Full 128-bit quotient/remainder by bitwise shift-subtract.
+priv fn wide128_div_rem(
+    numerator: Wide128,
+    denominator: Wide128,
+) -> Option<(Wide128, Wide128)> {
+    if denominator.hi == 0 && denominator.lo == 0 { return Option.None }
+    let q = Wide128 { hi: 0u64, lo: 0u64 }
+    let rem = Wide128 { hi: 0u64, lo: 0u64 }
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let bit_index = 127u64 - i
+        let bit = if bit_index < 64u64 {
+            (numerator.lo >> bit_index) & 1u64
+        } else {
+            (numerator.hi >> (bit_index - 64u64)) & 1u64
+        }
+        let carry = rem.lo >> 63u64
+        rem.hi = (rem.hi << 1u64) | carry
+        rem.lo = (rem.lo << 1u64) | bit
+        if wide128_cmp(rem, denominator) >= 0 {
+            rem = wide128_sub(rem, denominator)
+            if bit_index < 64u64 {
+                q.lo = q.lo | (1u64 << bit_index)
+            } else {
+                q.hi = q.hi | (1u64 << (bit_index - 64u64))
+            }
+        }
+        i += 1u64
+    }
+    Option.Some((q, rem))
+}
+
+priv fn wide128_div_floor_u64(numerator: Wide128, denominator: Wide128) -> Option<u64> {
+    match wide128_div_rem(numerator, denominator) {
+        Option.Some(pair) => {
+            let (q, _rem) = pair
+            if q.hi != 0 { Option.None } else { Option.Some(q.lo) }
+        },
+        Option.None => Option.None,
+    }
+}

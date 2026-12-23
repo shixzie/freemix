@@ -1,0 +1,242 @@
+namespace freemix.replay
+
+/// Physical controller profiles: two operators, each with a separate target
+/// channel, bound to typed replay actions. Ported from `controller.rs`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ControlModifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ControlInput {
+    /// Keyboard key, shared by both controllers.
+    Key { code: u64, modifiers: ControlModifiers }
+    /// Device-local button.
+    Button(u64)
+    /// Device-local MIDI note.
+    MidiNote { channel: u64, note: u64 }
+}
+
+pub fn ControlInput.is_shared(input: ControlInput) -> bool {
+    match input {
+        ControlInput.Key { .. } => true,
+        ControlInput.Button(_) => false,
+        ControlInput.MidiNote { .. } => false,
+    }
+}
+
+pub fn ControlInput.is_valid(input: ControlInput) -> bool {
+    match input {
+        ControlInput.Key { code, .. } => code <= 65_535,
+        ControlInput.Button(index) => index <= 65_535,
+        ControlInput.MidiNote { channel, note } => channel < 16 && note < 128,
+    }
+}
+
+/// Bindable operator action. Angles are one-based slots in the angle bank.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplayAction {
+    MarkIn
+    MarkOut
+    Play(PlaybackRate)
+    Pause
+    Jog(i64)
+    Shuttle(PlaybackRate)
+    SelectAngle(u64)
+    SelectChannel(ReplayChannelId)
+    ToggleLive
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ControllerBinding {
+    pub input: ControlInput,
+    pub action: ReplayAction,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ControllerSlot { Primary, Secondary }
+
+@derive(Eq, Show, std.Json)
+pub struct ControllerProfile {
+    pub name: str,
+    pub default_channel: ReplayChannelId,
+    pub bindings: Vec<ControllerBinding>,
+}
+
+@derive(Eq, Show)
+pub enum BindingError {
+    InvalidName
+    TooManyBindings(u64)
+    InvalidInput(ControlInput)
+    InvalidAction(ReplayAction)
+    DuplicateBinding(ControlInput)
+    SharedInputConflict(ControlInput)
+    UnassignedAngle(u64)
+}
+
+pub fn ControllerProfile.new(
+    name: str,
+    default_channel: ReplayChannelId,
+    bindings: Vec<ControllerBinding>,
+) -> ControllerProfile fails { BindingError } {
+    let profile = ControllerProfile {
+        name: name.clone(),
+        default_channel,
+        bindings: bindings.clone(),
+    }
+    ControllerProfile.validate(profile)?
+    profile
+}
+
+pub fn ControllerProfile.validate(profile: ControllerProfile) -> () fails { BindingError } {
+    if profile.name.trim().is_empty() || profile.name.len() > MAX_NAME_BYTES { fail BindingError.InvalidName }
+    if profile.bindings.len() > MAX_BINDINGS_PER_PROFILE {
+        fail BindingError.TooManyBindings(profile.bindings.len())
+    }
+    let seen = Set.new<ControlInput>()
+    for binding in profile.bindings {
+        if !ControlInput.is_valid(binding.input) { fail BindingError.InvalidInput(binding.input) }
+        let valid = match binding.action {
+            ReplayAction.Play(rate) => is_playable_rate(rate),
+            ReplayAction.Shuttle(rate) => is_playable_rate(rate),
+            ReplayAction.Jog(frames) => frames != 0 && frames <= MAX_JOG_FRAMES && frames >= 0 - MAX_JOG_FRAMES,
+            ReplayAction.SelectAngle(slot) => slot >= 1 && slot <= MAX_REPLAY_SOURCES,
+            _ => true,
+        }
+        if !valid { fail BindingError.InvalidAction(binding.action) }
+        if !seen.insert(binding.input) { fail BindingError.DuplicateBinding(binding.input) }
+    }
+}
+
+priv fn is_playable_rate(rate: PlaybackRate) -> bool {
+    rate.permille >= MIN_PLAYBACK_PERMILLE && rate.permille <= MAX_PLAYBACK_PERMILLE
+}
+
+pub fn ControllerProfile.action(profile: ControllerProfile, input: ControlInput) -> Option<ReplayAction> {
+    for binding in profile.bindings {
+        if binding.input == input { return Option.Some(binding.action) }
+    }
+    Option.None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ControllerCommand {
+    pub slot: ControllerSlot,
+    pub channel: ReplayChannelId,
+    pub action: ReplayAction,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControllerSurface {
+    pub primary: ControllerProfile,
+    pub secondary: ControllerProfile,
+    pub primary_channel: ReplayChannelId,
+    pub secondary_channel: ReplayChannelId,
+}
+
+pub fn ControllerSurface.new(
+    primary: ControllerProfile,
+    secondary: ControllerProfile,
+) -> ControllerSurface fails { BindingError } {
+    let surface = ControllerSurface {
+        primary: primary.clone(),
+        secondary: secondary.clone(),
+        primary_channel: primary.default_channel,
+        secondary_channel: secondary.default_channel,
+    }
+    ControllerSurface.validate(surface)?
+    surface
+}
+
+/// Both profiles must be valid and may not bind the same keyboard input.
+pub fn ControllerSurface.validate(surface: ControllerSurface) -> () fails { BindingError } {
+    ControllerProfile.validate(surface.primary)?
+    ControllerProfile.validate(surface.secondary)?
+    for binding in surface.primary.bindings {
+        if ControlInput.is_shared(binding.input) && ControllerProfile.action(surface.secondary, binding.input) is .Some(_) {
+            fail BindingError.SharedInputConflict(binding.input)
+        }
+    }
+}
+
+pub fn ControllerSurface.target_channel(surface: ControllerSurface, slot: ControllerSlot) -> ReplayChannelId {
+    match slot {
+        ControllerSlot.Primary => surface.primary_channel,
+        ControllerSlot.Secondary => surface.secondary_channel,
+    }
+}
+
+/// Resolves one physical input. `SelectChannel` retargets only that controller;
+/// an unbound input is `None`.
+pub fn ControllerSurface.dispatch(
+    mut surface: ControllerSurface,
+    slot: ControllerSlot,
+    input: ControlInput,
+) -> Option<ControllerCommand> {
+    let found = match slot {
+        ControllerSlot.Primary => ControllerProfile.action(surface.primary, input),
+        ControllerSlot.Secondary => ControllerProfile.action(surface.secondary, input),
+    }
+    let action = match found {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    match action {
+        ReplayAction.SelectChannel(channel) => {
+            match slot {
+                ControllerSlot.Primary => { surface.primary_channel = channel },
+                ControllerSlot.Secondary => { surface.secondary_channel = channel },
+            }
+        },
+        _ => {},
+    }
+    Option.Some(ControllerCommand {
+        slot,
+        channel: ControllerSurface.target_channel(surface, slot),
+        action,
+    })
+}
+
+/// Applies a dispatched command to its own channel through
+/// `ReplayController.apply_action`, leaving `controller.target` to the UI.
+pub fn ControllerCommand.apply(
+    command: ControllerCommand,
+    mut controller: ReplayController,
+    mut decks: ReplayDecks,
+    mut marks: ReplayMarks,
+    angles: Vec<CameraId>,
+    live_edge_ns: i64,
+    frame_duration_ns: u64,
+    events: EventDatabase,
+    recall: Option<EventId>,
+) -> () fails { ReplayError, ControllerError, BindingError } {
+    let action = match command.action {
+        ReplayAction.MarkIn => ControllerAction.MarkIn,
+        ReplayAction.MarkOut => ControllerAction.MarkOut,
+        ReplayAction.Play(rate) => ControllerAction.Play(rate),
+        ReplayAction.Pause => ControllerAction.Pause,
+        ReplayAction.Jog(frames) => ControllerAction.Jog(frames),
+        ReplayAction.Shuttle(rate) => ControllerAction.Shuttle(rate),
+        ReplayAction.SelectAngle(slot) => {
+            if slot == 0 || slot > angles.len() { fail BindingError.UnassignedAngle(slot) }
+            ControllerAction.SelectAngle(angles[slot - 1])
+        },
+        ReplayAction.SelectChannel(_) => return (),
+        ReplayAction.ToggleLive => ControllerAction.ToggleLive,
+    }
+    let scoped = controller.clone()
+    scoped.target = command.channel
+    ReplayController.apply_action(
+        mut scoped,
+        action,
+        mut decks,
+        mut marks,
+        live_edge_ns,
+        frame_duration_ns,
+        events,
+        recall,
+    )?
+    controller.mode = scoped.mode
+}

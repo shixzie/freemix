@@ -1,0 +1,260 @@
+namespace freemix.replay
+
+// Operator edits and search over the bounded event database.
+
+/// Conjunctive event filter. A `None` field matches everything.
+@derive(Eq, Show, std.Json)
+pub struct EventSearch {
+    /// ASCII case-insensitive substring of the name, note, or any tag.
+    pub text: Option<str>,
+    pub tag: Option<str>,
+    pub folder: Option<FolderId>,
+    pub angle: Option<CameraId>,
+    /// Events overlapping this range.
+    pub range: Option<TimelineRange>,
+}
+
+pub fn EventSearch.all() -> EventSearch {
+    EventSearch {
+        text: Option.None,
+        tag: Option.None,
+        folder: Option.None,
+        angle: Option.None,
+        range: Option.None,
+    }
+}
+
+priv fn fold_ascii(byte: u8) -> u8 {
+    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+priv fn contains_folded(text: str, needle: str) -> bool {
+    let hay = std.bytes.of_str(text)
+    let wanted = std.bytes.of_str(needle)
+    if wanted.len() > hay.len() { return false }
+    let start: u64 = 0
+    while start + wanted.len() <= hay.len() {
+        let matched: u64 = 0
+        while matched < wanted.len() && fold_ascii(hay[start + matched]) == fold_ascii(wanted[matched]) {
+            matched += 1
+        }
+        if matched == wanted.len() { return true }
+        start += 1
+    }
+    false
+}
+
+priv fn event_matches(event: ReplayEvent, search: EventSearch) -> bool {
+    if search.text is .Some(text) {
+        let found = contains_folded(event.name, text) || contains_folded(event.note, text)
+        for tag in event.tags {
+            if !found { found = contains_folded(tag, text) }
+        }
+        if !found { return false }
+    }
+    if search.tag is .Some(wanted) {
+        let found = false
+        for tag in event.tags {
+            if tag == wanted { found = true }
+        }
+        if !found { return false }
+    }
+    if search.folder is .Some(folder) {
+        if !event.folders.contains(folder) { return false }
+    }
+    if search.angle is .Some(angle) {
+        if !ReplayEvent.has_angle(event, angle) { return false }
+    }
+    if search.range is .Some(range) {
+        if !TimelineRange.overlaps(event.timeline, range) { return false }
+    }
+    true
+}
+
+/// Matching events in capture order, at most `limit`.
+pub fn EventDatabase.search(db: EventDatabase, search: EventSearch, limit: u64) -> Vec<EventId> {
+    let ids: Vec<EventId> = Vec.new()
+    for event in db.events {
+        if ids.len() >= limit { break }
+        if event_matches(event, search) { ids.push(event.id) }
+    }
+    ids
+}
+
+pub fn EventDatabase.rename_event(
+    mut db: EventDatabase,
+    id: EventId,
+    name: str,
+) -> () fails { ReplayError } {
+    validate_name_bytes(name)?
+    match find_event_index(db, id) {
+        Option.Some(index) => { db.events[index].name = name.clone() },
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+}
+
+pub fn EventDatabase.remove_tag(
+    mut db: EventDatabase,
+    id: EventId,
+    tag: str,
+) -> () fails { ReplayError } {
+    let index = match find_event_index(db, id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+    let kept: Vec<str> = Vec.new()
+    for existing in db.events[index].tags {
+        if existing != tag { kept.push(existing.clone()) }
+    }
+    db.events[index].tags = kept
+}
+
+pub fn EventDatabase.remove_from_folder(
+    mut db: EventDatabase,
+    id: EventId,
+    folder: FolderId,
+) -> () fails { ReplayError } {
+    let index = match find_event_index(db, id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+    let kept: Vec<FolderId> = Vec.new()
+    for existing in db.events[index].folders {
+        if existing != folder { kept.push(existing) }
+    }
+    db.events[index].folders = kept
+}
+
+/// Deletes a folder and its memberships; the events themselves stay.
+pub fn EventDatabase.remove_folder(mut db: EventDatabase, id: FolderId) -> () fails { ReplayError } {
+    if EventDatabase.folder(db, id) is Option.None { fail ReplayError.UnknownFolder(id) }
+    let folders: Vec<EventFolder> = Vec.new()
+    for folder in db.folders {
+        if folder.id != id { folders.push(folder.clone()) }
+    }
+    db.folders = folders
+    let i: u64 = 0
+    while i < db.events.len() {
+        let kept: Vec<FolderId> = Vec.new()
+        for existing in db.events[i].folders {
+            if existing != id { kept.push(existing) }
+        }
+        db.events[i].folders = kept
+        i += 1
+    }
+}
+
+/// Moves an event's in and out points. Every angle must be recorded over the
+/// new range and list overrides must stay inside it; otherwise nothing changes.
+/// Protection follows the new range.
+pub fn EventDatabase.retime_event(
+    mut db: EventDatabase,
+    id: EventId,
+    range: TimelineRange,
+    mut catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> () fails { ReplayError } {
+    let valid = TimelineRange.new(range.start_ns, range.end_ns)?
+    let index = match find_event_index(db, id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+    for entry in db.overrides {
+        if entry.event_id != id { continue }
+        if entry.overrides.marks is .Some(marks) {
+            if marks.start_ns < valid.start_ns || marks.end_ns > valid.end_ns {
+                fail ReplayError.OverrideOutsideRange { list: entry.list_id, event: id }
+            }
+        }
+    }
+    let angles = db.events[index].angles.clone()
+    for angle in angles {
+        let coverage = RollingSegmentCatalog.coverage(catalog, angle, valid)
+        if coverage.gaps.len() > 0 {
+            fail ReplayError.CoverageGap { camera: angle, gap: coverage.gaps[0] }
+        }
+        let _frames = SourceTimeline.frames_in(timeline, angle, valid)?
+    }
+    let reference = ProtectionRef.Event(id)
+    RollingSegmentCatalog.release_reference(mut catalog, reference)
+    for angle in angles {
+        let _ids = RollingSegmentCatalog.protect_range(mut catalog, angle, valid, reference)
+    }
+    db.events[index].timeline = valid
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ListMember { list: u64, event: u64 }
+
+/// Full integrity check of a database that did not come from the mutators.
+pub fn EventDatabase.validate(db: EventDatabase) -> () fails { ReplayError } {
+    if db.folders.len() > MAX_FOLDERS { fail ReplayError.TooManyFolders }
+    let folders = Set.new<u64>()
+    for folder in db.folders {
+        let _id = FolderId.from_u64(folder.id.value)?
+        validate_name_bytes(folder.name)?
+        if !folders.insert(folder.id.value) { fail ReplayError.DuplicateFolder(folder.id) }
+    }
+    if db.events.len() > MAX_EVENTS { fail ReplayError.TooManyEvents }
+    let positions: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    while i < db.events.len() {
+        check_event(db, db.events[i])?
+        let id = db.events[i].id
+        if positions.contains(id.value) { fail ReplayError.DuplicateEvent(id) }
+        positions.insert(id.value, i)
+        i += 1
+    }
+    if db.lists.len() > MAX_LISTS { fail ReplayError.TooManyLists }
+    let lists = Set.new<u64>()
+    let members = Set.new<ListMember>()
+    for list in db.lists {
+        let _id = ListId.from_u64(list.id.value)?
+        validate_name_bytes(list.name)?
+        if !lists.insert(list.id.value) { fail ReplayError.DuplicateList(list.id) }
+        if list.events.len() > MAX_EVENTS_PER_LIST { fail ReplayError.TooManyListEntries }
+        for event in list.events {
+            if !positions.contains(event.value) { fail ReplayError.UnknownEvent(event) }
+            if !members.insert(ListMember { list: list.id.value, event: event.value }) {
+                fail ReplayError.EventAlreadyInList { event, list: list.id }
+            }
+        }
+    }
+    let overridden = Set.new<ListMember>()
+    for entry in db.overrides {
+        let member = ListMember { list: entry.list_id.value, event: entry.event_id.value }
+        // One override per list member also bounds the override table.
+        if !members.contains(member) || !overridden.insert(member) {
+            fail ReplayError.EventNotInList { event: entry.event_id, list: entry.list_id }
+        }
+        match positions.lookup(entry.event_id.value) {
+            Option.Some(position) => check_override(db.events[position], entry.overrides)?,
+            Option.None => fail ReplayError.UnknownEvent(entry.event_id),
+        }
+    }
+}
+
+/// Integrity check of a loaded playlist. Highlights keep their own media range
+/// and protection, so they may outlive the event they were cut from.
+pub fn HighlightReel.validate(reel: HighlightReel) -> () fails { ReplayError } {
+    if reel.items.len() > MAX_HIGHLIGHT_ITEMS { fail ReplayError.TooManyReelItems }
+    let seen = Set.new<u64>()
+    for item in reel.items {
+        let _id = HighlightId.from_u64(item.id.value)?
+        let _event = EventId.from_u64(item.event_id.value)?
+        let _angle = CameraId.from_u64(item.angle.value)?
+        let _item = HighlightItem.new(
+            item.id,
+            item.event_id,
+            item.timeline,
+            item.angle,
+            item.speed_permille,
+            item.transition,
+            item.program_audio,
+        )?
+        if !seen.insert(item.id.value) { fail ReplayError.DuplicateHighlight(item.id) }
+    }
+    if reel.current_index is .Some(index) {
+        if index >= reel.items.len() { fail ReplayError.InvalidReelCursor(index) }
+    }
+}

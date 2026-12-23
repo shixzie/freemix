@@ -49,7 +49,7 @@ pub fn ReplayMarks.last_n(live_edge_ns: i64, seconds: u64) -> TimelineRange fail
     TimelineRange.new(live_edge_ns - duration, live_edge_ns)?
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ReplayEvent {
     pub id: EventId,
     pub name: str,
@@ -68,10 +68,47 @@ pub fn ReplayEvent.has_angle(event: ReplayEvent, camera: CameraId) -> bool {
     false
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct EventFolder {
     pub id: FolderId,
     pub name: str,
+}
+
+/// Named ordered playlist of captured events.
+@derive(Eq, Show, std.Json)
+pub struct EventList {
+    pub id: ListId,
+    pub name: str,
+    pub events: Vec<EventId>,
+}
+
+/// One list entry's per-event overrides. Any `None` keeps the event's own value.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EventListOverride {
+    pub angle: Option<CameraId>,
+    pub marks: Option<TimelineRange>,
+    pub speed: Option<PlaybackRate>,
+}
+
+pub fn EventListOverride.is_empty(overrides: EventListOverride) -> bool {
+    overrides.angle is Option.None && overrides.marks is Option.None && overrides.speed is Option.None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListOverrideEntry {
+    pub list_id: ListId,
+    pub event_id: EventId,
+    pub overrides: EventListOverride,
+}
+
+/// One list entry resolved to its effective replay values.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EventPlaybackEntry {
+    pub event: EventId,
+    pub angle: CameraId,
+    pub timeline: TimelineRange,
+    pub timeline_overridden: bool,
+    pub speed: PlaybackRate,
 }
 
 @derive(Eq, Show)
@@ -88,14 +125,21 @@ pub struct CapturedEvent {
     pub angles: Vec<AngleSpan>,
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct EventDatabase {
     pub events: Vec<ReplayEvent>,
     pub folders: Vec<EventFolder>,
+    pub lists: Vec<EventList>,
+    pub overrides: Vec<ListOverrideEntry>,
 }
 
 pub fn EventDatabase.new() -> EventDatabase {
-    EventDatabase { events: Vec.new(), folders: Vec.new() }
+    EventDatabase {
+        events: Vec.new(),
+        folders: Vec.new(),
+        lists: Vec.new(),
+        overrides: Vec.new(),
+    }
 }
 
 pub fn EventDatabase.event_count(db: EventDatabase) -> u64 { db.events.len() }
@@ -114,36 +158,77 @@ pub fn EventDatabase.folder(db: EventDatabase, id: FolderId) -> Option<EventFold
     Option.None
 }
 
+pub fn EventDatabase.list(db: EventDatabase, id: ListId) -> Option<EventList> {
+    for list in db.lists {
+        if list.id == id { return Option.Some(list.clone()) }
+    }
+    Option.None
+}
+
+pub fn EventDatabase.list_count(db: EventDatabase) -> u64 { db.lists.len() }
+
 priv fn validate_name_bytes(name: str) -> () fails { ReplayError } {
     if name.trim().is_empty() { fail ReplayError.EmptyName }
     if name.len() > MAX_NAME_BYTES { fail ReplayError.NameTooLong }
 }
 
 priv fn validate_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayError } {
+    check_event(db, event)?
+    for existing in db.events {
+        if existing.id == event.id { fail ReplayError.DuplicateEvent(event.id) }
+    }
+    if db.events.len() >= MAX_EVENTS { fail ReplayError.TooManyEvents }
+}
+
+/// Everything an event needs apart from a unique ID and a free slot.
+priv fn check_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayError } {
+    let _id = EventId.from_u64(event.id.value)?
     if event.timeline.start_ns >= event.timeline.end_ns { fail ReplayError.InvalidRange }
     validate_name_bytes(event.name)?
     if event.note.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
     if event.tags.len() > MAX_TAGS_PER_EVENT { fail ReplayError.TooManyTags }
-    for tag in event.tags {
-        validate_name_bytes(tag)?
+    let tag_index: u64 = 0
+    while tag_index < event.tags.len() {
+        validate_name_bytes(event.tags[tag_index])?
+        let earlier: u64 = 0
+        while earlier < tag_index {
+            if event.tags[earlier] == event.tags[tag_index] { fail ReplayError.DuplicateTag }
+            earlier += 1
+        }
+        tag_index += 1
     }
     if event.angles.len() > MAX_REPLAY_SOURCES {
         fail ReplayError.TooManySources(event.angles.len())
     }
+    let angle_index: u64 = 0
+    while angle_index < event.angles.len() {
+        let earlier: u64 = 0
+        while earlier < angle_index {
+            if event.angles[earlier] == event.angles[angle_index] {
+                fail ReplayError.DuplicateAngle(event.angles[angle_index])
+            }
+            earlier += 1
+        }
+        angle_index += 1
+    }
     if !ReplayEvent.has_angle(event, event.preferred_angle) {
         fail ReplayError.PreferredAngleUnavailable(event.preferred_angle)
     }
-    for folder_id in event.folders {
+    let folder_index: u64 = 0
+    while folder_index < event.folders.len() {
+        let folder_id = event.folders[folder_index]
         let found = false
         for folder in db.folders {
             if folder.id == folder_id { found = true }
         }
         if !found { fail ReplayError.UnknownFolder(folder_id) }
+        let earlier: u64 = 0
+        while earlier < folder_index {
+            if event.folders[earlier] == folder_id { fail ReplayError.DuplicateFolder(folder_id) }
+            earlier += 1
+        }
+        folder_index += 1
     }
-    for existing in db.events {
-        if existing.id == event.id { fail ReplayError.DuplicateEvent(event.id) }
-    }
-    if db.events.len() >= MAX_EVENTS { fail ReplayError.TooManyEvents }
 }
 
 /// Adds a validated multi-angle event.
@@ -210,6 +295,20 @@ pub fn EventDatabase.remove_event(
         Option.Some(event) => event,
         Option.None => fail ReplayError.UnknownEvent(id),
     }
+    let li: u64 = 0
+    while li < db.lists.len() {
+        let kept: Vec<EventId> = Vec.new()
+        for entry in db.lists[li].events {
+            if entry != id { kept.push(entry) }
+        }
+        db.lists[li].events = kept
+        li += 1
+    }
+    let kept_overrides: Vec<ListOverrideEntry> = Vec.new()
+    for entry in db.overrides {
+        if entry.event_id != id { kept_overrides.push(entry) }
+    }
+    db.overrides = kept_overrides
     RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Event(id))
     removed
 }
@@ -312,14 +411,202 @@ pub fn EventDatabase.events_in_folder(db: EventDatabase, folder_id: FolderId) ->
     ids
 }
 
+/// Adds an ordered named event list.
+pub fn EventDatabase.add_list(
+    mut db: EventDatabase,
+    list: EventList,
+) -> () fails { ReplayError } {
+    validate_name_bytes(list.name)?
+    for existing in db.lists {
+        if existing.id == list.id { fail ReplayError.DuplicateList(list.id) }
+    }
+    if db.lists.len() >= MAX_LISTS { fail ReplayError.TooManyLists }
+    if list.events.len() > MAX_EVENTS_PER_LIST { fail ReplayError.TooManyListEntries }
+    let i: u64 = 0
+    while i < list.events.len() {
+        let event_id = list.events[i]
+        if EventDatabase.event(db, event_id) is Option.None { fail ReplayError.UnknownEvent(event_id) }
+        let j: u64 = 0
+        while j < i {
+            if list.events[j] == event_id {
+                fail ReplayError.EventAlreadyInList { event: event_id, list: list.id }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    db.lists.push(list.clone())
+}
+
+pub fn EventDatabase.append_to_list(
+    mut db: EventDatabase,
+    list_id: ListId,
+    event_id: EventId,
+) -> () fails { ReplayError } {
+    if EventDatabase.event(db, event_id) is Option.None { fail ReplayError.UnknownEvent(event_id) }
+    let li = match find_list_index(db, list_id) {
+        Option.Some(index) => index,
+        Option.None => fail ReplayError.UnknownList(list_id),
+    }
+    for existing in db.lists[li].events {
+        if existing == event_id {
+            fail ReplayError.EventAlreadyInList { event: event_id, list: list_id }
+        }
+    }
+    if db.lists[li].events.len() >= MAX_EVENTS_PER_LIST { fail ReplayError.TooManyListEntries }
+    db.lists[li].events.push(event_id)
+}
+
+priv fn find_list_index(db: EventDatabase, id: ListId) -> Option<u64> {
+    let i: u64 = 0
+    while i < db.lists.len() {
+        if db.lists[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn check_override(event: ReplayEvent, overrides: EventListOverride) -> () fails { ReplayError } {
+    let event_id = event.id
+    match overrides.angle {
+        Option.Some(angle) => {
+            if !ReplayEvent.has_angle(event, angle) {
+                fail ReplayError.AngleNotInEvent { event: event_id, camera: angle }
+            }
+        },
+        Option.None => {},
+    }
+    match overrides.speed {
+        Option.Some(speed) => {
+            if speed.permille == 0 { fail ReplayError.InvalidSpeed(0) }
+            let _rate = PlaybackRate.from_milli(speed.permille)?
+        },
+        Option.None => {},
+    }
+    match overrides.marks {
+        Option.Some(marks) => {
+            if marks.start_ns >= marks.end_ns || marks.start_ns < event.timeline.start_ns || marks.end_ns > event.timeline.end_ns {
+                fail ReplayError.InvalidRange
+            }
+        },
+        Option.None => {},
+    }
+}
+
+pub fn EventDatabase.set_list_override(
+    mut db: EventDatabase,
+    list_id: ListId,
+    event_id: EventId,
+    overrides: EventListOverride,
+) -> () fails { ReplayError } {
+    let list = match EventDatabase.list(db, list_id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownList(list_id),
+    }
+    let event = match EventDatabase.event(db, event_id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownEvent(event_id),
+    }
+    let in_list = false
+    for entry in list.events {
+        if entry == event_id { in_list = true }
+    }
+    if !in_list { fail ReplayError.EventNotInList { event: event_id, list: list_id } }
+    check_override(event, overrides)?
+    let kept: Vec<ListOverrideEntry> = Vec.new()
+    for entry in db.overrides {
+        if !(entry.list_id == list_id && entry.event_id == event_id) { kept.push(entry) }
+    }
+    db.overrides = kept
+    if !EventListOverride.is_empty(overrides) {
+        db.overrides.push(ListOverrideEntry {
+            list_id,
+            event_id,
+            overrides,
+        })
+    }
+}
+
+pub fn EventDatabase.list_override(
+    db: EventDatabase,
+    list_id: ListId,
+    event_id: EventId,
+) -> Option<EventListOverride> {
+    for entry in db.overrides {
+        if entry.list_id == list_id && entry.event_id == event_id {
+            return Option.Some(entry.overrides)
+        }
+    }
+    Option.None
+}
+
+pub fn EventDatabase.clear_list_override(
+    mut db: EventDatabase,
+    list_id: ListId,
+    event_id: EventId,
+) {
+    let kept: Vec<ListOverrideEntry> = Vec.new()
+    for entry in db.overrides {
+        if !(entry.list_id == list_id && entry.event_id == event_id) { kept.push(entry) }
+    }
+    db.overrides = kept
+}
+
+pub fn EventDatabase.remove_list(mut db: EventDatabase, id: ListId) -> Option<EventList> {
+    let kept_overrides: Vec<ListOverrideEntry> = Vec.new()
+    for entry in db.overrides {
+        if entry.list_id != id { kept_overrides.push(entry) }
+    }
+    db.overrides = kept_overrides
+    match find_list_index(db, id) {
+        Option.Some(index) => db.lists.try_remove(index),
+        Option.None => Option.None,
+    }
+}
+
+pub fn EventDatabase.list_playback(
+    db: EventDatabase,
+    list_id: ListId,
+) -> Vec<EventPlaybackEntry> fails { ReplayError } {
+    let list = match EventDatabase.list(db, list_id) {
+        Option.Some(value) => value,
+        Option.None => fail ReplayError.UnknownList(list_id),
+    }
+    let out: Vec<EventPlaybackEntry> = Vec.new()
+    for event_id in list.events {
+        let event = match EventDatabase.event(db, event_id) {
+            Option.Some(value) => value,
+            Option.None => fail ReplayError.UnknownEvent(event_id),
+        }
+        let override = EventDatabase.list_override(db, list_id, event_id)
+        let (angle, timeline, overridden, speed) = match override {
+            Option.Some(value) => (
+                value.angle ?? event.preferred_angle,
+                value.marks ?? event.timeline,
+                match value.marks { Option.Some(_) => true, Option.None => false },
+                value.speed ?? RATE_FORWARD_1X,
+            ),
+            Option.None => (event.preferred_angle, event.timeline, false, RATE_FORWARD_1X),
+        }
+        out.push(EventPlaybackEntry {
+            event: event_id,
+            angle,
+            timeline,
+            timeline_overridden: overridden,
+            speed,
+        })
+    }
+    out
+}
+
 /// How a highlight enters from the previous reel item.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum ReelTransition {
     Cut
     Dissolve { duration_ns: u64 }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct HighlightItem {
     pub id: HighlightId,
     pub event_id: EventId,
@@ -366,7 +653,7 @@ pub fn HighlightItem.output_duration_ns(item: HighlightItem) -> u64 {
     ceil_div_u64(scaled, speed)
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct HighlightReel {
     pub items: Vec<HighlightItem>,
     pub auto_play_next: bool,
@@ -409,6 +696,15 @@ pub fn HighlightReel.push(
         fail ReplayError.DuplicateHighlight(item.id)
     }
     if reel.items.len() >= MAX_HIGHLIGHT_ITEMS { fail ReplayError.TooManyReelItems }
+    let _validated = HighlightItem.new(
+        item.id,
+        item.event_id,
+        item.timeline,
+        item.angle,
+        item.speed_permille,
+        item.transition,
+        item.program_audio,
+    )?
     reel.items.push(item)
 }
 

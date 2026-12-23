@@ -7,9 +7,24 @@ pub const NANOS_PER_MILLI: i64 = 1_000_000
 pub const MAX_REPLAY_SOURCES: u64 = 8
 pub const MAX_AUDIO_CHANNELS: u64 = 4
 pub const MAX_EVENTS: u64 = 4_096
+pub const MAX_LISTS: u64 = 64
+pub const MAX_EVENTS_PER_LIST: u64 = 4_096
 pub const MAX_FOLDERS: u64 = 256
 pub const MAX_TAGS_PER_EVENT: u64 = 32
 pub const MAX_HIGHLIGHT_ITEMS: u64 = 256
+pub const MAX_REEL_CLIPS: u64 = 256
+pub const MAX_REEL_LIBRARY: u64 = 64
+pub const MAX_STORAGE_ROOTS: u64 = 256
+pub const MAX_SEGMENTS: u64 = 65_536
+pub const MAX_RECORD_EXPORT_JOBS: u64 = 32
+pub const MAX_SEGMENTS_PER_EXPORT: u64 = 4_096
+pub const MAX_EXPORT_CHUNK_FRAMES: u64 = 1_024
+pub const MAX_BINDINGS_PER_PROFILE: u64 = 256
+pub const MAX_REPLAY_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_EXPORT_PATH_BYTES: u64 = 4_096
+pub const MAX_EXPORT_REASON_BYTES: u64 = 1_024
+pub const MAX_STORAGE_ROOT_KEY_BYTES: u64 = 1_024
+pub const MAX_FILE_KEY_BYTES: u64 = 1_024
 pub const MAX_NAME_BYTES: u64 = 256
 pub const MAX_NOTE_BYTES: u64 = 4_096
 pub const MAX_MULTIVIEW_ANGLES: u64 = 8
@@ -87,6 +102,22 @@ pub fn MusicTrackId.from_u64(value: u64) -> MusicTrackId fails { ReplayError } {
     MusicTrackId { value }
 }
 
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ListId { pub value: u64 }
+
+pub fn ListId.from_u64(value: u64) -> ListId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 9, value } }
+    ListId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ReelId { pub value: u64 }
+
+pub fn ReelId.from_u64(value: u64) -> ReelId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 10, value } }
+    ReelId { value }
+}
+
 /// Half-open range `[start_ns, end_ns)` on the shared replay timeline.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub struct TimelineRange {
@@ -101,6 +132,10 @@ pub fn TimelineRange.new(start_ns: i64, end_ns: i64) -> TimelineRange fails { Re
 
 pub fn TimelineRange.duration_ns(r: TimelineRange) -> u64 {
     if r.end_ns <= r.start_ns { return 0 }
+    if r.start_ns < 0 && r.end_ns >= 0 {
+        // The span may exceed i64, but always fits u64.
+        return (0 - (r.start_ns + 1)).to_u64() + 1u64 + r.end_ns.to_u64()
+    }
     (r.end_ns - r.start_ns).to_u64()
 }
 
@@ -123,9 +158,31 @@ pub fn TimelineRange.clamp_point(r: TimelineRange, at_ns: i64) -> i64 {
     if at_ns < r.start_ns { r.start_ns } else if at_ns > last { last } else { at_ns }
 }
 
+// Not JSON: a derive over this many variants exceeds the compiler's unit limit.
 @derive(Copy, Eq, Show)
 pub enum ReplayError {
     InvalidId { kind: u8, value: u64 }
+    DuplicateList(ListId)
+    UnknownList(ListId)
+    EventAlreadyInList { event: EventId, list: ListId }
+    EventNotInList { event: EventId, list: ListId }
+    DuplicateReel(ReelId)
+    UnknownReel(ReelId)
+    TooManyReels
+    TooManyLists
+    TooManyListEntries
+    DuplicateTag
+    DuplicateAngle(CameraId)
+    DocumentTooLarge { bytes: u64, maximum: u64 }
+    UnsupportedDocumentVersion { found: u64, expected: u64 }
+    TooManySegments
+    TooManyStorageRoots
+    InvalidFileKey(SegmentId)
+    InvalidStorageRootKey(StorageRootId)
+    DuplicateProtection(SegmentId)
+    UnknownProtection(SegmentId)
+    InvalidReelCursor(u64)
+    OverrideOutsideRange { list: ListId, event: EventId }
     InvalidRange
     InvalidPlaybackRate(i64)
     InvalidSpeed(i64)

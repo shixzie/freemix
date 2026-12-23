@@ -76,6 +76,16 @@ pub struct RetentionReport {
     pub reclaimed_bytes: u64,
     pub blocked_bytes: u64,
     pub protected_segments: Vec<SegmentId>,
+    /// Media to delete, only after the reduced catalog is durably saved.
+    pub deleted_files: Vec<ReclaimedFile>,
+}
+
+/// Location of a segment that retention removed from the catalog.
+@derive(Eq, Show)
+pub struct ReclaimedFile {
+    pub segment_id: SegmentId,
+    pub storage_root_id: StorageRootId,
+    pub file_key: str,
 }
 
 pub fn RetentionReport.empty() -> RetentionReport {
@@ -84,6 +94,7 @@ pub fn RetentionReport.empty() -> RetentionReport {
         reclaimed_bytes: 0,
         blocked_bytes: 0,
         protected_segments: Vec.new(),
+        deleted_files: Vec.new(),
     }
 }
 
@@ -129,6 +140,10 @@ pub fn RollingSegmentCatalog.add_root(
     for existing in catalog.roots {
         if existing.id == root.id { fail ReplayError.DuplicateStorageRoot(root.id) }
     }
+    if root.key.trim().is_empty() || root.key.len() > MAX_STORAGE_ROOT_KEY_BYTES {
+        fail ReplayError.InvalidStorageRootKey(root.id)
+    }
+    if catalog.roots.len() >= MAX_STORAGE_ROOTS { fail ReplayError.TooManyStorageRoots }
     catalog.roots.push(root.clone())
 }
 
@@ -177,7 +192,37 @@ pub fn RollingSegmentCatalog.insert_segment(
     mut catalog: RollingSegmentCatalog,
     segment: SegmentMetadata,
 ) -> () fails { ReplayError } {
+    for existing in catalog.segments {
+        if existing.id == segment.id { fail ReplayError.DuplicateSegment(segment.id) }
+    }
+    check_segment(catalog, segment)?
+    if catalog.segments.len() >= MAX_SEGMENTS { fail ReplayError.TooManySegments }
+    catalog.segments.push(segment.clone())
+}
+
+/// Root-relative, traversal-free media key: retention hands these to a deleter.
+priv fn is_safe_file_key(key: str) -> bool {
+    if key.trim().is_empty() || key.len() > MAX_FILE_KEY_BYTES { return false }
+    let bytes = std.bytes.of_str(key)
+    if bytes[0] == '/' { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '/' {
+            if i - start == 2 && bytes[start] == '.' && bytes[start + 1] == '.' { return false }
+            start = i + 1
+        } else if bytes[i] == 0 || bytes[i] == 92 || bytes[i] == ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Everything `insert_segment` requires except a unique ID.
+priv fn check_segment(catalog: RollingSegmentCatalog, segment: SegmentMetadata) -> () fails { ReplayError } {
     if segment.start_pts_ns >= segment.end_pts_ns { fail ReplayError.InvalidRange }
+    if !is_safe_file_key(segment.file_key) { fail ReplayError.InvalidFileKey(segment.id) }
     let assigned = match RollingSegmentCatalog.assigned_root(catalog, segment.camera_id) {
         Option.Some(root) => root,
         Option.None => fail ReplayError.UnknownCamera(segment.camera_id),
@@ -186,10 +231,6 @@ pub fn RollingSegmentCatalog.insert_segment(
     if segment.source_index >= MAX_REPLAY_SOURCES {
         fail ReplayError.TooManySources(segment.source_index)
     }
-    for existing in catalog.segments {
-        if existing.id == segment.id { fail ReplayError.DuplicateSegment(segment.id) }
-    }
-    catalog.segments.push(segment.clone())
 }
 
 pub fn RollingSegmentCatalog.segment(
@@ -253,40 +294,22 @@ pub fn RollingSegmentCatalog.close_segment(
     fail ReplayError.UnknownSegment(id)
 }
 
-/// Indices of one camera's segments sorted by timeline start, recorder index, ID.
-priv fn camera_segment_order(catalog: RollingSegmentCatalog, camera_id: CameraId) -> Vec<u64> {
-    let indices: Vec<u64> = Vec.new()
-    let i: u64 = 0
-    while i < catalog.segments.len() {
-        if catalog.segments[i].camera_id == camera_id { indices.push(i) }
-        i += 1
+/// Deterministic timeline order: start, recorder index, ID.
+@derive(Copy, Eq, Ord)
+priv struct SegmentOrder {
+    start_ns: i64,
+    recorder_index: u64,
+    id: u64,
+    index: u64,
+}
+
+priv fn segment_order(segment: SegmentMetadata, index: u64) -> SegmentOrder {
+    SegmentOrder {
+        start_ns: segment.start_pts_ns,
+        recorder_index: segment.recorder_segment_index,
+        id: segment.id.value,
+        index,
     }
-    // Selection sort on indices keeps the metadata Vec untouched and deterministic.
-    let n = indices.len()
-    let a: u64 = 0
-    while a < n {
-        let best = a
-        let b: u64 = a + 1
-        while b < n {
-            let ia = indices[best]
-            let ib = indices[b]
-            let sa = catalog.segments[ia]
-            let sb = catalog.segments[ib]
-            let less = false
-            if sb.start_pts_ns < sa.start_pts_ns { less = true }
-            else if sb.start_pts_ns == sa.start_pts_ns && sb.recorder_segment_index < sa.recorder_segment_index { less = true }
-            else if sb.start_pts_ns == sa.start_pts_ns && sb.recorder_segment_index == sa.recorder_segment_index && sb.id.value < sa.id.value { less = true }
-            if less { best = b }
-            b += 1
-        }
-        if best != a {
-            let tmp = indices[a]
-            indices[a] = indices[best]
-            indices[best] = tmp
-        }
-        a += 1
-    }
-    indices
 }
 
 /// Deterministic segment containing `at_ns`; when overlapping, earliest
@@ -296,12 +319,22 @@ pub fn RollingSegmentCatalog.segment_at(
     camera_id: CameraId,
     at_ns: i64,
 ) -> Option<SegmentMetadata> {
-    let order = camera_segment_order(catalog, camera_id)
-    for index in order {
-        let segment = catalog.segments[index]
-        if segment.contains_pts(at_ns) { return Option.Some(segment.clone()) }
+    let best: Option<SegmentOrder> = Option.None
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        if catalog.segments[i].camera_id == camera_id && catalog.segments[i].contains_pts(at_ns) {
+            let order = segment_order(catalog.segments[i], i)
+            match best {
+                Option.Some(current) => { if order < current { best = Option.Some(order) } },
+                Option.None => { best = Option.Some(order) },
+            }
+        }
+        i += 1
     }
-    Option.None
+    match best {
+        Option.Some(order) => Option.Some(catalog.segments[order.index].clone()),
+        Option.None => Option.None,
+    }
 }
 
 /// Which segments cover `range` for one camera and which sub-ranges have no media.
@@ -317,10 +350,17 @@ pub fn RollingSegmentCatalog.coverage(
         gaps: Vec.new(),
     }
     let cursor = range.start_ns
-    let order = camera_segment_order(catalog, camera_id)
-    for index in order {
-        let segment = catalog.segments[index]
-        if !segment.overlaps(range) { continue }
+    let order: Vec<SegmentOrder> = Vec.new()
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        if catalog.segments[i].camera_id == camera_id && catalog.segments[i].overlaps(range) {
+            order.push(segment_order(catalog.segments[i], i))
+        }
+        i += 1
+    }
+    order.sort()
+    for entry in order {
+        let segment = catalog.segments[entry.index]
         if segment.start_pts_ns > cursor {
             coverage.gaps.push(TimelineRange { start_ns: cursor, end_ns: segment.start_pts_ns })
         }
@@ -395,6 +435,42 @@ pub fn RollingSegmentCatalog.protect_range(
     protected
 }
 
+/// Adds `reference` to every listed segment, or changes nothing when one is unknown.
+pub fn RollingSegmentCatalog.protect_segments(
+    mut catalog: RollingSegmentCatalog,
+    ids: Vec<SegmentId>,
+    reference: ProtectionRef,
+) -> () fails { ReplayError } {
+    let missing = Set.new<u64>()
+    for id in ids { let _ = missing.insert(id.value) }
+    let targets: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        if missing.remove(catalog.segments[i].id.value) { targets.push(i) }
+        i += 1
+    }
+    for id in ids {
+        if missing.contains(id.value) { fail ReplayError.UnknownSegment(id) }
+    }
+    for index in targets {
+        if !catalog.segments[index].protects(reference) {
+            catalog.segments[index].protections.push(reference)
+        }
+    }
+}
+
+/// Earliest instant any protected segment covers. Source observations at or
+/// after it must survive pruning for protected media to stay replayable.
+pub fn RollingSegmentCatalog.earliest_protected_ns(catalog: RollingSegmentCatalog) -> Option<i64> {
+    let earliest: Option<i64> = Option.None
+    for segment in catalog.segments {
+        if segment.is_protected() {
+            earliest = Option.Some(min_i64(earliest ?? segment.start_pts_ns, segment.start_pts_ns))
+        }
+    }
+    earliest
+}
+
 /// Removes only `reference`; other events/highlights keep their protection.
 pub fn RollingSegmentCatalog.release_reference(
     mut catalog: RollingSegmentCatalog,
@@ -452,63 +528,26 @@ pub fn RollingSegmentCatalog.total_bytes(catalog: RollingSegmentCatalog) -> u64 
     total
 }
 
-/// Segment IDs of one root in eviction order: oldest timeline first.
-priv fn reclaim_order(catalog: RollingSegmentCatalog, root_id: StorageRootId) -> Vec<SegmentId> {
-    let ids: Vec<SegmentId> = Vec.new()
-    let i: u64 = 0
-    while i < catalog.segments.len() {
-        if catalog.segments[i].storage_root_id == root_id { ids.push(catalog.segments[i].id) }
-        i += 1
+/// Removes the segments at `indices` and appends them to `report` in that order.
+priv fn evict(mut catalog: RollingSegmentCatalog, indices: Vec<u64>, mut report: RetentionReport) {
+    if indices.len() == 0 { return () }
+    let doomed = Set.new<u64>()
+    for index in indices {
+        let segment = catalog.segments[index]
+        report.deleted.push(segment.id)
+        report.reclaimed_bytes = saturating_add_u64(report.reclaimed_bytes, segment.bytes)
+        report.deleted_files.push(ReclaimedFile {
+            segment_id: segment.id,
+            storage_root_id: segment.storage_root_id,
+            file_key: segment.file_key.clone(),
+        })
+        let _ = doomed.insert(segment.id.value)
     }
-    let n = ids.len()
-    let a: u64 = 0
-    while a < n {
-        let best = a
-        let b: u64 = a + 1
-        while b < n {
-            let sa = RollingSegmentCatalog.segment(catalog, ids[best]) ?? segment_zero()
-            let sb = RollingSegmentCatalog.segment(catalog, ids[b]) ?? segment_zero()
-            let less = false
-            if sb.start_pts_ns < sa.start_pts_ns { less = true }
-            else if sb.start_pts_ns == sa.start_pts_ns && sb.recorder_segment_index < sa.recorder_segment_index { less = true }
-            else if sb.start_pts_ns == sa.start_pts_ns && sb.recorder_segment_index == sa.recorder_segment_index && sb.id.value < sa.id.value { less = true }
-            if less { best = b }
-            b += 1
-        }
-        if best != a {
-            let tmp = ids[a]
-            ids[a] = ids[best]
-            ids[best] = tmp
-        }
-        a += 1
+    let kept: Vec<SegmentMetadata> = Vec.new()
+    for segment in catalog.segments {
+        if !doomed.contains(segment.id.value) { kept.push(segment.clone()) }
     }
-    ids
-}
-
-priv fn segment_zero() -> SegmentMetadata {
-    SegmentMetadata {
-        id: SegmentId { value: 0 },
-        camera_id: CameraId { value: 0 },
-        storage_root_id: StorageRootId { value: 0 },
-        source_index: 0,
-        track_index: 0,
-        recorder_segment_index: 0,
-        start_pts_ns: 0,
-        end_pts_ns: 0,
-        file_key: "",
-        bytes: 0,
-        state: SegmentState.Closed,
-        protections: Vec.new(),
-    }
-}
-
-priv fn find_segment_index(catalog: RollingSegmentCatalog, id: SegmentId) -> Option<u64> {
-    let i: u64 = 0
-    while i < catalog.segments.len() {
-        if catalog.segments[i].id == id { return Option.Some(i) }
-        i += 1
-    }
-    Option.None
+    catalog.segments = kept
 }
 
 /// Reclaims at least `requested_bytes` from `root_id`, oldest first.
@@ -524,24 +563,26 @@ pub fn RollingSegmentCatalog.reclaim(
     }
     if !known_root { fail ReplayError.UnknownStorageRoot(root_id) }
     let report = RetentionReport.empty()
-    let order = reclaim_order(catalog, root_id)
-    for id in order {
-        if report.reclaimed_bytes >= requested_bytes { break }
-        let index = match find_segment_index(catalog, id) {
-            Option.Some(i) => i,
-            Option.None => continue,
-        }
-        let state = catalog.segments[index].state
-        let protected = catalog.segments[index].protections.len() > 0
-        if state == SegmentState.Open || protected {
-            report.protected_segments.push(id)
+    let order: Vec<SegmentOrder> = Vec.new()
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        if catalog.segments[i].storage_root_id == root_id { order.push(segment_order(catalog.segments[i], i)) }
+        i += 1
+    }
+    order.sort()
+    let selected: Vec<u64> = Vec.new()
+    let planned_bytes: u64 = 0
+    for entry in order {
+        if planned_bytes >= requested_bytes { break }
+        let segment = catalog.segments[entry.index]
+        if segment.state == SegmentState.Open || segment.is_protected() {
+            report.protected_segments.push(segment.id)
             continue
         }
-        let bytes = catalog.segments[index].bytes
-        let _ = catalog.segments.try_remove(index)
-        report.deleted.push(id)
-        report.reclaimed_bytes = saturating_add_u64(report.reclaimed_bytes, bytes)
+        selected.push(entry.index)
+        planned_bytes = saturating_add_u64(planned_bytes, segment.bytes)
     }
+    evict(mut catalog, selected, mut report)
     if requested_bytes > report.reclaimed_bytes {
         report.blocked_bytes = requested_bytes - report.reclaimed_bytes
     }
@@ -566,53 +607,23 @@ pub fn RollingSegmentCatalog.apply_time_capacity(
 ) -> RetentionReport {
     let report = RetentionReport.empty()
     let cutoff = if now_ns > catalog.cache_duration_ns { now_ns - catalog.cache_duration_ns } else { i64_min() }
-    let candidate: Option<SegmentId> = Option.None
-    loop {
-        let oldest_start: i64 = 0
-        let found = false
-        let i: u64 = 0
-        while i < catalog.segments.len() {
-            let segment = catalog.segments[i]
-            if segment.state != SegmentState.Closed || segment.end_pts_ns > cutoff { i += 1; continue }
-            if segment.protections.len() > 0 {
-                if !report.protected_segments.contains(segment.id) {
-                    report.protected_segments.push(segment.id)
-                }
-                i += 1
-                continue
+    let order: Vec<SegmentOrder> = Vec.new()
+    let i: u64 = 0
+    while i < catalog.segments.len() {
+        let segment = catalog.segments[i]
+        if segment.state == SegmentState.Closed && segment.end_pts_ns <= cutoff {
+            if segment.is_protected() {
+                report.protected_segments.push(segment.id)
+            } else {
+                order.push(segment_order(segment, i))
             }
-            let better = false
-            if !found { better = true }
-            else if segment.start_pts_ns < oldest_start { better = true }
-            else if segment.start_pts_ns == oldest_start {
-                if candidate is .Some(best_id) {
-                    if find_segment_index(catalog, best_id) is .Some(best_index) {
-                        let best = catalog.segments[best_index]
-                        if segment.recorder_segment_index < best.recorder_segment_index { better = true }
-                        else if segment.recorder_segment_index == best.recorder_segment_index && segment.id.value < best.id.value { better = true }
-                    }
-                }
-            }
-            if better {
-                oldest_start = segment.start_pts_ns
-                candidate = Option.Some(segment.id)
-                found = true
-            }
-            i += 1
         }
-        if !found { break }
-        let id = match candidate { Option.Some(v) => v, Option.None => break }
-        match find_segment_index(catalog, id) {
-            Option.Some(index) => {
-                let bytes = catalog.segments[index].bytes
-                let _ = catalog.segments.try_remove(index)
-                report.deleted.push(id)
-                report.reclaimed_bytes = saturating_add_u64(report.reclaimed_bytes, bytes)
-            },
-            Option.None => {},
-        }
-        candidate = Option.None
+        i += 1
     }
+    order.sort()
+    let selected: Vec<u64> = Vec.new()
+    for entry in order { selected.push(entry.index) }
+    evict(mut catalog, selected, mut report)
     report
 }
 
@@ -653,7 +664,11 @@ pub fn RollingSegmentCatalog.apply_retention(
     for id in time_report.deleted { total.deleted.push(id) }
     for id in byte_report.deleted { total.deleted.push(id) }
     for id in time_report.protected_segments { total.protected_segments.push(id) }
-    for id in byte_report.protected_segments { total.protected_segments.push(id) }
+    for id in byte_report.protected_segments {
+        if !total.protected_segments.contains(id) { total.protected_segments.push(id) }
+    }
+    for file in time_report.deleted_files { total.deleted_files.push(file.clone()) }
+    for file in byte_report.deleted_files { total.deleted_files.push(file.clone()) }
     total.reclaimed_bytes = saturating_add_u64(time_report.reclaimed_bytes, byte_report.reclaimed_bytes)
     total.blocked_bytes = byte_report.blocked_bytes
     total

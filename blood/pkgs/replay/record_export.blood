@@ -1,0 +1,507 @@
+namespace freemix.replay
+
+/// Export-during-record jobs. Submission protects every segment a job can read;
+/// frames are prepared, encoded by the host, and then committed, so protection
+/// is held until the last frame is safely written. Ported from `record_export.rs`.
+@derive(Eq, Show, std.Json)
+pub enum RecordExportFailure {
+    SegmentPruned(SegmentId)
+    ProtectionReleased(SegmentId)
+    SegmentReopened(SegmentId)
+    SourceFramesPruned(HighlightId)
+    UnplannedSegment { output_frame: u64, segment: SegmentId }
+    /// A frame could not be resolved; `detail` renders the `ReelError`.
+    Unresolved { output_frame: u64, detail: str }
+    /// The host's encoder or writer failed.
+    Sink { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RecordExportState {
+    Queued
+    Running
+    Completed
+    Failed(RecordExportFailure)
+    Cancelled
+}
+
+pub fn RecordExportState.is_terminal(state: RecordExportState) -> bool {
+    match state {
+        RecordExportState.Queued => false,
+        RecordExportState.Running => false,
+        RecordExportState.Completed => true,
+        RecordExportState.Failed(_) => true,
+        RecordExportState.Cancelled => true,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordExportProgress {
+    pub completed_frames: u64,
+    pub total_frames: u64,
+}
+
+/// Completion in thousandths, rounded down.
+pub fn RecordExportProgress.permille(progress: RecordExportProgress) -> u64 {
+    if progress.total_frames == 0 { return 0 }
+    min_u64(1_000u64, progress.completed_frames * 1_000u64 / progress.total_frames)
+}
+
+/// Source frames a clip was planned against, compared again before every read.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExportClipAnchor {
+    pub clip: HighlightId,
+    pub camera_id: CameraId,
+    pub source: TimelineRange,
+    pub lead: SourceObservation,
+    pub first: SourceObservation,
+    pub last: SourceObservation,
+    pub frame_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordExportJob {
+    pub id: ExportJobId,
+    pub output_path: str,
+    pub reel: CompiledReel,
+    /// Finalized segments the job reads, ascending.
+    pub segments: Vec<SegmentId>,
+    pub anchors: Vec<ExportClipAnchor>,
+    pub state: RecordExportState,
+    pub completed_frames: u64,
+    /// Exclusive end of the frames handed to the encoder.
+    pub prepared_frames: u64,
+}
+
+pub fn RecordExportJob.progress(job: RecordExportJob) -> RecordExportProgress {
+    RecordExportProgress {
+        completed_frames: job.completed_frames,
+        total_frames: job.reel.total_frames,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ExportChunk {
+    pub job: ExportJobId,
+    pub frames: ReelFrameRange,
+    pub resolved: Vec<ReelFrame>,
+    /// Distinct segments this chunk reads, ascending.
+    pub segments: Vec<SegmentId>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordExportQueue {
+    pub jobs: Vec<RecordExportJob>,
+}
+
+@derive(Eq, Show)
+pub struct ExportFailureReport {
+    pub job: ExportJobId,
+    pub failure: RecordExportFailure,
+}
+
+@derive(Eq, Show)
+pub enum RecordExportError {
+    DuplicateJob(ExportJobId)
+    UnknownJob(ExportJobId)
+    InvalidJob(ExportJobId)
+    InvalidReel(ReelError)
+    InvalidOutputPath
+    TooManyJobs { maximum: u64 }
+    TooManySegments { maximum: u64 }
+    CoverageGap { clip: HighlightId, gap: TimelineRange }
+    SegmentNotFinalized { clip: HighlightId, segment: SegmentId }
+    Unresolved { clip: HighlightId, error: ReplayError }
+    InvalidChunk { requested: u64, maximum: u64 }
+    /// A commit must end inside the prepared, uncommitted frames.
+    NotPrepared { job: ExportJobId, end_frame: u64 }
+    NotActive(ExportJobId)
+    StillActive(ExportJobId)
+    Failed { job: ExportJobId, failure: RecordExportFailure }
+}
+
+pub fn RecordExportQueue.new() -> RecordExportQueue { RecordExportQueue { jobs: Vec.new() } }
+
+priv fn find_job_index(queue: RecordExportQueue, id: ExportJobId) -> Option<u64> {
+    let i: u64 = 0
+    while i < queue.jobs.len() {
+        if queue.jobs[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn RecordExportQueue.job(queue: RecordExportQueue, id: ExportJobId) -> Option<RecordExportJob> {
+    match find_job_index(queue, id) {
+        Option.Some(index) => Option.Some(queue.jobs[index].clone()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn active_job_index(queue: RecordExportQueue, id: ExportJobId) -> u64 fails { RecordExportError } {
+    match find_job_index(queue, id) {
+        Option.Some(index) => {
+            if RecordExportState.is_terminal(queue.jobs[index].state) { fail RecordExportError.NotActive(id) }
+            index
+        },
+        Option.None => fail RecordExportError.UnknownJob(id),
+    }
+}
+
+priv fn check_output_path(path: str) -> () fails { RecordExportError } {
+    if path.trim().is_empty() || path.len() > MAX_EXPORT_PATH_BYTES { fail RecordExportError.InvalidOutputPath }
+}
+
+priv fn capture_anchor(clip: CompiledClip, timeline: SourceTimeline) -> ExportClipAnchor fails { ReplayError } {
+    let lead = SourceTimeline.resolve(timeline, clip.angle, clip.source.start_ns)?
+    let span = SourceTimeline.frames_in(timeline, clip.angle, clip.source)?
+    ExportClipAnchor {
+        clip: clip.id,
+        camera_id: clip.angle,
+        source: clip.source,
+        lead,
+        first: span.first,
+        last: span.last,
+        frame_count: span.frame_count,
+    }
+}
+
+/// Plans an export of `reel` and protects its media, or changes nothing. Every
+/// clip needs gap-free coverage by finalized segments and observed frames.
+pub fn RecordExportQueue.submit(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    output_path: str,
+    reel: CompiledReel,
+    mut catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> () fails { RecordExportError } {
+    if id.value == 0 { fail RecordExportError.InvalidJob(id) }
+    if find_job_index(queue, id) is .Some(_) { fail RecordExportError.DuplicateJob(id) }
+    if queue.jobs.len() >= MAX_RECORD_EXPORT_JOBS {
+        fail RecordExportError.TooManyJobs { maximum: MAX_RECORD_EXPORT_JOBS }
+    }
+    check_output_path(output_path)?
+    try { validate_compiled_reel(reel)? } catch { error => fail RecordExportError.InvalidReel(error) }
+    let planned = Set.new<u64>()
+    let segments: Vec<SegmentId> = Vec.new()
+    let anchors: Vec<ExportClipAnchor> = Vec.new()
+    for clip in reel.clips {
+        let coverage = RollingSegmentCatalog.coverage(catalog, clip.angle, clip.source)
+        if coverage.gaps.len() > 0 {
+            fail RecordExportError.CoverageGap { clip: clip.id, gap: coverage.gaps[0] }
+        }
+        let anchor = try { capture_anchor(clip, timeline)? } catch {
+            error => fail RecordExportError.Unresolved { clip: clip.id, error }
+        }
+        // The frame on screen at the in point may live in the preceding segment.
+        let lead_ns = anchor.lead.synchronized_at_ns
+        let needed = coverage.segments.clone()
+        match RollingSegmentCatalog.segment_at(catalog, clip.angle, lead_ns) {
+            Option.Some(segment) => needed.push(segment.id),
+            Option.None => fail RecordExportError.Unresolved {
+                clip: clip.id,
+                error: ReplayError.SegmentUnavailable { camera: clip.angle, at_ns: lead_ns },
+            },
+        }
+        for segment_id in needed {
+            if !planned.insert(segment_id.value) { continue }
+            let closed = match RollingSegmentCatalog.segment(catalog, segment_id) {
+                Option.Some(segment) => segment.state == SegmentState.Closed,
+                Option.None => false,
+            }
+            if !closed { fail RecordExportError.SegmentNotFinalized { clip: clip.id, segment: segment_id } }
+            segments.push(segment_id)
+        }
+        if segments.len() > MAX_SEGMENTS_PER_EXPORT {
+            fail RecordExportError.TooManySegments { maximum: MAX_SEGMENTS_PER_EXPORT }
+        }
+        anchors.push(anchor)
+    }
+    segments.sort()
+    try { RollingSegmentCatalog.protect_segments(mut catalog, segments, ProtectionRef.Export(id))? } catch {
+        error => fail RecordExportError.Unresolved { clip: reel.clips[0].id, error }
+    }
+    queue.jobs.push(RecordExportJob {
+        id,
+        output_path: output_path.clone(),
+        reel: reel.clone(),
+        segments,
+        anchors,
+        state: RecordExportState.Queued,
+        completed_frames: 0,
+        prepared_frames: 0,
+    })
+}
+
+priv fn check_job_segments(
+    job: RecordExportJob,
+    catalog: RollingSegmentCatalog,
+) -> () fails { RecordExportFailure } {
+    let reference = ProtectionRef.Export(job.id)
+    let usable = Set.new<u64>()
+    for segment in catalog.segments {
+        if segment.state == SegmentState.Closed && segment.protects(reference) {
+            let _ = usable.insert(segment.id.value)
+        }
+    }
+    for id in job.segments {
+        if usable.contains(id.value) { continue }
+        match RollingSegmentCatalog.segment(catalog, id) {
+            Option.None => fail RecordExportFailure.SegmentPruned(id),
+            Option.Some(segment) => {
+                if segment.state != SegmentState.Closed { fail RecordExportFailure.SegmentReopened(id) }
+                fail RecordExportFailure.ProtectionReleased(id)
+            },
+        }
+    }
+}
+
+priv fn check_job_media(
+    job: RecordExportJob,
+    catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> () fails { RecordExportFailure } {
+    check_job_segments(job, catalog)?
+    let i: u64 = 0
+    while i < job.reel.clips.len() {
+        let clip = job.reel.clips[i]
+        let anchor = try { capture_anchor(clip, timeline)? } catch {
+            _ => fail RecordExportFailure.SourceFramesPruned(clip.id)
+        }
+        if anchor != job.anchors[i] { fail RecordExportFailure.SourceFramesPruned(clip.id) }
+        i += 1
+    }
+}
+
+priv fn resolve_chunk(
+    job: RecordExportJob,
+    end_frame: u64,
+    catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> ExportChunk fails { RecordExportFailure } {
+    check_job_media(job, catalog, timeline)?
+    let planned = Set.new<u64>()
+    for id in job.segments { let _ = planned.insert(id.value) }
+    let read = Set.new<u64>()
+    let segments: Vec<SegmentId> = Vec.new()
+    let resolved: Vec<ReelFrame> = Vec.new()
+    let frame = job.completed_frames
+    while frame < end_frame {
+        let composed = try { CompiledReel.resolve_frame(job.reel, frame, timeline, catalog)? } catch {
+            error => fail RecordExportFailure.Unresolved { output_frame: frame, detail: "${error}" }
+        }
+        for layer in composed.layers {
+            if !planned.contains(layer.segment_id.value) {
+                fail RecordExportFailure.UnplannedSegment { output_frame: frame, segment: layer.segment_id }
+            }
+            if read.insert(layer.segment_id.value) { segments.push(layer.segment_id) }
+        }
+        resolved.push(composed)
+        frame += 1
+    }
+    segments.sort()
+    ExportChunk {
+        job: job.id,
+        frames: ReelFrameRange { start: job.completed_frames, end: end_frame },
+        resolved,
+        segments,
+    }
+}
+
+priv fn finish_job(
+    mut queue: RecordExportQueue,
+    index: u64,
+    state: RecordExportState,
+    mut catalog: RollingSegmentCatalog,
+) {
+    RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Export(queue.jobs[index].id))
+    queue.jobs[index].prepared_frames = queue.jobs[index].completed_frames
+    queue.jobs[index].state = state.clone()
+}
+
+/// Resolves up to `max_frames` frames after the last committed one. Preparing
+/// again without a commit returns the same frames, so a retry is safe. Missing
+/// or changed media fails the job and releases its protection.
+pub fn RecordExportQueue.prepare(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    max_frames: u64,
+    mut catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> ExportChunk fails { RecordExportError } {
+    if max_frames == 0 || max_frames > MAX_EXPORT_CHUNK_FRAMES {
+        fail RecordExportError.InvalidChunk { requested: max_frames, maximum: MAX_EXPORT_CHUNK_FRAMES }
+    }
+    let index = active_job_index(queue, id)?
+    let end = min_u64(queue.jobs[index].completed_frames + max_frames, queue.jobs[index].reel.total_frames)
+    let chunk = try { resolve_chunk(queue.jobs[index], end, catalog, timeline)? } catch {
+        failure => {
+            finish_job(mut queue, index, RecordExportState.Failed(failure.clone()), mut catalog)
+            fail RecordExportError.Failed { job: id, failure }
+        }
+    }
+    queue.jobs[index].prepared_frames = end
+    queue.jobs[index].state = RecordExportState.Running
+    chunk
+}
+
+/// Records that every frame before `end_frame` is encoded and written. The last
+/// commit completes the job and releases its protection.
+pub fn RecordExportQueue.commit(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    end_frame: u64,
+    mut catalog: RollingSegmentCatalog,
+) -> RecordExportProgress fails { RecordExportError } {
+    let index = active_job_index(queue, id)?
+    if end_frame <= queue.jobs[index].completed_frames || end_frame > queue.jobs[index].prepared_frames {
+        fail RecordExportError.NotPrepared { job: id, end_frame }
+    }
+    queue.jobs[index].completed_frames = end_frame
+    if end_frame == queue.jobs[index].reel.total_frames {
+        finish_job(mut queue, index, RecordExportState.Completed, mut catalog)
+    }
+    RecordExportJob.progress(queue.jobs[index])
+}
+
+pub fn RecordExportQueue.cancel(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    mut catalog: RollingSegmentCatalog,
+) -> () fails { RecordExportError } {
+    let index = active_job_index(queue, id)?
+    finish_job(mut queue, index, RecordExportState.Cancelled, mut catalog)
+}
+
+/// Fails an active job after an encoder or writer error. An overlong `detail`
+/// is replaced so that reporting a failure can never itself be refused.
+pub fn RecordExportQueue.fail_sink(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    detail: str,
+    mut catalog: RollingSegmentCatalog,
+) -> () fails { RecordExportError } {
+    let index = active_job_index(queue, id)?
+    let bounded: str = if detail.len() > MAX_EXPORT_REASON_BYTES {
+        "export sink failed (${detail.len()} byte detail omitted)"
+    } else { detail.clone() }
+    finish_job(mut queue, index, RecordExportState.Failed(RecordExportFailure.Sink { detail: bounded }), mut catalog)
+}
+
+/// Fails every active job whose media disappeared, for example after a disk was
+/// removed or the source timeline was pruned.
+pub fn RecordExportQueue.revalidate(
+    mut queue: RecordExportQueue,
+    mut catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> Vec<ExportFailureReport> {
+    let reports: Vec<ExportFailureReport> = Vec.new()
+    let i: u64 = 0
+    while i < queue.jobs.len() {
+        if !RecordExportState.is_terminal(queue.jobs[i].state) {
+            let failure: Option<RecordExportFailure> = try {
+                check_job_media(queue.jobs[i], catalog, timeline)?
+                Option.None
+            } catch { error => Option.Some(error) }
+            if failure is .Some(reason) {
+                finish_job(mut queue, i, RecordExportState.Failed(reason.clone()), mut catalog)
+                reports.push(ExportFailureReport { job: queue.jobs[i].id, failure: reason.clone() })
+            }
+        }
+        i += 1
+    }
+    reports
+}
+
+/// Drops a finished job so its slot can be reused.
+pub fn RecordExportQueue.forget(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+) -> RecordExportJob fails { RecordExportError } {
+    let index = match find_job_index(queue, id) {
+        Option.Some(value) => value,
+        Option.None => fail RecordExportError.UnknownJob(id),
+    }
+    if !RecordExportState.is_terminal(queue.jobs[index].state) { fail RecordExportError.StillActive(id) }
+    match queue.jobs.try_remove(index) {
+        Option.Some(job) => job,
+        Option.None => fail RecordExportError.UnknownJob(id),
+    }
+}
+
+/// After a restart the partial output is gone: active jobs whose segments are
+/// intact start over from frame zero, and the others fail.
+pub fn RecordExportQueue.recover(
+    mut queue: RecordExportQueue,
+    mut catalog: RollingSegmentCatalog,
+) -> Vec<ExportFailureReport> {
+    let reports: Vec<ExportFailureReport> = Vec.new()
+    let i: u64 = 0
+    while i < queue.jobs.len() {
+        if !RecordExportState.is_terminal(queue.jobs[i].state) {
+            let failure: Option<RecordExportFailure> = try {
+                check_job_segments(queue.jobs[i], catalog)?
+                Option.None
+            } catch { error => Option.Some(error) }
+            if failure is .Some(reason) {
+                finish_job(mut queue, i, RecordExportState.Failed(reason.clone()), mut catalog)
+                reports.push(ExportFailureReport { job: queue.jobs[i].id, failure: reason.clone() })
+            } else {
+                queue.jobs[i].completed_frames = 0
+                queue.jobs[i].prepared_frames = 0
+                queue.jobs[i].state = RecordExportState.Queued
+            }
+        }
+        i += 1
+    }
+    reports
+}
+
+/// Integrity check of a loaded queue.
+pub fn RecordExportQueue.validate(queue: RecordExportQueue) -> () fails { RecordExportError } {
+    if queue.jobs.len() > MAX_RECORD_EXPORT_JOBS {
+        fail RecordExportError.TooManyJobs { maximum: MAX_RECORD_EXPORT_JOBS }
+    }
+    let ids = Set.new<u64>()
+    for job in queue.jobs {
+        if job.id.value == 0 { fail RecordExportError.InvalidJob(job.id) }
+        if !ids.insert(job.id.value) { fail RecordExportError.DuplicateJob(job.id) }
+        check_output_path(job.output_path)?
+        try { validate_compiled_reel(job.reel)? } catch { error => fail RecordExportError.InvalidReel(error) }
+        if job.segments.len() == 0 || job.segments.len() > MAX_SEGMENTS_PER_EXPORT {
+            fail RecordExportError.InvalidJob(job.id)
+        }
+        let previous: u64 = 0
+        for segment in job.segments {
+            if segment.value <= previous { fail RecordExportError.InvalidJob(job.id) }
+            previous = segment.value
+        }
+        if job.anchors.len() != job.reel.clips.len() { fail RecordExportError.InvalidJob(job.id) }
+        let i: u64 = 0
+        while i < job.anchors.len() {
+            let anchor = job.anchors[i]
+            let clip = job.reel.clips[i]
+            if anchor.clip != clip.id || anchor.camera_id != clip.angle || anchor.source != clip.source {
+                fail RecordExportError.InvalidJob(job.id)
+            }
+            i += 1
+        }
+        let total = job.reel.total_frames
+        if job.completed_frames > job.prepared_frames || job.prepared_frames > total {
+            fail RecordExportError.InvalidJob(job.id)
+        }
+        let consistent = match job.state {
+            RecordExportState.Queued => job.prepared_frames == 0,
+            RecordExportState.Running => job.completed_frames < total,
+            RecordExportState.Completed => job.completed_frames == total,
+            RecordExportState.Failed(failure) => match failure {
+                RecordExportFailure.Sink { detail } => detail.len() <= MAX_EXPORT_REASON_BYTES,
+                RecordExportFailure.Unresolved { detail, .. } => detail.len() <= MAX_EXPORT_REASON_BYTES,
+                _ => true,
+            },
+            RecordExportState.Cancelled => true,
+        }
+        if !consistent { fail RecordExportError.InvalidJob(job.id) }
+    }
+}

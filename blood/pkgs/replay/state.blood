@@ -1,0 +1,227 @@
+namespace freemix.replay
+
+/// The durable replay document: media catalog, events, playlists, reels,
+/// exports, and controller profiles are validated and published as one file, so
+/// protection can never disagree with the events that hold it.
+pub const REPLAY_DOCUMENT_VERSION: u64 = 1
+
+@derive(Eq, Show, std.Json)
+pub struct NamedReel {
+    pub id: ReelId,
+    pub name: str,
+    pub timeline: ReelTimeline,
+}
+
+@derive(Eq, Show)
+pub struct ReplayState {
+    pub catalog: RollingSegmentCatalog,
+    pub events: EventDatabase,
+    pub playlist: HighlightReel,
+    pub reels: Vec<NamedReel>,
+    pub exports: RecordExportQueue,
+    pub controllers: Option<ControllerSurface>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ReplayDocument {
+    version: u64,
+    catalog: CatalogDocument,
+    events: EventDatabase,
+    playlist: HighlightReel,
+    reels: Vec<NamedReel>,
+    exports: RecordExportQueue,
+    controllers: Option<ControllerSurface>,
+}
+
+/// Read ahead of the document so another version is reported as such.
+@derive(std.Json)
+priv struct ReplayDocumentHeader { version: u64 }
+
+pub fn ReplayState.new(catalog: RollingSegmentCatalog) -> ReplayState {
+    ReplayState {
+        catalog: catalog.clone(),
+        events: EventDatabase.new(),
+        playlist: HighlightReel.new(),
+        reels: Vec.new(),
+        exports: RecordExportQueue.new(),
+        controllers: Option.None,
+    }
+}
+
+pub fn ReplayState.reel(state: ReplayState, id: ReelId) -> Option<NamedReel> {
+    for reel in state.reels {
+        if reel.id == id { return Option.Some(reel.clone()) }
+    }
+    Option.None
+}
+
+/// Inserts a named reel, or replaces the one with the same ID.
+pub fn ReplayState.put_reel(
+    mut state: ReplayState,
+    reel: NamedReel,
+) -> () fails { ReplayError, ReelError } {
+    check_named_reel(reel)?
+    let i: u64 = 0
+    while i < state.reels.len() {
+        if state.reels[i].id == reel.id {
+            state.reels[i] = reel.clone()
+            return ()
+        }
+        i += 1
+    }
+    if state.reels.len() >= MAX_REEL_LIBRARY { fail ReplayError.TooManyReels }
+    state.reels.push(reel.clone())
+}
+
+pub fn ReplayState.remove_reel(mut state: ReplayState, id: ReelId) -> NamedReel fails { ReplayError } {
+    let i: u64 = 0
+    while i < state.reels.len() {
+        if state.reels[i].id == id {
+            match state.reels.try_remove(i) {
+                Option.Some(reel) => return reel,
+                Option.None => fail ReplayError.UnknownReel(id),
+            }
+        }
+        i += 1
+    }
+    fail ReplayError.UnknownReel(id)
+}
+
+priv fn check_named_reel(reel: NamedReel) -> () fails { ReplayError, ReelError } {
+    let _id = ReelId.from_u64(reel.id.value)?
+    validate_name_bytes(reel.name)?
+    ReelTimeline.validate(reel.timeline)?
+}
+
+/// Checks every section and that each protection has a living owner; a dangling
+/// one would pin media on disk forever.
+pub fn ReplayState.validate(
+    state: ReplayState,
+) -> () fails { ReplayError, ReelError, RecordExportError, BindingError } {
+    EventDatabase.validate(state.events)?
+    HighlightReel.validate(state.playlist)?
+    if state.reels.len() > MAX_REEL_LIBRARY { fail ReplayError.TooManyReels }
+    let reels = Set.new<u64>()
+    for reel in state.reels {
+        check_named_reel(reel)?
+        if !reels.insert(reel.id.value) { fail ReplayError.DuplicateReel(reel.id) }
+    }
+    RecordExportQueue.validate(state.exports)?
+    if state.controllers is .Some(surface) { ControllerSurface.validate(surface)? }
+    let owners = Set.new<ProtectionRef>()
+    for event in state.events.events { let _ = owners.insert(ProtectionRef.Event(event.id)) }
+    for item in state.playlist.items { let _ = owners.insert(ProtectionRef.Highlight(item.id)) }
+    for job in state.exports.jobs {
+        if !RecordExportState.is_terminal(job.state) { let _ = owners.insert(ProtectionRef.Export(job.id)) }
+    }
+    for segment in state.catalog.segments {
+        for reference in segment.protections {
+            if !owners.contains(reference) { fail ReplayError.UnknownProtection(segment.id) }
+        }
+    }
+}
+
+/// Latest cutoff not after `requested_ns` for `SourceTimeline.prune_before`
+/// that keeps the frame index of all protected media.
+pub fn ReplayState.source_prune_cutoff(state: ReplayState, requested_ns: i64) -> i64 {
+    match RollingSegmentCatalog.earliest_protected_ns(state.catalog) {
+        Option.Some(earliest) => min_i64(earliest, requested_ns),
+        Option.None => requested_ns,
+    }
+}
+
+/// Validates the state, then durably replaces `path`. The previous file stays
+/// intact on any failure. The parent directory must exist.
+pub fn save_replay_state(
+    path: str,
+    state: ReplayState,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, ReplayError, ReelError, RecordExportError, BindingError } {
+    ReplayState.validate(state)?
+    let document = ReplayDocument {
+        version: REPLAY_DOCUMENT_VERSION,
+        catalog: CatalogDocument.from_catalog(state.catalog),
+        events: state.events.clone(),
+        playlist: state.playlist.clone(),
+        reels: state.reels.clone(),
+        exports: state.exports.clone(),
+        controllers: state.controllers.clone(),
+    }
+    let _catalog = CatalogDocument.to_catalog(document.catalog)?
+    let text = std.json.encode<ReplayDocument>(document)
+    if text.len() > MAX_REPLAY_DOCUMENT_BYTES {
+        fail ReplayError.DocumentTooLarge { bytes: text.len(), maximum: MAX_REPLAY_DOCUMENT_BYTES }
+    }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), std.os.SyncMode.Stable)?
+}
+
+/// Reads at most `MAX_REPLAY_DOCUMENT_BYTES` and returns only a fully valid
+/// state. Call `ReplayState.recover` next when resuming after a restart.
+pub fn load_replay_state(
+    path: str,
+) -> ReplayState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ReplayError, ReelError, RecordExportError, BindingError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_REPLAY_DOCUMENT_BYTES)?
+    let text = bytes.to_str()?
+    let header = std.json.decode<ReplayDocumentHeader>(text)?
+    if header.version != REPLAY_DOCUMENT_VERSION {
+        fail ReplayError.UnsupportedDocumentVersion { found: header.version, expected: REPLAY_DOCUMENT_VERSION }
+    }
+    let document = std.json.decode<ReplayDocument>(text)?
+    let state = ReplayState {
+        catalog: CatalogDocument.to_catalog(document.catalog)?,
+        events: document.events.clone(),
+        playlist: document.playlist.clone(),
+        reels: document.reels.clone(),
+        exports: document.exports.clone(),
+        controllers: document.controllers.clone(),
+    }
+    ReplayState.validate(state)?
+    state
+}
+
+@derive(Eq, Show)
+pub struct ReplayRecoveryReport {
+    pub catalog: CatalogReconcileReport,
+    pub failed_exports: Vec<ExportFailureReport>,
+    /// Entries kept in the database although some of their media is gone.
+    pub events_missing_media: Vec<EventId>,
+    pub highlights_missing_media: Vec<HighlightId>,
+}
+
+/// Reconciles a loaded state with the files found on disk, rebuilds event and
+/// highlight protection, and restarts interrupted exports.
+pub fn ReplayState.recover(mut state: ReplayState, observed: Vec<ObservedFile>) -> ReplayRecoveryReport {
+    let catalog_report = reconcile_catalog(mut state.catalog, observed)
+    let events_missing: Vec<EventId> = Vec.new()
+    for event in state.events.events {
+        let missing = false
+        for angle in event.angles {
+            let coverage = RollingSegmentCatalog.coverage(state.catalog, angle, event.timeline)
+            if coverage.gaps.len() > 0 { missing = true }
+            let _ids = RollingSegmentCatalog.protect_range(
+                mut state.catalog,
+                angle,
+                event.timeline,
+                ProtectionRef.Event(event.id),
+            )
+        }
+        if missing { events_missing.push(event.id) }
+    }
+    let highlights_missing: Vec<HighlightId> = Vec.new()
+    for item in state.playlist.items {
+        let coverage = RollingSegmentCatalog.coverage(state.catalog, item.angle, item.timeline)
+        if coverage.gaps.len() > 0 { highlights_missing.push(item.id) }
+        let _ids = RollingSegmentCatalog.protect_range(
+            mut state.catalog,
+            item.angle,
+            item.timeline,
+            ProtectionRef.Highlight(item.id),
+        )
+    }
+    let failed = RecordExportQueue.recover(mut state.exports, mut state.catalog)
+    ReplayRecoveryReport {
+        catalog: catalog_report,
+        failed_exports: failed,
+        events_missing_media: events_missing,
+        highlights_missing_media: highlights_missing,
+    }
+}

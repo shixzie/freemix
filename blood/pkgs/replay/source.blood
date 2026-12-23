@@ -204,6 +204,19 @@ pub fn SourceTimeline.record_discontinuity(
     marker
 }
 
+/// Number of leading observations whose time is before `at_ns` (or at it, when
+/// `inclusive`). Observations are strictly increasing, so this is a bisection.
+priv fn observations_before(timeline: SourceTimeline, track: u64, at_ns: i64, inclusive: bool) -> u64 {
+    let low: u64 = 0
+    let high = timeline.tracks[track].observations.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let time = timeline.tracks[track].observations[middle].synchronized_at_ns
+        if time < at_ns || (inclusive && time == at_ns) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
 /// Latest observation at or before `at_ns`.
 pub fn SourceTimeline.resolve(
     timeline: SourceTimeline,
@@ -214,19 +227,9 @@ pub fn SourceTimeline.resolve(
         Option.Some(i) => i,
         Option.None => fail ReplayError.UnknownCamera(camera_id),
     }
-    let observations = timeline.tracks[index].observations
-    let found: Option<SourceObservation> = Option.None
-    let i: u64 = 0
-    while i < observations.len() {
-        let obs = observations[i]
-        if obs.synchronized_at_ns <= at_ns { found = Option.Some(obs) }
-        else { break }
-        i += 1
-    }
-    match found {
-        Option.Some(obs) => obs,
-        Option.None => fail ReplayError.ObservationUnavailable(camera_id),
-    }
+    let count = observations_before(timeline, index, at_ns, true)
+    if count == 0 { fail ReplayError.ObservationUnavailable(camera_id) }
+    timeline.tracks[index].observations[count - 1]
 }
 
 /// Observed frames whose synchronized time lies inside `range`.
@@ -239,34 +242,17 @@ pub fn SourceTimeline.frames_in(
         Option.Some(i) => i,
         Option.None => fail ReplayError.UnknownCamera(camera_id),
     }
-    let observations = timeline.tracks[index].observations
-    let count: u64 = 0
-    let first: Option<SourceObservation> = Option.None
-    let last: Option<SourceObservation> = Option.None
-    let i: u64 = 0
-    while i < observations.len() {
-        let obs = observations[i]
-        if obs.synchronized_at_ns >= range.start_ns && obs.synchronized_at_ns < range.end_ns {
-            if count == 0 { first = Option.Some(obs) }
-            last = Option.Some(obs)
-            count += 1
-        }
-        i += 1
-    }
-    if count == 0 || first is Option.None || last is Option.None {
-        fail ReplayError.NoFramesInRange(camera_id)
-    }
-    let first_obs = first ?? SourceObservation { synchronized_at_ns: 0, source_sequence: 0, source_frame: 0, discontinuity_epoch: 0 }
-    let last_obs = last ?? first_obs
-    let disc = if last_obs.discontinuity_epoch > first_obs.discontinuity_epoch {
-        last_obs.discontinuity_epoch - first_obs.discontinuity_epoch
-    } else { 0 }
+    let from = observations_before(timeline, index, range.start_ns, false)
+    let to = observations_before(timeline, index, range.end_ns, false)
+    if from >= to { fail ReplayError.NoFramesInRange(camera_id) }
+    let first = timeline.tracks[index].observations[from]
+    let last = timeline.tracks[index].observations[to - 1]
     FrameSpan {
         camera_id,
-        first: first_obs,
-        last: last_obs,
-        frame_count: count,
-        discontinuities: disc,
+        first,
+        last,
+        frame_count: to - from,
+        discontinuities: last.discontinuity_epoch.saturating_sub(first.discontinuity_epoch),
     }
 }
 
@@ -286,11 +272,8 @@ pub fn SourceTimeline.prune_before(mut timeline: SourceTimeline, cutoff_ns: i64)
         }
         if at_or_before > 1 { keep_from = at_or_before - 1 }
         if keep_from > 0 {
-            let k: u64 = 0
-            while k < keep_from {
-                let _ = timeline.tracks[t].observations.try_remove(0)
-                k += 1
-            }
+            let retained = timeline.tracks[t].observations[keep_from..timeline.tracks[t].observations.len()].to_vec()
+            timeline.tracks[t].observations = retained
             dropped += keep_from
         }
         t += 1
