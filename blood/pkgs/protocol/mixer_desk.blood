@@ -1,0 +1,258 @@
+namespace freemix.protocol
+
+// Operator mixer (AU-001, AU-002, RC-007). Every command sets one control to
+// an absolute value: repeating it is harmless, and two operators on different
+// controls of a strip never undo each other's work.
+
+pub const MAX_MIXER_STRIPS: u64 = 256
+pub const MAX_MIXER_BUSES: u64 = 256
+/// Aux sends A to G are numbered 1 through 7.
+pub const MIXER_AUX_SENDS: u8 = 7
+pub const MIN_MIXER_GAIN_MILLIDB: i32 = -96_000
+pub const MAX_MIXER_GAIN_MILLIDB: i32 = 12_000
+/// Sends, and strip gains saved in a project, may be higher than a fader goes.
+pub const MAX_MIXER_SEND_MILLIDB: i32 = 24_000
+pub const MAX_MIXER_PAN_BP: i32 = 10_000
+/// One second at 48 kHz.
+pub const MAX_MIXER_DELAY_SAMPLES: u32 = 48_000
+pub const MAX_MIXER_DSP_DELAY_US: u32 = 500_000
+pub const MIN_MIXER_HIGH_PASS_HZ: u32 = 20
+pub const MAX_MIXER_HIGH_PASS_HZ: u32 = 2_000
+pub const MIN_MIXER_GATE_MILLIDB: i32 = -80_000
+pub const MIN_MIXER_CEILING_MILLIDB: i32 = -60_000
+pub const MAX_MIXER_LABEL_BYTES: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MixerSendChange {
+    Enabled { enabled: bool }
+    Level { level_millidb: i32 }
+    PreFader { pre_fader: bool }
+}
+
+/// Stage switches and their main values. Changing one restarts the strip's
+/// filters and plugins, so avoid it while the strip is audible.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MixerDspChange {
+    Bypass { bypass: bool }
+    Delay { delay_us: u32 }
+    InvertPolarity { inverted: bool }
+    HighPass { enabled: bool, frequency_hz: u32 }
+    Eq { enabled: bool }
+    Gate { enabled: bool, threshold_millidb: i32 }
+    Compressor { enabled: bool }
+    Limiter { enabled: bool, ceiling_millidb: i32 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MixerStripChange {
+    Gain { gain_millidb: i32 }
+    Mute { muted: bool }
+    /// With the project's in-place solo mode this silences the other strips
+    /// on Program, not only in the headphones.
+    Solo { soloed: bool }
+    FollowVideo { follow_video: bool }
+    /// Hundredths of a percent; negative is left.
+    Pan { pan_bp: i32 }
+    Balance { balance_bp: i32 }
+    /// Restarts the delay line, which is briefly audible.
+    Delay { delay_samples: u32 }
+    MasterSend { enabled: bool }
+    AuxSend { aux: u8, change: MixerSendChange }
+    Dsp { change: MixerDspChange }
+}
+
+/// A fader with a mute, as project buses and Master have.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MixerFaderChange {
+    Gain { gain_millidb: i32 }
+    Mute { muted: bool }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MixerCommand {
+    Strip { input: WireInputId, change: MixerStripChange }
+    /// A project bus. One may be called "Master"; the Master fader is separate.
+    Bus { bus: WireBusId, change: MixerFaderChange }
+    Master { change: MixerFaderChange }
+    /// Clears every strip's own solo in one revision. Group solos stay.
+    ClearSolo
+}
+
+pub fn MixerCommand.token(cmd: MixerCommand) -> str {
+    match cmd {
+        .Strip { change, .. } => match change {
+            .Gain { .. } => "mixer_strip_gain",
+            .Mute { .. } => "mixer_strip_mute",
+            .Solo { .. } => "mixer_strip_solo",
+            .FollowVideo { .. } => "mixer_strip_follow_video",
+            .Pan { .. } => "mixer_strip_pan",
+            .Balance { .. } => "mixer_strip_balance",
+            .Delay { .. } => "mixer_strip_delay",
+            .MasterSend { .. } => "mixer_strip_master_send",
+            .AuxSend { .. } => "mixer_strip_aux_send",
+            .Dsp { .. } => "mixer_strip_dsp",
+        },
+        .Bus { change: .Gain { .. }, .. } => "mixer_bus_gain",
+        .Bus { change: .Mute { .. }, .. } => "mixer_bus_mute",
+        .Master { change: .Gain { .. } } => "mixer_master_gain",
+        .Master { change: .Mute { .. } } => "mixer_master_mute",
+        .ClearSolo => "mixer_clear_solo",
+    }
+}
+
+priv fn bad_mixer(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid mixer value" }
+}
+
+priv fn mixer_between(field: str, value: i32, low: i32, high: i32) fails { WireError } {
+    if value < low || value > high { fail bad_mixer(field) }
+}
+
+priv fn check_mixer_dsp(change: MixerDspChange) fails { WireError } {
+    match change {
+        .Delay { delay_us } => if delay_us > MAX_MIXER_DSP_DELAY_US { fail bad_mixer("delay_us") },
+        .HighPass { frequency_hz, .. } => {
+            if frequency_hz < MIN_MIXER_HIGH_PASS_HZ || frequency_hz > MAX_MIXER_HIGH_PASS_HZ { fail bad_mixer("frequency_hz") }
+        },
+        .Gate { threshold_millidb, .. } => mixer_between("threshold_millidb", threshold_millidb, MIN_MIXER_GATE_MILLIDB, 0)?,
+        .Limiter { ceiling_millidb, .. } => mixer_between("ceiling_millidb", ceiling_millidb, MIN_MIXER_CEILING_MILLIDB, 0)?,
+        _ => {},
+    }
+}
+
+priv fn check_mixer_fader(change: MixerFaderChange) fails { WireError } {
+    if change is .Gain { gain_millidb } {
+        mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?
+    }
+}
+
+pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
+    match cmd {
+        .Strip { input, change } => {
+            if input.value == 0 { fail bad_mixer("input") }
+            match change {
+                .Gain { gain_millidb } =>
+                    mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?,
+                .Pan { pan_bp } => mixer_between("pan_bp", pan_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?,
+                .Balance { balance_bp } => mixer_between("balance_bp", balance_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?,
+                .Delay { delay_samples } => if delay_samples > MAX_MIXER_DELAY_SAMPLES { fail bad_mixer("delay_samples") },
+                .AuxSend { aux, change: send } => {
+                    if aux < 1 || aux > MIXER_AUX_SENDS { fail bad_mixer("aux") }
+                    if send is .Level { level_millidb } {
+                        mixer_between("level_millidb", level_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+                    }
+                },
+                .Dsp { change: dsp } => check_mixer_dsp(dsp)?,
+                _ => {},
+            }
+        },
+        .Bus { bus, change } => {
+            if bus.value == 0 { fail bad_mixer("bus") }
+            check_mixer_fader(change)?
+        },
+        .Master { change } => check_mixer_fader(change)?,
+        .ClearSolo => {},
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerSendState {
+    pub enabled: bool
+    pub level_millidb: i32
+    pub pre_fader: bool
+}
+
+/// The switches the strip runs with, whether saved or changed since.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerDspState {
+    pub bypass: bool
+    pub delay_us: u32
+    pub invert_polarity: bool
+    pub high_pass_enabled: bool
+    pub high_pass_hz: u32
+    pub eq_enabled: bool
+    pub gate_enabled: bool
+    pub gate_threshold_millidb: i32
+    pub compressor_enabled: bool
+    pub limiter_enabled: bool
+    pub limiter_ceiling_millidb: i32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MixerStripState {
+    pub input: WireInputId
+    pub name: str
+    /// The strip's own label, or empty.
+    pub label: str
+    /// Strip group 1 through 4. Its fader, mute and solo also apply.
+    pub group: Option<u8>
+    pub gain_millidb: i32
+    pub muted: bool
+    pub soloed: bool
+    pub follow_video: bool
+    pub pan_bp: i32
+    pub balance_bp: i32
+    pub delay_samples: u32
+    pub master_send: bool
+    /// Aux A to G, always all seven.
+    pub sends: Vec<MixerSendState>
+    pub dsp: MixerDspState
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MixerBusState {
+    pub bus: WireBusId
+    pub name: str
+    pub gain_millidb: i32
+    pub muted: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixerMasterState {
+    pub gain_millidb: i32
+    pub muted: bool
+}
+
+pub fn MixerStripState.validate(strip: MixerStripState) fails { WireError } {
+    if strip.input.value == 0 { fail bad_mixer("input") }
+    if !valid_label(strip.name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") }
+    if !strip.label.is_empty() && !valid_label(strip.label, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("label") }
+    if strip.group is .Some(group) && (group < 1 || group > 4) { fail bad_mixer("group") }
+    mixer_between("gain_millidb", strip.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+    mixer_between("pan_bp", strip.pan_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?
+    mixer_between("balance_bp", strip.balance_bp, -MAX_MIXER_PAN_BP, MAX_MIXER_PAN_BP)?
+    if strip.delay_samples > MAX_MIXER_DELAY_SAMPLES { fail bad_mixer("delay_samples") }
+    if strip.sends.len() != MIXER_AUX_SENDS.to_u64() { fail bad_mixer("sends") }
+    for send in strip.sends {
+        mixer_between("level_millidb", send.level_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+    }
+}
+
+pub fn MixerBusState.validate(bus: MixerBusState) fails { WireError } {
+    if bus.bus.value == 0 { fail bad_mixer("bus") }
+    if !valid_label(bus.name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") }
+    mixer_between("gain_millidb", bus.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?
+}
+
+pub fn MixerMasterState.validate(master: MixerMasterState) fails { WireError } {
+    mixer_between("gain_millidb", master.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?
+}
+
+/// One durable change, with the control's whole new state.
+@derive(Eq, Show, std.Json)
+pub enum MixerChange {
+    Strip { state: MixerStripState }
+    Bus { state: MixerBusState }
+    Master { state: MixerMasterState }
+    /// More changed than fits one record: query the desk again.
+    Stale
+}
+
+pub fn MixerChange.validate(change: MixerChange) fails { WireError } {
+    match change {
+        .Strip { state } => state.validate()?,
+        .Bus { state } => state.validate()?,
+        .Master { state } => state.validate()?,
+        .Stale => {},
+    }
+}

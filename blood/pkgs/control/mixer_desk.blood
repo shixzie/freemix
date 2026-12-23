@@ -1,0 +1,312 @@
+namespace freemix.control
+
+// The operator mixer between the wire and the engine. Rows are built field by
+// field from the mixer's own state, so a source URL, device key, file path or
+// output device cannot reach a client through them.
+
+/// Escaped bytes of mixer changes in one batch, which also holds other events.
+pub const MAX_MIXER_EVENT_BYTES: u64 = 24 * 1024
+
+// ------------------------------- commands -------------------------------
+
+priv fn mixer_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(code),
+    }
+}
+
+/// What a caller must be allowed to do. All of it is `ControlAudio`.
+pub fn mixer_action(operation: freemix.protocol.MixerCommand) -> freemix.auth.Action {
+    match operation {
+        .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } } => .AudioGain,
+        .Strip { change: .Mute { .. }, .. } | .Bus { change: .Mute { .. }, .. } | .Master { change: .Mute { .. } } => .AudioMute,
+        _ => .AudioMixer,
+    }
+}
+
+/// The switches of the saved rack as a live record.
+priv fn saved_dsp(row: freemix.engine.ShowInput) -> freemix.engine.EngineStripDsp {
+    let .Some(strip) = row.saved_strip else { return freemix.engine.EngineStripDsp.default() }
+    let d = strip.dsp
+    freemix.engine.EngineStripDsp {
+        bypass: d.bypass, delay_us: if d.delay.enabled { d.delay.delay_us } else { 0 }, invert_polarity: d.invert_polarity,
+        high_pass_enabled: d.high_pass.enabled, high_pass_hz: d.high_pass.frequency_hz, eq_enabled: d.eq.enabled,
+        gate_enabled: d.gate.enabled, gate_threshold_millidb: d.gate.threshold_millidb,
+        compressor_enabled: d.compressor.enabled, limiter_enabled: d.limiter.enabled,
+        limiter_ceiling_millidb: d.limiter.ceiling_millidb,
+    }
+}
+
+/// The renderer reads a default live record as "use the saved rack", and any
+/// other one as replacing all of the rack's switches.
+priv fn live_dsp(row: freemix.engine.ShowInput) -> freemix.engine.EngineStripDsp {
+    if row.strip.dsp == freemix.engine.EngineStripDsp.default() { saved_dsp(row) } else { row.strip.dsp }
+}
+
+priv fn mixer_dsp(row: freemix.engine.ShowInput, change: freemix.protocol.MixerDspChange)
+    -> Result<freemix.engine.EngineStripDsp, ControlRefusal> {
+    // Start from what is heard, so no other stage switches with this one.
+    let dsp = live_dsp(row)
+    match change {
+        .Bypass { bypass } => dsp.bypass = bypass,
+        .Delay { delay_us } => dsp.delay_us = delay_us,
+        .InvertPolarity { inverted } => dsp.invert_polarity = inverted,
+        .HighPass { enabled, frequency_hz } => {
+            dsp.high_pass_enabled = enabled
+            dsp.high_pass_hz = frequency_hz
+        },
+        .Eq { enabled } => dsp.eq_enabled = enabled,
+        .Gate { enabled, threshold_millidb } => {
+            dsp.gate_enabled = enabled
+            dsp.gate_threshold_millidb = threshold_millidb
+        },
+        .Compressor { enabled } => dsp.compressor_enabled = enabled,
+        .Limiter { enabled, ceiling_millidb } => {
+            dsp.limiter_enabled = enabled
+            dsp.limiter_ceiling_millidb = ceiling_millidb
+        },
+    }
+    if !dsp.validate() {
+        return .Err(mixer_refusal(.Unavailable, "dsp", "saved_dsp_unsupported",
+            "the strip's saved processing has a value live control cannot carry"))
+    }
+    let unset = freemix.engine.EngineStripDsp.default()
+    if dsp == unset && saved_dsp(row) != unset {
+        // Accepting this would switch the saved rack back on.
+        return .Err(mixer_refusal(.Conflict, "dsp", "saved_dsp_returns",
+            "this would bring back the strip's saved processing; bypass the processing instead"))
+    }
+    .Ok(dsp)
+}
+
+priv fn strip_command(row: freemix.engine.ShowInput, change: freemix.protocol.MixerStripChange)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    let input = row.id
+    match change {
+        .Gain { gain_millidb } => .Ok(.SetStripGain { input, gain_millidb: gain_millidb.to_i64() }),
+        .Mute { muted } => .Ok(.SetStripMute { input, muted }),
+        .Solo { soloed } => .Ok(.SetStripSolo { input, soloed }),
+        .FollowVideo { follow_video } => .Ok(.SetStripFollowVideo { input, follow_video }),
+        .Pan { pan_bp } => .Ok(.SetStripPan { input, pan_bp: pan_bp.to_i64() }),
+        .Balance { balance_bp } => .Ok(.SetStripBalance { input, balance_bp: balance_bp.to_i64() }),
+        .Delay { delay_samples } => .Ok(.SetStripDelay { input, delay_samples }),
+        .MasterSend { enabled } => .Ok(.SetStripMasterSend { input, enabled }),
+        .AuxSend { aux, change: part } => {
+            let send = row.strip.aux_send(aux) ?? freemix.engine.EngineStripSend.default()
+            match part {
+                .Enabled { enabled } => send.enabled = enabled,
+                .Level { level_millidb } => send.level_millidb = level_millidb.to_i64(),
+                .PreFader { pre_fader } => send.pre_fader = pre_fader,
+            }
+            .Ok(.SetStripSend { input, aux, send })
+        },
+        .Dsp { change: part } => .Ok(.ConfigureStripDsp { input, dsp: mixer_dsp(row, part)? }),
+    }
+}
+
+/// Maps a mixer command to engine commands that must commit as one revision.
+/// `show` must be the state they are applied to: the engine sets a whole send
+/// or DSP record, and the parts not named here are taken from `show`.
+pub fn mixer_plan(operation: freemix.protocol.MixerCommand, show: freemix.engine.ShowState)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try operation.validate()) is .Err(why) {
+        let field = if why is .InvalidField { field, .. } { field.clone() } else { "mixer" }
+        return .Err(ControlRefusal.invalid(field, "invalid_mixer_command", "the mixer command has an invalid ${field}"))
+    }
+    match operation {
+        .Strip { input: wire, change } => {
+            let input = wire_input(wire)?
+            let .Some(index) = show.input_index(input) else {
+                return .Err(mixer_refusal(.NotFound, "input", "unknown_input", "input ${input.value} is not part of this show"))
+            }
+            .Ok(ControlCommandPlan { commands: [strip_command(show.inputs[index], change)?] })
+        },
+        .Bus { bus: wire, change } => {
+            let bus = freemix.types.BusId { value: wire.value }
+            if show.bus_index(bus).is_none() {
+                return .Err(mixer_refusal(.NotFound, "bus", "unknown_bus", "bus ${bus.value} is not part of this show"))
+            }
+            .Ok(ControlCommandPlan { commands: [match change {
+                .Gain { gain_millidb } => .SetBusGain { bus, gain_millidb: gain_millidb.to_i64() },
+                .Mute { muted } => .SetBusMute { bus, muted },
+            }] })
+        },
+        .Master { change } => .Ok(ControlCommandPlan { commands: [match change {
+            .Gain { gain_millidb } => .SetMasterGain { gain_millidb: gain_millidb.to_i64() },
+            .Mute { muted } => .SetMasterMute { muted },
+        }] }),
+        .ClearSolo => {
+            let commands: Vec<freemix.engine.EngineCommand> = []
+            for row in show.inputs {
+                if row.strip.soloed { commands.push(.SetStripSolo { input: row.id, soloed: false }) }
+            }
+            // Pressing it twice must not be an error, and a plan needs a step.
+            if commands.is_empty() {
+                if show.inputs.is_empty() {
+                    return .Err(mixer_refusal(.NotFound, "input", "no_inputs", "the show has no inputs"))
+                }
+                commands.push(.SetStripSolo { input: show.inputs[0].id, soloed: false })
+            }
+            .Ok(ControlCommandPlan { commands })
+        },
+    }
+}
+
+// ------------------------------- to the wire -------------------------------
+
+priv fn mixer_level(value: i64, high: i32) -> i32 {
+    std.num.max(freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64(), std.num.min(value, high.to_i64())).to_i32()
+}
+
+priv fn mixer_side(value: i64) -> i32 {
+    let limit = freemix.protocol.MAX_MIXER_PAN_BP.to_i64()
+    std.num.max(-limit, std.num.min(value, limit)).to_i32()
+}
+
+priv fn mixer_strip(row: freemix.engine.ShowInput) -> freemix.protocol.MixerStripState {
+    let strip = row.strip
+    let sends: Vec<freemix.protocol.MixerSendState> = []
+    for aux in 1..=freemix.protocol.MIXER_AUX_SENDS.to_u64() {
+        let send = strip.aux_send(aux.to_u8()) ?? freemix.engine.EngineStripSend.default()
+        sends.push(freemix.protocol.MixerSendState {
+            enabled: send.enabled, pre_fader: send.pre_fader,
+            level_millidb: mixer_level(send.level_millidb, freemix.protocol.MAX_MIXER_SEND_MILLIDB),
+        })
+    }
+    let label = ""
+    let group: Option<u8> = .None
+    if row.saved_strip is .Some(saved) {
+        label = title_label(saved.label, "")
+        if saved.group is .Some(g) && g >= 1 && g <= 4 { group = .Some(g.to_u8()) }
+    }
+    let dsp = live_dsp(row)
+    freemix.protocol.MixerStripState {
+        input: snapshot_wire_input(row.id), name: title_label(row.name, "Input ${row.id.value}"), label, group,
+        gain_millidb: mixer_level(strip.gain_millidb, freemix.protocol.MAX_MIXER_SEND_MILLIDB),
+        muted: strip.muted, soloed: strip.soloed, follow_video: strip.follow_video,
+        pan_bp: mixer_side(strip.pan_bp), balance_bp: mixer_side(strip.balance_bp),
+        delay_samples: std.num.min(strip.delay_samples, freemix.protocol.MAX_MIXER_DELAY_SAMPLES),
+        master_send: strip.master_send, sends,
+        dsp: freemix.protocol.MixerDspState {
+            bypass: dsp.bypass, delay_us: dsp.delay_us, invert_polarity: dsp.invert_polarity,
+            high_pass_enabled: dsp.high_pass_enabled, high_pass_hz: dsp.high_pass_hz, eq_enabled: dsp.eq_enabled,
+            gate_enabled: dsp.gate_enabled, gate_threshold_millidb: dsp.gate_threshold_millidb,
+            compressor_enabled: dsp.compressor_enabled, limiter_enabled: dsp.limiter_enabled,
+            limiter_ceiling_millidb: dsp.limiter_ceiling_millidb,
+        },
+    }
+}
+
+priv fn mixer_bus(row: freemix.engine.ShowBus) -> freemix.protocol.MixerBusState {
+    freemix.protocol.MixerBusState {
+        bus: freemix.protocol.WireBusId { value: row.bus.value }, name: title_label(row.name, "Bus ${row.bus.value}"),
+        gain_millidb: mixer_level(row.gain_millidb, freemix.protocol.MAX_MIXER_GAIN_MILLIDB), muted: row.muted,
+    }
+}
+
+priv fn mixer_master(show: freemix.engine.ShowState) -> freemix.protocol.MixerMasterState {
+    freemix.protocol.MixerMasterState {
+        gain_millidb: mixer_level(show.master_gain_millidb, freemix.protocol.MAX_MIXER_GAIN_MILLIDB), muted: show.master_muted,
+    }
+}
+
+/// One entry per event of a single revision, in order. `None` marks events
+/// that change no mixer control and those a later one supersedes. If the
+/// changes do not fit one batch together, the last is `Stale` and the others
+/// are `None`. `show` is the show right after the commit.
+pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<freemix.engine.EngineEvent>)
+    -> Vec<Option<freemix.protocol.MixerChange>> {
+    let out: Vec<Option<freemix.protocol.MixerChange>> = events.map { _ => .None }
+    let inputs: Vec<freemix.types.InputId> = []
+    let buses: Vec<freemix.types.BusId> = []
+    let master = false
+    let last: Option<u64> = .None
+    let bytes: u64 = 0
+    let at = events.len()
+    while at > 0 {
+        at -= 1
+        let change: freemix.protocol.MixerChange = match events[at] {
+            .StripChanged { input } => {
+                if inputs.contains(input) { continue }
+                inputs.push(input)
+                let .Some(index) = show.input_index(input) else { continue }
+                .Strip { state: mixer_strip(show.inputs[index]) }
+            },
+            .BusChanged { bus } => {
+                if buses.contains(bus) { continue }
+                buses.push(bus)
+                let .Some(index) = show.bus_index(bus) else { continue }
+                .Bus { state: mixer_bus(show.buses[index]) }
+            },
+            .MasterChanged => {
+                if master { continue }
+                master = true
+                .Master { state: mixer_master(show) }
+            },
+            _ => continue,
+        }
+        if last.is_none() { last = .Some(at) }
+        // A batch holds each event as a JSON string, which escapes its quotes.
+        bytes += std.json.encode(std.json.encode(change)).len()
+        if bytes > MAX_MIXER_EVENT_BYTES {
+            let stale: Vec<Option<freemix.protocol.MixerChange>> = events.map { _ => .None }
+            if last is .Some(i) { stale[i] = .Some(.Stale) }
+            return stale
+        }
+        out[at] = .Some(move change)
+    }
+    move out
+}
+
+/// Room for the reply's own fields beside its rows.
+priv const MIXER_REPLY_BYTES: u64 = 256
+
+priv fn strip_page(show: freemix.engine.ShowState, offset: u32) -> freemix.protocol.MixerReply {
+    let total = show.inputs.len()
+    let first = std.num.min(offset.to_u64(), total)
+    let soloed: u32 = 0
+    for row in show.inputs { if row.strip.soloed { soloed += 1 } }
+    let strips: Vec<freemix.protocol.MixerStripState> = []
+    let bytes = MIXER_REPLY_BYTES
+    for i in first..total {
+        let strip = mixer_strip(show.inputs[i])
+        bytes += std.json.encode(strip).len() + 1
+        if bytes > freemix.protocol.MAX_MIXER_PAGE_BYTES { break }
+        strips.push(move strip)
+    }
+    .Strips { offset: first.to_u32(), total: total.to_u32(), soloed, strips: move strips }
+}
+
+priv fn bus_page(show: freemix.engine.ShowState, offset: u32) -> freemix.protocol.MixerReply {
+    let total = show.buses.len()
+    let first = std.num.min(offset.to_u64(), total)
+    let buses: Vec<freemix.protocol.MixerBusState> = []
+    let bytes = MIXER_REPLY_BYTES
+    for i in first..total {
+        let bus = mixer_bus(show.buses[i])
+        bytes += std.json.encode(bus).len() + 1
+        if bytes > freemix.protocol.MAX_MIXER_PAGE_BYTES { break }
+        buses.push(move bus)
+    }
+    .Buses { offset: first.to_u32(), total: total.to_u32(), buses: move buses }
+}
+
+/// Answers a mixer query from one consistent show at `revision`. An offset
+/// past the end gives an empty page at the end.
+pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    request: freemix.protocol.MixerDeskRequest) -> Result<freemix.protocol.MixerDeskMessage, ControlRefusal> {
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("mixer", "invalid_mixer_query", "the mixer query is invalid"))
+    }
+    if show.inputs.len() > freemix.protocol.MAX_MIXER_STRIPS || show.buses.len() > freemix.protocol.MAX_MIXER_BUSES {
+        return .Err(mixer_refusal(.ResourceExhausted, "mixer", "mixer_too_large", "the show has too many strips or buses"))
+    }
+    let reply = match request.query {
+        .Strips { offset } => strip_page(show, offset),
+        .Buses { offset } => bus_page(show, offset),
+    }
+    .Ok(freemix.protocol.MixerDeskMessage {
+        request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show), reply,
+    })
+}

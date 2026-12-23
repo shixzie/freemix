@@ -1,0 +1,182 @@
+namespace freemix.control
+
+priv fn mk_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn mk_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn mk_on(change: freemix.protocol.MixerStripChange) -> freemix.protocol.MixerCommand { .Strip { input: mk_wire(2), change } }
+
+priv fn mk_run(from: freemix.engine.ShowState, cmd: freemix.protocol.MixerCommand)
+    -> (freemix.engine.ShowState, Vec<freemix.engine.EngineEvent>) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let show = from.clone()
+    let .Ok(plan) = mixer_plan(cmd, show) else { assert false; return (show, events) }
+    for command in plan.commands {
+        let out = freemix.engine.step(show, command)
+        assert out.accepted()
+        show = out.show
+        for event in out.events { events.push(event.clone()) }
+    }
+    (show, events)
+}
+
+priv fn mk_issue(show: freemix.engine.ShowState, cmd: freemix.protocol.MixerCommand) -> str {
+    match mixer_plan(cmd, show) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+/// 256 strips with the longest names, made of quotes that JSON must escape.
+priv fn mk_large() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let name = ""
+    for _ in 0..64 { name.push("\"") }
+    show.inputs = []
+    for i in 0..256 {
+        let row = freemix.engine.ShowInput.initial(freemix.types.InputId { value: i + 1 }, name, .Bars)
+        row.strip.soloed = true
+        show.inputs.push(row)
+    }
+    show
+}
+
+test "mixer desk: wire limits are the engine's limits" {
+    assert freemix.protocol.MIN_MIXER_GAIN_MILLIDB.to_i64() == freemix.engine.MIN_GAIN_MILLIDB
+    assert freemix.protocol.MAX_MIXER_GAIN_MILLIDB.to_i64() == freemix.engine.MAX_GAIN_MILLIDB
+    assert freemix.protocol.MAX_MIXER_SEND_MILLIDB.to_i64() == freemix.engine.MAX_SEND_MILLIDB
+    assert freemix.protocol.MAX_MIXER_PAN_BP.to_i64() == freemix.engine.MAX_BALANCE_BP
+    assert freemix.protocol.MAX_MIXER_DELAY_SAMPLES == freemix.engine.MAX_DELAY_SAMPLES
+    assert freemix.protocol.MIXER_AUX_SENDS.to_u64() == freemix.engine.MAX_AUX_SENDS
+    assert freemix.protocol.MAX_MIXER_STRIPS == freemix.engine.MAX_SHOW_INPUTS
+}
+
+test "mixer desk: each control sets its own engine value and nothing else" {
+    let show = freemix.engine.ShowState.demo()
+    let commands: Vec<freemix.protocol.MixerCommand> = [
+        mk_on(.Gain { gain_millidb: -6_000 }), mk_on(.Mute { muted: true }), mk_on(.Solo { soloed: true }),
+        mk_on(.FollowVideo { follow_video: false }), mk_on(.Pan { pan_bp: -2_500 }), mk_on(.Balance { balance_bp: 5_000 }),
+        mk_on(.Delay { delay_samples: 480 }), mk_on(.MasterSend { enabled: false }),
+        mk_on(.AuxSend { aux: 3, change: .Level { level_millidb: -3_000 } }),
+        mk_on(.AuxSend { aux: 3, change: .PreFader { pre_fader: true } }),
+        mk_on(.AuxSend { aux: 3, change: .Enabled { enabled: true } }),
+        .Bus { bus: freemix.protocol.WireBusId { value: 1 }, change: .Gain { gain_millidb: -1_000 } },
+        .Bus { bus: freemix.protocol.WireBusId { value: 1 }, change: .Mute { muted: true } },
+        .Master { change: .Gain { gain_millidb: -2_000 } }, .Master { change: .Mute { muted: true } },
+    ]
+    for cmd in commands {
+        let (next, events) = mk_run(show, cmd)
+        assert events.len() == 1
+        show = next
+    }
+    let strip = show.inputs[1].strip
+    assert strip.gain_millidb == -6_000 && strip.muted && strip.soloed && !strip.follow_video && !strip.master_send
+    assert strip.pan_bp == -2_500 && strip.balance_bp == 5_000 && strip.delay_samples == 480
+    assert strip.aux_sends[2] == freemix.engine.EngineStripSend { enabled: true, level_millidb: -3_000, pre_fader: true }
+    assert strip.aux_sends[1] == freemix.engine.EngineStripSend.default() && strip.dsp == freemix.engine.EngineStripDsp.default()
+    assert show.inputs[0].strip == freemix.engine.EngineStrip.default()
+    assert show.buses[0].gain_millidb == -1_000 && show.buses[0].muted
+    assert show.master_gain_millidb == -2_000 && show.master_muted
+}
+
+test "mixer desk: unknown targets and bad values are refused before the engine" {
+    let show = freemix.engine.ShowState.demo()
+    assert mk_issue(show, .Strip { input: mk_wire(99), change: .Mute { muted: true } }) == "unknown_input"
+    assert mk_issue(show, .Bus { bus: freemix.protocol.WireBusId { value: 99 }, change: .Mute { muted: true } }) == "unknown_bus"
+    assert mk_issue(show, mk_on(.Gain { gain_millidb: 12_001 })) == "invalid_mixer_command"
+}
+
+test "mixer desk: one DSP switch keeps the saved rack and never silently restores it" {
+    let show = freemix.engine.ShowState.demo()
+    let saved = freemix.model.InputAudioStrip { input: show.inputs[1].id }
+    saved.dsp.eq.enabled = true
+    saved.dsp.high_pass.enabled = true
+    saved.dsp.high_pass.frequency_hz = 120
+    show.inputs[1].saved_strip = .Some(saved)
+    let (gated, _) = mk_run(show, mk_on(.Dsp { change: .Gate { enabled: true, threshold_millidb: -40_000 } }))
+    let dsp = gated.inputs[1].strip.dsp
+    assert dsp.gate_enabled && dsp.eq_enabled && dsp.high_pass_enabled && dsp.high_pass_hz == 120
+    // Turning the last stage off would read as "use the saved rack".
+    let (one, _) = mk_run(show, mk_on(.Dsp { change: .HighPass { enabled: false, frequency_hz: 80 } }))
+    assert mk_issue(one, mk_on(.Dsp { change: .Eq { enabled: false } })) == "saved_dsp_returns"
+    assert mk_issue(one, mk_on(.Dsp { change: .Bypass { bypass: true } })) == ""
+}
+
+test "mixer desk: clear solo is one plan, repeatable, and fits a batch for the largest show" {
+    let show = mk_large()
+    let .Ok(plan) = mixer_plan(.ClearSolo, show) else { assert false; return }
+    assert plan.commands.len() == 256
+    let events: Vec<freemix.engine.EngineEvent> = []
+    for row in mut show.inputs {
+        row.strip.soloed = false
+        events.push(.StripChanged { input: row.id })
+    }
+    let .Ok(again) = mixer_plan(.ClearSolo, show) else { assert false; return }
+    assert again.commands.len() == 1
+    let changes = mixer_changes_from_events(show, events)
+    assert changes.len() == 256 && changes[255] == .Some(.Stale)
+    assert changes.filter { c => c.is_some() }.len() == 1
+    let durable: Vec<freemix.protocol.DurableEvent> = []
+    for i in 0..events.len() {
+        let payload = if changes[i] is .Some(change) { std.json.encode(change) } else { std.json.encode(events[i]) }
+        durable.push(freemix.protocol.DurableEvent { sequence: i.to_u16(), event_type: "strip_changed", payload })
+    }
+    assert std.json.encode(durable).len() < 60 * 1024
+}
+
+test "mixer desk: changes carry the last state of each control once" {
+    let (first, events) = mk_run(freemix.engine.ShowState.demo(), mk_on(.Gain { gain_millidb: -6_000 }))
+    let (second, more) = mk_run(first, mk_on(.Mute { muted: true }))
+    let (show, last) = mk_run(second, .Master { change: .Mute { muted: true } })
+    for event in more { events.push(event.clone()) }
+    for event in last { events.push(event.clone()) }
+    events.push(.InputsReordered)
+    let changes = mixer_changes_from_events(show, events)
+    assert changes.len() == 4 && changes[0].is_none() && changes[3].is_none()
+    assert changes[1] is .Some(.Strip { state }) && state.gain_millidb == -6_000 && state.muted
+    assert changes[2] is .Some(.Master { state: main }) && main.muted
+    for change in changes { if change is .Some(c) { c.validate()? } }
+}
+
+test "mixer desk: the largest desk pages within a record and reassembles" {
+    let show = mk_large()
+    let view = freemix.protocol.MixerDeskView.new(mk_server(), 4)
+    let pages: u64 = 0
+    while view.next_query() is .Some(query) && pages < 20 {
+        let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query }
+        let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+        msg.validate()?
+        assert std.json.encode(msg).len() < 60 * 1024
+        assert view.install(msg)?
+        pages += 1
+    }
+    assert view.is_complete() && pages > 2 && view.strips.len() == 256 && view.buses.len() == 1
+    assert view.strips[255].input == mk_wire(256) && view.strips[255].soloed
+    let past = freemix.protocol.MixerDeskRequest { request_id: "q2", query: .Strips { offset: 9_999 } }
+    let .Ok(end) = mixer_query_reply(show, mk_server(), 4, past) else { assert false; return }
+    end.validate()?
+    assert end.reply is .Strips { offset: 256, total: 256, strips, .. } && strips.is_empty()
+}
+
+test "mixer desk: private sources never reach a page or a change" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Network { url: "srt://user:hunter2@10.0.0.9:9000" }
+    show.inputs[1].source = .Device { stable_key: "usb-serial-hunter2" }
+    show.inputs[2].source = .Media { asset_uri: "/Users/me/hunter2.mov" }
+    show.inputs[1].saved_kind = .Some(.Device { stable_key: "usb-serial-hunter2", capture: freemix.model.CaptureConfig {} })
+    show.inputs[1].required_capabilities = ["hunter2"]
+    let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query: .Strips { offset: 0 } }
+    let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+    assert !std.json.encode(msg).contains("hunter2") && std.json.encode(msg).contains("Camera 2")
+    let changes = mixer_changes_from_events(show, [.StripChanged { input: show.inputs[1].id }])
+    assert changes[0].is_some() && !std.json.encode(changes[0]).contains("hunter2")
+}
+
+test "mixer desk: the audio role may run every command and a viewer none" {
+    let commands: Vec<freemix.protocol.MixerCommand> = [mk_on(.Gain { gain_millidb: 0 }), mk_on(.Mute { muted: true }),
+        mk_on(.Solo { soloed: true }), .Master { change: .Gain { gain_millidb: 0 } }, .ClearSolo]
+    let policy = freemix.auth.Policy.production()
+    for cmd in commands {
+        assert policy.can_role(.Audio, mixer_action(cmd), freemix.auth.AccessContext.local())
+        assert !policy.can_role(.Viewer, mixer_action(cmd), freemix.auth.AccessContext.local())
+    }
+}

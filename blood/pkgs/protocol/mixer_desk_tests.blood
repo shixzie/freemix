@@ -1,0 +1,119 @@
+namespace freemix.protocol
+
+priv fn mx_server() -> ServerIdentity {
+    ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn mx_strip(id: u64) -> MixerStripState {
+    MixerStripState {
+        input: WireInputId { value: id }, name: "Camera ${id}", label: "", group: .None, gain_millidb: 0, muted: false,
+        soloed: false, follow_video: true, pan_bp: 0, balance_bp: 0, delay_samples: 0, master_send: true,
+        sends: Vec.filled(7, MixerSendState { enabled: false, level_millidb: 0, pre_fader: false }),
+        dsp: MixerDspState { bypass: false, delay_us: 0, invert_polarity: false, high_pass_enabled: false, high_pass_hz: 80,
+            eq_enabled: false, gate_enabled: false, gate_threshold_millidb: -50_000, compressor_enabled: false,
+            limiter_enabled: false, limiter_ceiling_millidb: -1_000 },
+    }
+}
+
+priv fn mx_message(revision: u64, reply: MixerReply) -> MixerDeskMessage {
+    MixerDeskMessage { request_id: "q1", server: mx_server(), revision, master: MixerMasterState { gain_millidb: 0, muted: false },
+        reply: reply.clone() }
+}
+
+priv fn mx_page(offset: u32, ids: [u64]) -> MixerReply {
+    let strips: Vec<MixerStripState> = []
+    for id in ids { strips.push(mx_strip(id)) }
+    .Strips { offset, total: 3, soloed: 0, strips }
+}
+
+priv fn mx_buses() -> MixerReply {
+    .Buses { offset: 0, total: 1, buses: [MixerBusState { bus: WireBusId { value: 1 }, name: "Main", gain_millidb: 0, muted: false }] }
+}
+
+priv fn mx_on(change: MixerStripChange) -> MixerCommand { .Strip { input: WireInputId { value: 2 }, change } }
+
+priv fn mx_ok(cmd: MixerCommand) -> bool { (try cmd.validate()).is_ok() }
+
+test "mixer desk: every command round trips under its own token" {
+    let commands: Vec<MixerCommand> = [
+        mx_on(.Gain { gain_millidb: -96_000 }), mx_on(.Mute { muted: true }), mx_on(.Solo { soloed: true }),
+        mx_on(.FollowVideo { follow_video: false }), mx_on(.Pan { pan_bp: -10_000 }), mx_on(.Balance { balance_bp: 10_000 }),
+        mx_on(.Delay { delay_samples: 48_000 }), mx_on(.MasterSend { enabled: false }),
+        mx_on(.AuxSend { aux: 7, change: .Level { level_millidb: 24_000 } }),
+        mx_on(.Dsp { change: .HighPass { enabled: true, frequency_hz: 120 } }),
+        .Bus { bus: WireBusId { value: 9 }, change: .Gain { gain_millidb: 12_000 } },
+        .Bus { bus: WireBusId { value: 9 }, change: .Mute { muted: true } },
+        .Master { change: .Gain { gain_millidb: 0 } }, .Master { change: .Mute { muted: true } }, .ClearSolo,
+    ]
+    let tokens: Vec<str> = []
+    for cmd in commands {
+        assert mx_ok(cmd)
+        assert (try std.json.decode<MixerCommand>(std.json.encode(cmd))) == .Ok(cmd)
+        assert !tokens.contains(cmd.token())
+        tokens.push(cmd.token())
+    }
+}
+
+test "mixer desk: values outside a control's range are refused" {
+    let bad: Vec<MixerCommand> = [
+        .Strip { input: WireInputId { value: 0 }, change: .Mute { muted: true } },
+        .Bus { bus: WireBusId { value: 0 }, change: .Mute { muted: true } },
+        mx_on(.Gain { gain_millidb: 12_001 }), mx_on(.Gain { gain_millidb: -96_001 }),
+        mx_on(.Pan { pan_bp: 10_001 }), mx_on(.Balance { balance_bp: -10_001 }), mx_on(.Delay { delay_samples: 48_001 }),
+        mx_on(.AuxSend { aux: 0, change: .Enabled { enabled: true } }), mx_on(.AuxSend { aux: 8, change: .Enabled { enabled: true } }),
+        mx_on(.AuxSend { aux: 1, change: .Level { level_millidb: 24_001 } }),
+        mx_on(.Dsp { change: .Delay { delay_us: 500_001 } }), mx_on(.Dsp { change: .HighPass { enabled: true, frequency_hz: 19 } }),
+        mx_on(.Dsp { change: .Gate { enabled: true, threshold_millidb: 1 } }),
+        mx_on(.Dsp { change: .Limiter { enabled: true, ceiling_millidb: 1 } }),
+        .Master { change: .Gain { gain_millidb: 12_001 } },
+    ]
+    for cmd in bad { assert !mx_ok(cmd) }
+}
+
+test "mixer desk: a view reads pages while a fader moves" {
+    let view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(mx_message(5, mx_page(0, [1, 2])))?
+    assert view.next_query() == .Some(.Strips { offset: 2 }) && !view.is_complete()
+    let moved = mx_strip(1)
+    moved.gain_millidb = -6_000
+    assert view.observe(mx_server(), 6, [.Strip { state: moved }])?
+    // The answer from before the move is dropped, and the first page kept.
+    assert !view.install(mx_message(5, mx_page(2, [3])))?
+    assert view.next_query() == .Some(.Strips { offset: 2 })
+    assert view.install(mx_message(6, mx_page(2, [3])))?
+    assert view.next_query() == .Some(.Buses { offset: 0 })
+    assert view.install(mx_message(6, mx_buses()))?
+    assert view.is_complete() && view.strips.len() == 3 && view.strips[0].gain_millidb == -6_000
+    // Duplicates change nothing.
+    assert !view.install(mx_message(6, mx_buses()))? && !view.observe(mx_server(), 6, [])?
+}
+
+test "mixer desk: a gap, a stale change or a newer page starts the view over" {
+    let full = MixerDeskView.new(mx_server(), 5)
+    assert full.install(mx_message(5, mx_page(0, [1, 2, 3])))? && full.install(mx_message(5, mx_buses()))?
+    let gap = full.clone()
+    assert gap.observe(mx_server(), 7, [])? && gap.strips.is_empty() && gap.master.is_none() && gap.revision == 7
+    let stale = full.clone()
+    assert stale.observe(mx_server(), 6, [.Stale])? && !stale.is_complete()
+    let unknown = full.clone()
+    assert unknown.observe(mx_server(), 6, [.Strip { state: mx_strip(9) }])? && !unknown.is_complete()
+    let newer = full.clone()
+    assert !newer.install(mx_message(8, mx_page(2, [3])))?
+    assert newer.revision == 8 && newer.next_query() == .Some(.Strips { offset: 0 })
+    let other = mx_server()
+    other.log_id = "log-2"
+    assert !full.invalidate(other, 9) && full.is_complete()
+    assert full.invalidate(mx_server(), 6) && !full.is_complete()
+}
+
+test "mixer desk: malformed pages are refused" {
+    let bad: Vec<MixerReply> = [mx_page(0, []), mx_page(0, [1, 1]), mx_page(2, [1, 2]), mx_page(4, []),
+        .Strips { offset: 0, total: 3, soloed: 4, strips: [mx_strip(1)] }]
+    for reply in bad { assert (try mx_message(5, reply).validate()).is_err() }
+    let short = mx_strip(1)
+    short.sends = []
+    assert (try short.validate()).is_err()
+    let view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(mx_message(5, mx_page(0, [1, 2])))?
+    assert (try view.install(mx_message(5, mx_page(2, [2])))).is_err() && view.strips.len() == 2
+}
