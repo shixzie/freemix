@@ -1,0 +1,160 @@
+namespace freemix.engine
+
+priv fn playlist_fixture(mode: freemix.model.PlaylistLoop) -> ShowState {
+    r_ok(ShowState.demo(), .SetPlaylist { loop_mode: mode, entries: [
+        freemix.model.PlaylistEntry { id: 90, input: r_input(2), duration_frames: 6, enabled: false },
+        freemix.model.PlaylistEntry { id: 42, input: r_input(3), duration_frames: 7 },
+        freemix.model.PlaylistEntry { id: 11, input: r_input(2), duration_frames: 3, enabled: false },
+        freemix.model.PlaylistEntry { id: 50, input: r_input(4), duration_frames: 5 },
+    ] })
+}
+
+priv fn transport(show: ShowState, op: PlaylistOperation, frame: u64) -> ShowState {
+    r_ok(show, .PlaylistControl { operation: op, frame })
+}
+
+test "playlist: armed starts and late boundaries preserve frames, skip disabled entries and collapse whole cycles" {
+    let s = playlist_fixture(.All)
+    assert s.history.undo.is_empty()
+    let scheduled = transport(s, .Schedule { start_frame: 10, from: .Some(50) }, 5)
+    assert scheduled.current_program() == .Some(r_input(1))
+    assert scheduled.playlist.due_frame() == .Some(10)
+    let _ = refused(scheduled, .PlaylistControl { operation: .Start, frame: 6 })
+    let _ = refused(scheduled, .PlaylistControl { operation: .Advance, frame: 9 })
+    let early = tick_frame(scheduled, EngineRuntime.new(), 9, 300).show
+    assert early.playlist.state == .Armed { start_frame: 10, from: .Some(50) }
+    let on = tick_frame(early, EngineRuntime.new(), 10, 333).show
+    assert on.playlist.state == .Playing { entry: 50, take: 1, cycle: 0, started_frame: 10 }
+    assert on.current_program() == .Some(r_input(4))
+    let late = tick_frame(on, EngineRuntime.new(), 12000000019, 350).show
+    assert late.playlist.state == .Playing { entry: 42, take: 2000000002, cycle: 1000000001, started_frame: 12000000015 }
+    assert late.current_program() == .Some(r_input(3))
+    late.playlist.validate()?
+    let one = transport(playlist_fixture(.One), .Start, 0)
+    let again = tick_frame(one, EngineRuntime.new(), 711, 800).show
+    assert again.playlist.state == .Playing { entry: 42, take: 102, cycle: 0, started_frame: 707 }
+    let ended = tick_frame(transport(playlist_fixture(.Off), .Schedule { start_frame: 3, from: .None }, 0),
+        EngineRuntime.new(), 16, 560).show
+    assert ended.playlist.state == .Finished { last: .Some(50) } && ended.playlist.next_take == 3
+    assert ended.current_program() == .Some(r_input(1))
+}
+
+test "playlist: pause, manual navigation and loop wraps keep the take clock and input guards" {
+    let s = playlist_fixture(.All)
+    let _ = refused(s, .RemoveInput { input: r_input(4) })
+    let _ = refused(s, .SetPlaylist { entries: [freemix.model.PlaylistEntry { input: r_input(90) }], loop_mode: .All })
+    let _ = refused(s, .SetPlaylist { entries: [freemix.model.PlaylistEntry { input: r_input(2), follow_media: true }], loop_mode: .All })
+    let _ = refused(s, .PlaylistControl { operation: .Schedule { start_frame: 8, from: .None }, frame: 9 })
+    let _ = refused(s, .PlaylistControl { operation: .Schedule { start_frame: 9, from: .Some(11) }, frame: 8 })
+    let _ = refused(s, .PlaylistControl { operation: .Next, frame: 0 })
+    let on = transport(s, .Start, 2)
+    let pause = transport(on, .Pause, 6)
+    assert pause.playlist.state == .Paused { entry: 42, take: 1, cycle: 0, elapsed_frames: 4 }
+    let idle = tick_frame(pause, EngineRuntime.new(), 1050, 0).show
+    let _ = refused(idle, .PlaylistControl { operation: .Resume, frame: 1049 })
+    let playing = transport(idle, .Resume, 1051)
+    assert playing.playlist.due_frame() == .Some(1054)
+    let other = transport(idle, .Previous, 1052)
+    assert other.playlist.state == .Paused { entry: 50, take: 2, cycle: 0, elapsed_frames: 0 }
+    assert other.current_program() == .Some(r_input(4))
+    let wrapped = transport(other, .Next, 1053)
+    assert wrapped.playlist.state == .Paused { entry: 42, take: 3, cycle: 1, elapsed_frames: 0 }
+    let jumped = transport(wrapped, .Jump { entry: 50 }, 1054)
+    assert jumped.playlist.state == .Paused { entry: 50, take: 4, cycle: 1, elapsed_frames: 0 }
+    assert transport(jumped, .Stop, 1055).playlist.state == .Stopped
+    let exhausted = s.clone()
+    exhausted.playlist.next_take = std.u64.MAX
+    let _ = refused(exhausted, .PlaylistControl { operation: .Start, frame: 0 })
+}
+
+test "playlist: each authored transition starts on its entry frame and settles before the next" {
+    for (kind, effect) in [(freemix.model.PlaylistTransitionKind.Fade, freemix.switcher.TransitionKind.Fade),
+        (.AlphaFade, .AlphaFade), (.Slide, .Slide), (.Wipe, .Wipe), (.Zoom, .Zoom)] {
+        let s = playlist_fixture(.Off)
+        s.playlist.entries[1].transition = freemix.model.PlaylistTransition { kind, duration_frames: 7 }
+        s = transport(s, .Schedule { start_frame: 15, from: .None }, 10)
+        for f in 15..=22 {
+            let tick = tick_frame(s, EngineRuntime.new(), f, 33 * f)
+            assert tick.diagnostics.is_empty()
+            s = move tick.show
+            if f < 22 {
+                let .Some(run) = s.switcher.mixes[0].transition else { assert false; return }
+                assert run.kind == effect && run.duration_frames == 7 && run.elapsed_frames.to_u64() == f - 15
+                assert s.current_program() == .Some(r_input(1))
+            }
+        }
+        assert s.current_program() == .Some(r_input(4)) && s.current_preview() == .Some(r_input(3))
+        assert s.playlist.due_frame() == .Some(27)
+    }
+}
+
+test "playlist: explicit Stinger slots use ordinal zero once, failed takes restore Preview, style and cursor" {
+    let s = playlist_fixture(.Off)
+    s.playlist.entries[1].transition = freemix.model.PlaylistTransition { kind: .Stinger, duration_frames: 5, stinger_slot: .Some(6) }
+    s.switcher.stinger_on_next_tick = true
+    s = transport(s, .Schedule { start_frame: 10, from: .None }, 3)
+    let failed = tick_frame(s, EngineRuntime.new(), 10, 330)
+    assert failed.show.switcher == s.switcher && failed.show.playlist.state == s.playlist.state
+    assert failed.show.playlist.next_take == 1 && failed.show.playlist.observed_frame == 9
+    assert failed.events.is_empty() && failed.diagnostics.len() == 1
+    failed.show.playlist.validate()?
+    let desc = freemix.switcher.StingerDescriptor { media_input: r_input(4), preload: true,
+        cut_point_frames: 0, audio_policy: .Muted, missing_media_fallback: .KeepProgram }
+    s = r_ok(failed.show, .ConfigureStinger { slot: 6, descriptor: desc })
+    s = r_ok(s, .PreloadStinger { slot: 6, media_available: true })
+    for frame in 11..=16 {
+        s = tick_frame(s, EngineRuntime.new(), frame, frame * 33).show
+        assert s.playlist.state == .Playing { entry: 42, take: 1, cycle: 0, started_frame: 10 }
+        assert s.current_program() == .Some(r_input(3))
+        if frame < 16 {
+            let .Some(run) = s.switcher.mixes[0].transition else { assert false; return }
+            assert run.kind == .Stinger { slot: 6 } && !run.first_picture_pending && run.elapsed_frames.to_u64() == frame - 11
+        } else { assert s.switcher.mixes[0].is_idle() }
+    }
+}
+
+test "playlist: follow media advances only for a delivered end from the airing movie" {
+    let input = r_input(5)
+    let s = r_ok(ShowState.demo(), .AddInput { input, name: "Film", source: .Media { asset_uri: "asset://film" } })
+    s = r_ok(s, .SetPlaylist { loop_mode: .Off, entries: [
+        freemix.model.PlaylistEntry { input, id: 7, follow_media: true, duration_frames: 2 },
+        freemix.model.PlaylistEntry { input: r_input(3), id: 9, duration_frames: 6 },
+    ] })
+    s = transport(s, .Start, 0)
+    s = tick_frame(s, EngineRuntime.new(), 900, 30000).show
+    assert s.current_program() == .Some(input) && s.playlist.due_frame().is_none()
+    let events = [freemix.playback.MediaEvent.EndTrigger { remaining_frames: 2 }].to_vec()
+    observe_playlist_media(mut s, r_input(3), events)
+    assert playlist_due(s, 900).is_none()
+    observe_playlist_media(mut s, input, events)
+    assert playlist_due(s, 900) == .Some(.MediaEnded { take: 1 })
+    s = transport(s, .Jump { entry: 7 }, 901)
+    assert playlist_due(s, 902).is_none()
+    let _ = refused(s, .PlaylistControl { operation: .MediaEnded { take: 1 }, frame: 902 })
+    observe_playlist_media(mut s, input, events)
+    s = tick_frame(s, EngineRuntime.new(), 902, 30000).show
+    assert s.current_program() == .Some(r_input(3)) && s.playlist.due_frame() == .Some(908)
+}
+
+test "playlist: a late poll agrees with every intervening tick" (seed: u64, mut t: std.Tape) {
+    let p = freemix.model.Playlist { state: .Armed { start_frame: 3 } }
+    let count = t.uint_span(1, 15)
+    for i in 0..count {
+        p.entries.push(freemix.model.PlaylistEntry { id: i+1, enabled: i == 0 || t.uint_span(0,1) == 1,
+            duration_frames: t.uint_span(1, 12) })
+    }
+    let frame = t.uint_span(3, 500)
+    for mode in [freemix.model.PlaylistLoop.One, .All, .Off] {
+        p.loop_mode = mode
+        let .Ok(late) = step_playlist(p, .Advance, frame) else { assert false; return }
+        let next = p.clone()
+        for f in 3..=frame {
+            if next.due_frame() != .Some(f) { continue }
+            let .Ok(at) = step_playlist(next, .Advance, f) else { assert false; return }
+            next.state = at.state
+            next.next_take = at.next_take
+            next.observed_frame = f
+        }
+        assert late.state == next.state && late.next_take == next.next_take
+    }
+}

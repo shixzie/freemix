@@ -444,7 +444,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         display_outputs: project.display_outputs.clone()
         project_locked: project.locked
         history: ShowHistory.empty()
-        current_frame: 0
+        current_frame: project.playlist.observed_frame
         next_run: 1
         next_title_id: 1
         next_grade_id: 1

@@ -1,0 +1,276 @@
+namespace freemix.engine
+
+// A step borrows the list and moves only a small cursor until a take succeeds.
+// Late polls may cross many boundaries. Only the entry still on air is taken.
+@derive(Copy, Eq, Show)
+priv struct PlaylistCursor {
+    state: freemix.model.PlaylistRunState
+    next_take: u64
+    cue: Option<u64> = .None
+}
+
+priv fn enabled_index(p: freemix.model.Playlist, id: u64) -> Result<u64, freemix.command.Rejection> {
+    let .Some(i) = p.index_of(id) else {
+        return .Err(reject_not_found("entry", "unknown_playlist_entry", "playlist has no entry ${id}"))
+    }
+    if !p.entries[i].enabled {
+        return .Err(reject_conflict("entry", "entry_disabled", "playlist entry ${id} is disabled"))
+    }
+    .Ok(i)
+}
+
+priv fn enabled_after(p: freemix.model.Playlist, start: u64) -> Option<u64> {
+    for i in start..p.entries.len() { if p.entries[i].enabled { return .Some(i) } }
+    .None
+}
+
+priv fn enabled_before(p: freemix.model.Playlist, before: u64) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if p.entries[i].enabled { return .Some(i) }
+    }
+    .None
+}
+
+priv fn playlist_first(p: freemix.model.Playlist, from: Option<u64>) -> Result<u64, freemix.command.Rejection> {
+    if from is .Some(id) { return enabled_index(p, id) }
+    if enabled_after(p, 0) is .Some(i) { return .Ok(i) }
+    .Err(reject_conflict("playlist", "empty_playlist", "playlist has no enabled entries"))
+}
+
+priv fn count_takes(mut at: PlaylistCursor, n: u64) -> Result<(), freemix.command.Rejection> {
+    if n > std.u64.MAX - at.next_take {
+        return .Err(reject_invalid("playlist", "take_limit", "playlist take counter exhausted"))
+    }
+    at.next_take += n
+    .Ok(())
+}
+
+priv fn cue_entry(mut at: PlaylistCursor, p: freemix.model.Playlist, i: u64, cycle: u64, frame: u64, paused: bool)
+    -> Result<(), freemix.command.Rejection> {
+    let entry = p.entries[i].id
+    let take = at.next_take
+    count_takes(mut at, 1)?
+    at.state = if paused { .Paused { entry, take, cycle, elapsed_frames: 0 } }
+        else { .Playing { entry, take, cycle, started_frame: frame } }
+    at.cue = .Some(i)
+    .Ok(())
+}
+
+/// At a wrap, collapse all whole cycles in the gap. A media-driven item
+/// always stops catch-up; its duration cannot be inferred from wall time.
+priv fn skip_cycles(mut at: PlaylistCursor, p: freemix.model.Playlist, frame: u64, boundary: u64)
+    -> Result<(u64, u64), freemix.command.Rejection> {
+    let length = 0u64
+    let count = 0u64
+    for row in p.entries {
+        if !row.enabled { continue }
+        if row.follow_media { return .Ok((0, boundary)) }
+        length += row.duration_frames
+        count += 1
+    }
+    if length == 0 { return .Err(reject_invalid("playlist", "empty_cycle", "empty playlist cycle")) }
+    let cycles = (frame - boundary) / length
+    count_takes(mut at, cycles * count)?
+    .Ok((cycles, boundary + cycles * length))
+}
+
+priv fn playlist_elapsed(mut at: PlaylistCursor, p: freemix.model.Playlist, frame: u64, ended: Option<u64>)
+    -> Result<(), freemix.command.Rejection> {
+    if at.state is .Armed { start_frame, from } && frame >= start_frame {
+        let first = playlist_first(p, from)?
+        cue_entry(mut at, p, first, 0, start_frame, false)?
+    }
+    // At most one partial pass on either side of a wrap.
+    let remaining = 2 * p.entries.len() + 1
+    while at.state is .Playing { entry, take, cycle, started_frame } {
+        if remaining == 0 { return .Err(reject_invalid("playlist", "cycle_limit", "invalid playlist cycle")) }
+        remaining -= 1
+        let i = enabled_index(p, entry)?
+        let row = p.entries[i]
+        let duration = row.duration_frames
+        let end = if row.follow_media {
+            if ended != .Some(take) { break }
+            frame
+        } else { started_frame.saturating_add(duration) }
+        if end > frame { break }
+        at.cue = .None
+        if p.loop_mode == .One {
+            let repeats = if row.follow_media { 0u64 } else { (frame - end) / duration }
+            count_takes(mut at, repeats)?
+            cue_entry(mut at, p, i, cycle, end + repeats * duration, false)?
+            break
+        }
+        if enabled_after(p, i + 1) is .Some(next) {
+            cue_entry(mut at, p, next, cycle, end, false)?
+        } else if p.loop_mode == .All {
+            let first = playlist_first(p, .None)?
+            let (skipped, start) = skip_cycles(mut at, p, frame, end)?
+            cue_entry(mut at, p, first, cycle.saturating_add(1 + skipped), start, false)?
+        } else {
+            at.state = .Finished { last: .Some(entry) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn navigate_playlist(mut at: PlaylistCursor, p: freemix.model.Playlist, op: PlaylistOperation, frame: u64)
+    -> Result<(), freemix.command.Rejection> {
+    let (id, cycle, paused) = match at.state {
+        .Playing { entry, cycle, .. } => (entry, cycle, false),
+        .Paused { entry, cycle, .. } => (entry, cycle, true),
+        _ => return .Err(reject_conflict("playlist", "not_on_air", "start the playlist before navigating")),
+    }
+    let current = enabled_index(p, id)?
+    let target = match op {
+        .Next => {
+            if enabled_after(p, current + 1) is .Some(i) { i }
+            else if p.loop_mode == .All {
+                cycle = cycle.saturating_add(1)
+                playlist_first(p, .None)?
+            } else { return .Err(reject_conflict("entry", "no_next_entry", "no enabled playlist entry follows")) }
+        }
+        .Previous => {
+            if enabled_before(p, current) is .Some(i) { i }
+            else if p.loop_mode == .All && enabled_before(p, p.entries.len()) is .Some(last) { last }
+            else { return .Err(reject_conflict("entry", "no_previous_entry", "no enabled playlist entry precedes")) }
+        }
+        .Jump { entry } | .Seek { entry } => enabled_index(p, entry)?,
+        _ => return .Err(reject_invalid("operation", "playlist_navigation", "expected a playlist destination")),
+    }
+    cue_entry(mut at, p, target, cycle, frame, paused)
+}
+
+priv fn step_playlist(p: freemix.model.Playlist, operation: PlaylistOperation, frame: u64)
+    -> Result<PlaylistCursor, freemix.command.Rejection> {
+    if frame < p.observed_frame || frame > freemix.model.MAX_PLAYLIST_FRAME {
+        return .Err(reject_invalid("frame", "playlist_frame", "playlist time is outside the show timeline"))
+    }
+    let at = PlaylistCursor { state: p.state, next_take: p.next_take }
+    match operation {
+        .Start | .Schedule { .. } => {
+            if !(at.state is .Stopped | .Finished { .. }) {
+                return .Err(reject_conflict("playlist", "playlist_running", "stop the current playlist before restarting"))
+            }
+            let (start_frame, from) = match operation {
+                .Schedule { start_frame, from } => (start_frame, from),
+                _ => (frame, Option<u64>.None),
+            }
+            if start_frame < frame || start_frame > freemix.model.MAX_PLAYLIST_FRAME {
+                return .Err(reject_invalid("start", "playlist_start", "choose a current or future show frame"))
+            }
+            let _ = playlist_first(p, from)?
+            at.state = .Armed { start_frame, from }
+            playlist_elapsed(mut at, p, frame, .None)?
+        }
+        .Stop => at.state = .Stopped,
+        .Advance => {
+            if !(p.due_frame() is .Some(due) && frame >= due) {
+                return .Err(reject_conflict("frame", "not_due", "no playlist boundary is due"))
+            }
+            playlist_elapsed(mut at, p, frame, .None)?
+        }
+        .MediaEnded { take } => {
+            if !(p.state is .Playing { take: on_air, .. } && on_air == take && p.due_frame().is_none()) {
+                return .Err(reject_conflict("take", "stale_take", "media end does not match the current playlist take"))
+            }
+            playlist_elapsed(mut at, p, frame, .Some(take))?
+        }
+        .Pause => {
+            playlist_elapsed(mut at, p, frame, .None)?
+            match at.state {
+                .Playing { entry, take, cycle, started_frame } => {
+                    at.state = .Paused { entry, take, cycle, elapsed_frames: frame - started_frame }
+                }
+                .Paused { .. } => (),
+                _ => return .Err(reject_conflict("playlist", "not_playing", "playlist is not playing")),
+            }
+        }
+        .Resume => match at.state {
+            .Paused { entry, take, cycle, elapsed_frames } => {
+                at.state = .Playing { entry, take, cycle, started_frame: frame.saturating_sub(elapsed_frames) }
+            }
+            .Playing { .. } => playlist_elapsed(mut at, p, frame, .None)?,
+            _ => return .Err(reject_conflict("playlist", "not_paused", "playlist is not paused")),
+        }
+        .Next | .Previous | .Jump { .. } | .Seek { .. } => {
+            navigate_playlist(mut at, p, operation, frame)?
+        }
+    }
+    .Ok(at)
+}
+
+priv fn playlist_take(mut show: ShowState, row: freemix.model.PlaylistEntry, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if show.switcher.mix(1) is .Some(main) && !main.is_idle() {
+        return .Err(reject_conflict("playlist", "main_busy", "wait for the Main transition to finish"))
+    }
+    let kind: freemix.switcher.TransitionKind = match row.transition.kind {
+        .Cut => return take_to_program(mut show, row.input, mut events),
+        .Fade => .Fade,
+        .AlphaFade => .AlphaFade,
+        .Wipe => .Wipe,
+        .Slide => .Slide,
+        .Zoom => .Zoom,
+        .Stinger => {
+            let slot = row.transition.stinger_slot ?? 0
+            if slot < 1 || slot > 8 { return .Err(reject_invalid("slot", "stinger_slot", "select Stinger 1 through 8")) }
+            .Stinger { slot: slot.to_u8() }
+        }
+    }
+    take_with_transition(mut show, row.input, kind, row.transition.duration_frames, mut events)
+}
+
+priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation, frame: u64, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let at = step_playlist(show.playlist, operation, frame)?
+    if at.cue is .Some(i) {
+        let row = show.playlist.entries[i]
+        let before = show.switcher.clone()
+        let staged: Vec<EngineEvent> = []
+        if playlist_take(mut show, row, mut staged) is .Err(reason) {
+            // Selecting Preview and the transition may have succeeded before
+            // the Stinger failed. No partial bus or event can escape the tick.
+            show.switcher = move before
+            return .Err(reason.clone())
+        }
+        if (operation is .Advance | .MediaEnded { .. }) && show.switcher.stinger_on_next_tick {
+            for event in freemix.switcher.present_pending_stingers(mut show.switcher) { staged.push(.Switcher(event)) }
+        }
+        for event in move staged { events.push(move event) }
+        events.push(.PlaylistEntryChanged { entry: row.id })
+    } else { events.push(.PlaylistChanged) }
+    if at.cue.is_some() || !(at.state is .Playing { .. } | .Paused { .. }) { show.playlist_end = .None }
+    show.playlist.state = at.state
+    show.playlist.next_take = at.next_take
+    show.playlist.observed_frame = frame
+    .Ok(())
+}
+
+/// Bind an end trigger to this exact airing. Late callbacks, ordinary
+/// playback of a different movie and paused playlists cannot advance it.
+pub fn observe_playlist_media(mut show: ShowState, input: freemix.types.InputId, events: [freemix.playback.MediaEvent]) {
+    let .Playing { entry, take, .. } = show.playlist.state else { return }
+    let .Some(i) = show.playlist.index_of(entry) else { return }
+    let row = show.playlist.entries[i]
+    if !row.follow_media || row.input != input { return }
+    for e in events {
+        if e is .EndTrigger { .. } | .Ended { .. } { show.playlist_end = .Some(take); return }
+    }
+}
+
+pub fn playlist_due(show: ShowState, frame: u64) -> Option<PlaylistOperation> {
+    if show.playlist.due_frame() is .Some(due) && frame >= due { return .Some(.Advance) }
+    if show.playlist.state is .Playing { take, .. } && show.playlist_end == .Some(take) {
+        return .Some(.MediaEnded { take })
+    }
+    .None
+}
+
+/// Persist elapsed time without moving a cursor beyond an uncommitted take.
+priv fn observe_playlist_position(mut p: freemix.model.Playlist, frame: u64) {
+    if !(p.state is .Playing { .. } | .Armed { .. } | .Paused { .. }) { return }
+    let bound = if p.due_frame() is .Some(due) { due.saturating_sub(1) } else { freemix.model.MAX_PLAYLIST_FRAME }
+    p.observed_frame = std.num.max(p.observed_frame, std.num.min(frame, bound))
+}

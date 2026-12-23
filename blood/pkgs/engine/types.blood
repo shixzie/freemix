@@ -475,6 +475,10 @@ pub enum GradeEdit {
 @derive(Copy, Eq, Show, std.Json)
 pub enum PlaylistOperation {
     Start
+    Schedule { start_frame: u64, from: Option<u64> }
+    /// Only the frame authority can emit these operations.
+    Advance
+    MediaEnded { take: u64 }
     Stop
     Pause
     Resume
@@ -802,6 +806,8 @@ pub struct ShowState {
     pub media: Vec<ShowMedia>
     pub media_lists: Vec<ShowMediaList> = []
     pub playlist: freemix.model.Playlist
+    /// Decoder end signal, tagged with the airing that received it.
+    pub playlist_end: Option<u64> = .None
     pub cues: Vec<ShowCueList>
     pub scripts: Vec<ShowScript>
     pub script_runs: Vec<ShowScriptRun>

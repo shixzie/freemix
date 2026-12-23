@@ -271,10 +271,9 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 .None => .None,
             },
         },
-        .SetPlaylist { .. } => .Some(EngineCommand.SetPlaylist {
-            entries: show.playlist.entries.clone(),
-            loop_mode: show.playlist.loop_mode,
-        }),
+        // A playlist replacement clears redo, but must not be replayed by
+        // Undo over a now-airing schedule.
+        .SetPlaylist { .. } => .None,
         .SetCueList { list, .. } => {
             let old_cues: Vec<freemix.automation.StackCue> = []
             match show.cue_list_index(list) {

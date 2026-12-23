@@ -184,6 +184,9 @@ pub struct Playlist {
     pub observed_frame: u64 = 0
 }
 
+/// Leave room for a whole run past the last schedulable frame.
+pub const MAX_PLAYLIST_FRAME: u64 = std.u64.MAX / 4
+
 impl std.Default for Playlist {
     fn default() -> Self {
         Playlist {
@@ -210,7 +213,7 @@ pub fn validate_playlist_entries(entries: [PlaylistEntry]) -> () fails { ModelEr
             }
             j += 1
         }
-        if entry.duration_frames == 0 || entry.duration_frames > MAX_PLAYLIST_ENTRY_FRAMES {
+        if entry.id == 0 || entry.input.value == 0 || entry.duration_frames == 0 || entry.duration_frames > MAX_PLAYLIST_ENTRY_FRAMES {
             fail ModelError.OutOfRange { field: "playlist.entries" }
         }
         let frames = entry.transition.duration_frames
@@ -232,11 +235,57 @@ pub fn validate_playlist_entries(entries: [PlaylistEntry]) -> () fails { ModelEr
     }
 }
 
-/// A playlist entry matched to its input (project playlist entries).
+pub fn Playlist.index_of(p: Playlist, id: u64) -> Option<u64> {
+    for i in 0..p.entries.len() { if p.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Playlist.due_frame(p: Playlist) -> Option<u64> {
+    match p.state {
+        .Armed { start_frame, .. } => .Some(start_frame),
+        .Playing { entry, started_frame, .. } => {
+            let .Some(i) = p.index_of(entry) else { return .None }
+            if p.entries[i].follow_media { return .None }
+            .Some(started_frame.saturating_add(p.entries[i].duration_frames))
+        }
+        _ => .None,
+    }
+}
+
+priv fn valid_playlist_position(p: Playlist) -> bool {
+    let observed = p.observed_frame
+    let id: Option<u64> = match p.state {
+        .Stopped => return true,
+        .Finished { last } => last,
+        .Armed { start_frame, from } => {
+            if start_frame <= observed || start_frame > MAX_PLAYLIST_FRAME { return false }
+            if from.is_none() { return p.entries.any { e => e.enabled } }
+            from
+        }
+        .Playing { entry, take, started_frame, .. } => {
+            if take == 0 || take >= p.next_take || started_frame > observed { return false }
+            if p.due_frame() is .Some(end) && end <= observed { return false }
+            .Some(entry)
+        }
+        .Paused { entry, take, elapsed_frames, .. } => {
+            if take == 0 || take >= p.next_take || elapsed_frames > observed { return false }
+            let .Some(i) = p.index_of(entry) else { return false }
+            if !p.entries[i].follow_media && elapsed_frames >= p.entries[i].duration_frames { return false }
+            .Some(entry)
+        }
+    }
+    let .Some(entry) = id else { return true }
+    p.index_of(entry) is .Some(i) && p.entries[i].enabled
+}
+
+/// A persisted cursor must identify a real airing on the observed timeline.
 pub fn Playlist.validate(playlist: Playlist) -> () fails { ModelError } {
     validate_playlist_entries(playlist.entries)?
     if playlist.next_take == 0 {
         fail ModelError.OutOfRange { field: "playlist.next_take" }
+    }
+    if playlist.observed_frame > MAX_PLAYLIST_FRAME || !valid_playlist_position(playlist) {
+        fail ModelError.OutOfRange { field: "playlist.state" }
     }
 }
 

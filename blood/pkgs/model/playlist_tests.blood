@@ -1,0 +1,36 @@
+namespace freemix.model
+
+test "playlist positions reject dangling, unissued and overdue airings at restore" {
+    let p = Playlist { entries: [PlaylistEntry { id: 7, duration_frames: 5 }, PlaylistEntry { id: 8, enabled: false }],
+        next_take: 4, observed_frame: 20 }
+    for state in [
+        PlaylistRunState.Armed { start_frame: 21, from: .Some(7) },
+        .Playing { entry: 7, take: 3, started_frame: 16 },
+        .Paused { entry: 7, take: 3, elapsed_frames: 4 },
+        .Finished { last: .Some(7) },
+    ] {
+        p.state = state
+        p.validate()?
+    }
+    for state in [
+        PlaylistRunState.Armed { start_frame: 20 },
+        .Armed { start_frame: 21, from: .Some(8) },
+        .Armed { start_frame: std.u64.MAX },
+        .Playing { entry: 7, take: 3, started_frame: 15 },
+        .Playing { entry: 7, take: 0, started_frame: 18 },
+        .Playing { entry: 7, take: 4, started_frame: 18 },
+        .Playing { entry: 7, take: 1, started_frame: 21 },
+        .Paused { entry: 7, take: 1, elapsed_frames: 5 },
+        .Paused { entry: 9, take: 3, elapsed_frames: 2 },
+        .Finished { last: .Some(8) },
+    ] {
+        p.state = state
+        assert (try p.validate()).is_err()
+    }
+    p.entries[0].follow_media = true
+    p.state = .Playing { entry: 7, take: 3, started_frame: 1 }
+    p.validate()?
+    assert p.due_frame().is_none()
+    p.entries[0].id = 0
+    assert (try p.validate()).is_err()
+}

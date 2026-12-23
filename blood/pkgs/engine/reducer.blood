@@ -356,6 +356,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.media = source.media.clone()
     target.media_lists = source.media_lists.clone()
     target.playlist = source.playlist.clone()
+    target.playlist_end = source.playlist_end
     target.cues = source.cues.clone()
     target.scripts = source.scripts.clone()
     target.script_runs = source.script_runs.clone()
@@ -731,6 +732,11 @@ fn apply_command_body(
         }
         .RemoveInput { input } => {
             let index = require_input_index(show, input)?
+            for entry in show.playlist.entries {
+                if entry.input == input {
+                    return .Err(reject_invalid("input", "playlist_reference", "input is used by playlist entry ${entry.id}"))
+                }
+            }
             if show.replay_settings.sources.contains(input) {
                 return .Err(reject_invalid("input", "replay_reference", "remove the input from replay recording first"))
             }
@@ -1105,6 +1111,12 @@ fn apply_command_body(
             } catch {
                 _ => return .Err(reject_invalid("entries", "invalid_playlist", "playlist entries are invalid"))
             }
+            for entry in entries {
+                let i = require_input_index(show, entry.input)?
+                if entry.follow_media && !(show.inputs[i].source is .Media { .. }) {
+                    return .Err(reject_invalid("entries", "playlist_media", "follow-media requires a movie input"))
+                }
+            }
             match show.playlist.state {
                 .Playing { .. } | .Paused { .. } | .Armed { .. } => {
                     return .Err(reject_conflict("playlist", "playlist_running", "playlist can only be replaced while stopped or finished"))
@@ -1116,8 +1128,9 @@ fn apply_command_body(
                 entries: entries.clone()
                 state: .Stopped
                 next_take: show.playlist.next_take
-                observed_frame: show.playlist.observed_frame
+                observed_frame: std.num.max(show.current_frame, show.playlist.observed_frame)
             }
+            show.playlist_end = .None
             events.push(EngineEvent.PlaylistChanged)
             .Ok(.None)
         }
@@ -1925,154 +1938,6 @@ fn apply_title_fields(
     updated_runtime.scene = scene
     show.titles[index].runtime = updated_runtime
     events.push(EngineEvent.TitleFieldsUpdated { input, revision })
-    .Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Playlist.
-// ---------------------------------------------------------------------------
-
-fn find_playlist_entry(entries: Vec<freemix.model.PlaylistEntry>, id: u64) -> Option<u64> {
-    let i = 0
-    while i < entries.len() {
-        if entries[i].id == id { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-fn first_enabled_entry(entries: Vec<freemix.model.PlaylistEntry>) -> Option<u64> {
-    for entry in entries {
-        if entry.enabled { return .Some(entry.id) }
-    }
-    .None
-}
-
-fn next_enabled_after(entries: Vec<freemix.model.PlaylistEntry>, current: u64) -> Option<u64> {
-    let passed = false
-    for entry in entries {
-        if entry.id == current {
-            passed = true
-        } else if passed && entry.enabled {
-            return .Some(entry.id)
-        }
-    }
-    .None
-}
-
-fn previous_enabled_before(entries: Vec<freemix.model.PlaylistEntry>, current: u64) -> Option<u64> {
-    let previous: Option<u64> = .None
-    for entry in entries {
-        if entry.id == current {
-            return previous
-        }
-        if entry.enabled { previous = .Some(entry.id) }
-    }
-    .None
-}
-
-fn playlist_start_entry(
-    mut show: ShowState,
-    entry_id: u64,
-    frame: u64,
-    cycle: u64,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    let index = match find_playlist_entry(show.playlist.entries.clone(), entry_id) {
-        .Some(i) => i,
-        .None => return .Err(reject_not_found("entry", "unknown_playlist_entry", "playlist has no entry ${entry_id}"))
-    }
-    let entry = show.playlist.entries[index].clone()
-    if !entry.enabled {
-        return .Err(reject_conflict("entry", "entry_disabled", "playlist entry ${entry_id} is disabled"))
-    }
-    check_input_open(show, entry.input)?
-    let take = show.playlist.next_take
-    show.playlist.next_take += 1
-    show.playlist.state = .Playing { entry: entry.id, take, cycle, started_frame: frame }
-    show.playlist.observed_frame = frame
-    take_to_program(mut show, entry.input, mut events)?
-    events.push(EngineEvent.PlaylistEntryChanged { entry: entry.id })
-    .Ok(())
-}
-
-fn apply_playlist_control(
-    mut show: ShowState,
-    operation: PlaylistOperation,
-    frame: u64,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    match operation {
-        .Start => {
-            let first = match first_enabled_entry(show.playlist.entries.clone()) {
-                .Some(id) => id,
-                .None => return .Err(reject_conflict("playlist", "empty_playlist", "playlist has no enabled entries"))
-            }
-            playlist_start_entry(mut show, first, frame, 0, mut events)?
-        }
-        .Stop => {
-            show.playlist.state = .Stopped
-            show.playlist.observed_frame = frame
-            events.push(EngineEvent.PlaylistChanged)
-        }
-        .Pause => {
-            let next = match show.playlist.state {
-                .Playing { entry, take, cycle, started_frame } => freemix.model.PlaylistRunState.Paused {
-                    entry
-                    take
-                    cycle
-                    elapsed_frames: frame.saturating_sub(started_frame)
-                }
-                _ => return .Err(reject_conflict("playlist", "not_playing", "playlist is not playing"))
-            }
-            show.playlist.state = next
-            events.push(EngineEvent.PlaylistChanged)
-        }
-        .Resume => {
-            let next = match show.playlist.state {
-                .Paused { entry, take, cycle, elapsed_frames } => freemix.model.PlaylistRunState.Playing {
-                    entry
-                    take
-                    cycle
-                    started_frame: frame.saturating_sub(elapsed_frames)
-                }
-                _ => return .Err(reject_conflict("playlist", "not_paused", "playlist is not paused"))
-            }
-            show.playlist.state = next
-            events.push(EngineEvent.PlaylistChanged)
-        }
-        .Next => {
-            let current = match show.playlist.state {
-                .Playing { entry, .. } | .Paused { entry, .. } => entry,
-                _ => match first_enabled_entry(show.playlist.entries.clone()) {
-                    .Some(id) => {
-                        playlist_start_entry(mut show, id, frame, 0, mut events)?
-                        return .Ok(())
-                    }
-                    .None => return .Err(reject_conflict("playlist", "empty_playlist", "playlist has no enabled entries"))
-                },
-            }
-            let next = match next_enabled_after(show.playlist.entries.clone(), current) {
-                .Some(id) => id,
-                .None => return .Err(reject_conflict("entry", "no_next_entry", "no enabled playlist entry follows"))
-            }
-            playlist_start_entry(mut show, next, frame, 0, mut events)?
-        }
-        .Previous => {
-            let current = match show.playlist.state {
-                .Playing { entry, .. } | .Paused { entry, .. } => entry,
-                _ => return .Err(reject_conflict("playlist", "not_playing", "playlist is not playing"))
-            }
-            let previous = match previous_enabled_before(show.playlist.entries.clone(), current) {
-                .Some(id) => id,
-                .None => return .Err(reject_conflict("entry", "no_previous_entry", "no enabled playlist entry precedes"))
-            }
-            playlist_start_entry(mut show, previous, frame, 0, mut events)?
-        }
-        .Jump { entry } | .Seek { entry } => {
-            playlist_start_entry(mut show, entry, frame, 0, mut events)?
-        }
-    }
     .Ok(())
 }
 

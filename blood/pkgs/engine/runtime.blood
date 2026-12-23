@@ -306,6 +306,7 @@ pub fn tick_frame(
     runtime: EngineRuntime,
     frame: u64,
     now_ms: u64,
+    local_playlist: bool = true,
 ) -> TickResult {
     let draft = show.clone()
     let next_runtime = runtime.clone()
@@ -380,6 +381,7 @@ pub fn tick_frame(
         let tick = playback.tick()
         let input = draft.media[m].input
         draft.media[m].playback = playback
+        observe_playlist_media(mut draft, input, tick.events)
         if before != tick.state {
             events.push(EngineEvent.MediaStateChanged {
                 input
@@ -400,71 +402,13 @@ pub fn tick_frame(
         m += 1
     }
 
-    // 4. Playlist auto-advance clock.
-    match draft.playlist.state {
-        .Playing { entry, take, cycle, started_frame } => {
-            let entries = draft.playlist.entries.clone()
-            let index = find_playlist_entry(entries.clone(), entry)
-            match index {
-                .Some(pos) => {
-                    let current = entries[pos].clone()
-                    let elapsed = frame.saturating_sub(started_frame)
-                    if elapsed >= current.duration_frames {
-                        let following = next_enabled_after(entries.clone(), entry)
-                        match following {
-                            .Some(next_id) => {
-                                match playlist_start_entry(mut draft, next_id, frame, cycle, mut events) {
-                                    .Ok(()) => {}
-                                    .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
-                                        frame
-                                        detail: rejection.message.clone()
-                                    }),
-                                }
-                            }
-                            .None => {
-                                match draft.playlist.loop_mode {
-                                    .Off => {
-                                        draft.playlist.state = .Finished { last: .Some(entry) }
-                                        events.push(EngineEvent.PlaylistChanged)
-                                    }
-                                    .One => {
-                                        match playlist_start_entry(mut draft, entry, frame, cycle + 1, mut events) {
-                                            .Ok(()) => {}
-                                            .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
-                                                frame
-                                                detail: rejection.message.clone()
-                                            }),
-                                        }
-                                    }
-                                    .All => {
-                                        match first_enabled_entry(entries) {
-                                            .Some(first_id) => {
-                                                match playlist_start_entry(mut draft, first_id, frame, cycle + 1, mut events) {
-                                                    .Ok(()) => {}
-                                                    .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
-                                                        frame
-                                                        detail: rejection.message.clone()
-                                                    }),
-                                                }
-                                            }
-                                            .None => {
-                                                draft.playlist.state = .Finished { last: .Some(entry) }
-                                                events.push(EngineEvent.PlaylistChanged)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .None => {
-                    draft.playlist.state = .Finished { last: .Some(entry) }
-                    events.push(EngineEvent.PlaylistChanged)
-                }
-            }
+    // 4. Rehearsal ticks apply the same operation locally. A persistent host
+    // submits it through prepare / append / commit before acquiring pictures.
+    observe_playlist_position(mut draft.playlist, frame)
+    if local_playlist && playlist_due(draft, frame) is .Some(operation) {
+        if apply_playlist_control(mut draft, operation, frame, mut events) is .Err(rejection) {
+            diagnostics.push(.RefusedWork { frame, detail: rejection.message.clone() })
         }
-        _ => {}
     }
 
     // 5. Cue pre/post-wait timers and armed GOs.
