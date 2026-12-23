@@ -150,6 +150,12 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
         fail CliUsageError { message: "missing command" }
     }
     let command = args[0].clone()
+    if routing_words(command) is .Some(words) {
+        let path = require_arg(args, 1, "project path")?
+        let call = routing_args(words, args[2..], false)?
+        if call.action == .Inventory { fail remote_usage("display inventory requires a running daemon") }
+        return .Routing { path, action: call.action.clone(), json: call.json, expected: call.expected }
+    }
     if command == "help" || command == "--help" || command == "-h" {
         reject_extra(args, 1u64)?
         return CliInvocation.Help
@@ -189,6 +195,11 @@ pub fn help_text() -> str {
     out.push("  freemix-cli fade <show.freemix> [frames]\n")
     out.push("  freemix-cli render <show.freemix> <out.ppm|out.png> [--width N] [--height N] [--target program|preview]\n")
     out.push("  freemix-cli demo <show.freemix> [out.ppm|out.png]\n")
+    out.push("  freemix-cli display-output-list|logical-output-list <show.freemix> [--json]\n")
+    out.push("  freemix-cli display-output-set <show.freemix> <slot> <spec>\n")
+    out.push("  freemix-cli logical-output-set <show.freemix> <slot> <output-id> <source> [--audio MAP] [--overlays POLICY]\n")
+    out.push("  freemix-cli display-output-clear|logical-output-clear <show.freemix> <slot>\n")
+    out.push("  Local output edits accept --expect-revision N and --json. See remote control below for values.\n")
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")

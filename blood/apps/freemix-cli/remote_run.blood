@@ -46,6 +46,7 @@ pub struct RemoteUpdate {
     pub live_lan: Option<freemix.protocol.LiveLanStatus> = .None
     pub recorders: Vec<freemix.protocol.RecorderStatusSample> = []
     pub streams: Vec<freemix.protocol.StreamStatusSample> = []
+    pub displays: Vec<freemix.protocol.DisplaySignalStatus> = []
     pub replay: Option<RemoteReplayStatus> = .None
     pub reels: Option<RemoteReelStatus> = .None
 }
@@ -99,6 +100,7 @@ pub fn run_remote(args: Vec<str>) -> CliOutcome needs {
 priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
     match action {
         .Status { .. } | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
+        .Routing(action) => action.role(),
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
@@ -166,6 +168,9 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
             remote_watch(fd, mut w, snapshot, seconds, call.json)?
             ""
         }
+        .Routing(.Inventory) => remote_inventory(fd, mut w, call.json, until)?,
+        .Routing(.Displays) => display_list(snapshot, call.json),
+        .Routing(.Routes) => route_list(snapshot, call.json),
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
@@ -277,6 +282,7 @@ priv fn remote_update(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage,
         .Server(.LiveLanStatus(s)) => .Some(RemoteUpdate { kind: "live_lan", live_lan: .Some(s.clone()) }),
         .Server(.RecorderStatus(s)) => .Some(RemoteUpdate { kind: "recorders", recorders: s.samples.clone() }),
         .Server(.StreamStatus(s)) => .Some(RemoteUpdate { kind: "streams", streams: s.samples.clone() }),
+        .Server(.DisplayOutputStatus(s)) => .Some(RemoteUpdate { kind: "displays", displays: s.slots.clone() }),
         .Server(.DurableEventBatch(b)) => .Some(RemoteUpdate {
             kind: "revision", revision: .Some(b.cursor.revision), changed: remote_kinds(b),
         }),
@@ -290,6 +296,7 @@ priv fn remote_update_text(update: RemoteUpdate, inputs: Vec<freemix.protocol.In
     if update.live_lan is .Some(s) { out.push("live-lan ${remote_live_lan_text(s)}\n") }
     for s in update.recorders { out.push("recorder id=${s.recorder.value} ${remote_recorder_text(s)}\n") }
     for s in update.streams { out.push("stream id=${s.target.value} ${remote_stream_text(s)}\n") }
+    for s in update.displays { out.push("${freemix.routing.signal_text(s)}\n") }
     if update.replay is .Some(s) { out.push(deck_replay_brief(s, inputs)) }
     if update.reels is .Some(s) { out.push(deck_reel_brief(s)) }
     out
@@ -314,6 +321,7 @@ priv fn remote_payload(
     action: RemoteAction, snapshot: freemix.protocol.SnapshotMessage, pin: Option<str>,
 ) -> freemix.protocol.CommandPayload fails { CliFailure } {
     match action {
+        .Routing(edit) => edit.payload() ?? fail CliFailure.domain("expected a routing change"),
         .Record { slot, active } => {
             let recorder = freemix.protocol.WireRecorderSlot { value: slot }
             if active { .RecordStart { recorder } } else { .RecordStop { recorder } }
@@ -397,7 +405,7 @@ priv fn remote_change(
     let payload = remote_payload(call.action, snapshot, pin)?
     // Edits build on the snapshot, so they must not overwrite a newer one.
     // Output switches stand alone and only check when asked to.
-    let expected: Option<u64> = if call.action is .LiveLanSet { .. } | .History { .. } {
+    let expected: Option<u64> = if call.action is .LiveLanSet { .. } | .History { .. } | .Routing(_) {
         .Some(snapshot.revision)
     } else { call.expect_revision }
     let revision = remote_submit(fd, mut w, payload, expected, until)?

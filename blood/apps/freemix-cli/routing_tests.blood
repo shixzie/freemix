@@ -1,0 +1,57 @@
+namespace freemix_cli_main
+
+test "local display and logical routes keep project slots, locks, journal revisions and unrelated edits" {
+    provide { std.sys.MemFs } {
+        let path = "route.freemix"
+        assert run_cli(["new", path.clone()]).exit_code == 0
+        let list = run_cli(["logical-output-list", path.clone(), "--json"])
+        assert list.exit_code == 0
+        let starting = std.json.decode<RouteList>(list.stdout)?
+        assert starting.outputs.len() == 4 && starting.logical_outputs.len() == 1
+        assert starting.audio_buses[0].id.value == 1 && starting.mix_numbers == [1u8]
+        let spec = "display=id:screen|name:Green room,source=output:4,mode=1600x900@59.940,scaling=fill,hdr=auto"
+        let set = run_cli(["display-output-set", path.clone(), "2", spec.clone(), "--expect", "0", "--json"])
+        assert set.exit_code == 0 && !set.stdout.contains("screen")
+        assert std.json.decode<RemoteReceipt>(set.stdout)?.revision == 1
+        assert run_cli(["display-output-list", path.clone()]).stdout.contains(spec)
+        assert run_cli(["display-output-set", path.clone(), "1", "display=id:screen"]).exit_code == 1
+        assert run_cli(["display-output-clear", path.clone(), "2", "--expect-revision", "0"]).exit_code == 1
+        let grid = run_cli(["logical-output-set", path.clone(), "4", "4", "grid:input:2,output:1,preview",
+            "--overlays", "channels:1,8", "--audio", "bus:1", "--expect-revision", "1"])
+        assert grid.exit_code == 0 && grid.stdout.contains("revision=2")
+        assert run_cli(["logical-output-clear", path.clone(), "1"]).exit_code == 1
+        assert run_cli(["logical-output-set", path.clone(), "1", "1", "grid:output:4"]).exit_code == 1
+        assert run_cli(["logical-output-set", path.clone(), "1", "1", "input:99"]).exit_code == 1
+        assert run_cli(["preview", path.clone(), "4"]).exit_code == 0
+        let session = load_session(path)?
+        assert session.revision == 3 && session.project.logical_outputs[1].slot == 4
+        assert session.project.display_outputs[0].slot == 2 && preview_value(session.show) == 4
+        let saved = run_cli(["display-output-list", path.clone(), "--json"])
+        assert std.json.decode<freemix.protocol.DisplaySettings>(saved.stdout)?.saved[0].config == freemix.routing.display_config(spec)?
+        assert run_cli(["logical-output-list", path.clone()]).stdout.contains("grid:input:2,output:1,preview audio=bus:1 overlays=channels:1,8")
+        assert run_cli(["display-output-clear", path.clone(), "2"]).exit_code == 0
+        assert run_cli(["logical-output-clear", path.clone(), "4"]).exit_code == 0
+        let final = load_session(path)?
+        assert final.revision == 5 && final.project.display_outputs.is_empty() && final.project.logical_outputs.len() == 1
+        let locked = default_project("Locked")?
+        locked.locked = true
+        save_session_manifest("locked.freemix", locked)?
+        assert run_cli(["display-output-set", "locked.freemix", "2", spec]).exit_code == 1
+        assert run_cli(["logical-output-clear", "locked.freemix", "1"]).exit_code == 1
+        assert load_session("locked.freemix")?.revision == 0
+    }
+}
+
+test "routing options distinguish a public list, editor inventory and guarded edits" {
+    for line in ["route list", "display list", "logical-output-list", "display-output-list"] {
+        let q = remote_parsed("127.0.0.1:9 ${line} --json")?
+        assert q.json && remote_role(q.action) == .Viewer
+        assert remote_refused("127.0.0.1:9 ${line} --expect-revision 3")
+    }
+    assert remote_role(remote_parsed("127.0.0.1:9 display inventory")?.action) == .Graphics
+    let q = remote_parsed("127.0.0.1:9 route set 2 4 input:1 --audio follow --expect-revision 5 --timeout-ms 400")?
+    assert remote_role(q.action) == .Graphics && q.expect_revision == .Some(5) && q.timeout_ms == 400
+    assert remote_refused("127.0.0.1:9 display clear 1 --expect 0 --expect-revision 2")
+    assert remote_refused("127.0.0.1:9 route set 1 1 preview --wait")
+    assert (try parse_cli(["display-inventory", "a.freemix"])).is_err()
+}

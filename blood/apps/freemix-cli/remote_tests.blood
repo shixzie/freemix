@@ -189,6 +189,20 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
 
             assert remote_as(VIEWER, port, "watch --seconds 1 --json")?.exit_code == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"recorders\"")
+            let route = "route set 4 2 grid:program,input:1 --audio follow --overlays clean"
+            let display = "display set 2 display=id:private-screen,source=output:2"
+            assert remote_as(OPERATOR, port, route)?.exit_code == 1
+            assert remote_as(VIEWER, port, display)?.exit_code == 1
+            assert remote_as(EDITOR, port, route)?.stdout.contains("logical_output_changed")
+            assert remote_as(EDITOR, port, display)?.stdout.contains("display_output_changed")
+            let public = remote_as(VIEWER, port, "display list --json")?
+            assert !public.stdout.contains("private-screen") && public.stdout.contains("NoPresenter")
+            assert remote_as(VIEWER, port, "display inventory")?.exit_code == 1
+            assert remote_as(VIEWER, port, "route list")?.stdout.contains("grid:program,input:1 audio=follow overlays=clean")
+            assert remote_as(EDITOR, port, "display clear 2 --expect 0")?.exit_code == 1
+            assert remote_as(EDITOR, port, "display clear 2")?.exit_code == 0
+            assert remote_as(EDITOR, port, "undo")?.exit_code == 0
+            assert freemix.ingress.Authority.snapshot()?.display_outputs[0].slot == .Secondary
         }
     }
 }

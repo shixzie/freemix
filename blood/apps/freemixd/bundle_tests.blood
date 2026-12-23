@@ -55,6 +55,9 @@ test "bundle: bootstrap creates schema 118 four-input project and preserves exis
         assert first.project.schema_version == freemix.model.CURRENT_SCHEMA_VERSION
         assert first.project.schema_version == 118u64
         assert first.project.inputs.len() == 4u64
+        assert first.project.outputs.len() == 4 && first.project.logical_outputs.len() == 1
+        assert first.project.logical_outputs[0].source == .Program
+        assert first.project.display_outputs.is_empty() && first.project.stream_targets.is_empty()
         match first.project.main_mix.clone() {
             .Some(mix) => {
                 assert mix.desired_program.value == 1u64
@@ -73,12 +76,14 @@ test "bundle: bootstrap creates schema 118 four-input project and preserves exis
         // Edit the persisted project; a second bootstrap must load it untouched.
         let edited = first.project.clone()
         edited.name = "Operator Edited Show".clone()
+        edited.logical_outputs.clear()
         freemix.persistence.save_project_bundle("show.freemix", edited)?
         let second = ensure_daemon_bundle("show.freemix")?
         assert second.status == BundleStatus.LoadedExisting
         assert second.project.name == "Operator Edited Show"
         assert second.project.inputs.len() == 4u64
         assert second.project.main_mix == first.project.main_mix
+        assert second.project.logical_outputs.is_empty()
         let reread_text = std.sys.Fs.read_text("show.freemix/project.json")?
         let reread = std.json.decode<freemix.model.ProjectDocument>(reread_text)?
         assert reread.project.name == "Operator Edited Show"

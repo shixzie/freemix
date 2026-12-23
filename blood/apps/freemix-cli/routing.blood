@@ -1,0 +1,147 @@
+namespace freemix_cli_main
+
+priv struct RoutingArgs {
+    action: freemix.routing.Action
+    json: bool
+    expected: Option<u64>
+    timeout_ms: u64
+}
+
+priv fn routing_words(command: str) -> Option<Vec<str>> {
+    match command {
+        "display-output-set" => .Some(["display", "set"]),
+        "display-output-clear" => .Some(["display", "clear"]),
+        "display-output-list" => .Some(["display", "list"]),
+        "display-inventory" => .Some(["display", "inventory"]),
+        "logical-output-set" => .Some(["route", "set"]),
+        "logical-output-clear" => .Some(["route", "clear"]),
+        "logical-output-list" => .Some(["route", "list"]),
+        _ => .None,
+    }
+}
+
+priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs fails { CliUsageError } {
+    let words = prefix.clone()
+    let json = false
+    let expected: Option<u64> = .None
+    let timeout: Option<u64> = .None
+    let i = 0u64
+    while i < rest.len() {
+        let option = rest[i]
+        match option {
+            "--json" if !json => json = true,
+            "--expect" | "--expect-revision" if expected.is_none() && i + 1 < rest.len() => {
+                i += 1
+                expected = .Some(remote_number(rest[i], "revision", 0, 0xffffffffffffffff)?)
+            }
+            "--timeout-ms" if remote && timeout.is_none() && i + 1 < rest.len() => {
+                i += 1
+                timeout = .Some(remote_number(rest[i], "timeout", 100, 60000)?)
+            }
+            _ => words.push(option.clone()),
+        }
+        i += 1
+    }
+    let action = freemix.routing.parse(words) catch { e => fail remote_usage(e.message) }
+    if expected.is_some() && action.payload().is_none() { fail remote_usage("only edits take --expect-revision") }
+    RoutingArgs { action, json, expected, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
+}
+
+@derive(std.Json)
+priv struct RouteList {
+    revision: u64
+    outputs: Vec<freemix.protocol.OutputStatus>
+    audio_buses: Vec<freemix.protocol.AudioBusEntry>
+    mix_numbers: Vec<u8>
+    logical_outputs: Vec<freemix.protocol.WireLogicalOutputConfig>
+}
+
+priv fn route_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
+    if json {
+        let list = RouteList {
+            revision: s.revision, outputs: s.outputs.clone(), audio_buses: s.audio_buses.clone(),
+            mix_numbers: s.mix_numbers.clone(), logical_outputs: s.logical_outputs.clone(),
+        }
+        return "${std.json.encode(list)}\n"
+    }
+    let out = "revision=${s.revision}\n"
+    for row in s.outputs { out.push("output ${row.output.value} ${remote_clean(row.name)}\n") }
+    for row in s.audio_buses { out.push("bus ${row.id.value} ${remote_clean(row.name)}\n") }
+    let mixes = s.mix_numbers.map { n => "${n}" }
+    out.push("mixes=${std.text.join(mixes, ",")}\n")
+    out.push(freemix.routing.routes_text(s.logical_outputs))
+    out
+}
+
+@derive(std.Json)
+priv struct DisplayList {
+    revision: u64
+    display_outputs: Vec<freemix.protocol.DisplayRoute>
+    display_output_status: Vec<freemix.protocol.DisplaySignalStatus>
+}
+
+priv fn display_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
+    if json {
+        let list = DisplayList {
+            revision: s.revision, display_outputs: s.display_outputs.clone(), display_output_status: s.display_output_status.clone(),
+        }
+        return "${std.json.encode(list)}\n"
+    }
+    "revision=${s.revision}\n${freemix.routing.displays_text(s.display_outputs, s.display_output_status)}"
+}
+
+/// Physical selectors are available from a local bundle or a correlated,
+/// editor-only inventory reply. Remote `display list` stays public.
+priv fn remote_inventory(fd: std.os.Fd, mut w: RemoteWire, json: bool, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.DisplayInventoryRequest(
+        freemix.protocol.DisplayInventoryRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid inventory request")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.DisplayInventory(answer)) && answer.request_id == id {
+            if json { return "${std.json.encode(answer.inventory)}\n" }
+            return freemix.routing.inventory_text(answer.inventory)
+        }
+        if frame is .Server(.Error(error)) && (error.request_id.is_none() || error.request_id == .Some(id.clone())) {
+            fail CliFailure.domain("the daemon refused the display inventory request")
+        }
+    }
+    fail CliFailure.domain("display inventory timed out")
+}
+
+priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>)
+    -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    if action == .Displays || action == .Routes {
+        let session = load_session(path)?
+        if action == .Displays {
+            let bindings = freemix.control.editor_display_bindings(session.project.display_outputs)
+            let saved = freemix.protocol.DisplaySettings { revision: session.revision, saved: bindings, overridden: false }
+            if json { return CliOutcome.success("${std.json.encode(saved)}\n") }
+            let out = "revision=${saved.revision}\n"
+            if saved.saved.is_empty() { out.push("No saved display outputs\n") }
+            for row in saved.saved { out.push("saved ${row.slot.number()} ${freemix.routing.binding_text(row)}\n") }
+            return CliOutcome.success(out)
+        }
+        let view = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        return CliOutcome.success(route_list(view, json))
+    }
+    let .Some(payload) = action.payload() else { fail CliFailure.domain("display inventory requires a running daemon") }
+    let writer = begin_local(path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let session = load_session(path, true)?
+    if expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
+    }
+    let command = match freemix.control.command_payload_to_engine(payload, session.show, 0) {
+        .Ok(c) => move c, .Err(error) => fail CliFailure.domain(error.message),
+    }
+    let next = apply_engine_command(path, session, command, 0, payload.token())?
+    if json {
+        let receipt = RemoteReceipt { command: payload.token(), revision: next.revision, confirmed: true, changed: [] }
+        return CliOutcome.success("${std.json.encode(receipt)}\n")
+    }
+    CliOutcome.success("${payload.token()} saved revision=${next.revision}\n")
+}

@@ -65,6 +65,7 @@ pub enum CliInvocation {
     Help
     New { path: str, name: str }
     Status { path: str, json: bool }
+    Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64> }
     Preview { path: str, input: str }
     Cut { path: str }
     Fade { path: str, frames: u32 }

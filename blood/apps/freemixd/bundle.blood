@@ -86,6 +86,7 @@ pub fn ensure_daemon_bundle(root: str) -> BundleReady needs { std.sys.Fs } fails
         fail BootError.Persistence { detail: "the journal exists or is inaccessible, but project.json is missing" }
     }
     let project = default_demo_project()?
+    project.add_starter_outputs()
     try {
         freemix.persistence.save_project_bundle(root.clone(), project.clone())?
     } catch {

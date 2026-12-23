@@ -25,6 +25,7 @@ pub struct RemoteLiveLanEdit {
 pub enum RemoteAction {
     Status { section: RemoteSection }
     Watch { seconds: u64 }
+    Routing(freemix.routing.Action)
     LiveLanSet { edit: RemoteLiveLanEdit }
     Record { slot: u8, active: bool }
     Stream { target: u64, active: bool }
@@ -101,6 +102,14 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     let _ = remote_address(endpoint)?
     let command = remote_word(args, 1)
     if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
+    if command == "route" || command == "display" || routing_words(command).is_some() {
+        let words = routing_words(command) ?? [command.clone()]
+        let call = routing_args(words, args[2..], true)?
+        return RemoteInvocation {
+            endpoint, action: .Routing(call.action.clone()), json: call.json,
+            timeout_ms: call.timeout_ms, expect_revision: call.expected,
+        }
+    }
     let verb = remote_word(args, 2)
     let at: u64 = 3
     let edit = RemoteLiveLanEdit {}
@@ -208,6 +217,10 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> undo|redo [--edit ID]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> record status|start|stop [1|2] [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.DISPLAY_USAGE}\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.ROUTE_USAGE}\n")
+    out.push("  Grid cells: program, preview, input:ID, mix:N or output:SLOT. Defaults: master audio, all overlays.\n")
+    out.push("  Inventory and route/display edits require graphics or admin. List shows public signals only.\n")
     out.push("  All accept --json and --timeout-ms N (default 5000). Changes also accept --expect-revision N.\n\n")
     out.push("  ${REMOTE_TOKEN_ENV} holds the daemon token. Status and watch need viewer access,\n")
     out.push("  record and stream need operator, live-lan set and undo/redo need graphics or admin.\n")

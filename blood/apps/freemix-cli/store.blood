@@ -115,6 +115,7 @@ pub fn default_project(name: str) -> freemix.model.Project fails { CliFailure } 
         desired_program: freemix.types.InputId { value: DEFAULT_PROGRAM_INPUT }
         desired_preview: freemix.types.InputId { value: DEFAULT_PREVIEW_INPUT }
     })
+    project.add_starter_outputs()
     let report = freemix.model.validate_project(project)
     if !report.is_valid() {
         fail CliFailure.domain("default project is invalid: ${report.errors.len()} issue(s)")
@@ -289,7 +290,22 @@ pub fn apply_engine_command(
                     let new_revision = acceptance.revision.value
                     let draft_show = prepared.draft()
                     let staged_show = apply_ticks(draft_show, ticks)
-                    let updated_project = project_with_switcher(session.project.clone(), staged_show.clone())?
+                    // Project edits must preserve unrelated model fields, including
+                    // an absent main_mix on a bundle created without a switcher.
+                    let updated_project = match command {
+                        .SetDisplayOutput { .. } => {
+                            let next = session.project.clone()
+                            next.display_outputs = staged_show.display_outputs.clone()
+                            move next
+                        }
+                        .SetLogicalOutput { .. } | .DisableLogicalOutput { .. } => {
+                            let next = session.project.clone()
+                            next.logical_outputs = freemix.engine.saved_logical_outputs(staged_show)
+                                ?? fail CliFailure.domain("invalid logical output configuration")
+                            move next
+                        }
+                        _ => project_with_switcher(session.project, staged_show)?,
+                    }
                     let mutation = try {
                         freemix.persistence.append_project(
                             path,

@@ -5,7 +5,11 @@ namespace freemix_cli_main
 pub fn main() -> u8 needs { std.sys.Host } {
     // `std.os.args()` already excludes the program name.
     let args = std.os.args()
-    let outcome = if args.len() > 0 && args[0] == "remote" {
+    let outcome = if args.len() > 0 && args[0].starts_with("remote-") && routing_words(args[0][7..]).is_some() {
+        let remote = [args.get_cloned(1) ?? "", args[0][7..].clone()].to_vec()
+        for i in 2..args.len() { remote.push(args[i].clone()) }
+        provide { std.tasks.PoolTasks } { run_remote(remote) }
+    } else if args.len() > 0 && args[0] == "remote" {
         provide { std.tasks.PoolTasks } { run_remote(args[1..args.len()].to_vec()) }
     } else { run_cli(args) }
     if outcome.stdout.len() > 0u64 {
