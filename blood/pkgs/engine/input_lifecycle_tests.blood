@@ -4,6 +4,31 @@ priv fn close_row(input: freemix.types.InputId) -> EngineCommand {
     .SetInputLifecycle { edit: .SetClosed { input, closed: true } }
 }
 
+test "virtual alias: only a running alias on an open path keeps its paused movie clock moving" {
+    let show = movie()
+    show.media[0].provider_clock = false
+    let live = ok(show, .MediaControl { input: input5(), operation: .Play }).show
+    live.inputs[4].lifecycle.paused = true
+    live.inputs[2].saved_kind = .Some(.Alias { target: input4() })
+    live.inputs[3].saved_kind = .Some(.Alias { target: input5() })
+    live.inputs[3].lifecycle.paused = true
+    assert live.provider_running(input5()) && !live.provider_running(input3()) && live.input_held(input5())
+    let next = tick_frame(live, EngineRuntime.new(), 1, 33).show
+    assert next.media[0].playback.position().value == 1
+    next.inputs[2].lifecycle.paused = true
+    assert !next.provider_running(input5())
+    assert tick_frame(next, EngineRuntime.new(), 2, 66).show.media == next.media
+    next.inputs[2].lifecycle.paused = false
+    next.inputs[3].lifecycle.closed = true
+    assert !next.provider_running(input5())
+    next.inputs[3].lifecycle.closed = false
+    next.inputs[3].saved_kind = .Some(.Alias { target: input3() })
+    assert !next.provider_running(input5())
+    next.inputs[2].saved_kind = .Some(.Alias { target: input5() })
+    next.inputs[4].lifecycle.closed = true
+    assert !next.provider_running(input5())
+}
+
 test "lifecycle: a held movie does not tick, close drops transport and undo reopens held with a fresh generation" {
     let show = movie()
     let input = input5()

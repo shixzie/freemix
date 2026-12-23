@@ -8,8 +8,10 @@ fn apply_media_control(
 ) -> Result<(), freemix.command.Rejection> {
     let row = require_input_index(show, input)?
     check_input_open(show, input)?
-    // The input's own pause holds the reader whatever the transport says.
-    if show.inputs[row].lifecycle.paused && operation is .Play | .Restart | .Advance { .. } {
+    // A paused row still refuses local starts. A running alias can keep
+    // the shared list at speed, including its automatic item boundary.
+    if show.inputs[row].lifecycle.paused && (operation is .Play | .Restart ||
+        (operation is .Advance { .. } && !show.provider_running(input))) {
         return .Err(reject_conflict("input", "input_paused", "input ${input.value} is paused; resume the input first"))
     }
     if show.media_list_index(input) is .Some(i) {

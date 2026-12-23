@@ -11,6 +11,28 @@ pub fn ShowState.input_held(show: ShowState, input: freemix.types.InputId) -> bo
     show.inputs[i].lifecycle.state() != .Active
 }
 
+/// A lifecycle pause holds only this row. A running alias still needs the
+/// shared decoder or title clock, even through another paused alias. Closing
+/// any link severs that branch. Bound malformed cycles by the roster length.
+pub fn ShowState.provider_running(show: ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(i) = show.input_index(input) else { return false }
+    if show.inputs[i].lifecycle.closed || show.inputs[i].saved_kind is .Some(.Alias { .. }) { return false }
+    if !show.inputs[i].lifecycle.paused { return true }
+    for row in show.inputs {
+        if row.lifecycle.state() != .Active { continue }
+        let .Some(.Alias { target, .. }) = row.saved_kind else { continue }
+        let id = target
+        for _ in 0..show.inputs.len() {
+            if id == input { return true }
+            let .Some(j) = show.input_index(id) else { break }
+            if show.inputs[j].lifecycle.closed { break }
+            let .Some(.Alias { target: next, .. }) = show.inputs[j].saved_kind else { break }
+            id = next
+        }
+    }
+    false
+}
+
 priv fn layer_names_input(layer: freemix.model.Layer, input: freemix.types.InputId) -> bool {
     if layer.source is .Input { id } && id == input { return true }
     layer.key is .Some(key) && key.key_input() == .Some(input)

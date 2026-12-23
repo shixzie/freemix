@@ -332,7 +332,7 @@ pub fn tick_frame(
     let frame_ms = draft.frame_ms()
     let i = 0
     while i < draft.titles.len() {
-        if draft.input_held(draft.titles[i].input) {
+        if !draft.provider_running(draft.titles[i].input) {
             i += 1
             continue
         }
@@ -376,7 +376,7 @@ pub fn tick_frame(
     // 3. Media transports.
     let m = 0
     while m < draft.media.len() {
-        if draft.media[m].provider_clock || draft.input_held(draft.media[m].input) {
+        if draft.media[m].provider_clock || !draft.provider_running(draft.media[m].input) {
             m += 1
             continue
         }
