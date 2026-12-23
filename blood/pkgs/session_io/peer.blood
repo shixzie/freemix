@@ -1,0 +1,199 @@
+namespace freemix.session_io
+
+// "Bearer " + at most 256 visible ASCII bytes + CRLF.
+priv const AUTH_BYTES: u64 = 265
+
+priv struct Peer {
+    raw: i32
+    kind: Kind
+    started: u64
+    last_write: u64
+    limit: u64
+    rx: freemix.transport.TcpLineSplitter
+    pending: Vec<str>
+    next_line: u64
+    tx: freemix.transport.TcpOutboundBuffer
+    session: Option<u64>
+    cursor: Option<freemix.protocol.ResumeCursor>
+    vmix: freemix.api.VmixTcpSession
+    closing: bool
+    drop_now: bool
+    reason: freemix.server.CloseReason
+}
+
+priv fn new_peer(raw: i32, kind: Kind, limit: u64, now: u64) -> Peer {
+    let maximum = match kind {
+        .Control => AUTH_BYTES,
+        .Vmix => freemix.api.MAX_TCP_LINE_BYTES + 2,
+        .Http | .Status => freemix.api.MAX_HTTP_REQUEST_BYTES,
+    }
+    Peer {
+        raw, kind, started: now, last_write: now, limit,
+        rx: freemix.transport.TcpLineSplitter.with_max(maximum),
+        pending: [], next_line: 0,
+        tx: freemix.transport.TcpOutboundBuffer.new(),
+        session: .None, cursor: .None, vmix: freemix.api.VmixTcpSession.new(),
+        closing: false, drop_now: false, reason: .ClientDisconnect,
+    }
+}
+
+priv fn queue(mut peer: Peer, text: str, now: u64) -> bool {
+    if text.len() > peer.limit.saturating_sub(peer.tx.pending_len()) {
+        peer.reason = .SlowClient
+        return false
+    }
+    if peer.tx.is_empty() { peer.last_write = now }
+    peer.tx.push_line(text)
+    true
+}
+
+priv fn authenticate(mut peer: Peer, line: str, now: u64) -> bool
+    needs { freemix.api.TokenAuthenticator, freemix.server.SessionServer } {
+    let end = if std.text.ends_with(line, "\r\n") { line.len() - 2 } else { line.len() - 1 }
+    if end <= 7 || end > 263 || !std.text.starts_with(line, "Bearer ") { return false }
+    for i in 7..end {
+        let b = std.text.byte(line, i)
+        if b < 33 || b > 126 { return false }
+    }
+    let token = line[7..end].clone()
+    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return false }
+    let .Ok(grant) = (try freemix.server.SessionServer.connect(token, now)) else { return false }
+    peer.session = .Some(grant.session_id)
+    if grant.principal_id != caller.principal_id
+        || freemix.server.clamp_role(grant.max_role, caller.role) != grant.max_role {
+        peer.reason = .Revoked
+        return false
+    }
+    peer.rx.max_line_bytes = freemix.protocol.MAX_LINE_BYTES
+    true
+}
+
+priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> bool needs {
+    std.sys.Net, freemix.api.TokenAuthenticator, freemix.server.SessionServer, freemix.ingress.Authority,
+} {
+    let http_peer = peer.kind == .Http || peer.kind == .Status
+    if (http_peer || (peer.kind == .Control && peer.session is .None))
+        && now.saturating_sub(peer.started) >= 5_000 { return false }
+    // Never read ahead while an earlier receive still has work. A client
+    // can pipeline requests regardless of how TCP coalesces its writes.
+    if peer.pending.len() == 0 {
+        let room = peer.rx.remaining_room()
+        if room == 0 { return false }
+        let limit = if room > 4096 { 4096 } else { room }
+        let .Some(n) = read_socket(peer.raw, mut peer.rx.buffer, limit) else { return false }
+        if n == 0 { return true }
+        if http_peer { return http_input(mut peer, mut sequence, now) }
+        let .Ok(lines) = (try peer.rx.extract_lines()) else {
+            peer.reason = .ProtocolErrors
+            return false
+        }
+        peer.pending = lines
+        peer.next_line = 0
+    }
+    for _ in 0..8 {
+        let .Some(line) = peer.pending.get_cloned(peer.next_line) else { break }
+        peer.pending[peer.next_line] = ""
+        peer.next_line += 1
+        if peer.kind == .Vmix {
+            let .Some(caller) = config.trusted_vmix else { return false }
+            if !vmix_input(mut peer, line, caller, mut sequence, now) { return false }
+            if peer.closing { break }
+        } else if peer.session is .Some(id) {
+            let report = freemix.server.SessionServer.submit_client_line(id, line, now)
+            if report.state is .Closed || report.state is .Draining { break }
+        } else if !authenticate(mut peer, line, now) {
+            return false
+        }
+    }
+    if peer.next_line >= peer.pending.len() { peer.pending.clear() }
+    true
+}
+
+// Seed once from the actual handshake and replay records. The session's
+// current_revision may already include later pipelined command results.
+priv fn seed_cursor(mut peer: Peer, lines: Vec<str>) -> bool {
+    for line in lines {
+        let .Ok(message) = (try freemix.protocol.decode_server_line(line)) else { return false }
+        match message {
+            .HandshakeResponse(response) => {
+                match response.outcome {
+                    .Resume { cursor } => peer.cursor = .Some(cursor.clone()),
+                    .Snapshot { .. } => peer.cursor = .Some(freemix.protocol.ResumeCursor {
+                        server: response.server.clone(), revision: response.current_revision,
+                    }),
+                    .Rejected { .. } => (),
+                }
+            }
+            .DurableEventBatch(batch) => {
+                let .Some(previous) = peer.cursor.clone() else { return false }
+                if batch.cursor.server != previous.server
+                    || batch.cursor.revision != previous.revision.saturating_add(1) { return false }
+                peer.cursor = .Some(batch.cursor.clone())
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn drain(mut peer: Peer, id: u64, now: u64) -> bool needs { freemix.server.SessionServer } {
+    let batch = freemix.server.SessionServer.take_outbound(id)
+    if batch.closed {
+        peer.session = .None
+        peer.closing = true
+    }
+    if peer.cursor is .None && !seed_cursor(mut peer, batch.lines) { return false }
+    for line in batch.lines {
+        if !queue(mut peer, line, now) { return false }
+    }
+    true
+}
+
+// Peers are normally caught up together. Share the page for a common
+// cursor within this poll, keeping only one bounded page at a time.
+priv struct PageCache {
+    after: u64
+    page: Option<freemix.ingress.EventPage>
+}
+
+priv fn publish(mut peer: Peer, now: u64, mut cache: PageCache) -> bool
+    needs { freemix.server.SessionServer, freemix.ingress.Authority } {
+    if peer.closing { return true }
+    if peer.kind == .Vmix { return vmix_events(mut peer, now) }
+    let .Some(id) = peer.session else { return true }
+    if !drain(mut peer, id, now) { return false }
+    if peer.closing { return true }
+    let .Some(cursor) = peer.cursor.clone() else { return true }
+    if cache.page is .None || cache.after != cursor.revision {
+        let .Ok(fetched) = (try freemix.ingress.Authority.events_page(cursor.revision, 16)) else { return false }
+        cache.page = .Some(fetched)
+        cache.after = cursor.revision
+    }
+    let .Some(page) = cache.page else { return false }
+    // Disconnect on retention gaps. Reconnecting lets the authority select
+    // a fresh snapshot without exposing a discontinuous stream.
+    if page.available_from_revision > cursor.revision.saturating_add(1)
+        || page.latest_revision < cursor.revision {
+        peer.reason = .DurableOverflow
+        return false
+    }
+    let revision = cursor.revision
+    for batch in page.batches {
+        if batch.cursor.server != cursor.server || batch.cursor.revision != revision.saturating_add(1)
+            || batch.cursor.revision > page.latest_revision {
+            peer.reason = .AuthorityProtocolError
+            return false
+        }
+        let report = freemix.server.SessionServer.enqueue_message(
+            id, freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()), now,
+        )
+        if report.status != .Queued {
+            peer.reason = .DurableOverflow
+            return false
+        }
+        revision = batch.cursor.revision
+        peer.cursor = .Some(batch.cursor.clone())
+    }
+    if revision == cursor.revision { return revision == page.latest_revision }
+    drain(mut peer, id, now)
+}

@@ -1,0 +1,120 @@
+namespace freemix.session_io
+
+priv fn execute_function(
+    caller: freemix.ingress.CallerContext,
+    snapshot: freemix.protocol.SnapshotMessage,
+    state: freemix.api.VmixCompatState,
+    translation: freemix.api.VmixTranslation,
+    mut sequence: u64,
+    now: u64,
+) -> Result<(), str> needs { freemix.ingress.Authority } {
+    sequence += 1
+    let id = "vmix-${now}-${sequence}-${snapshot.revision}"
+    match (try freemix.api.execute_vmix_translation(caller, snapshot, state, translation, id)) {
+        .Ok(acks) => {
+            if acks.len() == 0 { return .Err("No command submitted") }
+            for ack in acks {
+                if !ack.accepted { return .Err("Command refused") }
+            }
+            .Ok(())
+        }
+        .Err(.Unsupported { .. }) => .Err("Unsupported function"),
+        .Err(.CommandRejected { .. }) => .Err("Command refused"),
+        .Err(_) => .Err("Command failed"),
+    }
+}
+
+priv fn vmix_input(
+    mut peer: Peer, line: str, caller: freemix.ingress.CallerContext, mut sequence: u64, now: u64,
+) -> bool needs { freemix.ingress.Authority } {
+    let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
+        return queue(mut peer, "ERROR Authority unavailable\r\n", now)
+    }
+    let state = freemix.api.snapshot_compat_state(snapshot)
+    let .Ok(reply) = (try peer.vmix.handle_line(line, state)) else { return false }
+    match reply {
+        .Respond { payload, close } => {
+            peer.closing = close
+            queue(mut peer, payload, now)
+        }
+        .Dispatch(translation) => {
+            let outcome = execute_function(caller, snapshot, state, translation, mut sequence, now)
+            let .Ok(payload) = (try peer.vmix.complete_function(outcome)) else { return false }
+            queue(mut peer, payload, now)
+        }
+    }
+}
+
+priv fn vmix_events(mut peer: Peer, now: u64) -> bool needs { freemix.ingress.Authority } {
+    if !peer.vmix.is_subscribed(.Tally) && !peer.vmix.is_subscribed(.Acts) { return true }
+    let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return false }
+    let events = peer.vmix.events(freemix.api.snapshot_compat_state(snapshot))
+    for line in events {
+        if !queue(mut peer, line, now) { return false }
+    }
+    true
+}
+
+priv fn http_input(mut peer: Peer, mut sequence: u64, now: u64) -> bool needs {
+    freemix.ingress.Authority, freemix.server.SessionServer, freemix.api.TokenAuthenticator,
+} {
+    let bytes = peer.rx.buffer.view_of()
+    if bytes.len() < 4 { return true }
+    for i in 3..bytes.len() {
+        if bytes[i - 3] == 13 && bytes[i - 2] == 10 && bytes[i - 1] == 13 && bytes[i] == 10 {
+            let .Ok(head) = (try peer.rx.buffer.to_str_range(0, i + 1)) else { return false }
+            let response = http_reply(peer.kind, head, mut sequence, now)
+            peer.rx.clear()
+            peer.closing = true
+            return queue(mut peer, response.raw(), now)
+        }
+    }
+    peer.rx.remaining_room() > 0
+}
+
+priv fn http_reply(kind: Kind, head: str, mut sequence: u64, now: u64) -> freemix.api.VmixHttpResponse
+    needs { freemix.ingress.Authority, freemix.server.SessionServer, freemix.api.TokenAuthenticator } {
+    let .Some(req) = freemix.api.parse_gateway_request(head) else {
+        return freemix.api.vmix_http_response(400, "Bad Request", "text/plain", "Bad request")
+    }
+    if req.method != "GET" {
+        return freemix.api.vmix_http_response(405, "Method Not Allowed", "text/plain", "GET only")
+    }
+    let missing = freemix.api.vmix_http_response(404, "Not Found", "text/plain", "Not found")
+    if kind == .Status {
+        let status = freemix.server.SessionServer.status()
+        let ok = match req.path {
+            "/health" => status.health is .Healthy,
+            "/ready" => status.readiness is .Ready,
+            _ => return missing,
+        }
+        let body = std.json.encode(status)
+        if ok { return freemix.api.vmix_http_response(200, "OK", "application/json", body) }
+        return freemix.api.vmix_http_response(503, "Service Unavailable", "application/json", body)
+    }
+    if req.path != "/api" && req.path != "/api/" { return missing }
+    let auth: Option<str> = .None
+    for h in req.headers {
+        if h.name == "authorization" {
+            if auth is .Some(_) || h.value.len() > 263 {
+                return freemix.api.vmix_http_response(400, "Bad Request", "text/plain", "Invalid header")
+            }
+            auth = .Some(h.value.clone())
+        }
+    }
+    let .Ok(caller) = (try freemix.api.require_caller(auth)) else {
+        return freemix.api.vmix_http_response(401, "Unauthorized", "text/plain", "Unauthorized")
+    }
+    let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else {
+        return freemix.api.vmix_http_response(503, "Service Unavailable", "text/plain", "Unavailable")
+    }
+    let state = freemix.api.snapshot_compat_state(snapshot)
+    let decision = freemix.api.route_vmix_http_head(head, state)
+    if decision is .Execute(translation) {
+        match execute_function(caller, snapshot, state, translation, mut sequence, now) {
+            .Ok(_) => return freemix.api.vmix_http_ok(),
+            .Err(message) => return freemix.api.vmix_http_error(message),
+        }
+    }
+    freemix.api.render_vmix_http_decision(decision, state, .None)
+}

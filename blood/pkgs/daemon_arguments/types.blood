@@ -154,6 +154,7 @@ pub fn DisplayOutputConfig.validate(config: DisplayOutputConfig) -> () fails { A
 pub struct DaemonConfig {
     pub project: str
     pub listen: std.sys.SocketAddr
+    pub control_listen: Option<std.sys.SocketAddr> = .None
     pub web_listen: Option<std.sys.SocketAddr>
     pub web: WebSettings
     pub status_listen: Option<std.sys.SocketAddr>
@@ -460,6 +461,7 @@ pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
     if config.web_listen is .Some(_) && config.once {
         fail ArgError { message: "--web-listen cannot be combined with --once" }
     }
+    validate_loopback_listener(config.control_listen, "--control-listen", true)?
     validate_loopback_listener(config.status_listen, "--status-listen", true)?
     validate_loopback_listener(config.vmix_listen, "--vmix-listen", true)?
     validate_loopback_listener(config.vmix_http_listen, "--vmix-http-listen", true)?

@@ -390,6 +390,11 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             let port = std.sys.SocketAddr.port(parser.config.listen)
             parser.config.listen = std.sys.SocketAddr.from_ip(ip, port)
             at = next
+        } else if name == "--control-listen" {
+            parser.seen_once("--control-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.control_listen = .Some(parse_socket_address(value, name)?)
+            at = next
         } else if name == "--web-listen" {
             parser.seen_once("--web-listen")?
             let (value, next) = next_value(args, at, inline, name, false)?
@@ -735,10 +740,11 @@ pub fn help_text() -> str {
     out.push("  freemixd help\n")
     out.push("  freemixd --version\n\n")
     out.push("Options:\n")
-    out.push("  --listen ADDR                  control listener (default 127.0.0.1:0; IPv6 [::1]:0)\n")
-    out.push("  --port N                       set the control listener port (0..=65535; 0 ephemeral)\n")
-    out.push("  --bind IP, --host IP           set the control listener address\n")
-    out.push("  --web-listen ADDR              WebSocket gateway and pairing pages\n")
+    out.push("  --listen ADDR                  loopback HTTP control and browser listener\n")
+    out.push("  --port N                       HTTP control port (1..=65535)\n")
+    out.push("  --bind IP, --host IP           set the HTTP control address\n")
+    out.push("  --control-listen ADDR          bearer-authenticated TCP protocol on 127.0.0.1\n")
+    out.push("  --web-listen ADDR              serve control and browser pages here instead\n")
     out.push("  --web-tls                      per-install local CA for the gateway\n")
     out.push("  --web-tls-cert PEM --web-tls-key PEM  operator certificate chain and key (aliases: --tls-cert, --tls-key)\n")
     out.push("  --web-state-dir DIR            gateway CA, certificate, and paired devices\n")
@@ -748,10 +754,10 @@ pub fn help_text() -> str {
     out.push("  --status-listen ADDR           loopback operator status listener\n")
     out.push("  --hls-listen ADDR              loopback HLS listener (requires --native-media)\n")
     out.push("  --live-lan-listen ADDR         LiveLAN viewer listener (requires --native-media)\n")
-    out.push("  --vmix-listen ADDR             loopback vMix TCP API\n")
-    out.push("  --vmix-http-listen ADDR        loopback vMix HTTP API\n")
-    out.push("  --vmix-port N                  vMix TCP API on 127.0.0.1:N\n")
-    out.push("  --once                         serve one control session and exit\n")
+    out.push("  --vmix-listen ADDR             trust all local processes as vMix TCP operators\n")
+    out.push("  --vmix-http-listen ADDR        loopback vMix HTTP API (bearer required)\n")
+    out.push("  --vmix-port N                  same trust as --vmix-listen 127.0.0.1:N\n")
+    out.push("  --once                         serve for one second, then checkpoint and exit\n")
     out.push("  --sim, --demo                  explicit simulated/demo mode (default without --native-media)\n")
     out.push("  --native-media                 opt into native media capture and encoding\n")
     out.push("  --headless                     refuse windowed display options\n")

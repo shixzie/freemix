@@ -1,0 +1,179 @@
+namespace freemix.session_io
+
+/// None disables a listener. Some(0) asks the OS for a free loopback port.
+@derive(Copy, Eq, Show)
+pub struct Ports {
+    pub control: Option<u16> = .None
+    pub vmix_tcp: Option<u16> = .None
+    pub vmix_http: Option<u16> = .None
+    pub status_http: Option<u16> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub ports: Ports
+    /// All local processes can act as this caller over vMix TCP. HTTP
+    /// instead authenticates each request using Authorization: Bearer.
+    pub trusted_vmix: Option<freemix.ingress.CallerContext> = .None
+    pub max_connections: u64 = 32
+    pub max_pending_bytes: u64 = 4_194_304
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenError {
+    InvalidConfig
+    Bind
+    Socket
+}
+
+/// Mount alongside SessionServer.Memory to use the same token authority
+/// for session admission and the socket's independent grant check.
+pub layer BearerRoles: freemix.server.RolePolicy needs { freemix.api.TokenAuthenticator } {
+    fn resolve(token: str) -> Option<freemix.server.RoleGrant> {
+        match freemix.api.TokenAuthenticator.authenticate(token) {
+            .Some(caller) => .Some(freemix.server.RoleGrant.new(caller.principal_id, caller.role)),
+            .None => .None,
+        }
+    }
+}
+
+/// The host marks SessionServer ready and supplies monotonic milliseconds.
+/// Use defer SessionIo.close() in the scope that successfully opens it.
+/// poll_once returns the number of remaining sockets across all listeners.
+/// Control clients send `Bearer <token>\n` (1–256 graphic ASCII bytes)
+/// before their normal protocol handshake. No extra success line is sent.
+/// Status exposes GET /health and /ready; vMix HTTP exposes GET /api/.
+pub service SessionIo {
+    fn open() -> Ports fails { OpenError }
+    fn poll_once(now_ms: u64) -> u64
+    fn close()
+}
+
+pub layer SessionIo.Live(config: Config): SessionIo needs {
+    std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority,
+    freemix.api.TokenAuthenticator,
+} {
+    let state: std.sync.Mutex<LoopState> = std.sync.Mutex.new(empty_loop())
+
+    fn open() -> Ports fails { OpenError } {
+        state.with_try { mut s => open_all(mut s, config)? }
+    }
+
+    fn poll_once(now_ms: u64) -> u64 {
+        state.with { mut s => poll_all(mut s, config, now_ms) }
+    }
+
+    fn close() {
+        state.with { mut s =>
+            close_listeners(mut s)
+            while s.peers.try_remove(0) is .Some(peer) {
+                release(peer, .ServerShutdown)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Control, Vmix, Http, Status }
+
+priv struct Listener {
+    raw: i32
+    kind: Kind
+    port: u16
+}
+
+priv struct LoopState {
+    ports: Ports
+    listeners: Vec<Listener>
+    peers: Vec<Peer>
+    sequence: u64
+}
+
+priv fn empty_loop() -> LoopState {
+    LoopState { ports: Ports {}, listeners: [], peers: [], sequence: 0 }
+}
+
+priv fn close_listeners(mut s: LoopState) needs { std.sys.Net } {
+    while s.listeners.try_remove(0) is .Some(listener) {
+        close_socket(listener.raw)
+    }
+    s.ports = Ports {}
+}
+
+priv fn mount(mut s: LoopState, kind: Kind, requested: Option<u16>) -> Option<u16>
+    needs { std.sys.Net } fails { OpenError } {
+    let .Some(port) = requested else { return .None }
+    let listener = listen_loopback(kind, port)?
+    let actual = listener.port
+    s.listeners.push(listener)
+    .Some(actual)
+}
+
+priv fn open_all(mut s: LoopState, config: Config) -> Ports needs { std.sys.Net } fails { OpenError } {
+    if s.listeners.len() > 0 { return s.ports }
+    let p = config.ports
+    if p == (Ports {}) || config.max_connections == 0 || config.max_connections > 256
+        || config.max_pending_bytes == 0 || config.max_pending_bytes > 16_777_216
+        || (p.vmix_tcp is .Some(_) && config.trusted_vmix is .None) {
+        fail OpenError.InvalidConfig
+    }
+    try {
+        let control = mount(mut s, .Control, p.control)?
+        let vmix_tcp = mount(mut s, .Vmix, p.vmix_tcp)?
+        let vmix_http = mount(mut s, .Http, p.vmix_http)?
+        let status_http = mount(mut s, .Status, p.status_http)?
+        s.ports = Ports { control, vmix_tcp, vmix_http, status_http }
+        s.ports
+    } catch {
+        error => {
+            close_listeners(mut s)
+            fail error
+        }
+    }
+}
+
+priv fn release(peer: Peer, reason: freemix.server.CloseReason)
+    needs { std.sys.Net, freemix.server.SessionServer } {
+    if peer.session is .Some(id) {
+        let _ = freemix.server.SessionServer.disconnect(id, reason)
+    }
+    close_socket(peer.raw)
+}
+
+priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
+    std.sys.Net, freemix.server.SessionServer, freemix.ingress.Authority,
+    freemix.api.TokenAuthenticator,
+} {
+    if s.listeners.len() == 0 { return 0 }
+    for listener in s.listeners {
+        for _ in 0..4 {
+            let .Some(raw) = accept_socket(listener.raw) else { break }
+            if s.peers.len() >= config.max_connections {
+                close_socket(raw)
+            } else {
+                s.peers.push(new_peer(raw, listener.kind, config.max_pending_bytes, now))
+            }
+        }
+    }
+    if s.ports.control is .Some(_) {
+        let _ = freemix.server.SessionServer.tick(now)
+    }
+    // Process all commands before broadcasting so earlier readers see
+    // changes from later sockets during the same poll.
+    for peer in mut s.peers {
+        if !peer.closing && !receive(mut peer, config, mut s.sequence, now) {
+            peer.drop_now = true
+        }
+    }
+    let kept: Vec<Peer> = []
+    let cache = PageCache { after: 0, page: .None }
+    while s.peers.try_remove(0) is .Some(peer) {
+        if !peer.drop_now && publish(mut peer, now, mut cache) && flush(mut peer, now) {
+            kept.push(peer)
+        } else {
+            release(peer, peer.reason)
+        }
+    }
+    s.peers = kept
+    s.peers.len()
+}

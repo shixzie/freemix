@@ -46,7 +46,7 @@ test "options: sim bind tokens and diagnostic stop flags resolve" {
         "--port",
         "8123",
         "--bind",
-        "0.0.0.0",
+        "127.0.0.2",
         "--sim",
         "--headless",
         "--token",
@@ -55,8 +55,8 @@ test "options: sim bind tokens and diagnostic stop flags resolve" {
         "--diagnostic-stop-after",
         "250ms",
     ]))?
-    assert opts.bind_addr == 0u32
-    assert opts.listen_text == "0.0.0.0:8123"
+    assert opts.bind_addr == 0x7f000002u32
+    assert opts.listen_text == "127.0.0.2:8123"
     assert opts.port == 8123u16
     assert opts.token == "ops-secret"
     assert opts.viewer_token == "ro-secret"
@@ -146,7 +146,7 @@ test "options: zero or invalid listener ports are refused" {
     assert std.text.contains(garbage, "invalid value for --port")
 }
 
-test "options: native media is refused honestly and unsupported listeners are reported" {
+test "options: native media and simulation modes are exclusive" {
     let native = opt_error(opt_strings([
         "serve",
         "show.freemix",
@@ -164,24 +164,21 @@ test "options: native media is refused honestly and unsupported listeners are re
         "--sim",
     ]))
     assert std.text.contains(sim_conflict, "--sim cannot be combined with --native-media")
-    let vmix = opt_error(opt_strings([
-        "serve",
-        "show.freemix",
-        "--port",
-        "8123",
-        "--vmix-port",
-        "9990",
-    ]))
-    assert std.text.contains(vmix, "vMix HTTP compatibility")
-    let status = opt_error(opt_strings([
-        "serve",
-        "show.freemix",
-        "--port",
-        "8123",
-        "--status-listen",
-        "127.0.0.1:9991",
-    ]))
-    assert std.text.contains(status, "--status-listen")
+}
+
+test "options: explicit loopback services refuse address changes and port collisions" {
+    let opts = opt_serve(opt_strings([
+        "serve", "show.freemix", "--port", "8123", "--control-listen", "127.0.0.1:9001",
+        "--vmix-port", "9990", "--vmix-http-listen", "127.0.0.1:0", "--status-listen", "127.0.0.1:0",
+    ]))?
+    assert opts.sessions.control == .Some(9001)
+    assert opts.sessions.vmix_tcp == .Some(9990)
+    assert opts.sessions.vmix_http == .Some(0)
+    assert opts.sessions.status_http == .Some(0)
+    assert opt_error(opt_strings(["serve", "a.freemix", "--port", "8000", "--vmix-port", "8000"])).contains("duplicate listener")
+    assert opt_error(opt_strings(["serve", "a.freemix", "--port", "8000", "--control-listen", "0.0.0.0:8001"])).contains("loopback")
+    assert opt_error(opt_strings(["serve", "a.freemix", "--port", "8000", "--status-listen", "[::1]:8001"])).contains("127.0.0.1")
+    assert opt_error(opt_strings(["serve", "a.freemix", "--port", "8000", "--bind", "0.0.0.0"])).contains("loopback-only")
 }
 
 test "options: token flags validate duplicates differences and grammar" {

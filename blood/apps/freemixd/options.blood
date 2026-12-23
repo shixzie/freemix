@@ -30,6 +30,7 @@ pub struct DaemonRuntimeOptions {
     /// IPv4 address in host byte order (matches `http.ServeOptions.addr`).
     pub bind_addr: u32
     pub port: u16
+    pub sessions: freemix.session_io.Ports
     pub token: str
     pub viewer_token: str
     pub sim_mode: bool
@@ -121,11 +122,42 @@ pub fn daemon_help_text() -> str {
     out.push("\nPure-Blood daemon additions:\n")
     out.push("  --token TOKEN                  operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
     out.push("  --viewer-token TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
-    out.push("\nThe HTTP control API (typed ControlApi routes plus vMix compatibility at /api and\n")
-    out.push("/vmix) is served on --listen/--port, or on --web-listen when --listen/--port has\n")
-    out.push("no nonzero port. Deterministic simulated engine operation is the only mode in\n")
-    out.push("this pure-Blood build; --native-media is refused honestly.\n")
+    out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
+    out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
+    out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
     out
+}
+
+priv fn loopback_port(name: str, address: Option<std.sys.SocketAddr>) -> Option<u16>
+    fails { freemix.daemon_arguments.ArgError } {
+    let .Some(addr) = address else { return .None }
+    let port = std.sys.SocketAddr.port(addr)
+    if addr != std.sys.SocketAddr.localhost(port) {
+        fail freemix.daemon_arguments.ArgError { message: "${name} requires 127.0.0.1" }
+    }
+    .Some(port)
+}
+
+priv fn session_ports(config: freemix.daemon_arguments.DaemonConfig, http_port: u16)
+    -> freemix.session_io.Ports fails { freemix.daemon_arguments.ArgError } {
+    let ports = freemix.session_io.Ports {
+        control: loopback_port("--control-listen", config.control_listen)?,
+        vmix_tcp: loopback_port("--vmix-listen", config.vmix_listen)?,
+        vmix_http: loopback_port("--vmix-http-listen", config.vmix_http_listen)?,
+        status_http: loopback_port("--status-listen", config.status_listen)?,
+    }
+    let used = [http_port].to_vec()
+    for requested in [ports.control, ports.vmix_tcp, ports.vmix_http, ports.status_http] {
+        if requested is .Some(port) && port != 0 {
+            for previous in used {
+                if previous == port {
+                    fail freemix.daemon_arguments.ArgError { message: "duplicate listener port: ${port}" }
+                }
+            }
+            used.push(port)
+        }
+    }
+    ports
 }
 
 priv fn resolve_serve(
@@ -141,21 +173,6 @@ priv fn resolve_serve(
     if config.native_media {
         fail freemix.daemon_arguments.ArgError {
             message: "native media requires native providers not enabled in this pure-Blood build"
-        }
-    }
-    if config.status_listen is .Some(_) {
-        fail freemix.daemon_arguments.ArgError {
-            message: "--status-listen is not mounted by the pure-Blood HTTP control daemon"
-        }
-    }
-    if config.vmix_listen is .Some(_) {
-        fail freemix.daemon_arguments.ArgError {
-            message: "--vmix-listen/--vmix-port TCP API is not mounted; vMix HTTP compatibility is served at /api and /vmix on the control listener"
-        }
-    }
-    if config.vmix_http_listen is .Some(_) {
-        fail freemix.daemon_arguments.ArgError {
-            message: "--vmix-http-listen is not mounted; vMix HTTP compatibility is served at /api and /vmix on the control listener"
         }
     }
     if config.recover_to_checkpoint {
@@ -190,6 +207,12 @@ priv fn resolve_serve(
         }
     }
     let port = std.sys.SocketAddr.port(listener_addr.clone())
+    if !freemix.daemon_arguments.addr_is_loopback(listener_addr) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "plain HTTP control is loopback-only; use --web-listen with TLS for LAN access"
+        }
+    }
+    let sessions = session_ports(config, port)?
     let bind_addr: u32 = match std.sys.SocketAddr.ip(listener_addr.clone()) {
         .V4(v4) => {
             let octets = v4.octets()
@@ -234,6 +257,7 @@ priv fn resolve_serve(
         listen_text: std.sys.SocketAddr.text(listener_addr)
         bind_addr
         port
+        sessions
         token
         viewer_token
         sim_mode: true

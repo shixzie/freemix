@@ -11,6 +11,8 @@ Package {
         Dep { name: "freemix.engine" }
         Dep { name: "freemix.control" }
         Dep { name: "freemix.auth" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.daemon_arguments" }
         Dep { name: "timeline", source: .Blood }

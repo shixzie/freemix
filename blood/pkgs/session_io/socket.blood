@@ -1,0 +1,69 @@
+namespace freemix.session_io
+
+// Only LoopState retains descriptors between calls. Restore the linear
+// handle for each Net operation and consume it on every exit path.
+priv fn close_socket(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn listen_loopback(kind: Kind, port: u16) -> Listener needs { std.sys.Net } fails { OpenError } {
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 }
+    let fd: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options)) {
+        .Ok(value) => value,
+        .Err(_) => fail OpenError.Bind,
+    }
+    let actual: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.Some(std.sys.Net.local_port(fd)?)
+    } catch { _ => Option.None }
+    match actual {
+        .Some(bound) => Listener { raw: std.os.into_raw(move fd), kind, port: bound },
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            fail OpenError.Socket
+        }
+    }
+}
+
+priv fn accept_socket(raw: i32) -> Option<i32> needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw)
+    let result: Option<i32> = try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        Option.Some(std.os.into_raw(move fd))
+    } catch { _ => Option.None }
+    let _ = std.os.into_raw(move listener)
+    result
+}
+
+// None means fatal I/O or EOF; Some(0) means retry at the next poll.
+priv fn progress(result: Result<u64, std.sys.IoError>) -> Option<u64> {
+    match result {
+        .Ok(0) => .None,
+        .Ok(n) => .Some(n),
+        .Err(std.sys.IoError { kind, .. }) => if kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+priv fn read_socket(raw: i32, mut buffer: std.bytes.Bytes, room: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.recv_upto(fd, mut buffer, room)
+    let _ = std.os.into_raw(move fd)
+    progress(result)
+}
+
+priv fn flush(mut peer: Peer, now: u64) -> bool needs { std.sys.Net } {
+    if !peer.tx.is_empty() {
+        let fd = std.os.from_raw(peer.raw)
+        let result = try std.sys.Net.send_from(fd, peer.tx.pending, 0)
+        let _ = std.os.into_raw(move fd)
+        let .Some(n) = progress(result) else { return false }
+        if n > 0 {
+            peer.tx.advance(n)
+            peer.last_write = now
+        } else if now.saturating_sub(peer.last_write) >= 5_000 {
+            peer.reason = .SlowClient
+            return false
+        }
+    }
+    !peer.closing || !peer.tx.is_empty()
+}

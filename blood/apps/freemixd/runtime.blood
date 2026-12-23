@@ -117,6 +117,38 @@ pub fn serve_options_for(options: DaemonRuntimeOptions) -> http.ServerConfig {
     }
 }
 
+/// Legacy vMix TCP has no bearer header. Give it its own principal, only
+/// when a local operator explicitly enables that listener.
+priv fn socket_config(ports: freemix.session_io.Ports) -> freemix.session_io.Config {
+    let trusted: Option<freemix.ingress.CallerContext> = if ports.vmix_tcp is .Some(_) {
+        .Some(freemix.ingress.CallerContext { principal_id: 3, session_id: 3, role: .Operator })
+    } else {
+        .None
+    }
+    freemix.session_io.Config { ports, trusted_vmix: trusted }
+}
+
+priv fn start_sockets(ports: freemix.session_io.Ports)
+    needs { freemix.server.SessionServer, freemix.session_io.SessionIo, std.sys.Stdio }
+    fails { freemix.session_io.OpenError, freemix.server.StatusTransitionError } {
+    if ports != (freemix.session_io.Ports {}) {
+        let bound = freemix.session_io.SessionIo.open()?
+        if bound.control is .Some(port) { std.sys.Stdio.eprintln("freemixd: control TCP 127.0.0.1:${port} (bearer required)") }
+        if bound.status_http is .Some(port) { std.sys.Stdio.eprintln("freemixd: status HTTP 127.0.0.1:${port}") }
+        if bound.vmix_http is .Some(port) { std.sys.Stdio.eprintln("freemixd: vMix HTTP 127.0.0.1:${port} (bearer required)") }
+        if bound.vmix_tcp is .Some(port) { std.sys.Stdio.eprintln("freemixd: vMix TCP 127.0.0.1:${port} trusts all local processes as operators") }
+    }
+    let _ = freemix.server.SessionServer.mark_ready()?
+}
+
+priv layer SessionTicker: http.Ticker needs { http.Ticker, freemix.session_io.SessionIo } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue { let _ = freemix.session_io.SessionIo.poll_once(now_ms) }
+        action
+    }
+}
+
 /// Limit the amount of work between socket dispatches. After a stall, retain
 /// the most recent due frames and skip the older deadlines. The next deadline
 /// is always derived from the original timebase, including for fractional fps.

@@ -1,0 +1,313 @@
+namespace freemix.session_io
+
+priv fn caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 7, session_id: 42, role }
+}
+
+priv fn bindings() -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: "operator", caller: caller(.Operator) },
+        freemix.api.TokenBinding { token: "viewer", caller: caller(.Viewer) },
+    ].to_vec()
+}
+
+priv fn hello(cursor: Option<freemix.protocol.ResumeCursor>) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Operator, resume_cursor: cursor.clone(),
+    }))?
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    std.sys.Net.send(fd, bytes.view_of())?
+}
+
+priv fn collect(fd: std.os.Fd, now: u64, count: u64) -> Vec<str>
+    needs { std.sys.Net, SessionIo } fails { std.sys.IoError, freemix.transport.TcpFramingError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let rx = freemix.transport.TcpLineSplitter.new()
+    let lines: Vec<str> = []
+    for _ in 0..500 {
+        let _ = SessionIo.poll_once(now)
+        let result = try std.sys.Net.recv_upto(fd, mut rx.buffer, 4096)
+        match progress(result) {
+            .Some(0) => continue,
+            .None => break,
+            .Some(_) => {
+                let more = rx.extract_lines()?
+                for line in more { lines.push(line.clone()) }
+                if lines.len() >= count { break }
+            }
+        }
+    }
+    lines
+}
+
+test "bearer before handshake, role ceiling, command fan-out and resume over real loopback" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        assert SessionIo.open()? == ports
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let viewer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move viewer)
+        send_text(viewer, "Bear")?
+        let _ = SessionIo.poll_once(0)
+        assert freemix.server.SessionServer.session_count() == 0
+        let handshake = hello(.None)?
+        send_text(viewer, "er viewer\r\n${handshake}")?
+        let first = collect(viewer, 1, 2)?
+        assert first.len() == 2
+        match freemix.protocol.decode_server_line(first[0])? {
+            .HandshakeResponse(r) => assert r.granted_role == .Viewer,
+            _ => assert false,
+        }
+        assert freemix.protocol.decode_server_line(first[1])? is .Snapshot(_)
+        let operator = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move operator)
+        let cut = freemix.protocol.encode_client_line(.Command(freemix.protocol.CommandMessage {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "cut1", idempotency_key: "cut1",
+            payload: .Cut, expected_revision: .None, deadline_ms: .None,
+        }))?
+        send_text(operator, "Bearer operator\n${handshake}${cut}")?
+        let own = collect(operator, 2, 4)?
+        assert own.len() == 4
+        assert freemix.ingress.Authority.snapshot()?.revision == 1
+        assert freemix.protocol.decode_server_line(own[3])? is .DurableEventBatch(_)
+        let fanout = collect(viewer, 3, 1)?
+        assert fanout.len() == 1
+        assert fanout[0] == own[3]
+        let resume = hello(.Some(freemix.protocol.ResumeCursor {
+            server: freemix.control.ControlConfig.default_server(), revision: 0,
+        }))?
+        let third = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move third)
+        send_text(third, "Bearer viewer\n${resume}")?
+        let replay = collect(third, 4, 2)?
+        assert replay.len() == 2
+        assert replay[1] == own[3]
+        let pulse = collect(third, 5_005, 1)?
+        assert pulse.len() == 1
+        assert freemix.protocol.decode_server_line(pulse[0])? is .Heartbeat(_)
+        let ack = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+            freemix.protocol.HeartbeatAcknowledgementMessage {
+                server: freemix.control.ControlConfig.default_server(), heartbeat_sequence: 1,
+                received_at_ms: 5_006,
+            },
+        ))?
+        send_text(third, ack)?
+        for _ in 0..32 { let _ = SessionIo.poll_once(5_006) }
+        assert freemix.server.SessionServer.metrics().heartbeats_acknowledged_total == 1
+        assert SessionIo.poll_once(15_005) == 1
+        assert freemix.server.SessionServer.active_session_count() == 1
+        SessionIo.close()
+        assert freemix.server.SessionServer.session_count() == 0
+        assert SessionIo.poll_once(20_000) == 0
+    }
+}
+
+test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes and releases EOF" {
+    let config = Config { ports: Ports { control: .Some(0) }, max_connections: 1, max_pending_bytes: 16 }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let handshake = hello(.None)?
+        let long = "Bearer ".clone()
+        for _ in 0..258 { long.push("x") }
+        let invalid: Vec<str> = [handshake.clone(), "Bearer wrong\n", "Bearer viewer \n", long]
+        for text in invalid {
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            send_text(fd, text)?
+            for _ in 0..32 { let _ = SessionIo.poll_once(0) }
+            assert SessionIo.poll_once(1) == 0
+            assert freemix.server.SessionServer.session_count() == 0
+        }
+        let idle = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move idle)
+        assert SessionIo.poll_once(2) == 1
+        let excess = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move excess)
+        assert SessionIo.poll_once(3) == 1
+        assert SessionIo.poll_once(5_002) == 0
+        let eof = std.sys.Net.connect(addr, .None)?
+        let sent = try send_text(eof, "Bearer operator\n")
+        std.sys.Net.close_quiet(move eof)
+        assert sent is .Ok(_)
+        for _ in 0..32 { let _ = SessionIo.poll_once(5_003) }
+        assert freemix.server.SessionServer.session_count() == 0
+        let slow = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move slow)
+        send_text(slow, "Bearer viewer\n${handshake}")?
+        for _ in 0..32 { let _ = SessionIo.poll_once(5_004) }
+        assert SessionIo.poll_once(5_005) == 0
+        assert freemix.server.SessionServer.session_count() == 0
+        assert freemix.server.SessionServer.metrics().handshakes_total == 1
+    }
+}
+
+test "vMix execution, subscriptions, refusal and quit on dedicated sockets" {
+    let config = Config {
+        ports: Ports { vmix_tcp: .Some(0), vmix_http: .Some(0), status_http: .Some(0) },
+        trusted_vmix: .Some(caller(.Operator)),
+    }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let tcp = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.vmix_tcp ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move tcp)
+        send_text(tcp, "SUBSCRIBE TALLY\r\nFUNCTION Cut\r\nFUNCTION Nope\r\n")?
+        let replies = collect(tcp, 0, 4)?
+        assert replies.len() == 4
+        assert replies[0] == "SUBSCRIBE OK TALLY\r\n"
+        assert replies[1] == "FUNCTION OK Completed\r\n"
+        assert std.text.starts_with(replies[2], "FUNCTION ER ")
+        assert std.text.starts_with(replies[3], "TALLY OK ")
+        assert freemix.ingress.Authority.snapshot()?.revision == 1
+        let addr = std.sys.SocketAddr.localhost(ports.vmix_http ?? 0)
+        let unauth = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move unauth)
+        let request = "GET /api/?Function=Cut HTTP/1.1\r\nHost: localhost\r\n"
+        send_text(unauth, "${request}\r\n")?
+        let denied = collect(unauth, 1, 1)?
+        assert denied[0] == "HTTP/1.1 401 Unauthorized\r\n"
+        assert freemix.ingress.Authority.snapshot()?.revision == 1
+        let web = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move web)
+        send_text(web, "${request}Authorization: Bearer operator\r\n\r\n")?
+        let ok = collect(web, 2, 1)?
+        assert ok[0] == "HTTP/1.1 200 OK\r\n"
+        assert freemix.ingress.Authority.snapshot()?.revision == 2
+        let changed = collect(tcp, 3, 1)?
+        assert std.text.starts_with(changed[0], "TALLY OK ")
+        assert changed[0] != replies[3]
+        let status = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.status_http ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move status)
+        send_text(status, "GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        let ready = collect(status, 4, 1)?
+        assert ready[0] == "HTTP/1.1 200 OK\r\n"
+        send_text(tcp, "QUIT\r\nFUNCTION Cut\r\n")?
+        let bye = collect(tcp, 5, 1)?
+        assert bye[0] == "QUIT OK Bye\r\n"
+        assert SessionIo.poll_once(6) == 0
+        assert freemix.ingress.Authority.snapshot()?.revision == 2
+    }
+}
+
+test "vMix TCP needs explicit trust and reports viewer refusal" {
+    let ports = Ports { vmix_tcp: .Some(0) }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.SessionServer.Memory,
+    } {
+        provide { SessionIo.Live(Config { ports }) } {
+            assert (try SessionIo.open()) is .Err(.InvalidConfig)
+        }
+        let config = Config { ports, trusted_vmix: .Some(caller(.Viewer)) }
+        provide { SessionIo.Live(config) } {
+            let bound = SessionIo.open()?
+            defer SessionIo.close()
+            let tcp = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
+            defer std.sys.Net.close_quiet(move tcp)
+            send_text(tcp, "FUNCTION Cut\r\n")?
+            let lines = collect(tcp, 1, 1)?
+            assert lines.len() == 1
+            assert std.text.starts_with(lines[0], "FUNCTION ER ")
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+        }
+    }
+}
+
+test "resume continues beyond authority handshake page without duplicates or missing revisions" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let total = freemix.control.CONTROL_MAX_PAGE_BATCHES + 17
+        for i in 0..total {
+            let ack = freemix.api.submit_api_command(caller(.Operator), .Cut, "cut-${i}", .None)?
+            assert ack.revision == i + 1
+        }
+        let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
+        let fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let resume = hello(.Some(freemix.protocol.ResumeCursor {
+            server: freemix.control.ControlConfig.default_server(), revision: 0,
+        }))?
+        send_text(fd, "Bearer viewer\n${resume}")?
+        let lines = collect(fd, 1, total + 1)?
+        assert lines.len() == total + 1
+        for i in 1..=total {
+            match freemix.protocol.decode_server_line(lines[i])? {
+                .DurableEventBatch(b) => assert b.cursor.revision == i,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "a bind conflict rolls back earlier listeners and allows retry" {
+    provide {
+        std.sys.Net.Live, freemix.ingress.Authority.Unavailable, freemix.api.TokenAuthenticator.DenyAll,
+        BearerRoles, freemix.server.SessionServer.Memory,
+    } {
+        let busy = listen_loopback(.Status, 0)?
+        let config = Config { ports: Ports { control: .Some(0), status_http: .Some(busy.port) } }
+        provide { SessionIo.Live(config) } {
+            let failed = try SessionIo.open()
+            close_socket(busy.raw)
+            assert failed is .Err(.Bind)
+            let ports = SessionIo.open()?
+            defer SessionIo.close()
+            assert ports.status_http == .Some(busy.port)
+            assert (ports.control ?? 0) != 0
+        }
+    }
+}
+
+test "a more permissive session policy cannot elevate the authenticated caller" {
+    let entry = freemix.server.RoleTokenEntry.new("viewer", 7, .Admin)
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), freemix.server.RolePolicy.Fixed(entry),
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let line = hello(.None)?
+        send_text(fd, "Bearer viewer\n${line}")?
+        let lines = collect(fd, 1, 1)?
+        assert lines.len() == 0
+        assert freemix.server.SessionServer.metrics().handshakes_total == 0
+        assert freemix.server.SessionServer.session_count() == 0
+        assert SessionIo.poll_once(2) == 0
+    }
+}

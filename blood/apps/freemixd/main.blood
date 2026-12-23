@@ -83,7 +83,6 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             return 1u8
         },
     }
-    std.sys.Stdio.eprintln("freemixd: serving HTTP ControlApi + vMix compatibility on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
     let rate = core.project_template.settings.frame_rate
     let timebase = try { timeline.Timebase.new(rate.num, rate.den)? } catch {
         _ => {
@@ -100,23 +99,36 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             freemix.api.TokenAuthenticator.Memory(auth_bindings(options.clone())),
             freemix.api.ControlApiLive,
             freemix.api.ControlApi.App,
+            freemix.session_io.BearerRoles,
+            freemix.server.SessionServer.Memory,
+            freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
         } {
             let serve_options = serve_options_for(options.clone())
             let served: Result<(), str> = try {
                 let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
                 defer { watcher.close() ?? () }
+                defer freemix.session_io.SessionIo.close()
+                start_sockets(options.sessions)?
+                defer { let _ = try freemix.server.SessionServer.begin_draining() }
                 let (server, handle) = http.BoundServer.bind(move serve_options)?
                 defer { handle.release() }
+                std.sys.Stdio.eprintln("freemixd: serving HTTP on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
                 let started_ms = std.sys.Clock.now() / 1_000_000
                 provide {
                     http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
                     DaemonTicker(timebase, started_ms, options.stop_after_ms),
                 } {
-                    server.run_on_signals(watcher)?
+                    provide { SessionTicker } {
+                        server.run_on_signals(watcher)?
+                    }
                 }
                 Result.Ok(())
             } catch {
                 std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
+                freemix.session_io.OpenError.Bind => Result.Err("could not bind a requested TCP, status or vMix listener"),
+                freemix.session_io.OpenError.InvalidConfig => Result.Err("invalid socket configuration"),
+                freemix.session_io.OpenError.Socket => Result.Err("could not initialize a socket"),
+                freemix.server.StatusTransitionError { .. } => Result.Err("session server could not become ready"),
                 http.RouteConflict.Duplicate { .. }
                     | http.RouteConflict.AmbiguousParam { .. }
                     | http.RouteConflict.AmbiguousAffix { .. }
