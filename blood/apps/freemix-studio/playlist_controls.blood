@@ -1,0 +1,129 @@
+namespace freemix_studio_main
+
+priv const PL_START: i64 = 101
+priv const PL_PAUSE: i64 = 102
+priv const PL_PREVIOUS: i64 = 103
+priv const PL_NEXT: i64 = 104
+priv const PL_JUMP: i64 = 105
+priv const PL_STOP: i64 = 106
+priv const PL_SAVE: i64 = 107
+priv const PL_UP: i64 = 108
+priv const PL_DOWN: i64 = 109
+priv const PL_REMOVE: i64 = 110
+priv const PL_LOOP: i64 = 111
+priv const PL_RELOAD: i64 = 112
+
+priv fn sheet_index(p: freemix.protocol.PlaylistStatus, id: u64) -> Option<u64> {
+    for i in 0..p.entries.len() { if p.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn vacant_entry(p: freemix.protocol.PlaylistStatus) -> u64 {
+    let used: [bool; 258] = [false; 258]
+    for row in p.entries { if row.id < 258 { used[row.id] = true } }
+    for i in 1..258 { if !used[i] { return i } }
+    0
+}
+
+priv fn playlist_idle(p: freemix.protocol.PlaylistStatus) -> bool {
+    p.state is .Stopped | .Finished { .. }
+}
+
+priv fn playlist_time(frames: u64, rate: freemix.types.FrameRate) -> str {
+    if rate.num == 0 || rate.den == 0 { return "${frames} frames" }
+    let ticks = frames.saturating_mul(rate.den)
+    let seconds = ticks / rate.num + (if ticks % rate.num == 0 { 0u64 } else { 1u64 })
+    let s = seconds % 60
+    let pad = if s < 10 { "0" } else { "" }
+    "${seconds / 60}:${pad}${s}  ·  ${frames} frames"
+}
+
+priv fn playlist_summary(p: freemix.protocol.PlaylistStatus, frame: u64, rate: freemix.types.FrameRate) -> str {
+    let pos = freemix.routing.playlist_position(p, frame)
+    match p.state {
+        .Stopped => "Stopped",
+        .Finished { last } => if last is .Some(id) { "Finished after entry ${id}" } else { "Finished" },
+        .Armed { .. } => "Armed   ·   Starts in ${playlist_time(pos.starts_in ?? 0, rate)}",
+        .Playing { take, .. } | .Paused { take, .. } => {
+            let phase = if p.state is .Paused { .. } { "Paused" } else { "Playing" }
+            let remaining = if pos.remaining is .Some(n) { "${playlist_time(n, rate)} left" } else { "Movie end trigger" }
+            "${phase}   ·   Take ${take}   ·   ${remaining}"
+        }
+    }
+}
+
+/// Manual Next and Previous ignore repeat-one. Only automatic boundaries
+/// repeat a single row. The authority checks the chosen destination again.
+priv fn playlist_transport(view: freemix.studio_admin.OutputView, tag: i64, chosen: u64,
+    start: Option<freemix.protocol.PlaylistStart>, from_selection: bool) -> Option<freemix.protocol.PlaylistOperation> {
+    if !view.online || view.busy || !view.can_take_mix { return .None }
+    let p = view.playlist
+    let idle = playlist_idle(p)
+    let enabled = p.entry(chosen) is .Some(e) && e.enabled
+    if tag == PL_STOP && !idle { return .Some(.Stop) }
+    if tag == PL_START && idle && (p.entries.any { e => e.enabled }) {
+        let .Some(at) = start else { return .None }
+        if from_selection && !enabled { return .None }
+        let now = std.num.max(view.mix_frame.saturating_add(1), p.frame)
+        let target = match at { .Now => now, .After { frames } => now.saturating_add(frames), .At { frame } => frame }
+        if target > freemix.protocol.MAX_PLAYLIST_FRAME || target < now || (view.main_mix_busy && target == now) {
+            return .None
+        }
+        return .Some(.Start { at, from: if from_selection { .Some(chosen) } else { .None } })
+    }
+    let entry = match p.state {
+        .Playing { entry, .. } | .Paused { entry, .. } => entry,
+        _ => return .None,
+    }
+    if tag == PL_PAUSE {
+        if p.state is .Paused { .. } { return .Some(.Resume) }
+        return .Some(.Pause)
+    }
+    if view.main_mix_busy { return .None }
+    if tag == PL_JUMP && enabled { return .Some(.Jump { entry: chosen }) }
+    let .Some(i) = sheet_index(p, entry) else { return .None }
+    let wrap = p.loop_mode == .All
+    if tag == PL_NEXT && (wrap || (p.entries[i+1..].any { row => row.enabled })) { return .Some(.Next) }
+    if tag == PL_PREVIOUS && (wrap || (p.entries[0..i].any { row => row.enabled })) { return .Some(.Previous) }
+    .None
+}
+
+/// No local draft ever becomes an airing. Every edit submits a checked,
+/// complete replacement of the inspected list, preserving all untouched IDs.
+priv fn playlist_change(view: freemix.studio_admin.OutputView, revision: u64, tag: i64, chosen: u64,
+    draft: Option<freemix.protocol.WirePlaylistEntry>, mode: freemix.protocol.PlaylistLoop)
+    -> Option<freemix.protocol.PlaylistOperation> {
+    let p = view.playlist
+    if !view.online || view.busy || view.edit_refusal.is_some() || !playlist_idle(p) || view.revision != revision {
+        return .None
+    }
+    let entries = p.entries.clone()
+    let loop_mode = p.loop_mode
+    if tag == PL_LOOP {
+        if mode == loop_mode { return .None }
+        loop_mode = mode
+    } else if tag == PL_SAVE {
+        let .Some(row) = draft else { return .None }
+        if !(view.inputs.any { src => src.id == row.input.value && (!row.follow_media || src.movie) }) { return .None }
+        loop_mode = mode
+        if chosen == 0 {
+            if entries.len() >= freemix.protocol.MAX_LIST_ITEMS { return .None }
+            entries.push(row)
+        } else {
+            let .Some(i) = sheet_index(p, chosen) else { return .None }
+            if row == entries[i] && mode == p.loop_mode { return .None }
+            entries[i] = row
+        }
+    } else {
+        let .Some(i) = sheet_index(p, chosen) else { return .None }
+        if tag == PL_REMOVE { let _ = entries.try_remove(i) }
+        else {
+            let j = if tag == PL_UP && i > 0 { i-1 } else if tag == PL_DOWN && i+1 < entries.len() { i+1 }
+                else { return .None }
+            entries[i] = p.entries[j]
+            entries[j] = p.entries[i]
+        }
+    }
+    if (try freemix.protocol.validate_playlist_entries(entries)).is_err() { return .None }
+    .Some(.Set { loop_mode, entries })
+}

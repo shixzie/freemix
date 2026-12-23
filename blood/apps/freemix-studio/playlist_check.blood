@@ -1,0 +1,86 @@
+namespace freemix_studio_main
+
+priv fn playlist_check_view() -> freemix.studio_admin.OutputView {
+    let view = mix_check_view()
+    view.inputs[2].movie = true
+    view.mix_frame = 45
+    view.playlist.entries = [
+        freemix.protocol.WirePlaylistEntry { id: 20, input: freemix.protocol.WireInputId { value: 1 }, duration_frames: 61 },
+        freemix.protocol.WirePlaylistEntry { id: 21, input: freemix.protocol.WireInputId { value: 2 }, duration_frames: 15, enabled: false },
+        freemix.protocol.WirePlaylistEntry { id: 9, input: freemix.protocol.WireInputId { value: 5000000000 },
+            duration_frames: 70, follow_media: true, effect: .Stinger { slot: 8 }, transition_frames: 27 },
+    ]
+    move view
+}
+
+/// Exercise AppKit actions without connecting the private board to any
+/// transport. A live snapshot must never take an entry or save a test edit.
+priv fn check_playlist_page() -> bool needs { OutputKit } fails { OutputsError } {
+    let b = build_board()?
+    defer OutputKit.release(b.win)
+    let view = playlist_check_view()
+    OutputKit.choose(b.pages, 4)
+    let _ = take_input(mut b, view, 1)
+    paint_board(mut b, view, 2)
+    if b.page != .Playlist || b.sheet.loaded != 20 || !OutputKit.enabled(b.sheet.buttons[0]) { return false }
+    if OutputKit.enabled(b.sheet.buttons[7]) || OutputKit.enabled(b.sheet.media) { return false }
+    pick_value(b.sheet.selection, 9)
+    paint_board(mut b, view, 3)
+    if selected(b.sheet.source) != .Some(5000000000) || OutputKit.state(b.sheet.media) != 1 { return false }
+    if selected(b.sheet.effect) != .Some(.Stinger { slot: 8 }) || field_text(b.sheet.fade) != "27" { return false }
+    OutputKit.choose(b.sheet.when, 2)
+    OutputKit.set_text(b.sheet.offset, words("43"))
+    paint_board(mut b, view, 4)
+    if OutputKit.enabled(b.sheet.buttons[0]) { return false }
+    OutputKit.set_text(b.sheet.offset, words("88"))
+    OutputKit.set_state(b.sheet.from, 1)
+    paint_board(mut b, view, 5)
+    OutputKit.click(b.sheet.buttons[0], .None)
+    let start = take_input(mut b, view, 6)
+    if start.actions.len() != 1 { return false }
+    if !(start.actions[0] is .Playlist { revision: 9, operation: .Start { at: .At { frame: 88 }, from: .Some(9) } }) { return false }
+    OutputKit.set_text(b.sheet.length, words("19"))
+    paint_board(mut b, view, 7)
+    if OutputKit.enabled(b.sheet.buttons[6]) { return false }
+    OutputKit.set_text(b.sheet.length, words("42"))
+    paint_board(mut b, view, 8)
+    if !OutputKit.enabled(b.sheet.buttons[6]) || OutputKit.enabled(b.sheet.buttons[9]) { return false }
+    view.revision = 10
+    paint_board(mut b, view, 9)
+    if OutputKit.enabled(b.sheet.buttons[6]) || field_text(b.sheet.length) != "42" { return false }
+    OutputKit.click(b.sheet.buttons[11], .None)
+    let _ = take_input(mut b, view, 10)
+    paint_board(mut b, view, 11)
+    if field_text(b.sheet.length) != "70" { return false }
+    OutputKit.click(b.sheet.buttons[9], .None)
+    if !take_input(mut b, view, 12).actions.is_empty() { return false }
+    paint_board(mut b, view, 13)
+    OutputKit.click(b.sheet.buttons[9], .None)
+    let remove = take_input(mut b, view, 14)
+    if remove.actions.len() != 1 { return false }
+    let .Playlist { revision: 10, operation: .Set { entries, .. } } = remove.actions[0] else { return false }
+    if entries.len() != 2 || entries[0].id != 20 || entries[1].enabled { return false }
+    pick_value(b.sheet.selection, 0)
+    paint_board(mut b, view, 15)
+    OutputKit.click(b.sheet.buttons[6], .None)
+    let add = take_input(mut b, view, 16)
+    if add.actions.len() != 1 { return false }
+    let .Playlist { revision: 10, operation: .Set { entries: added, .. } } = add.actions[0] else { return false }
+    if added.len() != 4 || added[3].id != 1 || added[3].input.value != 1 { return false }
+    view.revision = 11
+    view.playlist.entries = added.clone()
+    paint_board(mut b, view, 17)
+    if b.sheet.loaded != 1 { return false }
+    view.playlist.frame = 45
+    view.playlist.state = .Playing { entry: 20, take: 1, cycle: 0, started_frame: 43 }
+    view.revision = 12
+    paint_board(mut b, view, 18)
+    if !b.sheet.current.text.contains("#20") || !b.sheet.next.text.contains("#9") ||
+        !b.sheet.progress.text.contains("59 frames") || OutputKit.enabled(b.sheet.source.view) { return false }
+    if !OutputKit.enabled(b.sheet.buttons[3]) || OutputKit.enabled(b.sheet.buttons[2]) { return false }
+    view.can_take_mix = false
+    view.edit_refusal = .Some("viewer")
+    paint_board(mut b, view, 19)
+    for i in 0..11 { if OutputKit.enabled(b.sheet.buttons[i]) { return false } }
+    true
+}

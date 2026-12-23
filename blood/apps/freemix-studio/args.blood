@@ -19,13 +19,14 @@ pub enum StudioCliCommand {
 }
 
 @derive(Copy, Eq, Show)
-pub enum OutputPage { Controls, Routing, Mixes, Stingers }
+pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist }
 
 priv fn output_page(arg: str) -> OutputPage {
     match arg {
         "--routing" | "--routing-snapshot" => .Routing,
         "--mixes" | "--mixes-snapshot" => .Mixes,
         "--stingers" | "--stingers-snapshot" => .Stingers,
+        "--playlist" | "--playlist-snapshot" => .Playlist,
         _ => .Controls,
     }
 }
@@ -320,7 +321,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             admin_control = .Some(args[at + 1].clone())
             at += 2
         } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--routing-snapshot" ||
-            arg == "--mixes-snapshot" || arg == "--stingers-snapshot" || arg == "--multiview-snapshot" ||
+            arg == "--mixes-snapshot" || arg == "--stingers-snapshot" || arg == "--playlist-snapshot" || arg == "--multiview-snapshot" ||
             arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
                 fail StudioUsageError { message: "missing value for ${arg}" }
@@ -328,7 +329,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             let value = args[at + 1].clone()
             match arg {
                 "--control" => control = .Some(value),
-                "--outputs-snapshot" | "--routing-snapshot" | "--mixes-snapshot" | "--stingers-snapshot" => {
+                "--outputs-snapshot" | "--routing-snapshot" | "--mixes-snapshot" | "--stingers-snapshot" | "--playlist-snapshot" => {
                     if outputs_snapshot.is_some() { fail StudioUsageError { message: "choose one Outputs snapshot" } }
                     page = output_page(arg)
                     outputs_snapshot = .Some(value)
@@ -339,8 +340,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
                 _ => daemon = .Some(value),
             }
             at += 2
-        } else if arg == "--outputs" || arg == "--routing" || arg == "--mixes" || arg == "--stingers" {
-            if outputs { fail StudioUsageError { message: "choose one Outputs page: --outputs, --routing, --mixes or --stingers" } }
+        } else if arg == "--outputs" || arg == "--routing" || arg == "--mixes" || arg == "--stingers" || arg == "--playlist" {
+            if outputs { fail StudioUsageError { message: "choose one Outputs page: --outputs, --routing, --mixes, --stingers or --playlist" } }
             page = output_page(arg)
             outputs = true
             at += 1
@@ -479,6 +480,8 @@ pub fn help_text() -> str {
     out.push("  --routing          Open Outputs on the logical routes and fullscreen displays page\n")
     out.push("  --mixes            Switch secondary mixes, ride a T-bar and key group overlays\n")
     out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")
+    out.push("  --playlist         Edit the running order, schedule a start and control playout\n")
+    out.push("  --playlist-snapshot <png>\n")
     out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
     out.push("                     Save the chosen live page offscreen without sending commands\n")
     out.push("  --routing-snapshot <png>\n")

@@ -102,7 +102,7 @@ test "outputs: options keep supervised and remote sessions apart" {
     assert t_options(["--project", "a.freemix", "--routing"].to_vec())?.page == .Routing
     let routing = t_options(["--control", "127.0.0.1:9100", "--routing-snapshot", "routing.png"].to_vec())?
     assert routing.page == .Routing && routing.outputs_snapshot == .Some("routing.png")
-    for pair in [("--mixes", OutputPage.Mixes), ("--stingers", OutputPage.Stingers)] {
+    for pair in [("--mixes", OutputPage.Mixes), ("--stingers", OutputPage.Stingers), ("--playlist", OutputPage.Playlist)] {
         let panel = t_options(["--project", "a.freemix", pair.0.clone()].to_vec())?
         assert panel.outputs && panel.page == pair.1 && panel.outputs_snapshot.is_none()
         let grab = t_options(["--control", "127.0.0.1:9100", "${pair.0}-snapshot", "page.png"].to_vec())?

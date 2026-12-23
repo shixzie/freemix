@@ -1,0 +1,154 @@
+namespace freemix_studio_main
+
+priv struct OrderLine {
+    state: TextLine
+    source: TextLine
+    length: TextLine
+    effect: TextLine
+}
+
+priv struct PlaylistPage {
+    root: Ref
+    progress: TextLine
+    clock: TextLine
+    current: TextLine
+    next: TextLine
+    when: Ref
+    offset: Ref
+    from: Ref
+    buttons: Vec<Ref>
+    order: TextLine
+    lines: Vec<OrderLine>
+    selection: Picker<u64>
+    mode: Picker<freemix.protocol.PlaylistLoop>
+    id: Ref
+    source: Picker<u64>
+    length: Ref
+    effect: Picker<freemix.protocol.PlaylistEffect>
+    fade: Ref
+    enabled: Ref
+    media: Ref
+    hint: TextLine
+    revision: Option<u64> = .None
+    loaded: u64 = 0
+    base: Option<freemix.protocol.WirePlaylistEntry> = .None
+    base_mode: freemix.protocol.PlaylistLoop = .Off
+    sent: Option<freemix.protocol.PlaylistOperation> = .None
+    select_after: u64 = 0
+    confirm: u64 = 0
+}
+
+priv fn build_playlist_page(root: Ref, picks: Ref) -> PlaylistPage needs { OutputKit } {
+    let progress = text_line(root, 20.0, 68.0, 412.0, true)
+    let clock = text_line(root, 438.0, 68.0, 221.0)
+    let current = text_line(root, 20.0, 94.0, 315.0, true)
+    let next = text_line(root, 342.0, 94.0, 318.0, true)
+    OutputKit.ink(current.view, OutputKit.red(OutputKit.color_class()))
+    OutputKit.ink(next.view, OutputKit.green(OutputKit.color_class()))
+    let when = pop_up(root, "Playlist start time", spot(16.0, 122.0, 145.0, 26.0))
+    for title in ["Start now", "After frames", "At frame"] { OutputKit.add_choice(when, words(title)) }
+    let offset = route_field(root, "Start frame or delay", "Enter a show frame or a delay in frames. / Inicio o demora en fotogramas.", 167.0, 124.0, 107.0)
+    OutputKit.set_text(offset, words("90"))
+    let from = check_box(root, picks, "From selection", spot(285.0, 123.0, 140.0, 22.0))
+    OutputKit.tip(from, words("Start at the selected entry instead of the first enabled entry. / Empezar en la selección."))
+    let buttons: Vec<Ref> = []
+    buttons.push(push_button(root, picks, "Start", PL_START, spot(431.0, 121.0, 111.0, 28.0)))
+    buttons.push(push_button(root, picks, "Pause", PL_PAUSE, spot(543.0, 121.0, 121.0, 28.0)))
+    buttons.push(push_button(root, picks, "Previous", PL_PREVIOUS, spot(15.0, 156.0, 131.0, 28.0)))
+    buttons.push(push_button(root, picks, "Next", PL_NEXT, spot(147.0, 156.0, 127.0, 28.0)))
+    buttons.push(push_button(root, picks, "Jump to selection", PL_JUMP, spot(275.0, 156.0, 267.0, 28.0)))
+    buttons.push(push_button(root, picks, "Stop", PL_STOP, spot(543.0, 156.0, 121.0, 28.0)))
+    let order = text_line(root, 20.0, 199.0, 640.0, true)
+    let lines: Vec<OrderLine> = []
+    for i in 0..5 {
+        let y = 223.0 + i.to_f64() * 21.0
+        lines.push(OrderLine { state: text_line(root, 20.0, y, 76.0), source: text_line(root, 97.0, y, 240.0),
+            length: text_line(root, 343.0, y, 133.0), effect: text_line(root, 481.0, y, 179.0) })
+    }
+    let selection = picker<u64>(root, "Selected playlist entry", "Select to edit, jump or start here. / Selecciona una entrada.",
+        16.0, 338.0, 327.0)
+    let mode = picker<freemix.protocol.PlaylistLoop>(root, "Playlist loop", "Loop the full list or repeat the current item. / Repetición.",
+        349.0, 338.0, 173.0)
+    fill_picker(mut mode, [(freemix.protocol.PlaylistLoop.Off, "Play once"), (.All, "Loop all"), (.One, "Repeat one")].to_vec())
+    heading(root, 381.0, "Entry settings")
+    caption_at(root, 20.0, 410.0, 113.0, "Entry ID")
+    caption_at(root, 163.0, 410.0, 218.0, "Input")
+    caption_at(root, 435.0, 410.0, 165.0, "Duration (frames)")
+    let id = route_field(root, "Entry ID", "Unique positive number. / Número único positivo.", 21.0, 430.0, 131.0)
+    let source = picker<u64>(root, "Playlist input", "Each entry takes a show input to Program. / Entrada para Programa.", 159.0, 428.0, 267.0)
+    let length = route_field(root, "Duration in frames", "Entry length in frames. / Duración en fotogramas.", 437.0, 430.0, 112.0)
+    let enabled = check_box(root, picks, "Enabled", spot(562.0, 430.0, 98.0, 22.0))
+    OutputKit.tip(enabled, words("Disabled entries are skipped. / Se omiten las entradas desactivadas."))
+    let effect = picker<freemix.protocol.PlaylistEffect>(root, "Playlist transition", "Transition on entry. / Transición de entrada.",
+        16.0, 466.0, 210.0)
+    let effects = [(freemix.protocol.PlaylistEffect.Cut, "Cut"), (.Fade, "Fade"), (.AlphaFade, "Alpha fade"),
+        (.Wipe, "Wipe"), (.Slide, "Slide"), (.Zoom, "Zoom")].to_vec()
+    for i in 1..=8 { effects.push((.Stinger { slot: i.to_u8() }, "Stinger ${i}")) }
+    fill_picker(mut effect, effects)
+    let fade = route_field(root, "Transition frames", "1–3600, no longer than the entry. / Duración de la transición.", 236.0, 468.0, 72.0)
+    caption_at(root, 315.0, 470.0, 66.0, "frames")
+    let media = check_box(root, picks, "Follow movie end", spot(434.0, 467.0, 224.0, 22.0))
+    OutputKit.tip(media, words("Re-cue a movie and advance on its end trigger. / Avanzar al terminar el vídeo."))
+    buttons.push(push_button(root, picks, "Save entry", PL_SAVE, spot(15.0, 507.0, 142.0, 28.0)))
+    buttons.push(push_button(root, picks, "Move up", PL_UP, spot(158.0, 507.0, 119.0, 28.0)))
+    buttons.push(push_button(root, picks, "Move down", PL_DOWN, spot(278.0, 507.0, 131.0, 28.0)))
+    buttons.push(push_button(root, picks, "Remove", PL_REMOVE, spot(410.0, 507.0, 131.0, 28.0)))
+    buttons.push(push_button(root, picks, "Set loop", PL_LOOP, spot(524.0, 337.0, 140.0, 28.0)))
+    buttons.push(push_button(root, picks, "Reload", PL_RELOAD, spot(542.0, 507.0, 122.0, 28.0)))
+    let hints = ["Start now or arm the show clock.", "Hold or resume the current entry.", "Take the preceding enabled entry.",
+        "Take the next enabled entry.", "Take the selected entry, keeping pause if held.", "Disarm or stop. Program is retained.",
+        "Save this row at the inspected revision.", "Move the saved entry one place earlier.", "Move the saved entry one place later.",
+        "Press twice to remove this entry.", "Save just the loop setting.", "Discard local edits and reload the saved entry."]
+    for i in 0..buttons.len() { OutputKit.tip(buttons[i], words(hints[i])) }
+    let hint = text_line(root, 20.0, 550.0, 640.0)
+    caption_at(root, 20.0, 578.0, 640.0, "Playlist edits are saved immediately. Undo Show Edit applies to other project settings.")
+    PlaylistPage { root, progress, clock, current, next, when, offset, from, buttons, order, lines,
+        selection, mode, id, source, length, effect, fade, enabled, media, hint }
+}
+
+priv fn playlist_row_name(view: freemix.studio_admin.OutputView, row: freemix.protocol.WirePlaylistEntry) -> str {
+    for input in view.inputs { if input.id == row.input.value { return "#${row.id}   ${input.name}" } }
+    "#${row.id}   Input ${row.input.value}"
+}
+
+priv fn playlist_indicator(view: freemix.studio_admin.OutputView, entry: Option<u64>) -> str {
+    if entry is .Some(id) && view.playlist.entry(id) is .Some(row) { return playlist_row_name(view, row) }
+    "—"
+}
+
+priv fn paint_order(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    let p = view.playlist
+    let pos = freemix.routing.playlist_position(p, view.mix_frame)
+    tool_line(mut page.progress, playlist_summary(p, view.mix_frame, view.show_rate))
+    tool_line(mut page.clock, "Frame ${view.mix_frame}   ·   ${view.show_rate.num}/${view.show_rate.den} fps")
+    tool_line(mut page.current, "Current   ${playlist_indicator(view, pos.current)}")
+    tool_line(mut page.next, "Next   ${playlist_indicator(view, pos.next)}")
+    let count = p.entries.len()
+    let focus = pos.current ?? pos.next ?? page.loaded
+    let i = sheet_index(p, focus) ?? count
+    let first = std.num.min(i.saturating_sub(1), count.saturating_sub(5))
+    let last = std.num.min(count, first + 5)
+    let range = if count == 0 { "Empty" } else { "${first+1}–${last} of ${count}" }
+    tool_line(mut page.order, "Running order    ·    ${range}    ·    Loop: ${freemix.routing.playlist_loop_text(p.loop_mode)}")
+    for j in 0..page.lines.len() {
+        let at = first + j
+        if at >= count {
+            put(mut page.lines[j].state, "")
+            put(mut page.lines[j].source, "")
+            put(mut page.lines[j].length, "")
+            put(mut page.lines[j].effect, "")
+            continue
+        }
+        let row = p.entries[at]
+        let state = if !row.enabled { "Skip" } else if pos.current == .Some(row.id) { "Current" }
+            else if pos.next == .Some(row.id) { "Next" } else if page.loaded == row.id { "Selected" } else { "${at+1}" }
+        let label = if row.follow_media { "Movie end" } else { "${row.duration_frames} frames" }
+        let effect = freemix.routing.playlist_effect_name(row.effect)
+        if row.effect is .Stinger { slot } { effect.push(" ${slot}") }
+        if row.effect != .Cut { effect.push("  ·  ${row.transition_frames} fr") }
+        put(mut page.lines[j].state, state)
+        tool_line(mut page.lines[j].source, playlist_row_name(view, row))
+        tool_line(mut page.lines[j].length, label)
+        tool_line(mut page.lines[j].effect, effect)
+    }
+}

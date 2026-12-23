@@ -1,0 +1,177 @@
+namespace freemix_studio_main
+
+priv fn sheet_time(page: PlaylistPage) -> Option<freemix.protocol.PlaylistStart> needs { OutputKit } {
+    let mode = picked(page.when)
+    if mode == 0 { return .Some(.Now) }
+    let n = std.num.parse_u64(field_text(page.offset)) ?? std.u64.MAX
+    if n > freemix.protocol.MAX_PLAYLIST_FRAME { return .None }
+    if mode == 1 { .Some(.After { frames: n }) } else { .Some(.At { frame: n }) }
+}
+
+priv fn sheet_draft(page: PlaylistPage) -> Option<freemix.protocol.WirePlaylistEntry> needs { OutputKit } {
+    let .Some(source) = selected(page.source) else { return .None }
+    let .Some(effect) = selected(page.effect) else { return .None }
+    let id = std.num.parse_u64(field_text(page.id)) ?? 0
+    let duration_frames = std.num.parse_u64(field_text(page.length)) ?? 0
+    let transition_frames = if effect == .Cut { 0u32 } else { take_duration(field_text(page.fade)) ?? 0 }
+    let row = freemix.protocol.WirePlaylistEntry {
+        id, input: freemix.protocol.WireInputId { value: source }, duration_frames, effect, transition_frames,
+        follow_media: OutputKit.state(page.media) == 1, enabled: OutputKit.state(page.enabled) == 1,
+    }
+    if (try freemix.protocol.validate_playlist_entries([row])).is_err() { .None } else { .Some(row) }
+}
+
+priv fn load_sheet_entry(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, chosen: u64) needs { OutputKit } {
+    let p = view.playlist
+    let entries: Vec<(u64, str)> = []
+    for i in 0..p.entries.len() {
+        let row = p.entries[i]
+        let skip = if row.enabled { "" } else { "  (disabled)" }
+        entries.push((row.id, "${i+1}.  ${playlist_row_name(view, row)}${skip}"))
+    }
+    if p.entries.len() < freemix.protocol.MAX_LIST_ITEMS { entries.push((0, "+  New entry")) }
+    fill_picker(mut page.selection, entries)
+    let pick = if chosen == 0 && p.entries.len() < freemix.protocol.MAX_LIST_ITEMS { 0u64 }
+        else if p.entry(chosen).is_some() { chosen } else if p.entries.is_empty() { 0u64 } else { p.entries[0].id }
+    pick_value(page.selection, pick)
+    let sources: Vec<(u64, str)> = []
+    for source in view.inputs {
+        let kind = if source.movie { "  (movie)" } else { "" }
+        sources.push((source.id, "${source.id}   ${source.name}${kind}"))
+    }
+    fill_picker(mut page.source, sources)
+    let first = if view.inputs.is_empty() { 0u64 } else { view.inputs[0].id }
+    let row = p.entry(pick) ?? freemix.protocol.WirePlaylistEntry {
+        id: vacant_entry(p), input: freemix.protocol.WireInputId { value: first }, duration_frames: 150,
+    }
+    pick_value(page.source, row.input.value)
+    pick_value(page.effect, row.effect)
+    pick_value(page.mode, p.loop_mode)
+    OutputKit.set_text(page.id, words("${row.id}"))
+    OutputKit.set_text(page.length, words("${row.duration_frames}"))
+    OutputKit.set_text(page.fade, words(if row.effect == .Cut { "12" } else { "${row.transition_frames}" }))
+    OutputKit.set_state(page.enabled, if row.enabled { 1 } else { 0 })
+    OutputKit.set_state(page.media, if row.follow_media { 1 } else { 0 })
+    page.revision = .Some(view.revision)
+    page.loaded = pick
+    page.confirm = 0
+    page.sent = .None
+    page.base_mode = p.loop_mode
+    page.base = sheet_draft(page)
+}
+
+priv fn sync_sheet(mut page: PlaylistPage, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    if !view.online { page.confirm = 0; return }
+    let p = view.playlist
+    if page.revision.is_none() {
+        let pos = freemix.routing.playlist_position(p, view.mix_frame)
+        let first = if p.entries.is_empty() { 0u64 } else { p.entries[0].id }
+        load_sheet_entry(mut page, view, pos.current ?? pos.next ?? first)
+        return
+    }
+    let chosen = selected(page.selection) ?? 0
+    if chosen != page.loaded { load_sheet_entry(mut page, view, chosen); return }
+    if page.revision == .Some(view.revision) { return }
+    page.confirm = 0
+    if page.sent is .Some(.Set { entries, loop_mode }) && p.entries == entries && p.loop_mode == loop_mode {
+        let id = page.select_after
+        load_sheet_entry(mut page, view, id)
+        return
+    }
+    // Keep unsaved fields readable across a concurrent edit. Commands stay
+    // disabled until Reload; they must never overwrite newer assignments.
+    if sheet_draft(page) == page.base && selected(page.mode) == .Some(page.base_mode) {
+        load_sheet_entry(mut page, view, chosen)
+    }
+}
+
+priv fn paint_playlist(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+    sync_sheet(mut page, view)
+    paint_order(mut page, view)
+    let p = view.playlist
+    let idle = playlist_idle(p)
+    let ready = view.online && !view.busy
+    let current = page.revision == .Some(view.revision)
+    let chosen = page.loaded
+    let saved = sheet_index(p, chosen)
+    let start = sheet_time(page)
+    let from = OutputKit.state(page.from) == 1
+    let run = ready && view.can_take_mix
+    OutputKit.enable(page.when, run && idle)
+    OutputKit.enable(page.offset, run && idle && picked(page.when) != 0)
+    OutputKit.enable(page.from, run && idle)
+    OutputKit.enable(page.selection.view, ready)
+    OutputKit.title(page.buttons[1], words(if p.state is .Paused { .. } { "Resume" } else { "Pause" }))
+    for i in 0..6 {
+        let tag = PL_START + i.to_i64()
+        let guarded = tag == PL_JUMP || (tag == PL_START && from)
+        OutputKit.enable(page.buttons[i], (!guarded || current) && playlist_transport(view, tag, chosen, start, from).is_some())
+    }
+    let edit = ready && current && idle && view.edit_refusal.is_none()
+    let source = selected(page.source)
+    let can_follow = view.inputs.any { input => input.movie && source == .Some(input.id) }
+    let follows = OutputKit.state(page.media) == 1
+    for obj in [page.id, page.source.view, page.length, page.effect.view, page.enabled, page.mode.view] {
+        OutputKit.enable(obj, edit)
+    }
+    OutputKit.enable(page.fade, edit && selected(page.effect) != .Some(.Cut))
+    OutputKit.enable(page.media, edit && (can_follow || follows))
+    let draft = sheet_draft(page)
+    let mode = selected(page.mode) ?? .Off
+    let dirty = page.base != draft
+    let loop_dirty = mode != page.base_mode
+    let duplicate = draft is .Some(row) && row.id != chosen && p.entry(row.id).is_some()
+    let valid = draft.is_some() && !duplicate && (!follows || can_follow)
+    let reorder = edit && !dirty && !loop_dirty && saved.is_some()
+    if now >= page.confirm || !reorder { page.confirm = 0 }
+    OutputKit.title(page.buttons[6], words(if chosen == 0 { "Add entry" } else { "Save entry" }))
+    OutputKit.title(page.buttons[9], words(if page.confirm > 0 { "Confirm" } else { "Remove" }))
+    OutputKit.enable(page.buttons[6], edit && valid && (dirty || chosen == 0))
+    OutputKit.enable(page.buttons[7], reorder && (saved ?? 0) > 0)
+    OutputKit.enable(page.buttons[8], reorder && (saved ?? 0) + 1 < p.entries.len())
+    OutputKit.enable(page.buttons[9], reorder)
+    OutputKit.enable(page.buttons[10], edit && loop_dirty && !dirty)
+    OutputKit.enable(page.buttons[11], ready)
+    let hint = if !view.online { "Waiting for the daemon." }
+        else if !current { "The show changed. Reload before editing or using the selection." }
+        else if page.confirm > 0 { "Press Confirm to remove entry ${chosen}." }
+        else if !idle { "Stop the playlist before editing. Jump and navigation keep the paused state." }
+        else if run && start.is_none() { "Enter a valid start frame or delay." }
+        else if run && start is .Some(.At { frame }) && frame <= view.mix_frame { "Choose a future show frame." }
+        else if view.edit_refusal.is_some() { "Editing requires project access. Select an enabled entry for Start or Jump." }
+        else if duplicate { "That entry ID is in use. Enter a different positive number." }
+        else if follows && !can_follow { "Select a movie or uncheck Follow movie end." }
+        else if !valid { "Check the ID and length. A transition needs 1–3600 frames and must fit the entry." }
+        else if dirty && loop_dirty { "Saving this entry will also save the new loop mode." }
+        else if loop_dirty { "Set loop saves the new playback mode." }
+        else if chosen == 0 { "Add entry appends this input to the running order." }
+        else if dirty { "Save entry to apply your changes, or Reload to discard them." }
+        else { "Select + New entry to append a row. Disabled entries are skipped." }
+    tool_line(mut page.hint, hint)
+}
+
+priv fn playlist_button(mut page: PlaylistPage, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if tag < PL_START || tag > PL_RELOAD || !OutputKit.enabled(page.buttons[(tag-PL_START).to_u64()]) { return .None }
+    let chosen = selected(page.selection) ?? 0
+    if !view.online || view.busy || chosen != page.loaded { return .None }
+    if tag == PL_RELOAD { load_sheet_entry(mut page, view, chosen); return .None }
+    let operation = if tag < PL_SAVE {
+        let from = OutputKit.state(page.from) == 1
+        if (tag == PL_JUMP || (tag == PL_START && from)) && page.revision != .Some(view.revision) { return .None }
+        let .Some(command) = playlist_transport(view, tag, chosen, sheet_time(page), from) else { return .None }
+        move command
+    } else {
+        let .Some(revision) = page.revision else { return .None }
+        let draft = sheet_draft(page)
+        let mode = selected(page.mode) ?? .Off
+        if tag != PL_SAVE && (draft != page.base || (tag != PL_LOOP && mode != page.base_mode)) { return .None }
+        let .Some(change) = playlist_change(view, revision, tag, chosen, draft, mode) else { return .None }
+        if tag == PL_REMOVE && now >= page.confirm { page.confirm = now.saturating_add(CONFIRM_NS); return .None }
+        page.select_after = if tag == PL_SAVE && draft is .Some(row) { row.id } else { chosen }
+        page.sent = .Some(change.clone())
+        move change
+    }
+    page.confirm = 0
+    .Some(.Playlist { operation, revision: view.revision })
+}

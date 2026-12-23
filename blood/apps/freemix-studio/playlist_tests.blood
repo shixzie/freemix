@@ -1,0 +1,52 @@
+namespace freemix_studio_main
+
+test "playlist window: edits preserve order and full-width IDs, reject stale drafts, and protect a running show" {
+    let view = playlist_check_view()
+    let row = view.playlist.entries[2]
+    row.id = std.u64.MAX
+    let .Some(.Set { entries, loop_mode }) = playlist_change(view, 9, PL_SAVE, 0, .Some(row), .One) else { assert false; return }
+    assert entries.len() == 4 && entries[3] == row && loop_mode == .One
+    assert playlist_change(view, 8, PL_SAVE, 0, .Some(row), .All).is_none()
+    let .Some(.Set { entries: earlier, .. }) = playlist_change(view, 9, PL_UP, 9, .None, .Off) else { assert false; return }
+    assert earlier[0].id == 20 && earlier[1].id == 9 && earlier[2].id == 21
+    assert playlist_change(view, 9, PL_DOWN, 9, .None, .Off).is_none()
+    assert playlist_change(view, 9, PL_UP, 20, .None, .Off).is_none()
+    assert playlist_change(view, 9, PL_REMOVE, 0, .None, .Off).is_none()
+    assert playlist_change(view, 9, PL_LOOP, 0, .None, .One) is .Some(.Set { loop_mode: .One, .. })
+    row.id = 20
+    assert playlist_change(view, 9, PL_SAVE, 9, .Some(row), .Off).is_none()
+    row.id = 7
+    row.input.value = 1
+    assert playlist_change(view, 9, PL_SAVE, 9, .Some(row), .Off).is_none()
+    row.follow_media = false
+    assert playlist_change(view, 9, PL_SAVE, 9, .Some(row), .Off).is_some()
+    view.edit_refusal = .Some("viewer")
+    assert playlist_change(view, 9, PL_REMOVE, 20, .None, .Off).is_none()
+    view.edit_refusal = .None
+    view.playlist.state = .Armed { start_frame: 88, from: .Some(9) }
+    assert playlist_change(view, 9, PL_REMOVE, 20, .None, .Off).is_none()
+}
+
+test "playlist window: transport guards manual endpoints, busy transitions and frame limits" {
+    let view = playlist_check_view()
+    assert playlist_time(30, freemix.types.FrameRate { num: 30000, den: 1001 }) == "0:02  ·  30 frames"
+    assert playlist_time(1800, freemix.types.FPS_30) == "1:00  ·  1800 frames"
+    assert playlist_transport(view, PL_START, 21, .Some(.Now), true).is_none()
+    assert playlist_transport(view, PL_START, 20, .Some(.At { frame: 45 }), true).is_none()
+    assert playlist_transport(view, PL_START, 20, .Some(.After { frames: freemix.protocol.MAX_PLAYLIST_FRAME }), false).is_none()
+    assert playlist_transport(view, PL_START, 20, .Some(.After { frames: 15 }), true) ==
+        .Some(.Start { at: .After { frames: 15 }, from: .Some(20) })
+    view.playlist.state = .Paused { entry: 9, take: 2, cycle: 0, elapsed_frames: 10 }
+    assert playlist_summary(view.playlist, 120, view.show_rate).contains("Movie end trigger")
+    assert playlist_transport(view, PL_PAUSE, 9, .None, false) == .Some(.Resume)
+    assert playlist_transport(view, PL_NEXT, 9, .None, false).is_none()
+    assert playlist_transport(view, PL_PREVIOUS, 9, .None, false) == .Some(.Previous)
+    view.playlist.loop_mode = .All
+    assert playlist_transport(view, PL_NEXT, 9, .None, false) == .Some(.Next)
+    assert playlist_transport(view, PL_JUMP, 21, .None, false).is_none()
+    view.main_mix_busy = true
+    assert playlist_transport(view, PL_NEXT, 9, .None, false).is_none()
+    assert playlist_transport(view, PL_STOP, 9, .None, false) == .Some(.Stop)
+    view.can_take_mix = false
+    assert playlist_transport(view, PL_STOP, 9, .None, false).is_none()
+}
