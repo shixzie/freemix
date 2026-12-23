@@ -451,11 +451,11 @@ priv fn validate_web_access_message(msg: WebAccessMessage) -> () fails { WireErr
     match msg.gateway {
         .None => (),
         .Some(gateway) => {
-            if gateway.url.len() > MAX_WEB_URL_BYTES || !ascii_graphic(gateway.url) {
-                fail WireError.InvalidField { field: "url", value: gateway.url.clone() }
-            }
             if gateway.urls.len() > MAX_WEB_URLS {
                 fail WireError.TooManyItems { field: "urls", count: gateway.urls.len(), maximum: MAX_WEB_URLS }
+            }
+            if !gateway.valid_reach() {
+                fail WireError.InvalidStructure { detail: "invalid gateway origins or certificate metadata" }
             }
             if gateway.devices.len() > MAX_WEB_DEVICES {
                 fail WireError.TooManyItems { field: "devices", count: gateway.devices.len(), maximum: MAX_WEB_DEVICES }

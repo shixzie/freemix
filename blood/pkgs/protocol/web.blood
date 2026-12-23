@@ -1,0 +1,68 @@
+namespace freemix.protocol
+
+/// Origins in pairing links are untrusted data at the client. Accept a DNS
+/// name, IPv4 address or bracketed IPv6 address with an optional nonzero port.
+priv fn valid_web_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    for b in std.bytes.of_str(label) {
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return false }
+    }
+    true
+}
+
+pub fn valid_web_mdns(name: str) -> bool {
+    name.ends_with(".local") && valid_web_label(name[0..name.len() - 6].clone())
+}
+
+priv fn canonical_origin(url: str, tls: bool) -> Option<str> {
+    let scheme = if tls { "https://" } else { "http://" }
+    if url.len() > MAX_WEB_URL_BYTES || !url.starts_with(scheme) || !ascii_graphic(url) { return .None }
+    let authority = std.text.ascii_lower_str(url[scheme.len()..].clone())
+    let end = authority.len()
+    let name = ""
+    if authority.starts_with("[") {
+        let .Ok(close) = (try std.text.find(authority, "]")) else { return .None }
+        let .Ok(.V6(ip)) = (try std.sys.IpAddr.parse(authority[1..close].clone())) else { return .None }
+        name = "[${std.sys.IpAddr.V6(ip).text()}]"
+        end = close + 1
+    } else {
+        end = std.text.find(authority, ":") ?? authority.len()
+        name = authority[0..end].clone()
+        if name.is_empty() || name.len() > 253 { return .None }
+        for label in name.split(".") {
+            if !valid_web_label(label) { return .None }
+        }
+    }
+    let port = if tls { 443u64 } else { 80u64 }
+    if end < authority.len() {
+        if authority.byte(end) != ':' { return .None }
+        let text = authority[end + 1..].clone()
+        if text.len() > 5 { return .None }
+        for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return .None } }
+        port = std.num.parse_u64(text) ?? 0
+        if port < 1 || port > 65535 { return .None }
+    }
+    .Some("${name}:${port}")
+}
+
+pub fn WebGatewayStatus.valid_reach(gateway: WebGatewayStatus) -> bool {
+    if gateway.urls.len() > MAX_WEB_URLS { return false }
+    let .Some(first) = canonical_origin(gateway.url, gateway.tls) else { return false }
+    let seen = [first].to_vec()
+    for url in gateway.urls {
+        let .Some(key) = canonical_origin(url, gateway.tls) else { return false }
+        if seen.contains(key) { return false }
+        seen.push(move key)
+    }
+    if gateway.mdns is .Some(host) && (!gateway.tls || !valid_web_mdns(host)) { return false }
+    if !gateway.tls {
+        return gateway.trust == .Plain && gateway.fingerprint is .None && gateway.ca_fingerprint is .None &&
+            gateway.cert_not_after_ms is .None && gateway.cert_problem is .None
+    }
+    if gateway.trust == .Plain || (gateway.cert_not_after_ms ?? 0) == 0 { return false }
+    if !valid_web_fingerprint(gateway.fingerprint ?? "") { return false }
+    match gateway.ca_fingerprint {
+        .Some(root) => gateway.trust == .LocalCa && valid_web_fingerprint(root),
+        .None => gateway.trust == .Operator,
+    }
+}

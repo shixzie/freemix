@@ -28,22 +28,17 @@ pub struct InvalidReach {}
 
 pub fn WebReach.tls(reach: WebReach) -> bool { std.text.starts_with(reach.url, "https://") }
 
-priv fn valid_origin(url: str, scheme: str) -> bool {
-    if url.len() > freemix.protocol.MAX_WEB_URL_BYTES || !std.text.starts_with(url, scheme) { return false }
-    let authority = url[scheme.len()..url.len()].clone()
-    freemix.server.sanitized_web_host(authority) == .Some(authority)
+pub fn WebReach.valid(reach: WebReach) -> bool {
+    reach.status(.None, []).valid_reach()
 }
 
-pub fn WebReach.valid(reach: WebReach) -> bool {
-    let tls = reach.tls()
-    let scheme = if tls { "https://" } else { "http://" }
-    if !valid_origin(reach.url, scheme) || reach.urls.len() > freemix.protocol.MAX_WEB_URLS { return false }
-    for url in reach.urls {
-        if !valid_origin(url, scheme) { return false }
-    }
-    match reach.fingerprint {
-        .Some(value) => tls && freemix.protocol.valid_web_fingerprint(value),
-        .None => !tls,
+priv fn WebReach.status(reach: WebReach, move pairing: Option<freemix.protocol.WebPairing>,
+    move devices: Vec<freemix.protocol.WebDeviceEntry>) -> freemix.protocol.WebGatewayStatus {
+    freemix.protocol.WebGatewayStatus {
+        url: reach.url.clone(), tls: reach.tls(), fingerprint: reach.fingerprint.clone(),
+        trust: reach.trust, ca_fingerprint: reach.ca_fingerprint.clone(),
+        cert_not_after_ms: reach.cert_not_after_ms, cert_problem: reach.cert_problem,
+        urls: reach.urls.clone(), mdns: reach.mdns.clone(), pairing, devices,
     }
 }
 
@@ -273,12 +268,7 @@ priv fn gateway_status(mut s: AccessState, reach: WebReach) -> freemix.protocol.
             at -= 1
         }
     }
-    freemix.protocol.WebGatewayStatus {
-        url: reach.url.clone(), tls: reach.tls(), fingerprint: reach.fingerprint.clone(),
-        trust: reach.trust, ca_fingerprint: reach.ca_fingerprint.clone(),
-        cert_not_after_ms: reach.cert_not_after_ms, cert_problem: reach.cert_problem,
-        urls: reach.urls.clone(), mdns: reach.mdns.clone(), pairing, devices,
-    }
+    reach.status(move pairing, move devices)
 }
 
 priv fn manage_access(mut s: AccessState, action: freemix.protocol.WebAccessAction) -> freemix.server.WebAccessAnswer

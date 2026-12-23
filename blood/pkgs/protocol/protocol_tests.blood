@@ -1544,10 +1544,10 @@ test "domain status messages round trip through bounded lines" {
             gateway: Option.Some(WebGatewayStatus {
                 url: "https://192.168.1.20:8443",
                 tls: true,
-                fingerprint: Option.None,
+                fingerprint: Option.Some("AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB"),
                 trust: .Operator,
                 ca_fingerprint: Option.None,
-                cert_not_after_ms: Option.None,
+                cert_not_after_ms: Option.Some(1_900_000_000_000),
                 cert_problem: Option.None,
                 urls: [],
                 mdns: Option.None,
