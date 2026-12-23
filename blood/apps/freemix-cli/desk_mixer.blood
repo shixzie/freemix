@@ -1,0 +1,245 @@
+namespace freemix_cli_main
+
+// `mixer ...`: the operator mixer's grammar and text. Every change sets one
+// control to an absolute value, so repeating a command never adds up.
+
+pub const MIXER_USAGE: str = "mixer list | show INPUT | strip INPUT CONTROL | bus ID gain DB|mute on|off | master gain DB|mute on|off | aux A-G gain DB|mute on|off|name NAME | clear-solo"
+pub const MIXER_STRIP_USAGE: str = "CONTROL = gain DB | mute|solo|follow|master on|off | pan|balance PERCENT | delay SAMPLES | aux A-G on|off|level DB|pre on|pre off | dsp STAGE"
+pub const MIXER_DSP_USAGE: str = "STAGE = bypass|invert|eq|compressor on|off | delay MICROSECONDS | high-pass on|off HZ | gate on|off DB | limiter on|off DB"
+
+@derive(Eq, Show)
+pub enum MixerAction {
+    List
+    Show(freemix.protocol.WireInputId)
+    Run(freemix.protocol.MixerCommand)
+}
+
+/// The least role that may do it.
+pub fn MixerAction.role(action: MixerAction) -> freemix.protocol.Role {
+    match action {
+        .Run(cmd) => if cmd.edits_project() { .Graphics } else { .Audio },
+        _ => .Audio,
+    }
+}
+
+priv fn mixer_switch(text: str) -> bool fails { CliUsageError } {
+    match text { "on" => true, "off" => false, _ => fail remote_usage("use on or off") }
+}
+
+priv fn mixer_digits(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 6 { return .None }
+    let n: i64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// A signed decimal with at most `places` decimals, in units of its last one.
+priv fn mixer_fixed(text: str, places: u64) -> Option<i64> {
+    let negative = text.starts_with("-")
+    let bare = if negative || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let parts = bare.split(".")
+    if parts.len() > 2 { return .None }
+    let value = mixer_digits(parts[0])?
+    let fraction: i64 = 0
+    let given: u64 = 0
+    if parts.len() == 2 {
+        given = parts[1].len()
+        if given > places { return .None }
+        fraction = mixer_digits(parts[1])?
+    }
+    for i in 0..places {
+        value *= 10
+        if i >= given { fraction *= 10 }
+    }
+    value += fraction
+    .Some(if negative { -value } else { value })
+}
+
+priv fn mixer_db(text: str, low: i64, high: i64) -> i32 fails { CliUsageError } {
+    let gain = mixer_fixed(text, 3) ?? (high * 1000 + 1)
+    if gain < low * 1000 || gain > high * 1000 { fail remote_usage("the level must be ${low} to ${high} dB, with at most three decimals") }
+    gain.to_i32()
+}
+
+priv fn mixer_side(text: str) -> i32 fails { CliUsageError } {
+    let side = mixer_fixed(text, 2) ?? 10_001
+    if side < -10_000 || side > 10_000 { fail remote_usage("pan and balance go from -100 (left) to 100 (right) percent") }
+    side.to_i32()
+}
+
+priv fn mixer_aux_number(text: str) -> u8 fails { CliUsageError } {
+    match text {
+        "A" | "a" => 1, "B" | "b" => 2, "C" | "c" => 3, "D" | "d" => 4, "E" | "e" => 5, "F" | "f" => 6, "G" | "g" => 7,
+        _ => fail remote_usage("an aux bus is a letter from A to G"),
+    }
+}
+
+priv fn mixer_aux_letter(aux: u8) -> str {
+    match aux { 1 => "A", 2 => "B", 3 => "C", 4 => "D", 5 => "E", 6 => "F", 7 => "G", _ => "?" }
+}
+
+priv fn mixer_fader(words: [str]) -> freemix.protocol.MixerFaderChange fails { CliUsageError } {
+    if words.len() != 2 { fail remote_usage(MIXER_USAGE) }
+    match words[0] {
+        "gain" => .Gain { gain_millidb: mixer_db(words[1], -96, 12)? },
+        "mute" => .Mute { muted: mixer_switch(words[1])? },
+        _ => fail remote_usage(MIXER_USAGE),
+    }
+}
+
+priv fn mixer_send(words: [str]) -> freemix.protocol.MixerSendChange fails { CliUsageError } {
+    if words.len() == 1 { return .Enabled { enabled: mixer_switch(words[0])? } }
+    if words.len() == 2 && words[0] == "level" { return .Level { level_millidb: mixer_db(words[1], -96, 24)? } }
+    if words.len() == 2 && words[0] == "pre" { return .PreFader { pre_fader: mixer_switch(words[1])? } }
+    fail remote_usage(MIXER_STRIP_USAGE)
+}
+
+priv fn mixer_stage(words: [str]) -> freemix.protocol.MixerDspChange fails { CliUsageError } {
+    if words.len() == 2 {
+        return match words[0] {
+            "bypass" => .Bypass { bypass: mixer_switch(words[1])? },
+            "invert" => .InvertPolarity { inverted: mixer_switch(words[1])? },
+            "eq" => .Eq { enabled: mixer_switch(words[1])? },
+            "compressor" => .Compressor { enabled: mixer_switch(words[1])? },
+            "delay" => .Delay { delay_us: remote_number(words[1], "delay in microseconds", 0, freemix.protocol.MAX_MIXER_DSP_DELAY_US.to_u64())?.to_u32() },
+            _ => fail remote_usage(MIXER_DSP_USAGE),
+        }
+    }
+    if words.len() != 3 { fail remote_usage(MIXER_DSP_USAGE) }
+    match words[0] {
+        "high-pass" => {
+            let low = freemix.protocol.MIN_MIXER_HIGH_PASS_HZ.to_u64()
+            let high = freemix.protocol.MAX_MIXER_HIGH_PASS_HZ.to_u64()
+            .HighPass { enabled: mixer_switch(words[1])?, frequency_hz: remote_number(words[2], "frequency in Hz", low, high)?.to_u32() }
+        }
+        "gate" => .Gate { enabled: mixer_switch(words[1])?, threshold_millidb: mixer_db(words[2], -80, 0)? },
+        "limiter" => .Limiter { enabled: mixer_switch(words[1])?, ceiling_millidb: mixer_db(words[2], -60, 0)? },
+        _ => fail remote_usage(MIXER_DSP_USAGE),
+    }
+}
+
+priv fn mixer_strip_change(words: [str]) -> freemix.protocol.MixerStripChange fails { CliUsageError } {
+    if words.len() < 2 { fail remote_usage(MIXER_STRIP_USAGE) }
+    if words[0] == "aux" {
+        if words.len() < 3 { fail remote_usage(MIXER_STRIP_USAGE) }
+        return .AuxSend { aux: mixer_aux_number(words[1])?, change: mixer_send(words[2..])? }
+    }
+    if words[0] == "dsp" { return .Dsp { change: mixer_stage(words[1..])? } }
+    if words.len() != 2 { fail remote_usage(MIXER_STRIP_USAGE) }
+    match words[0] {
+        "gain" => .Gain { gain_millidb: mixer_db(words[1], -96, 12)? },
+        "mute" => .Mute { muted: mixer_switch(words[1])? },
+        "solo" => .Solo { soloed: mixer_switch(words[1])? },
+        "follow" => .FollowVideo { follow_video: mixer_switch(words[1])? },
+        "master" => .MasterSend { enabled: mixer_switch(words[1])? },
+        "pan" => .Pan { pan_bp: mixer_side(words[1])? },
+        "balance" => .Balance { balance_bp: mixer_side(words[1])? },
+        "delay" => .Delay { delay_samples: remote_number(words[1], "delay in samples", 0, freemix.protocol.MAX_MIXER_DELAY_SAMPLES.to_u64())?.to_u32() },
+        _ => fail remote_usage(MIXER_STRIP_USAGE),
+    }
+}
+
+/// Parses a line that starts with `mixer`. Errors repeat no argument.
+pub fn parse_mixer(words: [str]) -> MixerAction fails { CliUsageError } {
+    let count = words.len()
+    if count == 1 || (count == 2 && words[1] == "list") { return .List }
+    if count == 2 && words[1] == "clear-solo" { return .Run(.ClearSolo) }
+    if count < 3 { fail remote_usage(MIXER_USAGE) }
+    let cmd: freemix.protocol.MixerCommand = match words[1] {
+        "show" if count == 3 => return .Show(freemix.protocol.WireInputId { value: remote_number(words[2], "input ID", 1, MAX_ID)? }),
+        "strip" => .Strip {
+            input: freemix.protocol.WireInputId { value: remote_number(words[2], "input ID", 1, MAX_ID)? },
+            change: mixer_strip_change(words[3..])?,
+        },
+        "bus" => .Bus {
+            bus: freemix.protocol.WireBusId { value: remote_number(words[2], "bus ID", 1, MAX_ID)? },
+            change: mixer_fader(words[3..])?,
+        },
+        "master" => .Master { change: mixer_fader(words[2..])? },
+        "aux" => {
+            let aux = mixer_aux_number(words[2])?
+            if count == 5 && words[3] == "name" {
+                .Aux { aux, change: .Name { name: words[4].clone() } }
+            } else {
+                .Aux { aux, change: match mixer_fader(words[3..])? {
+                    .Gain { gain_millidb } => .Gain { gain_millidb },
+                    .Mute { muted } => .Mute { muted },
+                } }
+            }
+        }
+        _ => fail remote_usage(MIXER_USAGE),
+    }
+    if (try cmd.validate()).is_err() { fail remote_usage("an aux name must be 1 to 32 bytes without control characters") }
+    .Run(cmd)
+}
+
+/// Whether the desk has the control. The daemon checks again.
+priv fn mixer_missing(view: freemix.protocol.MixerDeskView, cmd: freemix.protocol.MixerCommand) -> Option<str> {
+    match cmd {
+        .Strip { input, .. } => if view.strips.any({ row => row.input == input }) { .None } else { .Some("the show has no input ${input.value}") },
+        .Bus { bus, .. } => if view.buses.any({ row => row.bus == bus }) { .None } else { .Some("the show has no audio bus ${bus.value}") },
+        _ => .None,
+    }
+}
+
+// ---- Text ----------------------------------------------------------------
+
+priv fn mixer_percent(bp: i32) -> str {
+    let size = if bp < 0 { -bp } else { bp }
+    let out = "${if bp < 0 { "-" } else { "" }}${size / 100}"
+    if size % 100 != 0 {
+        out.push(".${size % 100 / 10}")
+        if size % 10 != 0 { out.push("${size % 10}") }
+    }
+    out
+}
+
+priv fn mixer_dsp_text(dsp: freemix.protocol.MixerDspState) -> str {
+    let on: Vec<str> = []
+    if dsp.bypass { on.push("bypass") }
+    if dsp.delay_us > 0 { on.push("delay:${dsp.delay_us}us") }
+    if dsp.invert_polarity { on.push("invert") }
+    if dsp.high_pass_enabled { on.push("high-pass:${dsp.high_pass_hz}") }
+    if dsp.eq_enabled { on.push("eq") }
+    if dsp.gate_enabled { on.push("gate:${freemix.routing.channel_patch_gain_text(dsp.gate_threshold_millidb)}") }
+    if dsp.compressor_enabled { on.push("compressor") }
+    if dsp.limiter_enabled { on.push("limiter:${freemix.routing.channel_patch_gain_text(dsp.limiter_ceiling_millidb)}") }
+    if on.is_empty() { "-" } else { std.text.join(on, ",") }
+}
+
+priv fn mixer_strip_text(s: freemix.protocol.MixerStripState) -> str {
+    let out = "strip ${s.input.value} name=${remote_clean(std.json.encode(s.name))}"
+    if !s.label.is_empty() { out.push(" label=${remote_clean(std.json.encode(s.label))}") }
+    if s.group is .Some(group) { out.push(" group=${group}") }
+    out.push(" gain=${freemix.routing.channel_patch_gain_text(s.gain_millidb)} mute=${remote_flag(s.muted)} solo=${remote_flag(s.soloed)}")
+    out.push(" follow=${remote_flag(s.follow_video)} pan=${mixer_percent(s.pan_bp)} balance=${mixer_percent(s.balance_bp)}")
+    out.push(" delay=${s.delay_samples} master=${remote_flag(s.master_send)}")
+    let sends: Vec<str> = []
+    for i in 0..s.sends.len() {
+        let send = s.sends[i]
+        if !send.enabled { continue }
+        sends.push("${mixer_aux_letter((i + 1).to_u8())}:${freemix.routing.channel_patch_gain_text(send.level_millidb)}${if send.pre_fader { ":pre" } else { "" }}")
+    }
+    out.push(" aux=${if sends.is_empty() { "-" } else { std.text.join(sends, ",") }} dsp=${mixer_dsp_text(s.dsp)}")
+    out.push(" channels=\"${freemix.protocol.channel_patch_label(s.patch)}\"\n")
+    out
+}
+
+/// The desk, or one of its strips. Gains are in dB, pan in percent.
+priv fn mixer_text(view: freemix.protocol.MixerDeskView, only: Option<freemix.protocol.WireInputId>) -> str {
+    let out = ""
+    for s in view.strips { if only.is_none() || only == .Some(s.input) { out.push(mixer_strip_text(s)) } }
+    if only.is_some() { return out }
+    for b in view.buses {
+        out.push("bus ${b.bus.value} name=${remote_clean(std.json.encode(b.name))} gain=${freemix.routing.channel_patch_gain_text(b.gain_millidb)} mute=${remote_flag(b.muted)}\n")
+    }
+    for a in view.auxiliary {
+        out.push("aux ${mixer_aux_letter(a.aux)} name=${remote_clean(std.json.encode(a.name))} gain=${freemix.routing.channel_patch_gain_text(a.gain_millidb)} mute=${remote_flag(a.muted)}\n")
+    }
+    if view.master is .Some(m) { out.push("master gain=${freemix.routing.channel_patch_gain_text(m.gain_millidb)} mute=${remote_flag(m.muted)}\n") }
+    out
+}

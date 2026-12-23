@@ -157,6 +157,11 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
         return .Routing { path, action: call.action.clone(), json: call.json, expected: call.expected,
             key: call.key.clone(), following: call.following.clone() }
     }
+    if is_desk_word(command) {
+        let path = require_arg(args, 1, "project path")?
+        let call = desk_args(command, args[2..], false)?
+        return .Desk { path, action: call.action.clone(), json: call.json }
+    }
     if command == "help" || command == "--help" || command == "-h" {
         reject_extra(args, 1u64)?
         return CliInvocation.Help
@@ -217,6 +222,7 @@ pub fn help_text() -> str {
     out.push("  freemix-cli shortcut-VERB <show.freemix> [ARGS] [--expect N] [--key KEY] [--json]\n")
     out.push("  Example: shortcut-add show.freemix 1 \"Go live\" key=Ctrl+K do take:preview\n")
     out.push("  A local shortcut-run is a rehearsal and saves nothing. Cues, scripts and media need freemixd.\n")
+    out.push(desk_local_help())
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")

@@ -1,0 +1,337 @@
+namespace freemix_cli_main
+
+// `script`, `feed` and `clock` on the daemon: arguments, exact repeats, script
+// files and output. `production_remote.blood` talks to the daemon.
+
+@derive(Eq, Show)
+pub enum ProductionAction {
+    Script(freemix.routing.ScriptBoardAction)
+    Feed(freemix.routing.FeedBoardAction)
+    Clock(freemix.routing.ClockDeskAction)
+}
+
+/// The unanswered command of an earlier attempt: the revision it named and,
+/// where it depended on what was read, the run, clock or fingerprint in it.
+@derive(Copy, Eq, Show)
+pub struct ProductionRepeat {
+    pub revision: u64
+    pub bind: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ProductionCall {
+    pub action: ProductionAction
+    pub role: freemix.protocol.Role
+    pub repeat: Option<ProductionRepeat> = .None
+}
+
+priv fn is_production_word(word: str) -> bool { word is "script" | "scripts" | "feed" | "feeds" | "clock" | "clocks" }
+
+/// Whether it is a project or show command, which has a revision and a key.
+priv fn production_commands(action: ProductionAction) -> bool {
+    match action {
+        .Script(script) => !(script is .Help | .List | .Show { .. }),
+        .Clock(clock) => !(clock is .List),
+        .Feed(_) => false,
+    }
+}
+
+/// Whether the command carries something from the state read before it.
+priv fn production_binds(action: ProductionAction) -> bool {
+    match action { .Clock(clock) => !(clock is .List), .Script(script) => script is .Stop { .. }, .Feed(_) => false }
+}
+
+priv fn production_action(words: Vec<str>) -> ProductionAction fails { CliUsageError } {
+    match words[0] {
+        "script" | "scripts" => {
+            let action = freemix.routing.parse_script_board(words) catch { e => fail remote_usage(e.message) }
+            if action is .Help { fail remote_usage(freemix.routing.SCRIPT_BOARD_USAGE) }
+            .Script(action)
+        }
+        "feed" | "feeds" => {
+            let action = freemix.routing.parse_feed_board(words) catch { e => fail remote_usage(e.message) }
+            if action is .Help { fail remote_usage(freemix.routing.FEED_BOARD_USAGE) }
+            .Feed(action)
+        }
+        "clocks" => {
+            if words.len() != 1 { fail remote_usage(freemix.routing.PRODUCTION_CLOCK_USAGE) }
+            .Clock(.List)
+        }
+        _ => .Clock(freemix.routing.parse_production_clock(words) catch { e => fail remote_usage(e.message) }),
+    }
+}
+
+/// `REVISION` or `REVISION:N`, as the unanswered command printed it.
+priv fn production_repeat(text: str) -> ProductionRepeat fails { CliUsageError } {
+    let parts = text.split(":")
+    if parts.len() > 2 { fail remote_usage("--repeat is what the unanswered command printed") }
+    let bind: Option<u64> = .None
+    if parts.len() == 2 { bind = .Some(remote_number(parts[1], "repeat", 0, MAX_ID)?) }
+    ProductionRepeat { revision: remote_number(parts[0], "revision", 0, MAX_ID)?, bind }
+}
+
+priv fn parse_production(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let words: Vec<str> = []
+    let json = false
+    let details = false
+    let admin = false
+    let expected: Option<u64> = .None
+    let key: Option<str> = .None
+    let repeat: Option<ProductionRepeat> = .None
+    let timeout: Option<u64> = .None
+    let i = 1u64
+    while i < args.len() {
+        let more = i + 1 < args.len()
+        match args[i] {
+            "--json" if !json => json = true,
+            "--details" if !details => details = true,
+            "--as-admin" if !admin => admin = true,
+            "--expect" | "--expect-revision" if expected.is_none() && more => {
+                i += 1
+                expected = .Some(remote_number(args[i], "revision", 0, MAX_ID)?)
+            }
+            "--key" if key.is_none() && more => {
+                i += 1
+                key = .Some(remote_key(args[i])?)
+            }
+            "--repeat" if repeat.is_none() && more => {
+                i += 1
+                repeat = .Some(production_repeat(args[i])?)
+            }
+            "--timeout-ms" if timeout.is_none() && more => {
+                i += 1
+                timeout = .Some(remote_number(args[i], "timeout", 100, 60_000)?)
+            }
+            _ => {
+                if args[i].starts_with("--") { fail remote_usage("unknown, repeated or incomplete option") }
+                words.push(args[i].clone())
+            }
+        }
+        i += 1
+    }
+    let action = production_action(words)?
+    let commands = production_commands(action)
+    if (expected.is_some() || key.is_some() || repeat.is_some()) && !commands {
+        fail remote_usage(if action is .Feed(.Change { .. }) {
+            "a feed change is tied to its mapping's own change number and takes no --expect, --key or --repeat"
+        } else { "only changes take --expect, --key or --repeat" })
+    }
+    if repeat is .Some(earlier) {
+        if key.is_none() || expected.is_some() { fail remote_usage("--repeat needs the --key of the earlier command and takes no --expect") }
+        if earlier.bind.is_some() != production_binds(action) { fail remote_usage("--repeat does not belong to this command") }
+        if action is .Clock(_) && earlier.bind is .Some(n) && n > 4_294_967_295 && !(action is .Clock(.Define { clock: .None, .. })) {
+            fail remote_usage("--repeat does not belong to this command")
+        }
+    }
+    let reads = action is .Script(.Show { .. }) | .Feed(.Mappings) | .Feed(.Sources)
+    if details && !reads { fail remote_usage("--details applies to script show and feeds") }
+    let runs = action is .Script(.Run { .. }) | .Script(.Recover(.Resume { .. }))
+    if admin && !runs { fail remote_usage("--as-admin applies only to script run and script resume") }
+    let role = if admin { freemix.protocol.Role.Admin } else if details { freemix.protocol.Role.Graphics } else {
+        match action { .Script(script) => script.role(), .Feed(feed) => feed.role(), .Clock(clock) => clock.role() }
+    }
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Production { call: ProductionCall { action, role, repeat } }, json,
+        timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS, expect_revision: expected, retry_key: key,
+    }
+}
+
+// ---- Script files --------------------------------------------------------
+
+/// Reads exactly the named file: never through a final link, never more than
+/// a script may hold, and only if it stays the same from open to last byte.
+priv fn read_script_file(path: str) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let maximum = freemix.protocol.MAX_SCRIPT_SOURCE_BYTES
+    let first = std.sys.Fs.lstat(path) catch { _ => fail CliFailure.domain("cannot open the script file; nothing was sent") }
+    if first.kind != .File || first.file_id().is_none() {
+        fail CliFailure.domain("the script source must be a regular file, not a link or folder; nothing was sent")
+    }
+    if first.len == 0 || first.len > maximum { fail CliFailure.domain("a script file has 1 to ${maximum} bytes; nothing was sent") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail CliFailure.domain("cannot open the script file; nothing was sent") }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.stat_fd(fd)) != .Ok(first) { fail CliFailure.domain("the script file changed while it was opened; nothing was sent") }
+    let bytes = std.bytes.Bytes.with_capacity(first.len)
+    let count = std.sys.Fs.read_at(fd, 0, first.len, mut bytes) catch { _ => fail CliFailure.domain("cannot read the script file; nothing was sent") }
+    if count != first.len || (try std.sys.Fs.stat_fd(fd)) != .Ok(first) {
+        fail CliFailure.domain("the script file changed while it was read; nothing was sent")
+    }
+    let text = bytes.to_str() catch { _ => fail CliFailure.domain("the script file is not UTF-8 text; nothing was sent") }
+    if !freemix.protocol.script_source_is_valid(text) { fail CliFailure.domain("the script file has control characters; nothing was sent") }
+    text
+}
+
+/// The same call with the text of its script file in it.
+priv fn production_load(call: RemoteInvocation) -> RemoteInvocation needs { std.sys.Fs } fails { CliFailure } {
+    let out = call.clone()
+    let .Production { call: production } = call.action else { return out }
+    let .Script(action) = production.action else { return out }
+    let .Some(path) = action.file() else { return out }
+    let text = read_script_file(path)?
+    let loaded: freemix.routing.ScriptBoardAction = match action {
+        .Create { script, name, .. } => .Create { script, name: name.clone(), source: .Inline(text) },
+        .Edit { script, name, .. } => .Edit { script, name: name.clone(), source: .Some(.Inline(text)) },
+        _ => return out,
+    }
+    out.action = .Production { call: ProductionCall { action: .Script(loaded), role: production.role, repeat: production.repeat } }
+    out
+}
+
+/// `run_remote`, which has no disk, after reading a script file named in it.
+pub fn run_remote_files(args: Vec<str>) -> CliOutcome needs {
+    std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let parsed = parse_remote(args) catch {
+        error => return CliOutcome.failure(2, "error: ${error.message}\nrun `freemix-cli help` for usage")
+    }
+    let call = production_load(parsed) catch { error => return CliOutcome.failure(error.code, "error: ${error.message}") }
+    run_remote_call(call)
+}
+
+// ---- What to send --------------------------------------------------------
+
+/// The value an exact repeat needs besides the command line.
+priv fn production_bind(payload: freemix.protocol.CommandPayload) -> Option<u64> {
+    match payload {
+        .StopScript { runs } => if runs.len() == 1 { .Some(runs[0]) } else { .None },
+        .ProductionClock { operation } => match operation {
+            .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint.to_u64()),
+            .Create { definition } => .Some(definition.clock),
+        },
+        _ => .None,
+    }
+}
+
+priv fn production_set_script(script: u64, name: str, source: str) -> freemix.protocol.CommandPayload {
+    .SetScript { script, position: .None, spec: freemix.protocol.ScriptSpec { name: name.clone(), source: source.clone() } }
+}
+
+/// Rebuilds the clock command of the earlier attempt without reading anything.
+priv fn production_repeat_clock(action: freemix.routing.ClockDeskAction, bind: u64) -> freemix.protocol.ClockDeskCommand fails { CliFailure } {
+    match action {
+        .Operate { clock, operation } => .Operate { clock, fingerprint: bind.to_u32(), operation },
+        .Remove { clock } => .Remove { clock, fingerprint: bind.to_u32() },
+        .Define { clock: .Some(clock), name, kind, format } => .Replace {
+            fingerprint: bind.to_u32(), definition: freemix.protocol.ClockDeskDefinition { clock, name: name.clone(), kind, format },
+        },
+        .Define { clock: .None, name, kind, format } => .Create {
+            definition: freemix.protocol.ClockDeskDefinition { clock: bind, name: name.clone(), kind, format },
+        },
+        .List => fail CliFailure.domain("not a change"),
+    }
+}
+
+/// Whether an edit keeps the name or the text, which must then be read.
+priv fn production_partial(action: freemix.routing.ScriptBoardAction) -> bool {
+    action is .Edit { name: .None, .. } | .Edit { source: .None, .. }
+}
+
+/// The same for a script. `seen` is the script now, for a partial edit: if
+/// the edit was made, the part it kept still reads the same.
+priv fn production_repeat_script(
+    action: freemix.routing.ScriptBoardAction, bind: Option<u64>, seen: Option<freemix.protocol.ScriptDeskMessage>,
+) -> freemix.protocol.CommandPayload fails { CliFailure } {
+    match action {
+        .Create { script, name, source: .Inline(text) } => production_set_script(script, name, text),
+        .Edit { script, name, source } => {
+            let old_name = ""
+            let old_text = ""
+            if name.is_none() || source.is_none() {
+                let .Some(msg) = seen else { fail CliFailure.domain("read the script first") }
+                let .Detail { detail } = msg.reply else { fail CliFailure.domain("the script is gone, so this edit cannot be repeated; nothing was sent") }
+                let .Some(shown) = detail.text else { fail CliFailure.domain("this session may not read the script text; nothing was sent") }
+                old_name = detail.row.name.clone()
+                old_text = shown.source.clone()
+            }
+            if name is .Some(given) { old_name = given.clone() }
+            if source is .Some(given) {
+                let .Inline(text) = given else { fail CliFailure.domain("the script file was not read; nothing was sent") }
+                old_text = text.clone()
+            }
+            production_set_script(script, old_name, old_text)
+        }
+        .Remove { script } => .RemoveScript { script },
+        .Run { script } => .RunScript { script },
+        .Stop { .. } => .StopScript { runs: [bind ?? 0] },
+        .StopAll => .StopScript { runs: [] },
+        .Recover(op) => .ScriptRecovery { operation: op.clone() },
+        _ => fail CliFailure.domain("the script file was not read; nothing was sent"),
+    }
+}
+
+// ---- Output --------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionScripts {
+    pub revision: u64
+    pub frame: u64
+    pub reply: freemix.protocol.ScriptDeskReply
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionClocks {
+    pub revision: u64
+    pub frame: u64
+    pub clocks: Vec<freemix.protocol.ClockDeskRow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionFeeds {
+    pub revision: u64
+    pub run: u64
+    pub mappings: Vec<freemix.protocol.FeedDeskMapping>
+    pub sources: Vec<freemix.protocol.FeedDeskSource>
+}
+
+/// `read_revision` belongs to the state below it, which may have moved on.
+/// It is absent when the state could not be read back.
+@derive(Eq, Show, std.Json)
+pub struct ProductionReceipt {
+    pub command: str
+    pub revision: u64
+    pub read_revision: Option<u64> = .None
+    pub script: Option<freemix.protocol.ScriptDeskRow> = .None
+    pub clock: Option<freemix.protocol.ClockDeskRow> = .None
+}
+
+/// A feed change that the daemon took and finished.
+@derive(Eq, Show, std.Json)
+pub struct ProductionFeedReceipt {
+    pub mapping: str
+    pub serial: u64
+    pub state: freemix.protocol.FeedDeskMapping
+}
+
+/// The board already writes hidden characters out and keeps the tabs.
+priv fn production_script_out(msg: freemix.protocol.ScriptDeskMessage, json: bool) -> str {
+    if json {
+        return "${std.json.encode(ProductionScripts { revision: msg.revision, frame: msg.frame, reply: msg.reply.clone() })}\n"
+    }
+    "revision=${msg.revision}\n${freemix.routing.script_board_text(msg)}"
+}
+
+priv fn production_receipt_out(r: ProductionReceipt, state: str, json: bool) -> str {
+    if json { return "${std.json.encode(r)}\n" }
+    let out = "${r.command} accepted revision=${r.revision}\n"
+    if r.read_revision is .Some(n) {
+        if n != r.revision { out.push("The show is at revision ${n} by now:\n") }
+    } else { out.push("The new state was not read back. The change is applied; check it before going on.\n") }
+    out.push(state)
+    out
+}
+
+priv fn production_remote_help() -> str {
+    let out: str = "\nScripts, title data feeds and production clocks of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${freemix.routing.SCRIPT_BOARD_USAGE}\n")
+    out.push("  R ${freemix.routing.FEED_BOARD_USAGE}\n")
+    out.push("  R ${freemix.routing.PRODUCTION_CLOCK_USAGE}\n  ${freemix.routing.PRODUCTION_CLOCK_OPTION_USAGE}\n")
+    out.push("  Reading clocks needs viewer access; scripts, feeds, runs and clock transport need operator. Edits and\n")
+    out.push("  feed changes need graphics or admin. --details shows script text and feed rows, and needs that too.\n")
+    out.push("  A script marked needs=edit runs or resumes only with an admin token and --as-admin.\n")
+    out.push("  After a restart, look at a held run with script show ID --details before you resume it.\n")
+    out.push("  script edit keeps the name or text you leave out. clock edit replaces every setting of the clock.\n")
+    out.push("  feed row, next and the like last until the daemon restarts. feeds --details shows the revision for resume.\n")
+    out.push("  Each change reads the current state first and is sent once. If the show changed, nothing is applied.\n")
+    out.push("  After exit code 3 a script or clock change prints the --repeat and --key that repeat exactly it; the\n")
+    out.push("  daemon applies that only once. A feed change has no repeat: read feeds --details to see if it was taken.\n")
+    out
+}

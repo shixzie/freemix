@@ -123,7 +123,8 @@ priv fn remote_hello(
                     fail CliFailure.domain("unexpected handshake response")
                 }
                 if response.granted_role != role {
-                    fail CliFailure.domain("this command needs ${role.token()} access; the token grants only ${response.granted_role.token()}")
+                    fail CliFailure { code: 1, role_denied: true,
+                        message: "this command needs ${role.token()} access; the token grants only ${response.granted_role.token()}" }
                 }
                 w.server = .Some(response.server.clone())
                 revision = .Some(response.current_revision)

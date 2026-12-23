@@ -1,0 +1,218 @@
+namespace freemix_cli_main
+
+// Cue, patch and mixer commands on the daemon. A change is checked against an
+// answer read in the same session and names that answer's revision, so it
+// never acts on a show the operator has not seen. It is sent once.
+
+/// How long to wait for the state after a change that was already accepted.
+priv const DESK_READBACK_MS: u64 = 1_000
+
+@derive(Eq, Show, std.Json)
+pub struct DeskReceipt {
+    pub command: str
+    pub revision: u64
+    /// The revision of the state below, which later changes may have moved on.
+    pub read_revision: Option<u64> = .None
+    pub cues: Option<freemix.protocol.CueDeskStatus> = .None
+    pub patch: Option<freemix.protocol.ChannelPatchState> = .None
+}
+
+/// Fails when `frame` refuses request `id`.
+priv fn desk_refusal(w: RemoteWire, frame: freemix.client.InboundFrame, id: str) fails { CliFailure } {
+    let .Server(.Error(e)) = frame else { return }
+    if e.request_id is .None { fail remote_fault(w, "the daemon reported an error") }
+    if e.request_id != .Some(id.clone()) { return }
+    if e.error.code == "permission_denied" { fail CliFailure.domain("the token's role may not read this") }
+    fail CliFailure.domain("the daemon did not answer (${remote_text(w, e.error.code)}); it may not support this")
+}
+
+priv fn desk_ask_cues(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.CueDeskQuery, until: u64) -> freemix.protocol.CueDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.CueDeskRequest(freemix.protocol.CueDeskRequest { request_id: id.clone(), query })) catch {
+        _ => fail CliFailure.domain("invalid cue query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.CueDesk(msg)) && msg.request_id == id {
+            let fits = match (query, msg.reply) {
+                (.Index, .Index { .. }) => true,
+                (.List { list }, .List { status, .. }) => status.list == list,
+                (.List { list }, .UnknownList { list: other }) => other == list,
+                _ => false,
+            }
+            if !fits || w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered another cue query") }
+            return msg.clone()
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its cues in time")
+}
+
+priv fn desk_ask_mixer(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.MixerQuery, until: u64) -> freemix.protocol.MixerDeskMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.MixerDeskRequest(freemix.protocol.MixerDeskRequest { request_id: id.clone(), query })) catch {
+        _ => fail CliFailure.domain("invalid mixer query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.MixerDesk(msg)) && msg.request_id == id {
+            if w.server != .Some(msg.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return msg.clone()
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its mixer in time")
+}
+
+/// The whole desk at one revision.
+priv fn desk_ask_desk(fd: std.os.Fd, mut w: RemoteWire, revision: u64, until: u64) -> freemix.protocol.MixerDeskView
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let .Some(server) = w.server.clone() else { fail CliFailure.domain("the daemon skipped the handshake") }
+    let view = freemix.protocol.MixerDeskView.new(server, revision)
+    while view.next_query() is .Some(query) {
+        // A page of a newer revision starts the desk over.
+        if remote_now() >= until { fail CliFailure.domain("the show is changing too quickly to read its mixer") }
+        let page = desk_ask_mixer(fd, mut w, query, until)?
+        let _ = view.install(page) catch { _ => fail CliFailure.domain("the daemon sent an invalid mixer page") }
+    }
+    view
+}
+
+priv fn desk_ask_patch(fd: std.os.Fd, mut w: RemoteWire, input: freemix.protocol.WireInputId, until: u64)
+    -> (u64, freemix.protocol.ChannelPatchState)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let msg = desk_ask_mixer(fd, mut w, .Patch { input }, until)?
+    let .Patch { state } = msg.reply else { fail CliFailure.domain("the daemon answered another mixer query") }
+    if state.input != input { fail CliFailure.domain("the daemon answered for another input") }
+    (msg.revision, state.clone())
+}
+
+// ---- Checks before sending -----------------------------------------------
+
+priv fn desk_known(snapshot: freemix.protocol.SnapshotMessage, input: freemix.protocol.WireInputId) fails { CliFailure } {
+    if !(snapshot.inputs.any { row => row.input == input }) { fail CliFailure.domain("the show has no input ${input.value}; nothing was changed") }
+}
+
+/// What the daemon would refuse, said before a cue is sent.
+priv fn desk_check_cue(msg: freemix.protocol.CueDeskMessage, cmd: freemix.protocol.CueDeskCommand, role: freemix.protocol.Role)
+    fails { CliFailure } {
+    let .List { status, cues } = msg.reply else { fail CliFailure.domain("the show has no cue list ${cmd.list()}; nothing was changed") }
+    if freemix.routing.cue_board_issue(status, cues, cmd) is .Some(issue) {
+        fail CliFailure.domain("${freemix.routing.cue_board_words(issue).0} Nothing was changed")
+    }
+    if freemix.routing.cue_board_needs(status, cues, cmd).edit && !role.allows_edit() {
+        fail CliFailure.domain("this cue also edits the project; use an admin token with --as-admin. Nothing was changed")
+    }
+}
+
+/// A single crosspoint is added to a map of the same channel count.
+priv fn desk_check_patch(state: freemix.protocol.ChannelPatchState, cmd: freemix.protocol.ChannelPatchCommand) fails { CliFailure } {
+    let channels = match cmd.change {
+        .Route { channels, .. } | .Unroute { channels, .. } => channels,
+        _ => return,
+    }
+    let .Some(map) = state.map else {
+        fail CliFailure.domain("input ${cmd.input.value} follows its source's layout; give it a whole map first, such as pair or silent. Nothing was changed")
+    }
+    if map.channels != channels {
+        fail CliFailure.domain("the map of input ${cmd.input.value} has ${map.channels} channels, not ${channels}; nothing was changed")
+    }
+}
+
+/// The revision a change names: the one just read, or the one asked for.
+/// An exact retry goes to the daemon, which knows whether it ran before.
+priv fn desk_guard(call: RemoteInvocation, revision: u64) -> u64 fails { CliFailure } {
+    let .Some(expected) = call.expect_revision else { return revision }
+    if call.retry_key.is_none() && expected != revision {
+        fail CliFailure.domain("the show is at revision ${revision}, not ${expected}; nothing was changed")
+    }
+    expected
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// One cue, patch or mixer command, or a read of their state.
+priv fn desk_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: DeskAction, role: freemix.protocol.Role,
+    snapshot: freemix.protocol.SnapshotMessage, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let first = call.retry_key.is_none()
+    match action {
+        .Cue(.Query(query)) => desk_cues_out(desk_ask_cues(fd, mut w, query, until)?, call.json, false)?,
+        .Cue(.Run(cmd)) => {
+            let msg = desk_ask_cues(fd, mut w, .List { list: cmd.list() }, until)?
+            let expected = desk_guard(call, msg.revision)?
+            if first {
+                let chosen: Option<freemix.protocol.WireInputId> = match cmd {
+                    .Go { selected, .. } | .Arm { selected, .. } => selected,
+                    _ => .None,
+                }
+                if chosen is .Some(input) { desk_known(snapshot, input)? }
+                desk_check_cue(msg, cmd, role)?
+            }
+            let revision = remote_submit(fd, mut w, .Cue { operation: cmd }, .Some(expected), until, call.retry_key)?
+            let receipt = DeskReceipt { command: cmd.token(), revision }
+            let frame: u64 = 0
+            // The command is in. Not seeing its result is no failure of it.
+            if (try desk_ask_cues(fd, mut w, .List { list: cmd.list() }, remote_now() + DESK_READBACK_MS)) is .Ok(now) {
+                if now.reply is .List { status, .. } {
+                    receipt.read_revision = .Some(now.revision)
+                    receipt.cues = .Some(status.clone())
+                    frame = now.frame
+                }
+            }
+            desk_receipt_out(receipt, frame, call.json)
+        }
+        .Patch(.Show(input)) => {
+            desk_known(snapshot, input)?
+            let (revision, state) = desk_ask_patch(fd, mut w, input, until)?
+            desk_patch_out(state, revision, call.json, false)
+        }
+        .Patch(.Edit(cmd)) => {
+            if first { desk_known(snapshot, cmd.input)? }
+            let (read, state) = desk_ask_patch(fd, mut w, cmd.input, until)?
+            let expected = desk_guard(call, read)?
+            if first { desk_check_patch(state, cmd)? }
+            let payload: freemix.protocol.CommandPayload = .Mixer { operation: .Patch { command: cmd.clone() } }
+            let revision = remote_submit(fd, mut w, payload, .Some(expected), until, call.retry_key)?
+            let receipt = DeskReceipt { command: cmd.token(), revision }
+            if (try desk_ask_patch(fd, mut w, cmd.input, remote_now() + DESK_READBACK_MS)) is .Ok((now, after)) {
+                receipt.read_revision = .Some(now)
+                receipt.patch = .Some(after)
+            }
+            desk_receipt_out(receipt, 0, call.json)
+        }
+        .Mixer(.Run(cmd)) => {
+            // Someone who edits the project may not read the mixer. An aux
+            // name needs nothing from it.
+            let current = snapshot.revision
+            if role.allows_audio() {
+                let view = desk_ask_desk(fd, mut w, snapshot.revision, until)?
+                current = view.revision
+                if first && mixer_missing(view, cmd) is .Some(why) { fail CliFailure.domain("${why}; nothing was changed") }
+            }
+            let expected = desk_guard(call, current)?
+            let revision = remote_submit(fd, mut w, .Mixer { operation: cmd.clone() }, .Some(expected), until, call.retry_key)?
+            desk_receipt_out(DeskReceipt { command: cmd.token(), revision }, 0, call.json)
+        }
+        .Mixer(.List) => desk_mixer_out(desk_ask_desk(fd, mut w, snapshot.revision, until)?, .None, call.json, false)?,
+        .Mixer(.Show(input)) => desk_mixer_out(desk_ask_desk(fd, mut w, snapshot.revision, until)?, .Some(input), call.json, false)?,
+        .Iso { action: iso, bind } => iso_session(fd, mut w, call, iso, bind, until)?,
+        .Cue(.Help) => fail CliFailure.domain("not a command"),
+    }
+}
+
+priv fn desk_receipt_out(r: DeskReceipt, frame: u64, json: bool) -> str {
+    if json { return "${std.json.encode(r)}\n" }
+    let out = "${r.command} accepted revision=${r.revision}\n"
+    if r.read_revision is .Some(n) {
+        if n != r.revision { out.push("The show is at revision ${n} by now:\n") }
+    } else if !r.command.starts_with("mixer_") {
+        out.push("The new state was not read back. The change is applied; check it before going on.\n")
+    }
+    if r.cues is .Some(status) { out.push("${remote_clean(freemix.routing.cue_status_text(status, frame))}\n") }
+    if r.patch is .Some(state) { out.push(freemix.routing.channel_patch_text(state)) }
+    out
+}

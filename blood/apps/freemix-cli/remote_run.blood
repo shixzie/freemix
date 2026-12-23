@@ -92,6 +92,12 @@ pub fn run_remote(args: Vec<str>) -> CliOutcome needs {
     let invocation = parse_remote(args) catch {
         error => return CliOutcome.failure(2, "error: ${error.message}\nrun `freemix-cli help` for usage")
     }
+    run_remote_call(invocation)
+}
+
+priv fn run_remote_call(invocation: RemoteInvocation) -> CliOutcome needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+} {
     match (try remote_session(invocation)) {
         .Ok(text) => CliOutcome.success(text),
         .Err(error) => CliOutcome.failure(error.code, "error: ${error.message}"),
@@ -102,6 +108,8 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
     match action {
         .Status { .. } | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
         .Routing(action) => action.role(),
+        .Desk { action, admin } => desk_role(action, admin),
+        .Production { call } => call.role,
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
@@ -136,7 +144,34 @@ priv fn remote_pin(action: RemoteAction) -> Option<str> needs { std.sys.Env } fa
     .None
 }
 
+/// Another role that may do the same. Neither Audio nor Graphics covers the
+/// other, but both may read a channel patch.
+priv fn remote_other_role(action: RemoteAction) -> Option<freemix.protocol.Role> {
+    if action is .Desk { action: .Patch(.Show(_)), .. } { .Some(.Graphics) } else { .None }
+}
+
+/// One session, or a second one when the token has only the other role. The
+/// first then ended at its handshake, before any request.
 priv fn remote_session(call: RemoteInvocation) -> str needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+} fails { CliFailure } {
+    let role = remote_role(call.action)
+    let other = remote_other_role(call.action)
+    match (try remote_session_as(call, role)) {
+        .Ok(text) => return text,
+        .Err(error) => if !error.role_denied || other.is_none() { fail error.clone() },
+    }
+    let second = other ?? role
+    match (try remote_session_as(call, second)) {
+        .Ok(text) => text,
+        .Err(error) => {
+            if !error.role_denied { fail error.clone() }
+            fail CliFailure.domain("this command needs ${role.token()} or ${second.token()} access; the token grants neither")
+        }
+    }
+}
+
+priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -> str needs {
     std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
 } fails { CliFailure } {
     let addr = remote_address(call.endpoint) catch { error => fail CliFailure { code: 2, message: error.message.clone() } }
@@ -156,7 +191,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
     let w = RemoteWire {
         rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets,
     }
-    let snapshot = remote_hello(fd, mut w, token, remote_role(call.action), until)?
+    let snapshot = remote_hello(fd, mut w, token, role, until)?
     if call.retry_key.is_none() && call.expect_revision is .Some(expected) && snapshot.revision != expected {
         fail CliFailure.domain("the show is at revision ${snapshot.revision}, not ${expected}; nothing was changed")
     }
@@ -176,6 +211,8 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
         .Routing(.Routes) => route_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),
         .Routing(.PlaylistStatus) => playlist_list(snapshot, w.playlist, call.json),
+        .Desk { action, .. } => desk_session(fd, mut w, call, action, role, snapshot, until)?,
+        .Production { call: production } => production_session(fd, mut w, call, production, snapshot, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,

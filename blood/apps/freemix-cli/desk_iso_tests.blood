@@ -1,0 +1,76 @@
+namespace freemix_cli_main
+
+test "cli iso: grammar, roles, offline refusal and the options of a repeat" {
+    assert remote_role(remote_parsed("127.0.0.1:9 iso")?.action) == .Viewer && remote_role(remote_parsed("127.0.0.1:9 iso status --json")?.action) == .Viewer
+    assert remote_parsed("127.0.0.1:9 iso stop 3")?.action == .Desk { admin: false, action: .Iso { action: .Stop { take: .Some(3) }, bind: .None } }
+    let again = remote_parsed("127.0.0.1:9 iso start --bind 77:0 --key k1")?
+    assert again.action == .Desk { admin: false, action: .Iso { action: .Start, bind: .Some(IsoBind { run: 77, take: 0 }) } }
+    assert remote_role(again.action) == .Operator && again.retry_key == .Some("k1")
+    for bad in ["help", "stop 0", "start 1", "status --key a", "status --expect 1", "start --as-admin", "start --bind 77:0", "start --bind 0:1 --key a",
+        "start --bind 77 --key a", "start --bind x:y --key a", "stop --bind 77:0 --key a", "stop 2 --bind 77:1 --key a", "status --bind 77:1",
+        "start --bind 77:0 --key a --expect 5"] {
+        assert remote_refused("127.0.0.1:9 iso ${bad}")
+    }
+    assert remote_refused("127.0.0.1:9 cue go 1 --bind 77:1 --key a")
+    provide { std.sys.MemFs } {
+        for line in ["iso none.freemix", "iso none.freemix start", "iso none.freemix stop 1"] {
+            let out = run_cli(line.split(" "))
+            assert out.exit_code == 1 && out.stderr.contains("no ISO recording state")
+        }
+    }
+}
+
+test "cli iso: status, start and stop bind to the run, take and revision just read" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            assert dt_run("iso")?.stdout.contains("ISO take 0 off") && DtDaemon.role() == .Viewer
+            assert dt_run("iso stop")?.stderr.contains("nothing was changed") && DtDaemon.iso_requests().is_empty()
+            let start = dt_run("iso start")?
+            assert start.exit_code == 0 && start.stdout.contains("iso_start accepted take=1") && DtDaemon.role() == .Operator
+            let sent = DtDaemon.iso_requests()
+            assert sent.len() == 1 && sent[0].command == .Start { run: 77, after: 0 } && sent[0].expected_revision == .Some(5)
+            assert dt_run("iso start")?.stderr.contains("already starting or recording")
+            assert dt_run("iso stop 4")?.stderr.contains("has changed") && dt_run("iso stop --expect 4")?.stderr.contains("not 4")
+            assert DtDaemon.iso_requests().len() == 1
+            let stop = std.json.decode<IsoReceipt>(dt_run("iso stop --json")?.stdout)?
+            assert stop == IsoReceipt { command: "iso_stop", revision: 5, run: 77, take: 1 }
+            assert std.json.decode<freemix.protocol.IsoDeskStatus>(dt_run("iso status --json")?.stdout)?.state == .Finished
+            // Another operator's take is never stopped or doubled.
+            DtDaemon.set(.IsoRace)
+            assert dt_run("iso start")?.exit_code == 1 && DtDaemon.iso_take() == (2, .Recording)
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("iso stop")?.stderr.contains("needs operator access") && dt_run("iso")?.exit_code == 0
+            DtDaemon.set(.IsoGranted(false))
+            assert dt_run("iso")?.stdout.contains("No camera was granted")
+            DtDaemon.set(.Max(.Admin))
+            assert dt_run("iso start")?.stderr.contains("no camera was granted")
+        }
+    }
+}
+
+test "cli iso: a lost answer is unknown, and its exact repeat acts once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            DtDaemon.set(.IsoLose)
+            let lost = dt_run("iso start")?
+            assert lost.exit_code == 3 && lost.stderr.contains("outcome is unknown") && DtDaemon.iso_take() == (1, .Recording)
+            // Run what it printed, word for word.
+            let parts = lost.stderr.split("repeat exactly this command: ")
+            assert parts.len() == 2 && parts[1].starts_with("iso start --bind 77:0 --key ")
+            let again = dt_run(parts[1])?
+            assert again.exit_code == 0 && again.stdout.contains("accepted take=1") && DtDaemon.iso_take() == (1, .Recording)
+            let sent = DtDaemon.iso_requests()
+            assert sent.len() == 2 && sent[0] == sent[1]
+
+            // The key alone binds to the new status, which is another command.
+            DtDaemon.set(.IsoLose)
+            assert dt_run("iso stop --key end")?.stderr.contains("iso stop --bind 77:1 --key end")
+            assert dt_run("iso start --key end")?.stderr.contains("key reused") && DtDaemon.iso_take() == (1, .Finished)
+            assert dt_run("iso stop --bind 77:1 --key end")?.exit_code == 0
+
+            DtDaemon.set(.IsoUnknown(true))
+            let unsure = dt_run("iso start --key next")?
+            assert unsure.exit_code == 3 && unsure.stderr.contains("--bind 77:1 --key next") && DtDaemon.iso_take() == (1, .Finished)
+        }
+    }
+}

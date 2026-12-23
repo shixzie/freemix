@@ -1,0 +1,262 @@
+namespace freemix_cli_main
+
+// `cue`, `cues`, `patch` and `mixer`: arguments, output and the saved view of
+// a closed project. `desk_remote.blood` talks to the daemon.
+
+@derive(Eq, Show)
+pub enum DeskAction {
+    Cue(freemix.routing.CueBoardAction)
+    Patch(freemix.routing.ChannelPatchAction)
+    Mixer(MixerAction)
+    Iso { action: freemix.routing.IsoBoardAction, bind: Option<IsoBind> }
+}
+
+priv struct DeskArgs {
+    action: DeskAction
+    json: bool = false
+    /// Ask for the Admin role, for a cue that also edits the project.
+    admin: bool = false
+    expected: Option<u64> = .None
+    key: Option<str> = .None
+    timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
+}
+
+priv fn is_desk_word(word: str) -> bool { word is "cue" | "cues" | "patch" | "mixer" | "iso" }
+
+priv fn DeskAction.changes(action: DeskAction) -> bool {
+    action is .Cue(.Run(_)) | .Patch(.Edit(_)) | .Mixer(.Run(_)) | .Iso { action: .Start, .. } | .Iso { action: .Stop { .. }, .. }
+}
+
+/// The least role that may do it. More is asked for only on request.
+priv fn desk_role(action: DeskAction, admin: bool) -> freemix.protocol.Role {
+    if admin { return .Admin }
+    match action { .Cue(cue) => cue.role(), .Patch(patch) => patch.role(), .Mixer(mixer) => mixer.role(), .Iso { action: iso, .. } => iso.role() }
+}
+
+priv fn desk_action(words: Vec<str>, bind: Option<IsoBind>) -> DeskAction fails { CliUsageError } {
+    match words[0] {
+        "cue" | "cues" => {
+            let action = freemix.routing.parse_cue_board(words) catch { e => fail remote_usage(e.message) }
+            if action is .Help { fail remote_usage("${freemix.routing.CUE_BOARD_USAGE}\n${freemix.routing.CUE_BOARD_TIME_USAGE}") }
+            .Cue(action)
+        }
+        "patch" => .Patch(freemix.routing.parse_channel_patch(words) catch { e => fail remote_usage(e.message) }),
+        "iso" => {
+            let action = freemix.routing.parse_iso_board(words) catch { e => fail remote_usage(e.message) }
+            if action is .Help { fail remote_usage(freemix.routing.ISO_BOARD_USAGE) }
+            .Iso { action, bind }
+        }
+        _ => .Mixer(parse_mixer(words)?),
+    }
+}
+
+/// `word` is the command word and `rest` what follows it, with the options.
+priv fn desk_args(word: str, rest: [str], remote: bool) -> DeskArgs fails { CliUsageError } {
+    let words: Vec<str> = [word.clone()]
+    let json = false
+    let admin = false
+    let expected: Option<u64> = .None
+    let key: Option<str> = .None
+    let timeout: Option<u64> = .None
+    let bind: Option<IsoBind> = .None
+    let i = 0u64
+    while i < rest.len() {
+        let more = i + 1 < rest.len()
+        match rest[i] {
+            "--json" if !json => json = true,
+            "--as-admin" if remote && !admin => admin = true,
+            "--expect" | "--expect-revision" if expected.is_none() && more => {
+                i += 1
+                expected = .Some(remote_number(rest[i], "revision", 0, MAX_ID)?)
+            }
+            "--key" if key.is_none() && more => {
+                i += 1
+                key = .Some(remote_key(rest[i])?)
+            }
+            "--bind" if remote && bind.is_none() && more => {
+                i += 1
+                bind = .Some(iso_bind(rest[i])?)
+            }
+            "--timeout-ms" if remote && timeout.is_none() && more => {
+                i += 1
+                timeout = .Some(remote_number(rest[i], "timeout", 100, 60_000)?)
+            }
+            _ => {
+                if rest[i].starts_with("--") { fail remote_usage("unknown, repeated or incomplete option") }
+                words.push(rest[i].clone())
+            }
+        }
+        i += 1
+    }
+    let action = desk_action(words, bind)?
+    if bind is .Some(earlier) {
+        let fits = if action is .Iso { action: iso, .. } { iso_repeat(iso, earlier).is_some() } else { false }
+        if !fits { fail remote_usage("--bind repeats one iso start or stop, for the same take") }
+        if key.is_none() || expected.is_some() { fail remote_usage("--bind needs the --key of the earlier command and takes no --expect") }
+    }
+    if (expected.is_some() || key.is_some()) && !action.changes() { fail remote_usage("only changes take --expect or --key") }
+    if admin && !(action is .Cue(.Run(_))) { fail remote_usage("--as-admin applies only to cue commands") }
+    DeskArgs { action, json, admin, expected, key, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
+}
+
+priv fn parse_desk(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let call = desk_args(args[1], args[2..], true)?
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .Desk { action: call.action.clone(), admin: call.admin }, json: call.json,
+        timeout_ms: call.timeout_ms, expect_revision: call.expected, retry_key: call.key.clone(),
+    }
+}
+
+// ---- Output --------------------------------------------------------------
+
+/// `offline` marks a project read from disk: nothing in it is running.
+@derive(Eq, Show, std.Json)
+pub struct DeskCues {
+    pub offline: bool
+    pub revision: u64
+    pub frame: u64
+    pub reply: freemix.protocol.CueDeskReply
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeskPatch {
+    pub offline: bool
+    pub revision: u64
+    pub label: str
+    pub state: freemix.protocol.ChannelPatchState
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeskMixer {
+    pub offline: bool
+    pub revision: u64
+    pub master: Option<freemix.protocol.MixerMasterState>
+    pub auxiliary: Vec<freemix.protocol.MixerAuxState>
+    pub strips: Vec<freemix.protocol.MixerStripState>
+    pub buses: Vec<freemix.protocol.MixerBusState>
+}
+
+priv const DESK_OFFLINE: str = "Saved project, read without a daemon. Nothing here is running.\n"
+
+/// Cleans every line but keeps the line ends.
+priv fn desk_lines(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(remote_clean(line)) }
+    std.text.join(lines, "\n")
+}
+
+priv fn desk_cues_out(msg: freemix.protocol.CueDeskMessage, json: bool, offline: bool) -> str fails { CliFailure } {
+    if msg.reply is .UnknownList { list } { fail CliFailure.domain("the show has no cue list ${list}") }
+    if json {
+        return "${std.json.encode(DeskCues { offline, revision: msg.revision, frame: msg.frame, reply: msg.reply.clone() })}\n"
+    }
+    "${if offline { DESK_OFFLINE } else { "" }}${desk_lines(freemix.routing.cue_board_text(msg))}"
+}
+
+priv fn desk_patch_label(state: freemix.protocol.ChannelPatchState) -> str {
+    let .Some(map) = state.map else { return freemix.protocol.channel_patch_label(.None) }
+    match (try map.summary()) { .Ok(s) => freemix.protocol.channel_patch_label(.Some(s)), .Err(_) => "unreadable" }
+}
+
+/// The last line of the text gives another strip the same map.
+priv fn desk_patch_out(state: freemix.protocol.ChannelPatchState, revision: u64, json: bool, offline: bool) -> str {
+    if json {
+        return "${std.json.encode(DeskPatch { offline, revision, label: desk_patch_label(state), state: state.clone() })}\n"
+    }
+    let head = if offline { DESK_OFFLINE } else { "" }
+    "${head}revision=${revision}\n${freemix.routing.channel_patch_text(state)}command: ${freemix.routing.channel_patch_command_text(state)}\n"
+}
+
+priv fn desk_mixer_out(view: freemix.protocol.MixerDeskView, only: Option<freemix.protocol.WireInputId>, json: bool, offline: bool)
+    -> str fails { CliFailure } {
+    if only is .Some(input) && !(view.strips.any { row => row.input == input }) {
+        fail CliFailure.domain("the show has no input ${input.value}")
+    }
+    if json {
+        let out = DeskMixer {
+            offline, revision: view.revision, master: view.master, auxiliary: view.auxiliary.clone(), strips: view.strips.clone(), buses: view.buses.clone(),
+        }
+        if only is .Some(input) {
+            out.strips.retain { row => row.input == input }
+            out.buses = []
+            out.auxiliary = []
+        }
+        return "${std.json.encode(out)}\n"
+    }
+    "${if offline { DESK_OFFLINE } else { "" }}revision=${view.revision}\n${mixer_text(view, only)}"
+}
+
+// ---- Without a daemon ----------------------------------------------------
+
+/// Reads a saved project the way the daemon would answer. Changes need the
+/// daemon's clock and audio, so they are refused before the disk is touched.
+priv fn local_desk(path: str, action: DeskAction, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    if action is .Iso { .. } {
+        fail CliFailure.domain("a saved project holds no ISO recording state; use `freemix-cli remote 127.0.0.1:PORT iso`. Nothing was changed")
+    }
+    if action.changes() {
+        fail CliFailure.domain("cue, patch and mixer changes need a running daemon; use `freemix-cli remote 127.0.0.1:PORT ...`. Nothing was changed")
+    }
+    let session = load_session(path)?
+    CliOutcome.success(saved_desk(session.show, session.revision, action, json)?)
+}
+
+priv fn saved_desk(show: freemix.engine.ShowState, revision: u64, action: DeskAction, json: bool) -> str fails { CliFailure } {
+    let server = freemix.control.ControlConfig.default_server()
+    match action {
+        .Cue(.Query(query)) => {
+            let request = freemix.protocol.CueDeskRequest { request_id: "saved", query }
+            match freemix.control.cue_desk_reply(show, server, revision, show.current_frame, request) {
+                .Ok(msg) => desk_cues_out(msg, json, true)?,
+                .Err(e) => fail CliFailure.domain(e.message),
+            }
+        }
+        .Patch(.Show(input)) => match freemix.control.channel_patch_state(show, input) {
+            .Ok(state) => desk_patch_out(state, revision, json, true),
+            .Err(e) => fail CliFailure.domain(e.message),
+        },
+        .Mixer(.List) | .Mixer(.Show(_)) => {
+            let view = freemix.protocol.MixerDeskView.new(server, revision)
+            while view.next_query() is .Some(query) {
+                let request = freemix.protocol.MixerDeskRequest { request_id: "saved", query }
+                let page = match freemix.control.mixer_query_reply(show, server, revision, request) {
+                    .Ok(msg) => move msg, .Err(e) => fail CliFailure.domain(e.message),
+                }
+                let added = view.install(page) catch { _ => fail CliFailure.domain("the saved mixer is not valid") }
+                if !added { fail CliFailure.domain("the saved mixer cannot be read") }
+            }
+            let only: Option<freemix.protocol.WireInputId> = if action is .Mixer(.Show(input)) { .Some(input) } else { .None }
+            desk_mixer_out(view, only, json, true)?
+        }
+        _ => fail CliFailure.domain("this needs a running daemon"),
+    }
+}
+
+priv fn desk_local_help() -> str {
+    let out: str = "  freemix-cli cues <show.freemix> [LIST] [--json]\n"
+    out.push("  freemix-cli patch <show.freemix> show INPUT [--json]\n")
+    out.push("  freemix-cli mixer <show.freemix> list | show INPUT [--json]\n")
+    out.push("  These three only read the saved project. To fire cues or change the mixer, use remote control below.\n")
+    out
+}
+
+priv fn desk_remote_help() -> str {
+    let out: str = "\nCues, mixer and channel patches of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R ${freemix.routing.CUE_BOARD_USAGE}\n  ${freemix.routing.CUE_BOARD_TIME_USAGE}\n")
+    out.push("  R ${freemix.routing.CHANNEL_PATCH_USAGE}\n  ${freemix.routing.CHANNEL_PATCH_ROUTE_USAGE}\n")
+    out.push("  R ${MIXER_USAGE}\n  ${MIXER_STRIP_USAGE}\n  ${MIXER_DSP_USAGE}\n")
+    out.push("  R ${freemix.routing.ISO_BOARD_USAGE} [--bind RUN:TAKE --key KEY]\n")
+    out.push("  ISO records every camera launched with --record-iso, each start as a new take. Accepted means asked for;\n")
+    out.push("  iso status tells what is recorded. After exit code 3 it prints the exact command to repeat, which the\n")
+    out.push("  daemon carries out only once. Status needs viewer access, start and stop operator.\n")
+    out.push("  Reading cues needs viewer access and firing them operator. Reading the mixer or a patch and moving\n")
+    out.push("  its controls need audio or operator. Patch edits and aux names need graphics or admin.\n")
+    out.push("  patch show also works with graphics.\n")
+    out.push("  A cue marked needs=edit also needs an admin token and --as-admin.\n")
+    out.push("  Each change reads the current state first and applies only if the show has not changed since.\n")
+    out.push("  If it has, nothing is sent again: look, then repeat the command. --expect N names the revision you saw.\n")
+    out.push("  After exit code 3, repeat with the same --key only if the first command had it.\n")
+    out.push("  A solo can silence the other inputs on Program, depending on the project. A dsp change restarts\n")
+    out.push("  the strip's filters, which can be heard.\n")
+    out
+}

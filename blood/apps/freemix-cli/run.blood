@@ -30,6 +30,7 @@ fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails 
         .New { path, name } => cmd_new(path, name)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?
+        .Desk { path, action, json } => local_desk(path, action, json)?
         .Preview { path, input } => cmd_preview(path, input)?
         .Cut { path } => cmd_cut(path)?
         .Fade { path, frames } => cmd_fade(path, frames)?

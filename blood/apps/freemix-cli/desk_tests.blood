@@ -1,0 +1,580 @@
+namespace freemix_cli_main
+
+// The whole remote path against a daemon in memory. It decodes and encodes
+// with the real codec, answers with the real cue and mixer projections and
+// runs commands on the real engine. No socket is opened.
+
+priv const DT_FD: i32 = 700
+
+priv struct DtState {
+    show: freemix.engine.ShowState
+    max_role: freemix.protocol.Role = .Admin
+    revision: u64 = 5
+    role: freemix.protocol.Role = .Viewer
+    rx: freemix.transport.TcpLineSplitter
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    commands: Vec<freemix.protocol.CommandMessage> = []
+    dials: u64 = 0
+    closed: u64 = 0
+    /// Another operator's change lands just before the next command.
+    race: bool = false
+    /// The connection ends instead of answering a command.
+    drop_command: bool = false
+    /// Queries after a command get no answer.
+    mute_after: bool = false
+    /// Answers name another server.
+    foreign: bool = false
+    ended: bool = false
+    iso: DtIso = DtIso {}
+    prod: PtState = PtState {}
+}
+
+priv struct DtIso {
+    take: u64 = 0
+    state: freemix.protocol.IsoTakeState = .Off
+    granted: bool = true
+    requests: Vec<freemix.protocol.IsoControlRequest> = []
+    /// Keys carried out, with their commands.
+    done: Vec<(str, freemix.protocol.IsoCommand)> = []
+    /// Carry the next command out but lose the answer.
+    lose: bool = false
+    /// Answer that the outcome is unknown.
+    unknown: bool = false
+    /// Another operator starts or stops just before the next command.
+    race: bool = false
+}
+
+priv shareable service DtDaemon {
+    fn dial()
+    fn hear(bytes: [u8])
+    fn take(max: u64) -> Option<Vec<u8>>
+    fn close()
+    fn set(change: DtSet)
+    fn commands() -> Vec<freemix.protocol.CommandMessage>
+    fn role() -> freemix.protocol.Role
+    fn revision() -> u64
+    fn counts() -> (u64, u64)
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest>
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState)
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder>
+}
+
+priv enum DtSet { Max(freemix.protocol.Role), Race, Drop(bool), Mute(bool), Foreign(bool), IsoLose, IsoUnknown(bool), IsoRace, IsoGranted(bool), Prod(PtSet) }
+
+priv fn dt_line(message: freemix.protocol.ServerMessage) -> str {
+    match (try freemix.protocol.encode_server_line(message)) { .Ok(line) => line, .Err(_) => "" }
+}
+
+priv fn dt_error(id: str, code: str) -> str {
+    dt_line(.Error(freemix.protocol.ErrorMessage {
+        request_id: .Some(id.clone()), current_revision: .None, error: freemix.protocol.StructuredError.new(code, "no", false),
+    }))
+}
+
+priv fn DtState.server(s: DtState) -> freemix.protocol.ServerIdentity {
+    let server = freemix.control.ControlConfig.default_server()
+    if s.foreign { server.log_id = "another-log" }
+    server
+}
+
+priv fn dt_refused(id: str, revision: u64, code: str, message: str) -> freemix.protocol.CommandResult {
+    .Rejected { id: id.clone(), code: code.clone(), message: message.clone(), fields: [], current_revision: revision, retryable: false, reason: .None }
+}
+
+priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> str {
+    s.commands.push(c.clone())
+    if s.drop_command {
+        s.ended = true
+        return ""
+    }
+    // A repeated key gets its first receipt before anything else is checked.
+    for row in s.prod.done { if row.0 == c.idempotency_key { return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }) } }
+    if s.race {
+        s.race = false
+        s.revision += 1
+    }
+    let result: freemix.protocol.CommandResult = if c.expected_revision != .Some(s.revision) {
+        dt_refused(c.id, s.revision, "revision_conflict", "stale")
+    } else {
+        let plan: Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> = match c.payload {
+            .Cue { operation } => freemix.control.cue_desk_plan(s.show, operation, s.show.current_frame),
+            .Mixer { operation } => freemix.control.mixer_plan(operation, s.show),
+            _ => .Err(freemix.control.ControlRefusal.invalid("payload", "unexpected", "unexpected")),
+        }
+        match plan {
+            .Err(why) => dt_refused(c.id, s.revision, why.code, why.message),
+            .Ok(steps) => {
+                let bad = ""
+                for step in steps.commands {
+                    let next = freemix.engine.step(s.show, step)
+                    if next.rejection is .Some(reason) { bad = reason.message.clone() }
+                    s.show = move next.show
+                }
+                if bad.is_empty() {
+                    s.revision += 1
+                    s.prod.done.push((c.idempotency_key.clone(), c.id.clone(), s.revision))
+                    if s.prod.lose {
+                        s.prod.lose = false
+                        s.ended = true
+                        return ""
+                    }
+                    .Accepted { id: c.id.clone(), revision: s.revision, scheduled_frame: .None }
+                } else { dt_refused(c.id, s.revision, "conflict", bad) }
+            }
+        }
+    }
+    match (try freemix.client.encode_command_result_line(result)) { .Ok(line) => line, .Err(_) => "" }
+}
+
+priv fn DtState.iso_status(s: DtState, id: str) -> freemix.protocol.IsoDeskStatus {
+    let lanes: Vec<freemix.protocol.IsoDeskLane> = []
+    if s.iso.granted {
+        lanes.push(freemix.protocol.IsoDeskLane { input: freemix.protocol.WireInputId { value: 2 }, sound: .None,
+            state: if s.iso.state == .Recording { .Recording } else { .Off }, reason: .None, complete: false, ticks: 9, gaps: 0, silent: 0,
+            committed_frames: 0, muxed_bytes: 0, backup: false, space: .None })
+    }
+    freemix.protocol.IsoDeskStatus { request_id: id.clone(), server: s.server(), revision: s.revision, run: 77, take: s.iso.take,
+        pending: false, closing: false, state: s.iso.state, first_frame: .None, skipped: 0, lanes }
+}
+
+priv fn DtState.iso_apply(mut s: DtState, cmd: freemix.protocol.IsoCommand) {
+    if cmd is .Start { .. } {
+        s.iso.take += 1
+        s.iso.state = .Recording
+    } else { s.iso.state = .Finished }
+}
+
+/// Like the daemon: a repeated key is answered before anything else is checked.
+priv fn DtState.iso_control(mut s: DtState, req: freemix.protocol.IsoControlRequest) -> str {
+    s.iso.requests.push(req.clone())
+    let id = req.request_id.clone()
+    if s.iso.race {
+        s.iso.race = false
+        s.iso_apply(if s.iso.state == .Recording { .Stop { run: 77, take: s.iso.take } } else { .Start { run: 77, after: s.iso.take } })
+    }
+    let earlier: Option<freemix.protocol.IsoCommand> = .None
+    for row in s.iso.done { if row.0 == req.idempotency_key { earlier = .Some(row.1) } }
+    let result: freemix.protocol.CommandResult = if s.iso.unknown {
+        dt_refused(id, s.revision, "unavailable", "ISO outcome unknown; read the status before another command")
+    } else if earlier is .Some(cmd) {
+        if cmd == req.command { .Accepted { id, revision: s.revision, scheduled_frame: .None } }
+        else { dt_refused(id, s.revision, "conflict", "key reused") }
+    } else if req.expected_revision != .Some(s.revision) {
+        dt_refused(id, s.revision, "revision_conflict", "stale")
+    } else if s.iso_status("x").cursor().fault(req.command) is .Some(why) {
+        dt_refused(id, s.revision, why.code().token(), why.message())
+    } else {
+        s.iso_apply(req.command)
+        s.iso.done.push((req.idempotency_key.clone(), req.command))
+        .Accepted { id, revision: s.revision, scheduled_frame: .None }
+    }
+    if s.iso.lose {
+        s.iso.lose = false
+        s.ended = true
+        return ""
+    }
+    match (try freemix.client.encode_command_result_line(result)) { .Ok(line) => line, .Err(_) => "" }
+}
+
+priv fn DtState.answer(mut s: DtState, line: str) -> str {
+    let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
+    let muted = s.mute_after && !s.commands.is_empty()
+    match message {
+        .Handshake(hello) => {
+            s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
+            let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: freemix.control.ControlConfig.default_server(), current_revision: s.revision, outcome: .Snapshot { reason: .NoCursor },
+            }))
+            let state = freemix.control.snapshot_from_show(s.show, s.revision, freemix.control.ControlConfig.default_server().engine_identity())
+            "${hi}${dt_line(.Snapshot(state))}"
+        }
+        .CueDeskRequest(req) => {
+            if muted { return "" }
+            match freemix.control.cue_desk_reply(s.show, s.server(), s.revision, s.show.current_frame, req) {
+                .Ok(msg) => dt_line(.CueDesk(msg)), .Err(_) => dt_error(req.request_id, "invalid"),
+            }
+        }
+        .MixerDeskRequest(req) => {
+            if muted { return "" }
+            if !s.role.allows_audio() && !(req.query is .Patch { .. } && s.role.allows_edit()) { return dt_error(req.request_id, "permission_denied") }
+            match freemix.control.mixer_query_reply(s.show, s.server(), s.revision, req) {
+                .Ok(msg) => dt_line(.MixerDesk(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
+            }
+        }
+        .IsoDeskRequest(req) => dt_line(.IsoDesk(s.iso_status(req.request_id))),
+        .IsoControlRequest(req) => s.iso_control(req),
+        .ScriptDeskRequest(req) => if muted { "" } else { pt_scripts(s, s.server(), req) },
+        .ClockDeskRequest(req) => if muted { "" } else { pt_clocks(s, req) },
+        .FeedDeskRequest(req) => pt_feeds(mut s, s.server(), req),
+        .Command(c) => if pt_owns(c.payload) { pt_command(mut s, c) } else { s.command(c) },
+        _ => "",
+    }
+}
+
+priv fn dt_state(show: freemix.engine.ShowState) -> std.sync.Mutex<DtState> {
+    std.sync.Mutex.new(DtState { show: show.clone(), rx: freemix.transport.TcpLineSplitter.new(), out: std.bytes.Bytes.new() })
+}
+
+priv layer DtMemory(show: freemix.engine.ShowState): DtDaemon {
+    let state: std.sync.Mutex<DtState> = dt_state(show)
+    fn dial() {
+        state.with { mut s =>
+            s.dials += 1
+            s.lines = 0
+            s.ended = false
+            s.commands = []
+            s.rx = freemix.transport.TcpLineSplitter.new()
+            s.out = std.bytes.Bytes.new()
+        }
+    }
+    fn hear(bytes: [u8]) {
+        state.with { mut s =>
+            let lines = s.rx.feed(bytes) ?? []
+            for line in lines {
+                s.lines += 1
+                // The first line is the credential.
+                if s.lines == 1 { continue }
+                let reply = s.answer(line)
+                s.out.push_str(reply)
+            }
+        }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let n = std.num.min(max, s.out.len())
+            if n == 0 { return if s.ended { .Some([]) } else { .None } }
+            let got = s.out.view_range(0, n).to_vec()
+            s.out.consume(n)
+            .Some(got)
+        }
+    }
+    fn close() { state.with { mut s => s.closed += 1 } }
+    fn set(change: DtSet) {
+        state.with { mut s =>
+            match change {
+                .Max(role) => s.max_role = role,
+                .Race => s.race = true,
+                .Drop(on) => s.drop_command = on,
+                .Mute(on) => s.mute_after = on,
+                .Foreign(on) => s.foreign = on,
+                .IsoLose => s.iso.lose = true,
+                .IsoUnknown(on) => s.iso.unknown = on,
+                .IsoRace => s.iso.race = true,
+                .IsoGranted(on) => s.iso.granted = on,
+                .Prod(edit) => pt_set(mut s.prod, edit),
+            }
+        }
+    }
+    fn commands() -> Vec<freemix.protocol.CommandMessage> { state.with { s => s.commands.clone() } }
+    fn role() -> freemix.protocol.Role { state.with { s => s.role } }
+    fn revision() -> u64 { state.with { s => s.revision } }
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { state.with { s => s.iso.requests.clone() } }
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { state.with { s => (s.iso.take, s.iso.state) } }
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { state.with { s => s.prod.orders.clone() } }
+    fn counts() -> (u64, u64) { state.with { s => (s.dials, s.closed) } }
+}
+
+priv fn dt_io(kind: std.sys.IoKind) -> std.sys.IoError { std.sys.IoError { kind, path: "" } }
+
+priv layer DtNet: std.sys.Net needs { DtDaemon } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        DtDaemon.dial()
+        std.os.from_raw(DT_FD)
+    }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { DtDaemon.hear(bytes) }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let .Some(got) = DtDaemon.take(max) else { fail dt_io(.WouldBlock) }
+        into.push_bytes(got)
+        got.len()
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        DtDaemon.close()
+    }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail dt_io(.Invalid) }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail dt_io(.Invalid) }
+}
+
+priv fn dt_fixed(id: u64) -> freemix.model.InputTarget { .Fixed { input: freemix.types.InputId { value: id } } }
+
+priv fn dt_cue(id: u64, actions: Vec<freemix.model.CueAction>) -> freemix.model.Cue {
+    freemix.model.Cue { id, name: "Cue ${id}", actions: actions.clone(), auto_follow: false }
+}
+
+/// Cue 3 edits the project; no cue follows on.
+priv fn dt_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let lists: Vec<freemix.model.CueList> = [freemix.model.CueList { id: 1, name: "Open\u{9b}er", cues: [
+        dt_cue(1, [.Cut]), dt_cue(2, [.Wait { frames: 90 }, .Cut]), dt_cue(3, [.TitleText { input: dt_fixed(2), field: 1, text: "SECRET" }]),
+    ] }]
+    show.cues = freemix.engine.restore_cue_sheets(show, lists, [])
+    show
+}
+
+priv fn dt_run(line: str) -> CliOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
+    remote_as(OPERATOR, 9, line)?
+}
+
+test "cli cue: arguments, roles and options" {
+    let go = remote_parsed("127.0.0.1:9 cue go 1 2 selected:4 --expect 7 --key go1 --json --timeout-ms 900")?
+    assert go.action == .Desk { admin: false, action: .Cue(.Run(.Go { list: 1, cue: .Some(2), selected: .Some(freemix.protocol.WireInputId { value: 4 }) })) }
+    assert go.expect_revision == .Some(7) && go.retry_key == .Some("go1") && go.json && go.timeout_ms == 900 && remote_role(go.action) == .Operator
+    assert remote_role(remote_parsed("127.0.0.1:9 cue go 1 --as-admin")?.action) == .Admin
+    assert remote_role(remote_parsed("127.0.0.1:9 cues 1")?.action) == .Viewer
+    assert remote_parsed("127.0.0.1:9 cue arm 1 in:2.5s")?.action == .Desk { admin: false, action: .Cue(.Run(.Arm { list: 1, cue: .None, in_ms: 2_500, selected: .None })) }
+    for bad in ["cue", "cue help", "cue go", "cue go 0", "cue arm 1", "cues --expect 1", "cues --key a", "cues --as-admin", "cue go 1 --expect",
+        "cue go 1 --key a --key b", "cue go 1 --wait", "cue go 1 --timeout-ms 1", "cue go 1 --bogus"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    let .Err(e) = (try remote_parsed("127.0.0.1:9 cue go 1 --token=00987654")) else { assert false; return }
+    assert !e.message.contains(PIN)
+}
+
+priv fn dt_mixer(line: str) -> freemix.protocol.MixerCommand fails { CliUsageError } {
+    let .Desk { action: .Mixer(.Run(cmd)), .. } = remote_parsed("127.0.0.1:9 mixer ${line}")?.action else { fail remote_usage("no change") }
+    cmd.clone()
+}
+
+priv fn dt_strip(line: str) -> freemix.protocol.MixerStripChange fails { CliUsageError } {
+    let .Strip { change, .. } = dt_mixer("strip 2 ${line}")? else { fail remote_usage("no strip") }
+    change
+}
+
+test "cli patch: mixer grammar covers every control with exact units" {
+    let strips: Vec<(str, freemix.protocol.MixerStripChange)> = [
+        ("gain -6.5", .Gain { gain_millidb: -6_500 }), ("gain +12", .Gain { gain_millidb: 12_000 }), ("gain -0.005", .Gain { gain_millidb: -5 }),
+        ("mute on", .Mute { muted: true }), ("solo off", .Solo { soloed: false }), ("follow on", .FollowVideo { follow_video: true }),
+        ("master off", .MasterSend { enabled: false }), ("pan -33.3", .Pan { pan_bp: -3_330 }), ("balance 100", .Balance { balance_bp: 10_000 }),
+        ("delay 48000", .Delay { delay_samples: 48_000 }), ("aux B on", .AuxSend { aux: 2, change: .Enabled { enabled: true } }),
+        ("aux g level 24", .AuxSend { aux: 7, change: .Level { level_millidb: 24_000 } }), ("aux A pre on", .AuxSend { aux: 1, change: .PreFader { pre_fader: true } }),
+        ("dsp bypass on", .Dsp { change: .Bypass { bypass: true } }), ("dsp invert off", .Dsp { change: .InvertPolarity { inverted: false } }),
+        ("dsp eq on", .Dsp { change: .Eq { enabled: true } }), ("dsp compressor on", .Dsp { change: .Compressor { enabled: true } }),
+        ("dsp delay 500", .Dsp { change: .Delay { delay_us: 500 } }), ("dsp high-pass on 80", .Dsp { change: .HighPass { enabled: true, frequency_hz: 80 } }),
+        ("dsp gate on -45.5", .Dsp { change: .Gate { enabled: true, threshold_millidb: -45_500 } }),
+        ("dsp limiter off -1", .Dsp { change: .Limiter { enabled: false, ceiling_millidb: -1_000 } }),
+    ]
+    for row in strips { assert dt_strip(row.0)? == row.1 }
+    assert dt_mixer("master gain 0")? == .Master { change: .Gain { gain_millidb: 0 } } && dt_mixer("clear-solo")? == .ClearSolo
+    assert dt_mixer("bus 3 mute on")? == .Bus { bus: freemix.protocol.WireBusId { value: 3 }, change: .Mute { muted: true } }
+    assert dt_mixer("aux C gain -3")? == .Aux { aux: 3, change: .Gain { gain_millidb: -3_000 } }
+    assert dt_mixer("aux C name Stage")? == .Aux { aux: 3, change: .Name { name: "Stage" } }
+    assert remote_role(remote_parsed("127.0.0.1:9 mixer aux C name Stage")?.action) == .Graphics
+    assert remote_role(remote_parsed("127.0.0.1:9 mixer master mute on")?.action) == .Audio
+    assert remote_role(remote_parsed("127.0.0.1:9 patch show 2")?.action) == .Audio
+    assert remote_role(remote_parsed("127.0.0.1:9 patch reset 2")?.action) == .Graphics
+    for bad in ["nope", "show 0", "strip 2", "strip 0 mute on", "strip 2 mute", "strip 2 mute yes", "strip 2 gain 12.001", "strip 2 gain -96.001",
+        "strip 2 gain 1.2345", "strip 2 gain 1.", "strip 2 gain --1", "strip 2 gain x", "strip 2 pan 100.01", "strip 2 delay 48001", "strip 2 aux H on",
+        "strip 2 aux A", "strip 2 aux A level 25", "strip 2 dsp", "strip 2 dsp eq", "strip 2 dsp high-pass on 19", "strip 2 dsp gate on 1",
+        "strip 2 dsp limiter on -61", "bus 0 gain 1", "bus 1 solo on", "master gain", "aux A name", "aux A mute maybe", "clear-solo 1", "list --as-admin",
+        "list --expect 1"] {
+        assert remote_refused("127.0.0.1:9 mixer ${bad}")
+    }
+    assert mixer_percent(-3_330) == "-33.3" && mixer_percent(5) == "0.05" && mixer_percent(10_000) == "100"
+}
+
+test "cli cue: remote inspection, GO, Arm, navigation and confirmation name the revision just read" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            let index = dt_run("cues")?
+            assert index.exit_code == 0 && index.stdout.contains("Revision 5") && index.stdout.contains("list 1 name=\"Open") && !index.stdout.contains("\u{9b}")
+            assert DtDaemon.role() == .Viewer && DtDaemon.commands().is_empty()
+            let list = std.json.decode<DeskCues>(dt_run("cues 1 --json")?.stdout)?
+            assert !list.offline && list.reply is .List { status, cues } && status.standby == .Some(1) && cues.len() == 3
+            assert dt_run("cues 9")?.stderr.contains("no cue list 9")
+
+            let go = dt_run("cue go 1")?
+            assert go.exit_code == 0 && go.stdout.contains("cue_go accepted revision=6") && go.stdout.contains("live=1") && go.stdout.contains("standby=2")
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(5) && DtDaemon.role() == .Operator
+            assert sent[0].payload == .Cue { operation: .Go { list: 1, cue: .None, selected: .None } }
+            let arm = std.json.decode<DeskReceipt>(dt_run("cue arm 1 2 in:2s --json")?.stdout)?
+            assert arm.command == "cue_arm" && arm.revision == 7 && arm.read_revision == .Some(7)
+            assert arm.cues is .Some(status) && status.armed is .Some(timer) && timer.cue == 2
+            for line in ["stop 1", "standby 1 1", "skip 1", "back 1", "reset 1"] { assert dt_run("cue ${line}")?.exit_code == 0 }
+
+            // Refused before anything is sent.
+            let refusals: Vec<(str, str)> = [("confirm 1", "No timer is on hold"), ("go 1 9", "removed"), ("go 1 selected:99", "no input 99"),
+                ("go 8", "no cue list 8"), ("go 1 --expect 5", "not 5"), ("go 1 3", "--as-admin")]
+            for row in refusals {
+                let out = dt_run("cue ${row.0}")?
+                assert out.exit_code == 1 && out.stderr.contains(row.1) && DtDaemon.commands().is_empty()
+            }
+            DtDaemon.set(.Max(.Operator))
+            assert dt_run("cue go 1 3 --as-admin")?.stderr.contains("needs admin access")
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("cue go 1")?.stderr.contains("needs operator access") && dt_run("cues")?.exit_code == 0
+            let counts = DtDaemon.counts()
+            assert counts.0 == counts.1
+        }
+    }
+}
+
+test "cli cue: a race, a lost answer and a missing readback are told apart" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Race)
+            let raced = dt_run("cue go 1")?
+            assert raced.exit_code == 1 && raced.stderr.contains("changed first") && DtDaemon.commands().len() == 1
+            DtDaemon.set(.Drop(true))
+            let lost = dt_run("cue go 1")?
+            assert lost.exit_code == 3 && lost.stderr.contains("outcome is unknown") && DtDaemon.commands().len() == 1
+            DtDaemon.set(.Drop(false))
+            DtDaemon.set(.Mute(true))
+            let blind = dt_run("cue go 1")?
+            assert blind.exit_code == 0 && blind.stdout.contains("accepted") && blind.stdout.contains("not read back")
+            DtDaemon.set(.Mute(false))
+            // An exact retry goes to the daemon, which decides.
+            let at = DtDaemon.revision()
+            let _ = dt_run("cue confirm 1 --key held --expect ${at}")?
+            assert DtDaemon.commands().len() == 1 && DtDaemon.commands()[0].idempotency_key.starts_with("cli-retry-")
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("cue go 1")?.exit_code == 1 && DtDaemon.commands().is_empty()
+            assert dt_run("mixer list")?.exit_code == 1
+        }
+    }
+}
+
+test "cli patch: remote readback and guarded edits" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            assert dt_run("patch show 2")?.stdout.contains("source layout") && DtDaemon.role() == .Audio
+            assert dt_run("patch route 2 16 3:left")?.stderr.contains("whole map first") && DtDaemon.commands().is_empty()
+            let set = dt_run("patch embedded 2 4")?
+            assert set.exit_code == 0 && set.stdout.contains("channel_patch_set accepted revision=6") && set.stdout.contains("SDI pair 4 (ch 7+8)")
+            assert DtDaemon.role() == .Graphics && DtDaemon.commands()[0].expected_revision == .Some(5)
+            assert dt_run("patch route 2 8 3:left")?.stderr.contains("has 16 channels, not 8")
+            assert dt_run("patch route 2 16 3:left:-6:invert")?.exit_code == 0
+            let shown = dt_run("patch show 2")?
+            assert shown.stdout.contains("command: patch map 2 16 3:left:-6:invert 7:left 8:right\n")
+            let read = std.json.decode<DeskPatch>(dt_run("patch show 2 --json")?.stdout)?
+            assert read.revision == 7 && read.state.map is .Some(map) && map.routes.len() == 3
+            assert dt_run("patch unroute 2 16 3:left --expect 6")?.stderr.contains("not 6") && DtDaemon.commands().is_empty()
+            assert dt_run("patch show 99")?.stderr.contains("no input 99")
+            assert dt_run("patch reset 2")?.stdout.contains("source layout")
+            DtDaemon.set(.Max(.Operator))
+            assert dt_run("patch reset 2")?.stderr.contains("needs graphics access")
+
+            // Audio and Graphics tokens cover each other in nothing but this.
+            for role in [freemix.protocol.Role.Operator, .Audio, .Graphics] {
+                DtDaemon.set(.Max(role))
+                let before = DtDaemon.counts()
+                let own = std.json.decode<DeskPatch>(dt_run("patch show 2 --json")?.stdout)?
+                assert !own.offline && own.state.input.value == 2
+                let sessions: u64 = if role is .Graphics { 2 } else { 1 }
+                assert DtDaemon.counts() == (before.0 + sessions, before.1 + sessions)
+                assert DtDaemon.role() == (if role is .Graphics { freemix.protocol.Role.Graphics } else { .Audio })
+            }
+            assert dt_run("mixer list")?.stderr.contains("needs audio access") && dt_run("patch show 99")?.stderr.contains("no input 99")
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("patch show 2")?.stderr.contains("needs audio or graphics access")
+        }
+    }
+}
+
+/// List 1 waits 30 frames more in its cue, and list 2 has an armed GO with 40
+/// left. A restart holds both.
+priv fn dt_held_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let lists: Vec<freemix.model.CueList> = [
+        freemix.model.CueList { id: 1, name: "Waiting", cues: [dt_cue(1, [.Wait { frames: 90 }, .Cut])] },
+        freemix.model.CueList { id: 2, name: "Armed", cues: [dt_cue(1, [.Cut])] },
+    ]
+    let cursors: Vec<freemix.model.CueCursor> = [
+        freemix.model.CueCursor { list: 1, frame: 100, live: .Some(1), played: [1],
+            waiting: .Some(freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 130 }) },
+        freemix.model.CueCursor { list: 2, frame: 100, standby: .Some(1), armed: .Some(freemix.model.CueCursorArmed { cue: 1, due_frame: 140 }) },
+    ]
+    show.cues = freemix.engine.restore_cue_sheets(show, lists, cursors)
+    show
+}
+
+priv fn dt_status(line: str) -> freemix.protocol.CueDeskStatus
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.NotFound, std.json.Bad } {
+    let view = std.json.decode<DeskCues>(dt_run("${line} --json")?.stdout)?
+    let .List { status, .. } = view.reply else { fail std.NotFound {} }
+    status.clone()
+}
+
+test "cli cue: confirming a held timer starts it once, also after a lost answer" {
+    let show = dt_held_show()
+    let now = show.current_frame
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(show) } {
+        provide { DtNet } {
+            let held = dt_status("cues 1")?
+            assert held.waiting is .Some(timer) && timer.due == .Held { frames_left: 30 } && held.confirm is .Some(needs) && !needs.edit
+            let done = std.json.decode<DeskReceipt>(dt_run("cue confirm 1 --json")?.stdout)?
+            assert done.command == "cue_confirm" && done.revision == 6 && done.read_revision == .Some(6) && done.patch.is_none()
+            let .Some(running) = done.cues else { assert false; return }
+            assert running.list == 1 && running.confirm.is_none() && running.waiting is .Some(timer) && timer.due == .Frame { frame: now + 30 }
+            let sent = DtDaemon.commands()
+            assert sent.len() == 1 && sent[0].expected_revision == .Some(5) && sent[0].payload == .Cue { operation: .Confirm { list: 1 } }
+            assert DtDaemon.role() == .Operator && dt_status("cues 1")? == running
+            assert dt_run("cue confirm 1")?.stderr.contains("No timer is on hold") && DtDaemon.commands().is_empty()
+
+            // The other list is still held. Its confirmation arrives, but not the answer.
+            assert dt_status("cues 2")?.armed is .Some(timer) && timer.due == .Held { frames_left: 40 }
+            DtDaemon.set(.Prod(.Lose))
+            assert dt_run("cue confirm 2 --key hold")?.exit_code == 3
+            let again = std.json.decode<DeskReceipt>(dt_run("cue confirm 2 --key hold --json")?.stdout)?
+            assert again.revision == 7 && DtDaemon.revision() == 7
+            assert again.cues is .Some(after) && after.confirm.is_none() && after.armed is .Some(timer) && timer.due == .Frame { frame: now + 40 }
+        }
+    }
+}
+
+test "cli patch: remote mixer changes land on the control they name" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(dt_show()) } {
+        provide { DtNet } {
+            for line in ["strip 2 gain -6.5", "strip 2 mute on", "strip 2 follow on", "strip 2 aux B on", "strip 2 aux B level -10", "strip 2 pan -50",
+                "strip 2 dsp high-pass on 80", "master gain -3", "aux C mute on", "aux C name Stage"] {
+                let out = dt_run("mixer ${line}")?
+                assert out.exit_code == 0 && out.stdout.contains("accepted revision=") && DtDaemon.commands().len() == 1
+            }
+            let strip = dt_run("mixer show 2")?
+            for part in ["gain=-6.5", "mute=on", "follow=on", "aux=B:-10", "pan=-50", "dsp=high-pass:80"] { assert strip.stdout.contains(part) }
+            assert !strip.stdout.contains("strip 1 ") && !strip.stdout.contains("master gain=")
+            let desk = std.json.decode<DeskMixer>(dt_run("mixer list --json")?.stdout)?
+            assert desk.master is .Some(m) && m.gain_millidb == -3_000 && desk.auxiliary[2].name == "Stage" && desk.auxiliary[2].muted
+            assert dt_run("mixer strip 99 mute on")?.stderr.contains("no input 99") && DtDaemon.commands().is_empty()
+            assert dt_run("mixer bus 99 mute on")?.stderr.contains("no audio bus 99")
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("mixer list")?.stderr.contains("needs audio access")
+        }
+    }
+}
+
+test "cli cue: a closed project is only read, and says so" {
+    let cues = saved_desk(dt_show(), 3, .Cue(.Query(.List { list: 1 })), false)?
+    assert cues.starts_with(DESK_OFFLINE) && cues.contains("Revision 3") && cues.contains("cue 3") && !cues.contains("SECRET")
+    assert std.json.decode<DeskMixer>(saved_desk(dt_show(), 3, .Mixer(.List), true)?)?.offline
+    assert saved_desk(dt_show(), 3, .Patch(.Show(freemix.protocol.WireInputId { value: 2 })), false)?.contains("source layout")
+    provide { std.sys.MemFs } {
+        // The project does not even exist: a change is refused before any read.
+        for line in ["cue none.freemix go 1", "cue none.freemix confirm 1", "patch none.freemix reset 1", "mixer none.freemix strip 1 mute on"] {
+            let out = run_cli(line.split(" "))
+            assert out.exit_code == 1 && out.stderr.contains("running daemon") && out.stderr.contains("Nothing was changed")
+        }
+        assert run_cli(["cues", "none.freemix", "--timeout-ms", "500"]).exit_code == 2 && run_cli(["cues"]).exit_code == 2
+        assert run_cli(["new", "show.freemix"]).exit_code == 0
+        assert run_cli(["cues", "show.freemix"]).stdout.contains("No cue lists") && run_cli(["mixer", "show.freemix", "list"]).stdout.contains("strip 1 ")
+        assert run_cli(["cues", "show.freemix", "4"]).stderr.contains("no cue list 4")
+    }
+}

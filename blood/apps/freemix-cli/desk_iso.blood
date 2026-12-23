@@ -1,0 +1,136 @@
+namespace freemix_cli_main
+
+// ISO recording on the daemon: read the status, bind one start or stop to the
+// run and take in it, and send that once. After a lost answer the operator
+// can repeat exactly that command, which the daemon carries out only once.
+
+/// The command of an earlier attempt: its `run`, and `after` or `take`.
+@derive(Copy, Eq, Show)
+pub struct IsoBind {
+    pub run: u64
+    pub take: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IsoReceipt {
+    pub command: str
+    pub revision: u64
+    pub run: u64
+    /// The take that starts or stops.
+    pub take: u64
+}
+
+/// `RUN:TAKE` as an unanswered command printed it.
+priv fn iso_bind(text: str) -> IsoBind fails { CliUsageError } {
+    let parts = text.split(":")
+    if parts.len() != 2 { fail remote_usage("--bind is RUN:TAKE, as the unanswered command printed it") }
+    IsoBind { run: remote_number(parts[0], "run", 1, MAX_ID)?, take: remote_number(parts[1], "take", 0, MAX_ID)? }
+}
+
+/// What to repeat. A stop that names a take must name the same one.
+priv fn iso_repeat(action: freemix.routing.IsoBoardAction, bind: IsoBind) -> Option<freemix.protocol.IsoCommand> {
+    let cmd: freemix.protocol.IsoCommand = match action {
+        .Start => .Start { run: bind.run, after: bind.take },
+        .Stop { take } => {
+            if take is .Some(chosen) && chosen != bind.take { return .None }
+            .Stop { run: bind.run, take: bind.take }
+        }
+        _ => return .None,
+    }
+    if (try cmd.validate()).is_err() { return .None }
+    .Some(cmd)
+}
+
+priv fn iso_bind_text(cmd: freemix.protocol.IsoCommand) -> str {
+    match cmd { .Start { run, after } => "iso start --bind ${run}:${after}", .Stop { run, take } => "iso stop --bind ${run}:${take}" }
+}
+
+/// The same key and command always make the same request.
+priv fn iso_request(key: str, cmd: freemix.protocol.IsoCommand, revision: u64) -> freemix.protocol.IsoControlRequest {
+    let idempotency_key = "cli-retry-${freemix.persistence.sha256_text(key)}"
+    freemix.protocol.IsoControlRequest {
+        request_id: "cli-${freemix.persistence.sha256_text("${idempotency_key}:${std.json.encode(cmd)}")}", idempotency_key,
+        expected_revision: .Some(revision), deadline_ms: .None, command: cmd,
+    }
+}
+
+priv fn iso_ask(fd: std.os.Fd, mut w: RemoteWire, until: u64) -> freemix.protocol.IsoDeskStatus
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let id = remote_id()?
+    let line = freemix.protocol.encode_client_line(.IsoDeskRequest(freemix.protocol.IsoDeskRequest { request_id: id.clone() })) catch {
+        _ => fail CliFailure.domain("invalid ISO query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.IsoDesk(status)) && status.request_id == id {
+            if w.server != .Some(status.server.clone()) { fail CliFailure.domain("the daemon answered for another show") }
+            return status.clone()
+        }
+        if frame is .CommandResult(.Rejected { id: got, code, .. }) && got == id {
+            fail CliFailure.domain("the daemon refused the ISO status (${remote_text(w, code)})")
+        }
+        desk_refusal(w, frame, id)?
+    }
+    fail CliFailure.domain("the daemon did not report its ISO status in time; nothing was changed")
+}
+
+/// Sends the request once and returns the revision it was accepted at.
+priv fn iso_submit(fd: std.os.Fd, mut w: RemoteWire, req: freemix.protocol.IsoControlRequest, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { CliFailure } {
+    let line = freemix.protocol.encode_client_line(.IsoControlRequest(req.clone())) catch { _ => fail CliFailure.domain("invalid ISO command") }
+    w.sent = true
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        match frame {
+            .CommandResult(.Accepted { id, revision, .. }) if id == req.request_id => {
+                w.sent = false
+                return revision
+            }
+            .CommandResult(.Rejected { id, code, message, retryable, current_revision, .. }) if id == req.request_id => {
+                // The daemon says so when it cannot tell whether a take moved.
+                if code == "unavailable" && !retryable && message.starts_with("ISO outcome unknown") {
+                    fail remote_fault(w, "the daemon lost track of the ISO command")
+                }
+                w.sent = false
+                if code == "revision_conflict" {
+                    fail CliFailure.domain("the show changed first (now revision ${current_revision}); no take was started or stopped")
+                }
+                fail CliFailure.domain("refused (${remote_text(w, code)}): ${remote_text(w, message)}")
+            }
+            .Server(.Error(e)) if e.request_id is .None || e.request_id == .Some(req.request_id.clone()) =>
+                fail remote_fault(w, "the daemon reported an error"),
+            _ => (),
+        }
+    }
+    fail remote_fault(w, "the daemon did not answer in time")
+}
+
+priv fn iso_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.IsoBoardAction, bind: Option<IsoBind>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let status = iso_ask(fd, mut w, until)?
+    if action is .Status {
+        return if call.json { "${std.json.encode(status)}\n" } else { "revision=${status.revision}\n${desk_lines(freemix.routing.iso_board_text(status))}" }
+    }
+    let revision = status.revision
+    if bind.is_none() { revision = desk_guard(call, revision)? }
+    let cmd: freemix.protocol.IsoCommand = match bind {
+        // The daemon knows whether this one ran, so the status decides nothing.
+        .Some(earlier) => iso_repeat(action, earlier) ?? fail CliFailure.domain("--bind does not fit this command; nothing was changed"),
+        .None => match freemix.routing.bind_iso_board(status, action) {
+            .Ok(bound) => bound,
+            .Err(why) => fail CliFailure.domain("${why.message()}; nothing was changed"),
+        },
+    }
+    let key = call.retry_key.clone() ?? remote_id()?
+    let accepted = iso_submit(fd, mut w, iso_request(key, cmd, revision), until) catch {
+        error => {
+            if error.code != 3 { fail error.clone() }
+            fail CliFailure { code: 3, message: "${error.message}. To repeat exactly this command: ${iso_bind_text(cmd)} --key ${key}" }
+        }
+    }
+    let (run, take) = match cmd { .Start { run, after } => (run, after.saturating_add(1)), .Stop { run, take } => (run, take) }
+    if call.json { return "${std.json.encode(IsoReceipt { command: cmd.token(), revision: accepted, run, take })}\n" }
+    // Accepted is not recorded: the take opens or finalizes afterwards.
+    "${cmd.token()} accepted take=${take} revision=${accepted}; check `iso status` for the files\n"
+}

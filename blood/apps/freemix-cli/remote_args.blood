@@ -35,6 +35,8 @@ pub enum RemoteAction {
     Replay { op: freemix.protocol.ReplayOperation }
     ReelStatus
     Reel { edit: RemoteReelEdit }
+    Desk { action: DeskAction, admin: bool }
+    Production { call: ProductionCall }
 }
 
 @derive(Eq, Show)
@@ -62,6 +64,13 @@ priv fn remote_number(text: str, what: str, low: u64, high: u64) -> u64 fails { 
         fail remote_usage("${what} must be a number from ${low} to ${high}")
     }
     value
+}
+
+priv fn remote_key(text: str) -> str fails { CliUsageError } {
+    if (try freemix.protocol.validate_request_id(text)).is_err() || text.starts_with("--") {
+        fail remote_usage("--key needs 1..128 visible ASCII characters without spaces")
+    }
+    text.clone()
 }
 
 priv fn remote_value(args: Vec<str>, at: u64, option: str) -> str fails { CliUsageError } {
@@ -97,12 +106,41 @@ priv fn remote_word(args: Vec<str>, at: u64) -> str {
     args.get_cloned(at) ?? ""
 }
 
+/// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
+/// becomes `cue go`. `None` for a verb without an alias.
+priv fn remote_alias(verb: str) -> Option<Vec<str>> {
+    // `parse_remote` splits the routing words itself.
+    if routing_words(verb).is_some() || is_desk_word(verb) || is_production_word(verb) { return .Some([verb.clone()]) }
+    for i in 0..verb.len() {
+        if verb.byte(i) != '-' { continue }
+        let word = verb[0..i].clone()
+        if i + 1 == verb.len() || !(is_desk_word(word) || is_production_word(word)) { return .None }
+        return .Some([word, verb[i + 1..].clone()])
+    }
+    .None
+}
+
+/// What `parse_remote` takes from a command line that starts with `remote` or
+/// `remote-VERB ADDRESS`. `None` for a local command.
+pub fn remote_command_line(args: Vec<str>) -> Option<Vec<str>> {
+    if args.is_empty() { return .None }
+    if args[0] == "remote" { return .Some(args[1..].to_vec()) }
+    if !args[0].starts_with("remote-") { return .None }
+    let .Some(words) = remote_alias(args[0][7..].clone()) else { return .None }
+    let out: Vec<str> = [args.get_cloned(1) ?? ""].to_vec()
+    for word in words { out.push(word.clone()) }
+    for i in 2..args.len() { out.push(args[i].clone()) }
+    .Some(out)
+}
+
 /// `args` start after the word `remote`.
 pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
     let endpoint = require_arg(args, 0, "control endpoint (127.0.0.1:PORT)")?
     let _ = remote_address(endpoint)?
     let command = remote_word(args, 1)
     if command == "replay" || command == "reel" { return parse_deck(endpoint, args)? }
+    if is_desk_word(command) { return parse_desk(endpoint, args)? }
+    if is_production_word(command) { return parse_production(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
             [command.clone()].to_vec()
@@ -251,6 +289,10 @@ pub fn remote_help() -> str {
     out.push("  LiveLAN needs a few seconds to start, so allow it more, such as --timeout-ms 20000.\n")
     out.push("  Watch also reports replay players, storage and reel exports when replay is enabled.\n")
     out.push("  Exit codes: 0 done, 1 not applied, 2 usage, 3 outcome unknown or not confirmed.\n")
+    out.push(desk_remote_help())
+    out.push(production_remote_help())
+    out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed and clock commands too,\n")
+    out.push("  such as remote-cues, remote-cue-go or remote-clock-start.\n")
     out.push(remote_deck_help())
     out
 }

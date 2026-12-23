@@ -1,0 +1,476 @@
+namespace freemix_cli_main
+
+// Scripts and clocks run on the real engine and answer with the real
+// projections. Feeds have a small model of their own. The daemon, its wire
+// and every file are in memory; `desk_tests.blood` holds the connection.
+
+priv const PT_LONG: u64 = 7_000
+
+priv struct PtState {
+    held: freemix.engine.ScriptHeld = freemix.engine.ScriptHeld {}
+    grants: freemix.engine.ScriptGrants = freemix.engine.ScriptGrants {}
+    /// Keys carried out, with their command ID and revision.
+    done: Vec<(str, str, u64)> = []
+    /// Carry the next change out but lose the answer.
+    lose: bool = false
+    rows: Vec<freemix.protocol.FeedDeskMapping> = []
+    orders: Vec<freemix.protocol.FeedDeskOrder> = []
+    result: freemix.protocol.FeedDeskResult = .Done
+    /// The feed worker never gets to a change.
+    slow: bool = false
+}
+
+priv enum PtSet { Hold(freemix.engine.ScriptHeld), Rows(Vec<freemix.protocol.FeedDeskMapping>), Lose, Result(freemix.protocol.FeedDeskResult), Slow(bool) }
+
+priv fn pt_set(mut p: PtState, edit: PtSet) {
+    match edit {
+        .Hold(held) => p.held = held.clone(),
+        .Rows(rows) => p.rows = rows.clone(),
+        .Lose => p.lose = true,
+        .Result(result) => p.result = result,
+        .Slow(on) => p.slow = on,
+    }
+}
+
+// ---- The daemon ----------------------------------------------------------
+
+priv fn pt_scripts(s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.ScriptDeskRequest) -> str {
+    let caller = freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false }
+    match freemix.control.script_desk_reply(s.show, s.prod.held, server, s.revision, caller, req) {
+        .Some(msg) => dt_line(.ScriptDesk(msg)), .None => dt_error(req.request_id, "permission_denied"),
+    }
+}
+
+priv fn pt_clocks(s: DtState, req: freemix.protocol.ClockDeskRequest) -> str {
+    match freemix.control.clock_desk_response(req, s.show, s.revision, .Some(0)) {
+        .Ok(msg) => dt_line(.ClockDesk(msg)), .Err(_) => dt_error(req.request_id, "unavailable"),
+    }
+}
+
+priv fn pt_order(mut s: DtState, order: freemix.protocol.FeedDeskOrder) -> freemix.protocol.FeedDeskReply {
+    s.prod.orders.push(order.clone())
+    let raced = s.race
+    s.race = false
+    for i in 0..s.prod.rows.len() {
+        if s.prod.rows[i].id != order.mapping { continue }
+        let row = s.prod.rows[i].clone()
+        let .Some(d) = row.detail else { return .Refused { fault: .NotReady } }
+        // Another operator's change came first.
+        if raced {
+            d.serial += 1
+            d.last = .Some(freemix.protocol.FeedDeskOutcome { serial: d.serial, result: .Done })
+        }
+        let fits = order.run == 9 && d.generation == .Some(order.generation) && d.serial == order.serial
+        if fits {
+            d.serial += 1
+            d.waiting = s.prod.slow
+            if !d.waiting {
+                d.last = .Some(freemix.protocol.FeedDeskOutcome { serial: d.serial, result: s.prod.result })
+                if s.prod.result == .Done {
+                    match order.change {
+                        .Row { row: n } => d.row = .Some(n),
+                        .Move { to: .Next } => d.row = .Some((d.row ?? 0) + 1),
+                        .Resume { .. } => row.state = .Current,
+                        _ => {},
+                    }
+                }
+            }
+        }
+        row.detail = .Some(d.clone())
+        s.prod.rows[i] = move row
+        return if fits { .Taken { mapping: order.mapping.clone(), serial: d.serial } } else { .Refused { fault: .Stale } }
+    }
+    .Refused { fault: .Unknown }
+}
+
+priv fn pt_feeds(mut s: DtState, server: freemix.protocol.ServerIdentity, req: freemix.protocol.FeedDeskRequest) -> str {
+    let editor = s.role.allows_edit()
+    let reply: freemix.protocol.FeedDeskReply = match req.ask {
+        .Mappings { start } => {
+            let rows: Vec<freemix.protocol.FeedDeskMapping> = []
+            for i in 0..s.prod.rows.len() {
+                if i < start.to_u64() || rows.len() >= freemix.protocol.FEED_DESK_PAGE { continue }
+                let row = s.prod.rows[i].clone()
+                if !editor { row.detail = .None }
+                rows.push(row)
+            }
+            .Mappings { start, total: s.prod.rows.len().to_u32(), rows }
+        }
+        .Sources { start } => .Sources { start, total: 1, rows: [freemix.protocol.FeedDeskSource { id: "scores", kind: "file", status: "fresh", detail: .None }] },
+        .Change { order } => {
+            if !editor { return dt_error(req.request_id, "permission_denied") }
+            let answer = pt_order(mut s, order)
+            if s.prod.lose {
+                s.prod.lose = false
+                s.ended = true
+                return ""
+            }
+            answer
+        }
+    }
+    dt_line(.FeedDesk(freemix.protocol.FeedDeskMessage { request_id: req.request_id.clone(), server: server.clone(), revision: s.revision, run: 9, reply }))
+}
+
+priv fn pt_owns(payload: freemix.protocol.CommandPayload) -> bool {
+    payload is .ProductionClock { .. } | .ScriptRecovery { .. } | .SetScript { .. } | .RemoveScript { .. } | .RunScript { .. } | .StopScript { .. }
+}
+
+/// Runs one engine command and returns why it was refused, or empty.
+priv fn pt_step(mut s: DtState, command: freemix.engine.EngineCommand) -> str {
+    let next = freemix.engine.step(s.show, command)
+    if next.rejection is .Some(why) { return why.message.clone() }
+    s.show = move next.show
+    ""
+}
+
+/// Lets the newest run go on to its first `wait`, as the daemon does.
+priv fn pt_first_wait(mut show: freemix.engine.ShowState, mut grants: freemix.engine.ScriptGrants, run: u64) {
+    grants.capture(show, false)
+    if freemix.engine.plan_script_part(show, grants, run, show.current_frame, 0) is .Part(part) { freemix.engine.settle_script_run(mut show, part) }
+}
+
+priv fn pt_apply(mut s: DtState, payload: freemix.protocol.CommandPayload) -> str {
+    let show = s.show.clone()
+    match payload {
+        .ProductionClock { operation } => {
+            let events: Vec<freemix.engine.EngineEvent> = []
+            let done = match freemix.control.clock_desk_plan(operation, s.show) {
+                .Err(why) => return why.message.clone(),
+                .Ok(.Operate { name, operation: transport }) => freemix.engine.apply_production_clock(mut show, name, transport, mut events),
+                .Ok(.Edit { edit }) => freemix.engine.edit_production_clock(mut show, edit, mut events),
+            }
+            if done is .Err(why) { return why.message.clone() }
+            s.show = move show
+            ""
+        }
+        .ScriptRecovery { operation } => {
+            let .Some(at) = s.prod.held.index(operation.script()) else { return "not held" }
+            let ticket = match operation { .Resume { ticket, .. } | .Discard { ticket, .. } => ticket.clone() }
+            let row = s.prod.held.rows[at].clone()
+            if row.ticket != ticket { return "stale" }
+            if operation is .Resume { .. } {
+                let grants = s.prod.grants.clone()
+                if freemix.engine.start_held_run(mut show, mut grants, row, show.current_frame, false) is .Err(why) { return why.message.clone() }
+                s.prod.grants = move grants
+                s.show = move show
+            }
+            let _ = s.prod.held.rows.try_remove(at)
+            ""
+        }
+        .RunScript { script } => {
+            let run = show.next_run
+            let refused = pt_step(mut s, .RunScript { script, frame: show.current_frame })
+            if !refused.is_empty() { return refused }
+            let live = s.show.clone()
+            let grants = s.prod.grants.clone()
+            pt_first_wait(mut live, mut grants, run)
+            s.show = move live
+            s.prod.grants = move grants
+            ""
+        }
+        .SetScript { script, spec, .. } => pt_step(mut s, .SetScript { script, name: spec.name.clone(), source: spec.source.clone() }),
+        .RemoveScript { script } => pt_step(mut s, .RemoveScript { script }),
+        .StopScript { runs } => pt_step(mut s, .StopScript { runs: runs.clone() }),
+        _ => "unexpected",
+    }
+}
+
+priv fn pt_result(result: freemix.protocol.CommandResult) -> str {
+    match (try freemix.client.encode_command_result_line(result)) { .Ok(line) => line, .Err(_) => "" }
+}
+
+/// Like the daemon: a repeated key gets its first receipt before anything else.
+priv fn pt_command(mut s: DtState, c: freemix.protocol.CommandMessage) -> str {
+    s.commands.push(c.clone())
+    if s.drop_command {
+        s.ended = true
+        return ""
+    }
+    for row in s.prod.done { if row.0 == c.idempotency_key { return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }) } }
+    if s.race {
+        s.race = false
+        s.revision += 1
+    }
+    if c.expected_revision != .Some(s.revision) { return pt_result(dt_refused(c.id, s.revision, "revision_conflict", "stale")) }
+    let refused = pt_apply(mut s, c.payload)
+    if !refused.is_empty() { return pt_result(dt_refused(c.id, s.revision, "conflict", refused)) }
+    s.revision += 1
+    s.prod.done.push((c.idempotency_key.clone(), c.id.clone(), s.revision))
+    if s.prod.lose {
+        s.prod.lose = false
+        s.ended = true
+        return ""
+    }
+    pt_result(.Accepted { id: c.id.clone(), revision: s.revision, scheduled_frame: .None })
+}
+
+// ---- The show ------------------------------------------------------------
+
+/// Script 2 edits the project. Script 3 needs two pages.
+priv fn pt_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.scripts = [
+        freemix.engine.ShowScript { script: 1, name: "Opening", source: "wait 50\ncut 1\n" },
+        freemix.engine.ShowScript { script: 2, name: "Titles", source: "let who = \"private\"\nwait 50\ntitle_text 2, 1, who\n" },
+        freemix.engine.ShowScript { script: 3, name: "Long", source: "#${std.text.repeat("a", PT_LONG - 1)}" },
+    ]
+    show
+}
+
+/// Script 2 as a restart holds it at its `wait`.
+priv fn pt_held() -> freemix.engine.ScriptHeld {
+    let show = pt_show()
+    let project = freemix.model.Project {}
+    for i in 0..2 {
+        project.scripts.push(freemix.model.Script { id: show.scripts[i].script, name: show.scripts[i].name.clone(), source: show.scripts[i].source.clone() })
+    }
+    let run = show.next_run
+    let started = freemix.engine.step(show, .RunScript { script: 2, frame: 0 })
+    let live = started.show.clone()
+    let grants = freemix.engine.ScriptGrants {}
+    pt_first_wait(mut live, mut grants, run)
+    freemix.control.save_script_runs(mut project, live, grants, freemix.engine.ScriptHeld {})
+    freemix.engine.hold_saved_scripts(project, "open")
+}
+
+/// 17 mappings, so that the last is on a second page. That one is on hold.
+priv fn pt_rows() -> Vec<freemix.protocol.FeedDeskMapping> {
+    let rows: Vec<freemix.protocol.FeedDeskMapping> = []
+    for i in 0..17 {
+        let detail = freemix.protocol.FeedDeskDetail { generation: .Some(4), serial: 2, waiting: false,
+            last: .Some(freemix.protocol.FeedDeskOutcome { serial: 2, result: .Done }), title_revision: .Some(9), mapped_revision: .Some(8),
+            by_key: false, row: .Some(0), problems: [], more_problems: 0 }
+        rows.push(freemix.protocol.FeedDeskMapping { id: "m${i}", source: "scores", input: freemix.protocol.WireInputId { value: i + 1 },
+            state: if i == 16 { .Conflict } else { .Current }, detail: .Some(detail) })
+    }
+    rows
+}
+
+priv fn pt_files(line: str) -> CliOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
+    let args: Vec<str> = ["127.0.0.1:9"].to_vec()
+    for word in line.split(" ") { args.push(word.clone()) }
+    let env = std.sys.EnvMap.from([(REMOTE_TOKEN_ENV, OPERATOR)])?
+    provide { std.sys.Env.Fixed(move env) } { run_remote_files(args) }
+}
+
+/// The options an unanswered change printed for its exact repeat.
+priv fn pt_repeat(out: CliOutcome) -> str {
+    let parts = out.stderr.split("and with: ")
+    if out.exit_code != 3 || parts.len() != 2 { return "" }
+    "${parts[1].trim()}"
+}
+
+// ---- Tests ---------------------------------------------------------------
+
+priv fn pt_role(line: str) -> freemix.protocol.Role fails { CliUsageError } { remote_role(remote_parsed("127.0.0.1:9 ${line}")?.action) }
+
+test "cli production: grammar, least roles and options" {
+    let run = remote_parsed("127.0.0.1:9 script run 4 --expect 7 --key go1 --json --timeout-ms 900")?
+    assert run.action == .Production { call: ProductionCall { action: .Script(.Run { script: 4 }), role: .Operator, repeat: .None } }
+    assert run.expect_revision == .Some(7) && run.retry_key == .Some("go1") && run.json && run.timeout_ms == 900
+    let again = remote_parsed("127.0.0.1:9 clock start 2 --repeat 7:99 --key go1")?
+    assert again.action is .Production { call } && call.repeat == .Some(ProductionRepeat { revision: 7, bind: .Some(99) })
+    let roles: Vec<(str, freemix.protocol.Role)> = [
+        ("scripts", .Operator), ("script show 1", .Operator), ("script show 1 --details", .Graphics), ("script run 1 --as-admin", .Admin),
+        ("script resume 1 ticket:a --as-admin", .Admin), ("script discard 1 ticket:a", .Operator), ("script remove 1", .Graphics),
+        ("script stop all", .Operator), ("feeds", .Operator), ("feeds --details", .Graphics), ("feeds sources", .Operator), ("feed next a", .Graphics),
+        ("clocks", .Viewer), ("clock list", .Viewer), ("clock start 1", .Operator), ("clock adjust 1 -5", .Operator), ("clock remove 1", .Graphics),
+    ]
+    for row in roles { assert pt_role(row.0)? == row.1 }
+    for bad in ["script", "script help", "scripts 1", "script show 1 --key a", "scripts --expect 1", "scripts --details", "script run 0", "script run 1 --details",
+        "script stop 1 --as-admin", "script run 1 --repeat 7 --expect 7 --key a", "script run 1 --repeat 7", "script run 1 --repeat 7:1 --key a",
+        "script stop 1 --repeat 7 --key a", "script run 1 --repeat x --key a", "script run 1 --repeat 1:2:3 --key a", "script run 1 --key a --key b",
+        "clock", "clocks 1", "clock start 1 --repeat 7:4294967296 --key a", "clock start 1 --details", "clock list --key a", "feed", "feed next a --key b",
+        "feed next a --expect 1", "feed next a --details", "clock start 1 --bogus", "clock start 1 --expect"] {
+        assert remote_refused("127.0.0.1:9 ${bad}")
+    }
+    for line in ["script run 00987654 00987654", "feed next /00987654", "clock set 1 00987654x", "clock start 1 --token=00987654"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${line}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+}
+
+test "cli production: remote-VERB is the same command, and nothing else becomes remote" {
+    let pairs: Vec<(str, str)> = [
+        ("remote-cues A 1", "cues 1"), ("remote-cue A go 1 --json", "cue go 1 --json"), ("remote-cue-go A 1 --key a", "cue go 1 --key a"),
+        ("remote-patch-show A 2", "patch show 2"), ("remote-mixer-clear-solo A", "mixer clear-solo"), ("remote-iso A", "iso"),
+        ("remote-iso-stop A 3", "iso stop 3"), ("remote-scripts A", "scripts"), ("remote-script-run A 1 --as-admin", "script run 1 --as-admin"),
+        ("remote-feeds A --details", "feeds --details"), ("remote-feeds-sources A", "feeds sources"), ("remote-feed-next A m1", "feed next m1"),
+        ("remote-clocks A", "clocks"), ("remote-clock-adjust A 1 -5", "clock adjust 1 -5"), ("remote-inputs A", "inputs"), ("remote A status", "status"),
+    ]
+    for row in pairs {
+        let args: Vec<str> = []
+        for word in row.0.split(" ") { args.push(if word == "A" { "127.0.0.1:9" } else { word.clone() }) }
+        let .Some(line) = remote_command_line(args) else { assert false; return }
+        assert parse_remote(line)? == remote_parsed("127.0.0.1:9 ${row.1}")?
+    }
+    for local in ["remote-status", "remote-", "remote-cue-", "remote-other-go", "cues", "status", "remotes"] {
+        assert remote_command_line([local.clone(), "127.0.0.1:9"]).is_none()
+    }
+    assert remote_command_line([]).is_none()
+    // Without an address it is a usage error, not a local command.
+    let .Some(bare) = remote_command_line(["remote-cues"]) else { assert false; return }
+    assert (try parse_remote(bare)).is_err()
+}
+
+test "cli production: a script file is read whole before anything is sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            let files: Vec<(str, str)> = [("good.txt", "wait 5\ncut 1\n"), ("empty.txt", ""), ("binary.txt", "cut\u{1}"),
+                ("long.txt", std.text.repeat("a", freemix.protocol.MAX_SCRIPT_SOURCE_BYTES + 1))]
+            for file in files {
+                let raw: [u8] = file.1
+                std.sys.Fs.write_atomic(file.0, raw)?
+            }
+            for name in ["none.txt", "empty.txt", "binary.txt", "long.txt"] {
+                let out = pt_files("script create 5 New file:${name}")?
+                assert out.exit_code == 1 && out.stderr.contains("nothing was sent") && !out.stderr.contains(name)
+            }
+            assert DtDaemon.counts() == (0, 0)
+            assert pt_files("script create 5 New file:good.txt")?.exit_code == 0
+            let spec = freemix.protocol.ScriptSpec { name: "New", source: "wait 5\ncut 1\n" }
+            assert DtDaemon.commands()[0].payload == .SetScript { script: 5, spec, position: .None }
+            assert pt_files("script edit 1 file:good.txt")?.exit_code == 0
+            let kept = freemix.protocol.ScriptSpec { name: "Opening", source: "wait 5\ncut 1\n" }
+            assert DtDaemon.commands()[0].payload == .SetScript { script: 1, spec: kept, position: .None }
+        }
+    }
+}
+
+test "cli production: scripts are read, run, stopped, edited and resumed under guard" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Prod(.Hold(pt_held())))
+            let list = dt_run("scripts")?
+            assert list.exit_code == 0 && list.stdout.contains("script 1 \"Opening\" idle") && list.stdout.contains("script 2 \"Titles\" held line=2")
+            assert DtDaemon.role() == .Operator && !list.stdout.contains("private")
+            assert dt_run("script show 2")?.stdout.contains("Only Graphics") && dt_run("script show 2 --details")?.stdout.contains("who = \"private\"")
+            assert dt_run("script show 9")?.stderr.contains("no script 9")
+            let long = std.json.decode<ProductionScripts>(dt_run("script show 3 --details --json")?.stdout)?
+            assert long.reply is .Detail { detail } && detail.text is .Some(text) && text.source.len() == PT_LONG
+
+            let run = dt_run("script run 1")?
+            assert run.exit_code == 0 && run.stdout.contains("accepted revision=6") && run.stdout.contains("waiting run=")
+            assert DtDaemon.commands().len() == 1 && DtDaemon.commands()[0].expected_revision == .Some(5)
+            assert dt_run("script run 1")?.stderr.contains("is running") && dt_run("script edit 1 name:New")?.stderr.contains("is running")
+            assert DtDaemon.commands().is_empty()
+            assert dt_run("script stop 1")?.stdout.contains("script 1 \"Opening\" idle")
+            assert DtDaemon.commands()[0].payload is .StopScript { runs } && runs.len() == 1
+            assert dt_run("script stop 1")?.stderr.contains("not running")
+
+            // A held run needs its ticket, and the rights of what it does.
+            assert dt_run("script run 2")?.stderr.contains("--as-admin") && dt_run("script run 2 --as-admin")?.stderr.contains("held run")
+            assert dt_run("script resume 2 ticket:other --as-admin")?.stderr.contains("no held run with this ticket")
+            let seen = std.json.decode<ProductionScripts>(dt_run("script show 2 --json")?.stdout)?
+            let .Detail { detail: held } = seen.reply else { assert false; return }
+            let ticket = held.ticket ?? ""
+            assert !ticket.is_empty() && dt_run("script resume 2 ticket:${ticket}")?.stderr.contains("--as-admin")
+            assert DtDaemon.commands().is_empty()
+            let resumed = std.json.decode<ProductionReceipt>(dt_run("script resume 2 ticket:${ticket} --as-admin --json")?.stdout)?
+            assert resumed.command == "script_resume" && resumed.script is .Some(row) && row.run is .Waiting { .. } && row.held.is_none()
+            assert dt_run("script discard 2 ticket:${ticket}")?.stderr.contains("no held run")
+            assert dt_run("script stop all")?.exit_code == 0 && !dt_run("scripts")?.stdout.contains("waiting")
+
+            assert dt_run("script create 1 New text:#x")?.stderr.contains("taken") && dt_run("script create 5 New text:#x")?.exit_code == 0
+            assert DtDaemon.role() == .Graphics && dt_run("script remove 5")?.stdout.contains("no script 5")
+            assert dt_run("script edit 1 name:Intro")?.exit_code == 0
+            assert DtDaemon.commands()[0].payload is .SetScript { spec, .. } && spec.name == "Intro" && spec.source == "wait 50\ncut 1\n"
+            assert dt_run("script run 1 --expect 1 --key a")?.stderr.contains("not 1") && DtDaemon.commands().is_empty()
+            DtDaemon.set(.Race)
+            assert dt_run("script run 1")?.stderr.contains("changed first") && !dt_run("scripts")?.stdout.contains("waiting")
+            DtDaemon.set(.Mute(true))
+            let blind = dt_run("script run 1")?
+            assert blind.exit_code == 0 && blind.stdout.contains("not read back")
+            DtDaemon.set(.Mute(false))
+            DtDaemon.set(.Foreign(true))
+            assert dt_run("scripts")?.exit_code == 1
+            DtDaemon.set(.Foreign(false))
+            DtDaemon.set(.Max(.Viewer))
+            assert dt_run("scripts")?.stderr.contains("needs operator access")
+        }
+    }
+}
+
+test "cli production: a lost script or clock answer is repeated exactly and applied once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            assert dt_run("clocks")?.stdout.contains("No production clocks") && DtDaemon.role() == .Viewer
+            let added = dt_run("clock add down Show from=1:00")?
+            assert added.exit_code == 0 && added.stdout.contains("clock 1 Show [down]") && DtDaemon.role() == .Graphics
+            assert dt_run("clock start 1")?.stdout.contains("running") && DtDaemon.role() == .Operator
+            assert dt_run("clock start 9")?.stderr.contains("no such production clock") && DtDaemon.commands().is_empty()
+
+            DtDaemon.set(.Prod(.Lose))
+            let lost = pt_repeat(dt_run("clock adjust 1 -5")?)
+            assert lost.starts_with("--repeat 7:")
+            let before = std.json.decode<ProductionClocks>(dt_run("clocks --json")?.stdout)?
+            let same = dt_run("clock adjust 1 -5 ${lost}")?
+            let after = std.json.decode<ProductionClocks>(dt_run("clocks --json")?.stdout)?
+            assert same.exit_code == 0 && same.stdout.contains("accepted revision=8") && before == after && after.clocks[0].value_ms == .Some(55_000)
+
+            // The same key for another change is told apart.
+            assert dt_run("clock adjust 1 -6 ${lost}")?.stderr.contains("different change")
+
+            DtDaemon.set(.Prod(.Lose))
+            let second = pt_repeat(dt_run("clock add up Two")?)
+            assert second.contains(":2 ") && dt_run("clock add up Two ${second}")?.exit_code == 0
+            assert std.json.decode<ProductionClocks>(dt_run("clocks --json")?.stdout)?.clocks.len() == 2
+
+            // One that never arrived does not land on a show that moved on.
+            DtDaemon.set(.Drop(true))
+            let gone = pt_repeat(dt_run("clock remove 2")?)
+            DtDaemon.set(.Drop(false))
+            assert dt_run("clock pause 1")?.exit_code == 0 && dt_run("clock remove 2 ${gone}")?.stderr.contains("changed first")
+            assert dt_run("clock edit 2 down Main from=30")?.stdout.contains("clock 2 Main [down]")
+            assert dt_run("clock remove 2")?.stdout.contains("no clock 2")
+
+            assert dt_run("script run 1")?.exit_code == 0
+            DtDaemon.set(.Prod(.Lose))
+            let stop = pt_repeat(dt_run("script stop 1 --key end")?)
+            assert stop.ends_with("--key end") && dt_run("script stop 1 ${stop}")?.exit_code == 0
+            DtDaemon.set(.Prod(.Lose))
+            let edit = pt_repeat(dt_run("script edit 1 name:Intro")?)
+            assert !edit.is_empty() && dt_run("script edit 1 name:Intro ${edit}")?.exit_code == 0
+        }
+    }
+}
+
+test "cli production: a feed change is bound to its mapping, sent once and followed" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(pt_show()) } {
+        provide { DtNet } {
+            assert dt_run("feeds")?.stdout.contains("No data feeds")
+            DtDaemon.set(.Prod(.Rows(pt_rows())))
+            let brief = dt_run("feeds")?
+            assert brief.stdout.contains("feed m16 input=17") && !brief.stdout.contains("title=") && DtDaemon.role() == .Operator
+            assert dt_run("feeds --details")?.stdout.contains("feed resume m16 revision:9") && dt_run("feeds sources")?.stdout.contains("source scores file fresh")
+            assert std.json.decode<ProductionFeeds>(dt_run("feeds --json")?.stdout)?.mappings.len() == 17
+
+            let next = dt_run("feed next m0")?
+            assert next.exit_code == 0 && next.stdout.contains("row=1") && next.stdout.contains("change=3:done") && DtDaemon.role() == .Graphics
+            assert DtDaemon.feed_orders().len() == 1 && DtDaemon.feed_orders()[0].serial == 2
+            for row in [("feed next zz", "no data mapping"), ("feed resume m0 revision:9", "not on hold"), ("feed resume m16 revision:8", "title has changed")] {
+                assert dt_run(row.0)?.stderr.contains(row.1)
+            }
+            assert DtDaemon.feed_orders().len() == 1
+            let resumed = std.json.decode<ProductionFeedReceipt>(dt_run("feed resume m16 revision:9 --json")?.stdout)?
+            assert resumed.serial == 3 && resumed.state.state == .Current
+
+            DtDaemon.set(.Race)
+            assert dt_run("feed next m1")?.stderr.contains("refused (stale)") && DtDaemon.feed_orders().len() == 3
+            DtDaemon.set(.Prod(.Result(.NoRow)))
+            let none = dt_run("feed row m1 40")?
+            assert none.exit_code == 1 && none.stderr.contains("no effect: no_row")
+            DtDaemon.set(.Prod(.Result(.Done)))
+            DtDaemon.set(.Prod(.Lose))
+            let lost = dt_run("feed next m2")?
+            assert lost.exit_code == 3 && lost.stderr.contains("from change=3 on") && !lost.stderr.contains("--repeat") && DtDaemon.feed_orders().len() == 5
+            DtDaemon.set(.Prod(.Slow(true)))
+            let slow = dt_run("feed next m3 --timeout-ms 500")?
+            assert slow.exit_code == 3 && slow.stderr.contains("took change 3") && DtDaemon.feed_orders().len() == 6
+            assert dt_run("feed next m3")?.stderr.contains("still running") && DtDaemon.feed_orders().len() == 6
+            DtDaemon.set(.Max(.Operator))
+            assert dt_run("feed next m4")?.stderr.contains("needs graphics access")
+        }
+    }
+}
