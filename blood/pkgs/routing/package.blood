@@ -1,0 +1,8 @@
+Package {
+    name: "freemix.routing"
+    deps: [
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.types" }
+    ]
+}

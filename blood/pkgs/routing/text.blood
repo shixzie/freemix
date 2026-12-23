@@ -1,0 +1,114 @@
+namespace freemix.routing
+
+pub fn cell_text(cell: freemix.protocol.WireLogicalOutputCell) -> str {
+    match cell {
+        .Program => "program", .Preview => "preview", .Input(id) => "input:${id.value}",
+        .Mix(n) => "mix:${n}", .Output(slot) => "output:${slot.number}",
+    }
+}
+
+pub fn source_text(source: freemix.protocol.WireLogicalOutputSource) -> str {
+    match source {
+        .Program => "program", .Preview => "preview", .Input(id) => "input:${id.value}",
+        .Mix(n) => "mix:${n}", .MultiView(cells) => {
+            let items = cells.map { c => cell_text(c) }
+            "grid:${std.text.join(items, ",")}"
+        },
+    }
+}
+
+pub fn audio_text(audio: freemix.protocol.WireLogicalAudioMap) -> str {
+    match audio { .Master => "master", .Bus(id) => "bus:${id.value}", .FollowVideo => "follow" }
+}
+
+pub fn overlays_text(overlays: freemix.protocol.WireLogicalOutputOverlays) -> str {
+    match overlays {
+        .All => "all", .Clean => "clean", .Routed => "routed",
+        .Channels(list) => {
+            if list.is_empty() { return "clean" }
+            let items = list.map { c => "${c.number}" }
+            "channels:${std.text.join(items, ",")}"
+        },
+    }
+}
+
+pub fn routes_text(routes: [freemix.protocol.WireLogicalOutputConfig]) -> str {
+    if routes.is_empty() { return "No logical output routes\n" }
+    let text = ""
+    for c in routes {
+        text.push("route ${c.slot.number} output=${c.output.value} source=${source_text(c.source)} audio=${audio_text(c.audio)} overlays=${overlays_text(c.overlays)}\n")
+    }
+    text
+}
+
+pub fn mode_text(mode: freemix.protocol.DisplayMode) -> str {
+    let text = "${mode.width}x${mode.height}"
+    let refresh = mode.refresh_millihertz
+    if refresh == 0 { return text }
+    let hz = refresh / 1000
+    let frac = refresh % 1000
+    if frac == 0 && hz < 1000 { return "${text}@${hz}" }
+    "${text}@${hz}.${frac / 100}${frac / 10 % 10}${frac % 10}"
+}
+
+pub fn selector_text(display: freemix.protocol.DisplaySelector) -> str {
+    match display {
+        .Id(id) => "id:${id}", .Name(name) => "name:${name}", .Index(n) => "index:${n}",
+        .IdOrName { id, name } => "id:${id}|name:${name}",
+    }
+}
+
+pub fn route_text(row: freemix.protocol.DisplayRoute) -> str {
+    let mode = match row.mode { .Current => "current", .Exact(m) => mode_text(m) }
+    let hdr = if row.hdr == .Auto { "auto" } else { "off" }
+    "source=${row.source.token()},mode=${mode},scaling=${freemix.io.format_output_scaling(row.scaling)},hdr=${hdr}"
+}
+
+pub fn binding_text(row: freemix.protocol.DisplayBinding) -> str {
+    "display=${selector_text(row.config.display)},${route_text(row.route())}"
+}
+
+pub fn signal_text(row: freemix.protocol.DisplaySignalStatus) -> str {
+    let state = match row.signal {
+        .Waiting(reason) => "waiting=${reason.token()}",
+        .Active { mode, mode_fallback, hdr, live } => {
+            let video = if live { "live" } else { "no picture" }
+            let fallback = if mode_fallback { " (fallback)" } else { "" }
+            "${video} ${mode_text(mode)}${fallback} ${hdr.token()}"
+        },
+    }
+    let launch = if row.overridden { " (launch override)" } else { "" }
+    "display ${row.slot.number()} ${row.source.token()} ${state}${launch}"
+}
+
+pub fn displays_text(saved: [freemix.protocol.DisplayRoute], signals: [freemix.protocol.DisplaySignalStatus]) -> str {
+    let text = ""
+    if saved.is_empty() { text.push("No saved display outputs\n") }
+    for row in saved { text.push("saved ${row.slot.number()} ${route_text(row)}\n") }
+    for row in signals { text.push("${signal_text(row)}\n") }
+    text
+}
+
+/// Only use with an editor-authorized inventory. The public display summary
+/// above cannot accept a physical selector, name or identifier.
+pub fn inventory_text(inventory: freemix.protocol.DisplayInventory) -> str {
+    let text = if inventory.presenter { "Presenter enabled\n" } else { "No presenter\n" }
+    if inventory.error is .Some(reason) { text.push("Inventory error: ${reason}\n") }
+    for i in 0..inventory.displays.len() {
+        let screen = inventory.displays[i]
+        let modes = screen.modes.map { m => mode_text(m) }
+        text.push("index:${i} id:${screen.id} name:${screen.name} origin=${screen.x},${screen.y} current=${mode_text(screen.current_mode)} ${screen.hdr_capability.token()} modes=${std.text.join(modes, ",")}\n")
+    }
+    if inventory.settings is .Some(settings) {
+        text.push("revision=${settings.revision} overridden=${settings.overridden}\n")
+        for row in settings.saved { text.push("saved ${row.slot.number()} ${binding_text(row)}\n") }
+        for row in settings.applied {
+            let state = match row.state {
+                .Waiting(reason) => "waiting=${reason.token()}",
+                .Active(a) => "id:${a.id} name:${a.name} ${mode_text(a.mode)} fallback=${a.mode_fallback} ${a.hdr.token()}",
+            }
+            text.push("applied ${row.slot.number()} ${state}\n")
+        }
+    }
+    text
+}

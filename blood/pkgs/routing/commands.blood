@@ -1,0 +1,172 @@
+namespace freemix.routing
+
+/// The console and CLI share the same grammar. A display is a physical
+/// destination. A route maps a project output to a switcher slot.
+@derive(Eq, Show)
+pub enum Action {
+    Displays
+    Inventory
+    Routes
+    Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
+    Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
+}
+
+@derive(Eq, Show)
+pub struct Usage { pub message: str }
+
+pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload> {
+    match action {
+        .Display { slot, config: .Some(c) } => .Some(.SetDisplayOutput { slot, config: c.clone() }),
+        .Display { slot, config: .None } => .Some(.ClearDisplayOutput { slot }),
+        .Route { config: .Some(c), .. } => .Some(.SetLogicalOutput { config: c.clone() }),
+        .Route { slot, config: .None } => .Some(.ClearLogicalOutput { slot }),
+        .Displays | .Inventory | .Routes => .None,
+    }
+}
+
+pub fn Action.role(action: Action) -> freemix.protocol.Role {
+    match action { .Displays | .Routes => .Viewer, _ => .Graphics }
+}
+
+pub const DISPLAY_USAGE: str = "display list | inventory | clear <1|2> | set <1|2> display=index:N|id:ID|name:NAME[,source=program|preview|output:ID|multiview:N|confidence:N][,mode=current|WxH@Hz][,scaling=fit|fill|stretch|1:1][,hdr=off|auto]"
+pub const ROUTE_USAGE: str = "route list | clear <1-4> | set <1-4> <output-id> <program|preview|input:ID|mix:N|grid:CELL,CELL,...> [--audio master|follow|bus:ID] [--overlays all|clean|routed|channels:1,3]"
+
+priv fn problem(message: str) -> Usage { Usage { message: message.clone() } }
+
+/// Parse one `display` or `route` command including the command word.
+/// Errors omit the arguments, which may contain private selectors.
+pub fn parse(words: [str]) -> Action fails { Usage } {
+    if words.len() < 2 {
+        if words.len() == 1 && words[0] == "display" { fail problem(DISPLAY_USAGE) }
+        fail problem(ROUTE_USAGE)
+    }
+    if words[0] == "display" {
+        if words.len() == 2 && words[1] == "list" { return .Displays }
+        if words.len() == 2 && words[1] == "inventory" { return .Inventory }
+        if words.len() < 3 { fail problem(DISPLAY_USAGE) }
+        let slot: freemix.protocol.DisplayOutputSlot = match words[2] {
+            "1" => .Primary, "2" => .Secondary, _ => fail problem("display slot must be 1 or 2"),
+        }
+        if words.len() == 3 && words[1] == "clear" { return .Display { slot, config: .None } }
+        if words.len() != 4 || words[1] != "set" { fail problem(DISPLAY_USAGE) }
+        return .Display { slot, config: .Some(display_config(words[3])?) }
+    }
+    if words[0] != "route" { fail problem("expected a display or route command") }
+    if words.len() == 2 && words[1] == "list" { return .Routes }
+    if words.len() < 3 { fail problem(ROUTE_USAGE) }
+    let slot = route_slot(words[2])?
+    if words.len() == 3 && words[1] == "clear" { return .Route { slot, config: .None } }
+    if words.len() < 5 || words[1] != "set" { fail problem(ROUTE_USAGE) }
+    let output = freemix.protocol.WireOutputId { value: positive(words[3], "output ID")? }
+    let source = route_source(words[4])?
+    let audio: Option<freemix.protocol.WireLogicalAudioMap> = .None
+    let overlays: Option<freemix.protocol.WireLogicalOutputOverlays> = .None
+    let i = 5u64
+    while i < words.len() {
+        if i + 1 >= words.len() { fail problem(ROUTE_USAGE) }
+        match words[i] {
+            "--audio" if audio.is_none() => audio = .Some(route_audio(words[i + 1])?),
+            "--overlays" if overlays.is_none() => overlays = .Some(route_overlays(words[i + 1])?),
+            _ => fail problem(ROUTE_USAGE),
+        }
+        i += 2
+    }
+    let config = freemix.protocol.WireLogicalOutputConfig {
+        slot, output, source, audio: audio ?? .Master, overlays: overlays ?? .All,
+    }
+    if !config.is_valid() { fail problem("check for repeated cells, self-references or duplicate overlay channels") }
+    .Route { slot, config: .Some(move config) }
+}
+
+pub fn display_config(spec: str) -> freemix.protocol.DisplayOutputConfig fails { Usage } {
+    if spec.len() > 1024 { fail problem("display specification is too long") }
+    let c = freemix.io.parse_display_output_config(spec) catch { _ => fail problem(DISPLAY_USAGE) }
+    let config = freemix.protocol.DisplayOutputConfig {
+        display: match c.display {
+            .Id { id } => .Id(id.value.clone()),
+            .Name { name } => .Name(name.clone()),
+            .IdOrName { id, name } => .IdOrName { id: id.value.clone(), name: name.clone() },
+            .Index { index } => .Index(index),
+        },
+        source: match c.source {
+            .Program => .Program, .Preview => .Preview,
+            .Output { id } => .Output(freemix.protocol.WireOutputId { value: id }),
+            .Multiview { slot } => .Multiview(slot.to_u8()),
+            .Confidence { slot } => .Confidence(slot.to_u8()),
+        },
+        mode: match c.mode {
+            .Current => .Current,
+            .Exact { mode } => .Exact(freemix.protocol.DisplayMode {
+                width: mode.width.to_u32(), height: mode.height.to_u32(),
+                refresh_millihertz: mode.refresh_millihertz.to_u32(),
+            }),
+        },
+        scaling: c.scaling, hdr: if c.hdr == .Auto { .Auto } else { .Off },
+    }
+    if !config.is_valid() { fail problem("invalid display specification; saved indices must be in 0..63") }
+    move config
+}
+
+priv fn positive(text: str, field: str) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 { fail problem("${field} must be a positive integer") }
+    n
+}
+
+priv fn route_slot(text: str) -> freemix.protocol.WireLogicalOutputSlot fails { Usage } {
+    let n = positive(text, "slot")?
+    if n > 4 { fail problem("logical output slot must be 1-4") }
+    freemix.protocol.WireLogicalOutputSlot { number: n.to_u8() }
+}
+
+pub fn route_cell(text: str) -> freemix.protocol.WireLogicalOutputCell fails { Usage } {
+    if text == "program" { return .Program }
+    if text == "preview" { return .Preview }
+    if text.starts_with("input:") { return .Input(freemix.protocol.WireInputId { value: positive(text[6..], "input ID")? }) }
+    if text.starts_with("mix:") {
+        let n = positive(text[4..], "mix number")?
+        if n > 16 { fail problem("mix number must be 1-16") }
+        return .Mix(n.to_u8())
+    }
+    if text.starts_with("output:") { return .Output(route_slot(text[7..])?) }
+    fail problem("a grid cell must be program, preview, input:ID, mix:N or output:SLOT")
+}
+
+pub fn route_source(text: str) -> freemix.protocol.WireLogicalOutputSource fails { Usage } {
+    if text.len() > 512 { fail problem("route source is too long") }
+    if text.starts_with("grid:") {
+        let cells: Vec<freemix.protocol.WireLogicalOutputCell> = []
+        for item in text[5..].clone().split(",") {
+            if cells.len() == 16 { fail problem("a grid has at most 16 cells") }
+            cells.push(route_cell(item)?)
+        }
+        return .MultiView(move cells)
+    }
+    match route_cell(text)? {
+        .Program => .Program, .Preview => .Preview, .Input(id) => .Input(id), .Mix(n) => .Mix(n),
+        .Output(_) => fail problem("an output reference is allowed only inside a grid"),
+    }
+}
+
+pub fn route_audio(text: str) -> freemix.protocol.WireLogicalAudioMap fails { Usage } {
+    if text == "master" { return .Master }
+    if text == "follow" { return .FollowVideo }
+    if text.starts_with("bus:") { return .Bus(freemix.protocol.WireBusId { value: positive(text[4..], "bus ID")? }) }
+    fail problem("choose master, follow or bus:ID")
+}
+
+pub fn route_overlays(text: str) -> freemix.protocol.WireLogicalOutputOverlays fails { Usage } {
+    if text == "all" { return .All }
+    if text == "clean" { return .Clean }
+    if text == "routed" { return .Routed }
+    if text.starts_with("channels:") && text.len() <= 25 {
+        let channels: Vec<freemix.protocol.WireOverlayChannelId> = []
+        for item in text[9..].clone().split(",") {
+            let n = positive(item, "channel")?
+            if n > 8 { fail problem("overlay channel must be 1-8") }
+            channels.push(freemix.protocol.WireOverlayChannelId { number: n.to_u8() })
+        }
+        return .Channels(move channels)
+    }
+    fail problem("choose all, clean, routed or channels:1,3")
+}

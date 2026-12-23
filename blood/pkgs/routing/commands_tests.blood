@@ -1,0 +1,44 @@
+namespace freemix.routing
+
+test "routing commands preserve large IDs, ordered grid cells, audio maps and overlays" {
+    let source = "grid:input:18446744073709551615,mix:16,output:1,program,preview"
+    let action = parse(["route", "set", "4", "4294967340", source.clone(), "--audio", "bus:5000000000", "--overlays", "channels:8,2"])?
+    let .Some(.SetLogicalOutput { config }) = action.payload() else { assert false; return }
+    assert config.slot.number == 4 && config.output.value == 4294967340 && source_text(config.source) == source
+    assert audio_text(config.audio) == "bus:5000000000" && overlays_text(config.overlays) == "channels:8,2"
+    assert routes_text([config]).contains("output=4294967340")
+    assert parse(["route", "clear", "1"])?.payload() is .Some(.ClearLogicalOutput { slot }) && slot.number == 1
+    assert parse(["route", "list"])?.role() == .Viewer && action.role() == .Graphics
+}
+
+test "display commands round trip private bindings and report overrides separately" {
+    let key = "display=id:private|name:Control Room,source=output:5000000000,mode=1920x1080@59.940,scaling=1:1,hdr=auto"
+    let edit = parse(["display", "set", "2", key.clone()])?
+    let .Some(.SetDisplayOutput { slot, config }) = edit.payload() else { assert false; return }
+    assert slot == .Secondary && config.mode is .Exact(m) && m.refresh_millihertz == 59940
+    let binding = freemix.protocol.DisplayBinding { slot, config }
+    assert binding_text(binding) == key
+    let signals = [freemix.protocol.DisplaySignalStatus { slot, source: .Program, signal: .Waiting(.DisplayAbsent), overridden: true }]
+    let text = displays_text([binding.route()], signals)
+    assert !text.contains("private") && !text.contains("Control Room") && text.contains("override") && text.contains("display-absent")
+    assert parse(["display", "inventory"])?.role() == .Graphics && parse(["display", "list"])?.role() == .Viewer
+    assert parse(["display", "clear", "1"])?.payload() is .Some(.ClearDisplayOutput { slot: .Primary })
+    for hz in [0u32, 1, 60, 999, 1000, 59940, 60000, 1_000_000] {
+        let mode = freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: hz }
+        assert display_config("display=index:0,mode=${mode_text(mode)}")?.mode == .Exact(mode)
+    }
+}
+
+test "routing refuses overflow, recursive cells, invalid signals and misplaced options" {
+    for text in [
+        "display list x", "display clear 0", "display set 1 display=index:64", "display set 1 display=id:private,source=output:0",
+        "display set 1 display=id:private,display=index:1", "display set 2 display=index:0,source=multiview:3",
+        "route set 5 1 program", "route set 1 0 program", "route set 1 1 mix:17", "route set 1 1 input:18446744073709551616",
+        "route set 1 1 grid:program,program", "route set 1 1 grid:output:1", "route set 1 1 output:2", "route set 1 1 grid:",
+        "route set 1 1 preview --overlays channels:1,1", "route set 1 1 preview --audio bus:0",
+        "route set 1 1 preview --audio follow --audio master", "route set 1 1 program --overlays channels:9",
+    ] {
+        let .Err(error) = try parse(std.text.split_whitespace(text)) else { assert false; return }
+        assert !error.message.contains("private")
+    }
+}
