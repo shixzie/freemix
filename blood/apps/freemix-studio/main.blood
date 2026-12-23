@@ -42,7 +42,19 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         http.ClientFetch(cfg),
                         StudioHttp.Live(opts.url.clone()),
                     } {
-                        run_console_session(opts.clone())
+                        if opts.window {
+                            provide { freemix.desktop.AppKit, std.tasks.PoolTasks } {
+                                match (try freemix.desktop.run(opts.url, opts.token)) {
+                                    .Ok(()) => 0u8,
+                                    .Err(error) => {
+                                        std.sys.Stdio.eprintln("freemix-studio: window failed: ${std.text.show(error)}")
+                                        1u8
+                                    },
+                                }
+                            }
+                        } else {
+                            run_console_session(opts.clone())
+                        }
                     }
                 }
             },

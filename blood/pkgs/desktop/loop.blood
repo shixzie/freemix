@@ -1,0 +1,200 @@
+namespace freemix.desktop
+
+priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>) -> Action needs { AppKit } {
+    let until = AppKit.until(AppKit.date_class(), 0.016)
+    let .Some(event) = AppKit.next_event(app, std.u64.MAX, until, mode, true) else { return .Idle }
+    let action = event_action(win, event, tiles)
+    if action == .Idle {
+        if AppKit.kind(event) == 10 {
+            if AppKit.owner(event) is .Some(owner) {
+                if owner.raw == win.raw { return .Idle }
+            }
+        }
+        AppKit.send(app, event)
+    }
+    action
+}
+
+priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { AppKit } {
+    let kind = AppKit.kind(event)
+    if kind == 1 || kind == 10 {
+        if AppKit.owner(event) is .Some(owner) {
+            if owner.raw == win.raw {
+                if kind == 10 {
+                    return shortcut(AppKit.key(event), AppKit.modifiers(event), AppKit.repeating(event))
+                }
+                return hit(tiles, AppKit.point(event))
+            }
+        }
+    }
+    .Idle
+}
+
+priv fn clear_monitors(canvas: Surface, mut desk: Desk) needs { AppKit } {
+    AppKit.image(canvas.preview, .None)
+    AppKit.image(canvas.program, .None)
+    desk.preview_image = false
+    desk.program_image = false
+}
+
+priv fn buses(desk: Desk) -> (u64, u64) {
+    match desk.status {
+        .Some(snapshot) => (snapshot.realized_preview, snapshot.realized_program),
+        .None => (0, 0),
+    }
+}
+
+// One in-flight status request, one optional operator action, one monitor pair.
+// A stalled monitor never delays command submission or AppKit event dispatch.
+priv fn drive(
+    app: Obj, win: Obj, commands: std.sync.Channel<Command>, replies: std.sync.Channel<Update>,
+    requests: std.sync.Channel<u64>, frames: std.sync.Channel<Pair>, offscreen: bool,
+) -> bool needs { AppKit, std.sys.Clock } {
+    let root = AppKit.content(win)
+    let desk = Desk {}
+    let area = AppKit.bounds(root)
+    let tiles = layout(desk, area)
+    let canvas = surface(root, tiles.len())
+    let mode = ns("kCFRunLoopDefaultMode")
+    paint(canvas, tiles)
+    if !offscreen {
+        AppKit.center(win)
+        AppKit.show(win, .None)
+        AppKit.activate(app, true)
+    }
+    let fetching = false
+    let imaging = false
+    let queued: Option<Command> = .None
+    let poll_at = 0u64
+    let image_at = 0u64
+    let origin = buses(desk)
+    let started = std.sys.Clock.now()
+    while offscreen || AppKit.visible(win) || AppKit.minimized(win) {
+        let pool = AppKit.pool()
+        defer AppKit.drain(pool)
+        let now = std.sys.Clock.now()
+        if offscreen && now - started > 4_000_000_000 { return false }
+        let dirty = false
+        if replies.try_recv() is .Ok(update) {
+            let before = buses(desk)
+            let previous_revision = match desk.status { .Some(s) => s.revision, .None => 0u64 }
+            accept(mut desk, move update)
+            fetching = false
+            if desk.status is .None {
+                if queued is .Some(_) { desk.error = "Connection lost · pending command cancelled" }
+                queued = .None
+                clear_monitors(canvas, mut desk)
+                poll_at = now + 2_000_000_000
+            } else {
+                // Never execute a delayed take against a different preview.
+                if queued is .Some(_) {
+                    if desk.status is .Some(latest) {
+                        if latest.revision != previous_revision {
+                            queued = .None
+                            desk.error = "Show changed · pending command cancelled"
+                        }
+                    }
+                }
+                desk.pending = queued is .Some(_)
+                if before != buses(desk) {
+                    clear_monitors(canvas, mut desk)
+                    image_at = 0
+                }
+                poll_at = now + 250_000_000
+            }
+            dirty = true
+        }
+        if frames.try_recv() is .Ok(pair) {
+            imaging = false
+            if desk.status is .Some(_) && origin == buses(desk) {
+                let preview = install(canvas.preview, pair.preview.view_of())
+                let program = install(canvas.program, pair.program.view_of())
+                if preview != desk.preview_image || program != desk.program_image { dirty = true }
+                desk.preview_image = preview
+                desk.program_image = program
+                image_at = now + if desk.preview_image || desk.program_image { 150_000_000u64 } else { 2_000_000_000u64 }
+                if offscreen { return desk.preview_image && desk.program_image }
+            }
+        }
+        let current = AppKit.bounds(root)
+        if dirty || current.w != area.w || current.h != area.h {
+            area = current
+            tiles = layout(desk, area)
+            paint(canvas, tiles)
+        }
+        AppKit.update(app)
+        let action = pump(app, win, mode, tiles)
+        if action == .Quit { break }
+        if action != .Idle {
+            if next_command(mut desk, action) is .Some(command) {
+                if command == .Poll {
+                    poll_at = 0
+                    image_at = 0
+                } else {
+                    queued = .Some(command)
+                    desk.pending = true
+                }
+            }
+            tiles = layout(desk, area)
+            paint(canvas, tiles)
+        }
+        if !fetching && (queued is .Some(_) || now >= poll_at) {
+            let command = match queued { .Some(value) => value, .None => Command.Poll }
+            if commands.try_send(command) is .Err(_) { return false }
+            desk.pending = command != .Poll
+            queued = .None
+            fetching = true
+        }
+        if !imaging && desk.status is .Some(_) && now >= image_at && !AppKit.minimized(win) {
+            origin = buses(desk)
+            if requests.try_send(now) is .Err(_) { return false }
+            imaging = true
+        }
+    }
+    true
+}
+
+priv fn session(endpoint: Endpoint, offscreen: bool)
+    needs { AppKit, http.Client, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+    if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
+    let pool = AppKit.pool()
+    defer AppKit.drain(pool)
+    let app = AppKit.shared(AppKit.app_class())
+    if !offscreen {
+        let _ = AppKit.policy(app, 0)
+        AppKit.launch(app)
+    }
+    let win = make_window()?
+    defer AppKit.release(win)
+    let commands = std.sync.Channel.new<Command>(1)
+    let replies = std.sync.Channel.new<Update>(1)
+    let requests = std.sync.Channel.new<u64>(1)
+    let frames = std.sync.Channel.new<Pair>(1)
+    let ok = scope {
+        let control = fork { control_worker(endpoint, commands, replies) }
+        let images = fork { monitor_worker(endpoint, requests, frames) }
+        let done = drive(app, win, commands, replies, requests, frames, offscreen)
+        if offscreen || AppKit.visible(win) || AppKit.minimized(win) { AppKit.close(win) }
+        commands.close()
+        requests.close()
+        control.join_ok()
+        images.join_ok()
+        done
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move frames)
+    if !ok { fail DesktopError.DiagnosticFailed }
+}
+
+/// Call on the process main thread, with a single-hop http.ClientFetch and PoolTasks.
+/// The caller owns transport policy, daemon lifetime and credentials.
+pub fn run(base: str, token: Option<str>)
+    needs { AppKit, http.Client, std.tasks.Tasks, std.sys.Clock } fails { DesktopError } {
+    if std.os.target() is .MacOs {
+        session(Endpoint { base: base.clone(), token: token.clone() }, false)?
+    } else {
+        fail DesktopError.Unsupported
+    }
+}

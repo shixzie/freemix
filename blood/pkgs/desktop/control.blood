@@ -1,0 +1,147 @@
+namespace freemix.desktop
+
+@derive(Copy, Eq, Show)
+priv enum Action {
+    Idle, Quit, Refresh, Clear, Previous, Next, Speed,
+    Select(u64), Cut, Fade, Overlay(u8)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Command {
+    Poll, Preview(u64), Cut(u64), Fade(u32), Overlay(u8, Option<u64>)
+}
+
+priv struct Endpoint {
+    priv base: str
+    priv token: Option<str>
+}
+
+priv struct Notice { priv message: str }
+
+priv fn request(endpoint: Endpoint, path: str, body: Option<str>) -> http.ClientRequest fails { Notice } {
+    let url = if endpoint.base.ends_with("/") {
+        let base = endpoint.base[0..endpoint.base.len - 1].clone()
+        "${base}${path}"
+    } else {
+        "${endpoint.base}${path}"
+    }
+    let req = match body {
+        .None => http.ClientRequest.get(url),
+        .Some(json) => http.ClientRequest.post(url).with_json_body(json),
+    }
+    let timed = req.with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 })
+    match endpoint.token {
+        .None => timed,
+        .Some(token) => try {
+            timed.with_bearer(token)?
+        } catch {
+            _ => fail Notice { message: "Invalid bearer token" },
+        },
+    }
+}
+
+priv fn execute(endpoint: Endpoint, path: str, body: Option<str>) -> http.ClientResponse
+    needs { http.Client } fails { Notice } {
+    let req = request(endpoint, path, body)?
+    let reply = try { http.Client.execute(req)? } catch {
+        _ => fail Notice { message: "Daemon unreachable or request timed out" },
+    }
+    if !reply.is_ok() {
+        let message = match reply.status {
+            401 => "Authentication failed · check the bearer token",
+            403 => "Access denied · check operator permissions",
+            409 => "Show changed · review the current tally",
+            code => "Daemon returned HTTP ${code}",
+        }
+        fail Notice { message }
+    }
+    reply
+}
+
+priv fn issue(endpoint: Endpoint, command: Command) needs { http.Client } fails { Notice } {
+    let (path, body) = match command {
+        .Poll => return,
+        .Preview(input) => ("/api/switch/preview", std.json.encode(freemix.api.ApiPreviewRequest { input })),
+        .Cut(rev) => ("/api/switch/cut", std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(rev) })),
+        .Fade(ms) => ("/api/switch/transition", std.json.encode(freemix.api.ApiTransitionRequest {
+            kind: "fade", duration_ms: .Some(ms),
+        })),
+        .Overlay(channel, source) => ("/api/overlays", std.json.encode(freemix.api.ApiOverlaySetRequest {
+            channel, source, active: source is .Some(_),
+        })),
+    }
+    let reply = execute(endpoint, path, .Some(body))?
+    let ack = try { reply.json<freemix.api.ApiCommandAck>()? } catch {
+        _ => fail Notice { message: "Missing command acknowledgement" },
+    }
+    if !ack.accepted { fail Notice { message: "Command rejected" } }
+}
+
+priv fn poll(endpoint: Endpoint) -> freemix.api.ApiStatusView needs { http.Client } fails { Notice } {
+    let reply = execute(endpoint, "/api/status", .None)?
+    try { reply.json<freemix.api.ApiStatusView>()? } catch {
+        _ => fail Notice { message: "Incompatible status response" },
+    }
+}
+
+// The receiver consumes one update before requesting another. A write is never retried:
+// loss of its acknowledgement does not tell us whether the daemon applied the command.
+priv struct Update {
+    priv status: Option<freemix.api.ApiStatusView>
+    priv error: str
+    priv connection: str
+}
+
+priv fn exchange(endpoint: Endpoint, command: Command) -> Update needs { http.Client } {
+    let error = match (try issue(endpoint, command)) {
+        .Ok(_) => "",
+        .Err(e) => "${e.message} · verify tally before retry",
+    }
+    match (try poll(endpoint)) {
+        .Ok(status) => Update { status: .Some(status), error, connection: "" },
+        .Err(e) => Update { status: .None, error, connection: e.message.clone() },
+    }
+}
+
+priv fn control_worker(endpoint: Endpoint, commands: std.sync.Channel<Command>, replies: std.sync.Channel<Update>)
+    needs { http.Client } {
+    while (try commands.recv()) is .Ok(item) {
+        let update = exchange(endpoint, item)
+        if replies.try_send(move update) is .Err(_) { return }
+    }
+}
+
+priv fn dimension(bytes: [u8], offset: u64) -> u64 {
+    let value = 0u64
+    for i in offset..offset + 4 { value = value * 256 + bytes[i].to_u64() }
+    value
+}
+
+// Reject unrelated error documents and unbounded image sizes before handing data to AppKit.
+priv fn valid_png(bytes: [u8]) -> bool {
+    if bytes.len() < 33 { return false }
+    if dimension(bytes, 0) != 0x89504e47 || dimension(bytes, 4) != 0x0d0a1a0a { return false }
+    if dimension(bytes, 8) != 13 || dimension(bytes, 12) != 0x49484452 { return false }
+    let w = dimension(bytes, 16)
+    let h = dimension(bytes, 20)
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 9_000_000
+}
+
+priv fn monitor(endpoint: Endpoint, path: str) -> Vec<u8> needs { http.Client } {
+    let .Ok(reply) = (try execute(endpoint, path, .None)) else { return [] }
+    if !valid_png(reply.bytes()) { return [] }
+    reply.bytes().to_vec()
+}
+
+priv struct Pair { priv preview: Vec<u8>, priv program: Vec<u8> }
+
+priv fn monitor_worker(endpoint: Endpoint, requests: std.sync.Channel<u64>, frames: std.sync.Channel<Pair>)
+    needs { http.Client } {
+    while (try requests.recv()) is .Ok(_) {
+        let pair = Pair {
+            preview: monitor(endpoint, "/api/monitor/preview"),
+            program: monitor(endpoint, "/api/monitor/program"),
+        }
+        if frames.try_send(move pair) is .Err(_) { return }
+    }
+}

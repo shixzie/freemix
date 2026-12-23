@@ -26,6 +26,7 @@ pub struct StudioCliOptions {
     pub demo: bool,
     pub once: Option<str>,
     pub role: freemix.protocol.Role,
+    pub window: bool = false,
 }
 
 pub fn StudioCliOptions.default() -> StudioCliOptions {
@@ -150,6 +151,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let url: str = DEFAULT_STUDIO_URL.clone()
     let token: Option<str> = .None
     let demo: bool = false
+    let window = false
     let once: Option<str> = .None
     let role: freemix.protocol.Role = .Operator
     let at: u64 = 0u64
@@ -196,6 +198,9 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
         } else if arg == "--demo" || arg == "--sim" {
             demo = true
             at += 1u64
+        } else if arg == "--window" {
+            window = true
+            at += 1u64
         } else if arg == "--once" {
             if at + 1u64 >= args.len() {
                 fail StudioUsageError { message: "missing command line for --once" }
@@ -219,7 +224,13 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if demo && once is .Some(_) {
         fail StudioUsageError { message: "--demo/--sim cannot be combined with --once" }
     }
-    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role })
+    if window && (demo || once is .Some(_)) {
+        fail StudioUsageError { message: "--window requires a live interactive session" }
+    }
+    if window && token is .None {
+        fail StudioUsageError { message: "--window requires --token for the live daemon" }
+    }
+    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window })
 }
 
 pub fn version_text() -> str {
@@ -228,10 +239,11 @@ pub fn version_text() -> str {
 
 pub fn help_text() -> str {
     let out: str = ""
-    out.push("FreeMix Studio operator console (pure Blood)\n\n")
+    out.push("FreeMix Studio (pure Blood)\n\n")
     out.push("Usage:\n")
     out.push("  freemix-studio [OPTIONS]\n")
-    out.push("  freemix-studio --once <command-line> [OPTIONS]\n")
+    out.push("  freemix-studio --window --token <token> [--url <base>]\n")
+    out.push("  freemix-studio [OPTIONS] --once <command-line>\n")
     out.push("  freemix-studio --demo [--token <token>]\n")
     out.push("  freemix-studio --help\n")
     out.push("  freemix-studio --version\n\n")
@@ -241,6 +253,8 @@ pub fn help_text() -> str {
     out.push("  --role <role>      viewer, graphics, audio, replay, operator, or admin\n")
     out.push("                     [default: operator]\n\n")
     out.push("Session options:\n")
+    out.push("  --window           Open the macOS switcher with Program and Preview monitors.\n")
+    out.push("                     The daemon grants permissions based on the bearer token.\n")
     out.push("  --demo, --sim      Run a scripted operator session against the in-memory\n")
     out.push("                     daemon HTTP layer (no sockets, exits 0 when verified)\n")
     out.push("  --once <cmd...>    Execute one operator command, print the outcome and\n")

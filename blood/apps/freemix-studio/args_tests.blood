@@ -22,11 +22,24 @@ test "args: empty argv defaults to interactive operator console on default URL" 
             assert opts.url == "http://127.0.0.1:9000"
             assert opts.token is .None
             assert !opts.demo
+            assert !opts.window
             assert opts.once is .None
             assert opts.role is .Operator
         },
         _ => assert false,
     }
+}
+
+test "args: a Studio window opens only for an authenticated interactive connection" {
+    let cmd = parse_args(["--window", "--token", "live"].to_vec())?
+    let .Run(options) = cmd else {
+        assert false
+        return
+    }
+    assert options.window && options.token == .Some("live")
+    assert t_parse_fails(["--window"].to_vec())
+    assert t_parse_fails(["--window", "--token", "live", "--once", "cut"].to_vec())
+    assert t_parse_fails(["--sim", "--token", "live", "--window"].to_vec())
 }
 
 test "args: parses url token role demo aliases and --once command words" {

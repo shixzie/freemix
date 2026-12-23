@@ -1,0 +1,58 @@
+namespace freemix.desktop
+
+// Exercise the production transport on a kernel-assigned loopback port. The server
+// compares only the synthetic credentials created by this test and never logs headers.
+priv fn serve_status(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let result = try std.sys.Net.accept_nonblocking(listener)
+        if move result is .Ok(peer) {
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, true) ?? ()
+            let buf = std.bytes.Bytes.new()
+            while std.sys.Clock.now() < deadline && buf.len() < 8192 {
+                let _ = try std.sys.Net.recv_upto(peer, mut buf, 1024)
+                let head = buf.view_of().to_str() ?? ""
+                if head.contains("\r\n\r\n") {
+                    if !head.starts_with("GET /api/status HTTP/1.1") || !head.contains("Bearer desk-test\r\n") {
+                        return false
+                    }
+                    let json = std.json.encode(fixture(2))
+                    let tx = std.bytes.Bytes.new()
+                    tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.len}\r\nConnection: close\r\n\r\n${json}")
+                    let pos = 0u64
+                    while pos < tx.len() && std.sys.Clock.now() < deadline {
+                        let n = std.sys.Net.send_from(peer, tx, pos) ?? 0u64
+                        if n == 0 { return false }
+                        pos += n
+                    }
+                    return pos == tx.len()
+                }
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+            }
+            return false
+        }
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+    }
+    false
+}
+
+test "ClientFetch transports the authenticated status request over a real localhost socket" {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(cfg) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let endpoint = Endpoint { base: "http://127.0.0.1:${port}", token: .Some("desk-test") }
+        scope {
+            let server = fork { serve_status(listener) }
+            let result = exchange(endpoint, .Poll)
+            let served = server.join_ok()
+            assert served
+            assert result.status == .Some(fixture(2))
+            assert http.ClientFetchCtrl.open_body_count() == 0
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace freemix.desktop
+
+priv const CANVAS: u64 = 0x0e1117
+priv const PANEL: u64 = 0x202733
+priv const BUTTON: u64 = 0x303c4d
+priv const DIM: u64 = 0x9dabbf
+priv const WHITE: u64 = 0xf3f6fc
+priv const GREEN: u64 = 0x45e3a1
+priv const RED: u64 = 0xff6570
+priv const GOLD: u64 = 0xffc562
+priv const BLUE: u64 = 0x87b8ff
+
+priv struct Tile {
+    priv rect: Rect
+    priv action: Action
+    priv title: str
+    priv subtitle: str
+    priv bg: u64
+    priv ink: u64
+    priv size: f64
+}
+
+priv fn box_at(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+priv fn tile(rect: Rect, action: Action, title: str, subtitle: str, bg: u64, ink: u64, size: f64) -> Tile {
+    Tile { rect, action, title: title.clone(), subtitle: subtitle.clone(), bg, ink, size }
+}
+
+priv fn hit(tiles: Vec<Tile>, point: Point) -> Action {
+    for item in tiles {
+        let r = item.rect
+        if point.x >= r.x && point.x < r.x + r.w && point.y >= r.y && point.y < r.y + r.h {
+            return item.action
+        }
+    }
+    .Idle
+}
+
+priv fn bank_tile(desk: Desk, slot: u64, rect: Rect) -> Tile {
+    let index = desk.page * 8 + slot
+    if desk.status is .Some(status) {
+        if index < status.inputs.len() {
+            let item = status.inputs[index]
+            let pgm = item.id == status.realized_program
+            let pvw = item.id == status.realized_preview
+            let disabled = item.closed || item.offline is .Some(_)
+            let tally = if pgm && pvw { "PGM + PVW" } else if pgm { "PROGRAM" }
+                else if pvw { "PREVIEW" } else if item.paused { "PAUSED" } else { "#${item.id}" }
+            let detail = if disabled { "OFFLINE" } else { tally }
+            let color = if disabled { DIM } else if pgm { RED } else if pvw { GREEN } else { WHITE }
+            let bg = if pgm { 0x482129u64 } else if pvw { 0x15392fu64 } else { PANEL }
+            let action = if disabled { Action.Idle } else { Action.Select(slot) }
+            return tile(rect, action, item.name, "${slot + 1}   ${detail}", bg, color, 14.0)
+        }
+    }
+    tile(rect, .Idle, "—", "${slot + 1}", PANEL, DIM, 14.0)
+}
+
+priv fn overlay_tile(desk: Desk, channel: u8, rect: Rect) -> Tile {
+    if desk.status is .Some(status) {
+        for overlay in status.overlays {
+            if overlay.channel == channel {
+                if overlay.active {
+                    let source = match overlay.source { .Some(id) => "#${id}", .None => "ON" }
+                    return tile(rect, .Overlay(channel), "OV ${channel}   ${source}", "", GOLD, CANVAS, 12.0)
+                }
+                return tile(rect, .Overlay(channel), "OV ${channel}", "", BUTTON, WHITE, 12.0)
+            }
+        }
+    }
+    tile(rect, .Idle, "OV ${channel}", "", PANEL, DIM, 12.0)
+}
+
+// Coordinates are in AppKit points, measured up from the content view's lower left.
+// Each monitor's black panel is also the exact frame for its aspect-fit image view.
+priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    let w = area.w - 36.0
+    let half = (w - 12.0) / 2.0
+    let col = (w - 7.0 * 6.0) / 8.0
+    let h = area.h
+    let live = desk.status is .Some(_)
+    for i in 0..2 {
+        let program = i == 1
+        let x = 18.0 + i.to_f64() * (half + 12.0)
+        let caption = if program { "PROGRAM" } else { "PREVIEW" }
+        let accent = if !live { DIM } else if program { RED } else { GREEN }
+        let available = if program { desk.program_image } else { desk.preview_image }
+        let placeholder = if available { "" } else if live { "Monitor unavailable" } else { "No signal" }
+        tiles.push(tile(box_at(x, 286.0, half, h - 375.0), .Idle, placeholder, "", 0x06080c, DIM, 13.0))
+        tiles.push(tile(box_at(x, h - 89.0, half, 32.0), .Idle,
+            "${caption}     ${bus_name(desk, program)}", "", accent, CANVAS, 14.0))
+    }
+    tiles.push(tile(box_at(18.0, h - 49.0, 124.0, 38.0), .Idle, "FreeMix", "", CANVAS, WHITE, 23.0))
+    tiles.push(tile(box_at(150.0, h - 49.0, w - 262.0, 38.0), .Idle, operating(desk), "",
+        CANVAS, if live { WHITE } else { GOLD }, 14.0))
+    tiles.push(tile(box_at(w - 104.0, h - 45.0, 122.0, 30.0), .Refresh,
+        if live { "Refresh    R" } else { "Reconnect    R" }, "", BUTTON, BLUE, 12.0))
+    let third = (w - 16.0) / 3.0
+    let ready = live && !desk.pending
+    tiles.push(tile(box_at(18.0, 224.0, third, 50.0), .Cut, "CUT     Space", "",
+        if ready { WHITE } else { DIM }, CANVAS, 17.0))
+    tiles.push(tile(box_at(26.0 + third, 224.0, third, 50.0), .Fade, "FADE     F", "",
+        if ready { BLUE } else { DIM }, CANVAS, 17.0))
+    tiles.push(tile(box_at(34.0 + third * 2.0, 224.0, third, 50.0), .Speed,
+        "${desk.speed} ms     D", "", BUTTON, WHITE, 15.0))
+    tiles.push(tile(box_at(18.0, 188.0, 135.0, 30.0), .Previous, "←    Previous", "", PANEL, DIM, 12.0))
+    tiles.push(tile(box_at(161.0, 188.0, w - 286.0, 30.0), .Idle,
+        "INPUTS    ${desk.page + 1} / ${last_page(desk) + 1}        1–8 to preview", "", CANVAS, DIM, 12.0))
+    tiles.push(tile(box_at(w - 117.0, 188.0, 135.0, 30.0), .Next, "Next    →", "", PANEL, DIM, 12.0))
+    for slot in 0..8 {
+        let x = 18.0 + slot.to_f64() * (col + 6.0)
+        tiles.push(bank_tile(desk, slot, box_at(x, 119.0, col, 63.0)))
+        tiles.push(overlay_tile(desk, (slot + 1).to_u8(), box_at(x, 48.0, col, 36.0)))
+    }
+    tiles.push(tile(box_at(18.0, 86.0, w, 30.0), .Idle,
+        "OVERLAYS     Shift + 1–8 to put Preview on air or remove an active overlay", "", CANVAS, DIM, 12.0))
+    let warning = desk.error.len > 0
+    let footer = if warning { desk.error.clone() } else if live {
+        "Connected    ·    ⌘W to close"
+    } else { "Waiting for connection    ·    automatic retry enabled" }
+    tiles.push(tile(box_at(18.0, 8.0, w - 128.0, 32.0), .Idle, footer, "", CANVAS,
+        if warning { GOLD } else { DIM }, 12.0))
+    tiles.push(tile(box_at(w - 102.0, 8.0, 120.0, 32.0), .Clear, "Clear    Esc", "", PANEL, DIM, 12.0))
+    tiles
+}

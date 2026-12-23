@@ -1,0 +1,149 @@
+namespace freemix.desktop
+
+@derive(Copy, Eq, Show)
+pub enum DesktopError { Unsupported, MainThreadRequired, WindowUnavailable, DiagnosticFailed }
+
+priv fn ns(value: str) -> Obj needs { AppKit } {
+    let obj = AppKit.alloc(AppKit.string_class())
+    let bytes = std.bytes.of_str(value)
+    AppKit.autorelease(AppKit.string(obj, bytes.view_of(), value.len, 4))
+}
+
+priv fn make_window() -> Obj needs { AppKit } fails { DesktopError } {
+    let rect = Rect { x: 0.0, y: 0.0, w: 1080.0, h: 680.0 }
+    let .Some(win) = AppKit.window(AppKit.alloc(AppKit.window_class()), rect, 15, 2, false) else {
+        fail DesktopError.WindowUnavailable
+    }
+    AppKit.release_on_close(win, false)
+    AppKit.minimum(win, Size { w: 800.0, h: 520.0 })
+    AppKit.title(win, ns("FreeMix Studio"))
+    AppKit.background(win, AppKit.color(AppKit.color_class(), 0.055, 0.066, 0.09, 1.0))
+    win
+}
+
+priv fn rgb(value: u64) -> Obj needs { AppKit } {
+    AppKit.color(AppKit.color_class(), ((value >> 16) & 255).to_f64() / 255.0,
+        ((value >> 8) & 255).to_f64() / 255.0, (value & 255).to_f64() / 255.0, 1.0)
+}
+
+priv struct Cell { priv back: Obj, priv title: Obj, priv sub: Obj }
+
+priv struct Surface {
+    priv cells: Vec<Cell>
+    priv preview: Obj
+    priv program: Obj
+}
+
+priv fn label(root: Obj) -> Obj needs { AppKit } {
+    let view = AppKit.label(AppKit.label_class(), ns(""))
+    AppKit.align(view, 1)
+    AppKit.truncate(view, 4)
+    AppKit.add(root, view)
+    view
+}
+
+priv fn image_view(root: Obj) -> Obj needs { AppKit } {
+    let view = AppKit.image_view(AppKit.alloc(AppKit.view_class()), box_at(0.0, 0.0, 1.0, 1.0))
+    AppKit.scale(view, 3)
+    AppKit.add(root, view)
+    AppKit.release(view)
+    view
+}
+
+priv fn surface(root: Obj, count: u64) -> Surface needs { AppKit } {
+    let cells: Vec<Cell> = []
+    for _ in 0..count {
+        let back = label(root)
+        AppKit.fill(back, true)
+        cells.push(Cell { back, title: label(root), sub: label(root) })
+    }
+    Surface { cells, preview: image_view(root), program: image_view(root) }
+}
+
+priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs { AppKit } {
+    AppKit.frame(view, rect)
+    AppKit.ink(view, rgb(color))
+    AppKit.set_font(view, AppKit.font(AppKit.font_class(), size))
+    AppKit.text(view, ns(text))
+}
+
+priv fn paint(canvas: Surface, tiles: Vec<Tile>) needs { AppKit } {
+    for i in 0..tiles.len() {
+        let cell = canvas.cells[i]
+        let item = tiles[i]
+        let r = item.rect
+        AppKit.frame(cell.back, r)
+        AppKit.background(cell.back, rgb(item.bg))
+        let mid = r.y + r.h / 2.0
+        let shift = if item.subtitle.len > 0 { 9.0 } else { 0.0 }
+        let line = item.size + 5.0
+        caption(cell.title, box_at(r.x + 3.0, mid + shift - line / 2.0, r.w - 6.0, line),
+            item.title, item.ink, item.size)
+        if item.subtitle.len > 0 {
+            caption(cell.sub, box_at(r.x + 2.0, mid - 20.0, r.w - 4.0, 15.0), item.subtitle, item.ink, 10.0)
+        }
+    }
+    AppKit.frame(canvas.preview, tiles[0].rect)
+    AppKit.frame(canvas.program, tiles[2].rect)
+}
+
+priv fn install(view: Obj, bytes: [u8]) -> bool needs { AppKit } {
+    if valid_png(bytes) {
+        let data = AppKit.data(AppKit.data_class(), bytes, bytes.len())
+        if AppKit.decode(AppKit.alloc(AppKit.image_class()), data) is .Some(image) {
+            AppKit.image(view, .Some(image))
+            AppKit.release(image)
+            return true
+        }
+    }
+    AppKit.image(view, .None)
+    false
+}
+
+/// Construct the same views as the live operator without ordering the window on screen.
+pub fn diagnose() needs { AppKit } fails { DesktopError } {
+    if std.os.target() is .MacOs {
+        offscreen_setup()?
+    } else {
+        fail DesktopError.Unsupported
+    }
+}
+
+priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
+    if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
+    let pool = AppKit.pool()
+    defer AppKit.drain(pool)
+    let _ = AppKit.shared(AppKit.app_class())
+    let win = make_window()?
+    defer AppKit.release(win)
+    defer AppKit.close(win)
+    let root = AppKit.content(win)
+    let desk = Desk {}
+    let initial = layout(desk, AppKit.bounds(root))
+    let canvas = surface(root, initial.len())
+    paint(canvas, initial)
+    AppKit.resize(win, Size { w: 900.0, h: 550.0 })
+    let bounds = AppKit.bounds(root)
+    let tiles = layout(desk, bounds)
+    paint(canvas, tiles)
+    let monitor_bounds = AppKit.bounds(canvas.program)
+    if monitor_bounds.w != tiles[2].rect.w || monitor_bounds.h != tiles[2].rect.h {
+        fail DesktopError.DiagnosticFailed
+    }
+    if AppKit.visible(win) || bounds.w != 900.0 || bounds.h != 550.0 {
+        fail DesktopError.DiagnosticFailed
+    }
+    let cls = AppKit.event_class()
+    let point = Point { x: 50.0, y: 240.0 }
+    let number = AppKit.number(win)
+    let .Some(mouse) = AppKit.click(cls, 1, point, 0, 0.0, number, .None, 1, 1, 1.0) else {
+        fail DesktopError.DiagnosticFailed
+    }
+    let key = ns("f")
+    let .Some(press) = AppKit.press(cls, 10, point, 0, 0.0, number, .None, key, key, false, 3) else {
+        fail DesktopError.DiagnosticFailed
+    }
+    if event_action(win, mouse, tiles) != .Cut || event_action(win, press, tiles) != .Fade {
+        fail DesktopError.DiagnosticFailed
+    }
+}

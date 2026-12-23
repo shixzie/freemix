@@ -1,0 +1,149 @@
+namespace freemix.desktop
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Point { priv x: f64, priv y: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Size { priv w: f64, priv h: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+
+// Only the event loop owns AppKit objects. The HTTP worker receives plain Blood values.
+@target(os: "macos")
+pub extern service AppKit {
+    priv fn main_thread() -> i32 = "pthread_main_np";
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush";
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop";
+    priv fn release(obj: Obj) = "objc_release";
+    @objc_class("NSApplication")
+    priv fn app_class() -> Obj;
+    @objc_class("NSWindow")
+    priv fn window_class() -> Obj;
+    @objc_class("NSString")
+    priv fn string_class() -> Obj;
+    @objc_class("NSColor")
+    priv fn color_class() -> Obj;
+    @objc_class("NSFont")
+    priv fn font_class() -> Obj;
+    @objc_class("NSTextField")
+    priv fn label_class() -> Obj;
+    @objc_class("NSDate")
+    priv fn date_class() -> Obj;
+    @objc_class("NSData")
+    priv fn data_class() -> Obj;
+    @objc_class("NSImage")
+    priv fn image_class() -> Obj;
+    @objc_class("NSImageView")
+    priv fn view_class() -> Obj;
+    @objc("alloc")
+    priv fn alloc(cls: Obj) -> Obj;
+    @objc("autorelease")
+    priv fn autorelease(obj: Obj) -> Obj;
+    @objc("initWithBytes:length:encoding:")
+    priv fn string(obj: Obj, @ptr data: [u8], length: u64, encoding: u64) -> Obj;
+    @objc("sharedApplication")
+    priv fn shared(cls: Obj) -> Obj;
+    @objc("setActivationPolicy:")
+    priv fn policy(app: Obj, policy: i64) -> bool;
+    @objc("finishLaunching")
+    priv fn launch(app: Obj);
+    @objc("activateIgnoringOtherApps:")
+    priv fn activate(app: Obj, force: bool);
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    priv fn window(obj: Obj, move rect: Rect, mask: u64, backing: u64, later: bool) -> Option<Obj>;
+    @objc("setTitle:")
+    priv fn title(win: Obj, title: Obj);
+    @objc("setReleasedWhenClosed:")
+    priv fn release_on_close(win: Obj, flag: bool);
+    @objc("setContentMinSize:")
+    priv fn minimum(win: Obj, move size: Size);
+    @objc("setContentSize:")
+    priv fn resize(win: Obj, move size: Size);
+    @objc("contentView")
+    priv fn content(win: Obj) -> Obj;
+    @objc("bounds")
+    priv fn bounds(view: Obj) -> Rect;
+    @objc("center")
+    priv fn center(win: Obj);
+    @objc("makeKeyAndOrderFront:")
+    priv fn show(win: Obj, sender: Option<Obj>);
+    @objc("isVisible")
+    priv fn visible(win: Obj) -> bool;
+    @objc("isMiniaturized")
+    priv fn minimized(win: Obj) -> bool;
+    @objc("close")
+    priv fn close(win: Obj);
+    @objc("updateWindows")
+    priv fn update(app: Obj);
+    @objc("dateWithTimeIntervalSinceNow:")
+    priv fn until(cls: Obj, seconds: f64) -> Obj;
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    priv fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: bool) -> Option<Obj>;
+    @objc("type")
+    priv fn kind(event: Obj) -> u64;
+    @objc("locationInWindow")
+    priv fn point(event: Obj) -> Point;
+    @objc("window")
+    priv fn owner(event: Obj) -> Option<Obj>;
+    @objc("keyCode")
+    priv fn key(event: Obj) -> u16;
+    @objc("modifierFlags")
+    priv fn modifiers(event: Obj) -> u64;
+    @objc("isARepeat")
+    priv fn repeating(event: Obj) -> bool;
+    @objc("sendEvent:")
+    priv fn send(app: Obj, event: Obj);
+    // Construct local event values for the offscreen diagnostic. No event posting.
+    @objc_class("NSEvent")
+    priv fn event_class() -> Obj;
+    @objc("windowNumber")
+    priv fn number(win: Obj) -> i64;
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    priv fn click(cls: Obj, kind: u64, move pos: Point, flags: u64, time: f64, number: i64,
+        context: Option<Obj>, serial: i64, count: i64, pressure: f32) -> Option<Obj>;
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    priv fn press(cls: Obj, kind: u64, move pos: Point, flags: u64, time: f64, number: i64,
+        context: Option<Obj>, text: Obj, plain: Obj, repeated: bool, code: u16) -> Option<Obj>;
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    priv fn color(cls: Obj, red: f64, green: f64, blue: f64, alpha: f64) -> Obj;
+    @objc("setBackgroundColor:")
+    priv fn background(view: Obj, color: Obj);
+    @objc("boldSystemFontOfSize:")
+    priv fn font(cls: Obj, size: f64) -> Obj;
+    @objc("labelWithString:")
+    priv fn label(cls: Obj, text: Obj) -> Obj;
+    @objc("setStringValue:")
+    priv fn text(view: Obj, text: Obj);
+    @objc("setTextColor:")
+    priv fn ink(view: Obj, color: Obj);
+    @objc("setFont:")
+    priv fn set_font(view: Obj, font: Obj);
+    @objc("setAlignment:")
+    priv fn align(view: Obj, value: i64);
+    @objc("setDrawsBackground:")
+    priv fn fill(view: Obj, flag: bool);
+    @objc("setLineBreakMode:")
+    priv fn truncate(view: Obj, mode: u64);
+    @objc("addSubview:")
+    priv fn add(view: Obj, child: Obj);
+    @objc("setFrame:")
+    priv fn frame(view: Obj, move rect: Rect);
+    @objc("initWithFrame:")
+    priv fn image_view(obj: Obj, move rect: Rect) -> Obj;
+    @objc("dataWithBytes:length:")
+    priv fn data(cls: Obj, @ptr bytes: [u8], count: u64) -> Obj;
+    @objc("initWithData:")
+    priv fn decode(obj: Obj, data: Obj) -> Option<Obj>;
+    @objc("setImage:")
+    priv fn image(view: Obj, image: Option<Obj>);
+    @objc("setImageScaling:")
+    priv fn scale(view: Obj, mode: u64);
+}

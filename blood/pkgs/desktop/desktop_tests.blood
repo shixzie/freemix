@@ -1,0 +1,129 @@
+namespace freemix.desktop
+
+test "AppKit creates and resizes a real offscreen operator window" {
+    if std.os.target_os() == 1u8 {
+        provide { AppKit } { diagnose()? }
+    }
+}
+
+priv fn fixture(count: u64) -> freemix.api.ApiStatusView {
+    let inputs: Vec<freemix.api.ApiInputView> = []
+    for i in 0..count {
+        inputs.push(freemix.api.ApiInputView {
+            id: 41 + i, name: "Camera ${i + 1}", category: "camera", color_label: "",
+            paused: false, closed: i == 2, offline: .None,
+        })
+    }
+    let overlays: Vec<freemix.api.ApiOverlayView> = []
+    for i in 1..=8 {
+        overlays.push(freemix.api.ApiOverlayView {
+            channel: i.to_u8(), source: if i == 2 { .Some(41) } else { .None },
+            active: i == 2, opacity: 255, transition: "fade", duration_frames: 10, queued_sources: [],
+        })
+    }
+    freemix.api.ApiStatusView {
+        revision: 73, show_name: "Evening edition", desired_program: 41, desired_preview: 42,
+        realized_program: 41, realized_preview: 42, fade_to_black_active: false,
+        fade_to_black_numerator: 0, recording_active: true, streaming_active: false,
+        undo_depth: 1, redo_depth: 0, frame_rate_num: 30, frame_rate_den: 1, inputs, overlays,
+    }
+}
+
+priv fn test_endpoint() -> Endpoint {
+    Endpoint { base: "http://local/", token: .Some("desk-test") }
+}
+
+priv fn pixel() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+     8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 159,
+     162, 11, 0, 3, 246, 1, 145, 221, 181, 10, 161, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+test "offscreen AppKit loop receives authenticated snapshots and both PNGs and joins workers" {
+    if std.os.target_os() == 1u8 {
+        provide { AppKit, std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+            http.ClientStubCtrl.on_json(.Get, "/api/status", 200, fixture(10))
+            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/preview"), 200, pixel())
+            http.ClientStubCtrl.on_bytes(.Get, .Exact("/api/monitor/program"), 200, pixel())
+            session(test_endpoint(), true)?
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() >= 3
+            for req in requests {
+                assert req.headers.get("Authorization") == .Some("Bearer desk-test")
+            }
+        }
+    }
+}
+
+test "bank uses real input ids and disarms closed inputs repeated takes and expired snapshots" {
+    let desk = Desk { status: .Some(fixture(9)) }
+    assert next_command(mut desk, shortcut(18, 0, false)) == .Some(.Preview(41))
+    assert next_command(mut desk, shortcut(20, 0, false)) is .None
+    assert next_command(mut desk, shortcut(49, 0, true)) is .None
+    assert next_command(mut desk, shortcut(49, 0, false)) == .Some(.Cut(73))
+    assert next_command(mut desk, shortcut(18, 0x20000, false)) == .Some(.Overlay(1, .Some(42)))
+    assert next_command(mut desk, shortcut(19, 0x20000, false)) == .Some(.Overlay(2, .None))
+    let _ = next_command(mut desk, .Speed)
+    assert next_command(mut desk, .Fade) == .Some(.Fade(1000))
+    let _ = next_command(mut desk, .Next)
+    assert next_command(mut desk, .Select(0)) == .Some(.Preview(49))
+    assert next_command(mut desk, .Select(1)) is .None
+    desk.pending = true
+    assert next_command(mut desk, .Cut) is .None
+    accept(mut desk, Update { status: .None, connection: "offline", error: "uncertain" })
+    assert desk.page == 0 && next_command(mut desk, .Cut) is .None
+    accept(mut desk, Update { status: .Some(fixture(2)), connection: "", error: "" })
+    assert desk.error == "uncertain"
+    let _ = next_command(mut desk, .Clear)
+    assert desk.error == ""
+}
+
+test "layout preserves hit targets and distinct program and preview tally across sizes" {
+    let desk = Desk { status: .Some(fixture(8)) }
+    for width in 800..805 {
+        let area = box_at(0.0, 0.0, width.to_f64(), 520.0)
+        let tiles = layout(desk, area)
+        for item in tiles {
+            let r = item.rect
+            assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= area.w && r.y + r.h <= area.h
+            assert hit(tiles, Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }) == item.action
+            if item.action == .Select(0) { assert item.ink == RED }
+            if item.action == .Select(1) { assert item.ink == GREEN }
+        }
+    }
+}
+
+test "transport sends the ControlApi wire requests with bearer and revision and refuses invalid replies" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let endpoint = test_endpoint()
+        let ack = freemix.api.ApiCommandAck { accepted: true, id: "ok", revision: 74, scheduled_frame: .None }
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/preview", 200, ack)
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/cut", 200, ack)
+        http.ClientStubCtrl.on_json(.Post, "/api/switch/transition", 200, ack)
+        http.ClientStubCtrl.on_json(.Post, "/api/overlays", 200, ack)
+        http.ClientStubCtrl.on_get("/api/status", 401, "private response")
+        issue(endpoint, .Preview(41))?
+        issue(endpoint, .Cut(73))?
+        issue(endpoint, .Fade(250))?
+        issue(endpoint, .Overlay(1, .Some(42)))?
+        issue(endpoint, .Overlay(1, .None))?
+        let update = exchange(endpoint, .Poll)
+        assert update.status is .None && update.connection.starts_with("Authentication failed")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 6
+        for req in requests {
+            assert req.headers.get("Authorization") == .Some("Bearer desk-test")
+            assert req.timeout.total_ms == 1500
+        }
+        assert requests[1].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(73) }) }
+        assert requests[4].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiOverlaySetRequest { channel: 1, active: false }) }
+    }
+}
+
+test "monitor rejects malformed frames and oversized dimensions" {
+    let png = pixel()
+    assert valid_png(png.view_of())
+    assert !valid_png(png[0..20])
+    png[16] = 255
+    assert !valid_png(png.view_of())
+}

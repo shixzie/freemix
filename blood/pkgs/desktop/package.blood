@@ -1,0 +1,28 @@
+Package {
+    name: "freemix.desktop"
+    deps: [
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pthread_main_np", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release",
+            "NSApplication", "NSWindow", "NSString", "NSColor", "NSFont", "NSTextField",
+            "NSDate", "NSData", "NSImage", "NSImageView", "NSEvent", "windowNumber",
+            "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            "alloc", "autorelease", "initWithBytes:length:encoding:", "sharedApplication",
+            "setActivationPolicy:", "finishLaunching", "activateIgnoringOtherApps:",
+            "initWithContentRect:styleMask:backing:defer:", "setTitle:", "setReleasedWhenClosed:",
+            "setContentMinSize:", "setContentSize:", "contentView", "bounds", "center",
+            "makeKeyAndOrderFront:", "isVisible", "isMiniaturized", "close", "updateWindows",
+            "dateWithTimeIntervalSinceNow:", "nextEventMatchingMask:untilDate:inMode:dequeue:",
+            "type", "locationInWindow", "window", "keyCode", "modifierFlags", "isARepeat", "sendEvent:",
+            "colorWithSRGBRed:green:blue:alpha:", "setBackgroundColor:", "boldSystemFontOfSize:",
+            "labelWithString:", "setStringValue:", "setTextColor:", "setFont:", "setAlignment:",
+            "setDrawsBackground:", "setLineBreakMode:", "addSubview:", "setFrame:",
+            "initWithFrame:", "dataWithBytes:length:", "initWithData:", "setImage:", "setImageScaling:",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation"] }
+    }
+}
