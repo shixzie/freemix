@@ -4,6 +4,10 @@ namespace freemix.desktop
 priv enum Action {
     Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
     Select(u64), Cut, Mix, Black, Record, Stream, Overlay(u8),
+    // Only what this window shows. See look_action.
+    Guides, GuideBus(bool), Crop(u64), CropNext, ActionSafe, TitleSafe, CenterMark, Fainter, Stronger,
+    Scope(u64), ScopeNext, ScopeBus(bool), ScopeCycle(bool),
+    Sampler, SampleBus(bool), SampleAt(bool, u64, u64), SampleMove(i64, i64),
     Devices, Pair(u64), CancelPair, Reveal, CopyLink, Trust, Revoke(u64), DevicesBack, DevicesMore
 }
 
@@ -211,9 +215,9 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Job { Status(bool), Send(Command), Monitor(bool), Audio }
+priv enum Job { Status(bool), Send(Command), Monitor(bool, Inquiry), Audio }
 
-priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8> }, Audio(Option<Levels>), Devices(AdminReply) }
+priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, png: Vec<u8>, study: Study }, Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
@@ -222,8 +226,10 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
         let reply = match job {
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
             .Send(command) => Reply.Done(perform(endpoint, command)),
-            .Monitor(program) => Reply.Monitor {
-                program, png: monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" }),
+            .Monitor(program, ask) => {
+                let png = monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" })
+                let found = study(png.view_of(), program, ask)
+                Reply.Monitor { program, png: move png, study: move found }
             },
             .Audio => Reply.Audio(levels(endpoint)),
         }

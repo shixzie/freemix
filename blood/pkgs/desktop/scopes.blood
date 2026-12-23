@@ -1,0 +1,205 @@
+namespace freemix.desktop
+
+// Colour measurement of one monitor picture. It runs on that monitor's worker,
+// so a scope can slow only its own picture and never the event loop or a take.
+
+priv const CHART_LEVELS: u64 = 128
+priv const CHART_BACK: [u8; 4] = [6, 8, 12, 255]
+
+// Monitor pictures are full range RGB with the BT.709 matrix.
+priv const MONITOR_COLOR: freemix.types.ColorMetadata = freemix.types.ColorMetadata {
+    primaries: .Rec709,
+    transfer: .Rec709,
+    matrix: .Bt709,
+    range: .Full,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Inquiry { priv scope: u64 = 0, priv sample: bool = false, priv x: u64 = 0, priv y: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv struct Sample {
+    priv program: bool
+    priv x: u64
+    priv y: u64
+    priv width: u64
+    priv height: u64
+    priv red: u8
+    priv green: u8
+    priv blue: u8
+    priv luma: u64
+}
+
+// `scope` is the kind that was asked for; `chart` is empty if there is none.
+priv struct Study { priv scope: u64 = 0, priv chart: Vec<u8> = [], priv sample: Option<Sample> = .None }
+
+priv fn inquiry(look: Look, program: bool) -> Inquiry {
+    Inquiry {
+        scope: if scoped(look, program) { look.scope } else { 0 },
+        sample: look.sampler && look.sample_program == program,
+        x: look.sample_x, y: look.sample_y,
+    }
+}
+
+priv fn study(png: [u8], program: bool, ask: Inquiry) -> Study {
+    let out = Study { scope: ask.scope }
+    if (ask.scope == 0 && !ask.sample) || png.len() == 0 { return out }
+    let picture = try { image.decode(png, image.Caps.default())? } catch { _ => return out }
+    let w = picture.w.to_u64()
+    let h = picture.h.to_u64()
+    if w == 0 || h == 0 || picture.pixels.len() != w * h * 4 { return out }
+    if ask.sample { out.sample = take_sample(picture.pixels.view_of(), w, h, program, ask) }
+    if ask.scope > 0 {
+        out.chart = try { draw_scope(picture.pixels.view_of(), w, h, ask.scope)? } catch { _ => Vec.new() }
+    }
+    out
+}
+
+priv fn draw_scope(pixels: [u8], w: u64, h: u64, scope: u64) -> Vec<u8> fails { freemix.color.ScopeError, CanvasError } {
+    let step = std.num.max((w + 639) / 640, (h + 639) / 640)
+    if step <= 1 { return chart(pixels, w, h, scope)?.to_png()? }
+    let (tw, th, few) = thin(pixels, w, h, step)
+    chart(few.view_of(), tw, th, scope)?.to_png()?
+}
+
+priv fn take_sample(pixels: [u8], w: u64, h: u64, program: bool, ask: Inquiry) -> Option<Sample> {
+    let x = std.num.min(ask.x * w / 10_000, w - 1)
+    let y = std.num.min(ask.y * h / 10_000, h - 1)
+    let at = (y * w + x) * 4
+    let red = pixels[at]
+    let green = pixels[at + 1]
+    let blue = pixels[at + 2]
+    let code = freemix.color.scope_luma_code(red, green, blue, MONITOR_COLOR).to_u64()
+    .Some(Sample { program, x, y, width: w, height: h, red, green, blue, luma: (code * 100 + 127) / 255 })
+}
+
+// Every `step`th pixel each way: enough for a scope and bounded for any source.
+priv fn thin(pixels: [u8], w: u64, h: u64, step: u64) -> (u64, u64, Vec<u8>) {
+    let tw = (w + step - 1) / step
+    let th = (h + step - 1) / step
+    let out: Vec<u8> = Vec.with_capacity(tw * th * 4)
+    for y in 0..th {
+        for x in 0..tw {
+            let at = (y * step * w + x * step) * 4
+            for c in 0..4 { out.push(pixels[at + c]) }
+        }
+    }
+    (tw, th, move out)
+}
+
+priv fn chart_blank(w: u64, h: u64) -> CanvasImage {
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _ in 0..w * h { for c in 0..4 { rgba.push(CHART_BACK[c]) } }
+    CanvasImage { width: w.to_u32(), height: h.to_u32(), rgba: move rgba }
+}
+
+// Adds light, as a scope tube would, so crossing traces stay visible.
+priv fn glow(mut chart: CanvasImage, x: u64, y: u64, red: u64, green: u64, blue: u64) {
+    let at = (y * chart.width.to_u64() + x) * 4
+    chart.rgba[at] = std.num.min(chart.rgba[at].to_u64() + red, 255).to_u8()
+    chart.rgba[at + 1] = std.num.min(chart.rgba[at + 1].to_u64() + green, 255).to_u8()
+    chart.rgba[at + 2] = std.num.min(chart.rgba[at + 2].to_u64() + blue, 255).to_u8()
+}
+
+// Lines at 0, 25, 50, 75 and 100%.
+priv fn graticule(mut chart: CanvasImage) {
+    for i in 0..5 {
+        let y = i * (CHART_LEVELS - 1) / 4
+        for x in 0..chart.width.to_u64() { glow(mut chart, x, y, 44, 48, 56) }
+    }
+}
+
+// Trace brightness for a bin holding `count` of `per` samples; one is visible.
+priv fn trace(count: u32, per: u64) -> u64 {
+    if count == 0 { 0 } else { std.num.min(70 + count.to_u64() * 3_000 / std.num.max(per, 1), 255) }
+}
+
+priv fn chart(pixels: [u8], w: u64, h: u64, scope: u64) -> CanvasImage fails { freemix.color.ScopeError } {
+    match scope {
+        1 => waveform_chart(pixels, w, h)?,
+        2 => parade_chart(pixels, w, h)?,
+        _ => vector_chart(pixels, w, h)?,
+    }
+}
+
+priv fn waveform_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemix.color.ScopeError } {
+    let columns = std.num.min(w, 320)
+    let wave = freemix.color.luma_waveform_rgba(pixels, w, h, freemix.color.WaveformConfig {
+        horizontal_bins: columns, level_bins: CHART_LEVELS, color: MONITOR_COLOR,
+    })?
+    let bins = wave.bins()
+    let out = chart_blank(columns, CHART_LEVELS)
+    graticule(mut out)
+    for level in 0..CHART_LEVELS {
+        for x in 0..columns {
+            let v = trace(bins[level * columns + x], w * h / columns)
+            if v > 0 { glow(mut out, x, CHART_LEVELS - 1 - level, v * 3 / 4, v, v * 4 / 5) }
+        }
+    }
+    out
+}
+
+priv fn parade_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemix.color.ScopeError } {
+    let columns = std.num.min(w, 128)
+    let parade = freemix.color.rgb_parade_rgba(pixels, w, h, freemix.color.ParadeConfig {
+        horizontal_bins: columns, level_bins: CHART_LEVELS, color: MONITOR_COLOR,
+    })?
+    let out = chart_blank(columns * 3 + 8, CHART_LEVELS)
+    graticule(mut out)
+    let planes: [freemix.color.RgbChannel; 3] = [.Red, .Green, .Blue]
+    for plane in 0..3 {
+        let bins = parade.bins(planes[plane])
+        let left = plane * (columns + 4)
+        for level in 0..CHART_LEVELS {
+            for x in 0..columns {
+                let v = trace(bins[level * columns + x], w * h / columns)
+                // A little of the other two keeps blue readable on black.
+                let dim = v / 4
+                if v > 0 {
+                    glow(mut out, left + x, CHART_LEVELS - 1 - level, if plane == 0 { v } else { dim },
+                        if plane == 1 { v } else { dim }, if plane == 2 { v } else { dim })
+                }
+            }
+        }
+    }
+    out
+}
+
+// Red-difference points up and blue-difference right. The small boxes are the
+// 75% color bar targets.
+priv fn vector_chart(pixels: [u8], w: u64, h: u64) -> CanvasImage fails { freemix.color.ScopeError } {
+    let side = CHART_LEVELS
+    let scope = freemix.color.vectorscope_rgba(pixels, w, h, freemix.color.VectorscopeConfig { bins: side, color: MONITOR_COLOR })?
+    let bins = scope.bins()
+    let out = chart_blank(side, side)
+    for i in 0..side {
+        glow(mut out, i, side / 2 - 1, 44, 48, 56)
+        glow(mut out, side / 2, i, 44, 48, 56)
+    }
+    for bits in 1..7 {
+        let red: u8 = if bits & 4 != 0 { 191 } else { 0 }
+        let green: u8 = if bits & 2 != 0 { 191 } else { 0 }
+        let blue: u8 = if bits & 1 != 0 { 191 } else { 0 }
+        let (u, v) = freemix.color.scope_chroma_codes(red, green, blue, MONITOR_COLOR)
+        let cx = u.to_u64() * side / 256
+        let cy = side - 1 - v.to_u64() * side / 256
+        for dy in 0..7 {
+            for dx in 0..7 {
+                if dx == 0 || dx == 6 || dy == 0 || dy == 6 {
+                    let x = cx + dx
+                    let y = cy + dy
+                    if x >= 3 && y >= 3 && x - 3 < side && y - 3 < side {
+                        glow(mut out, x - 3, y - 3, 40 + red.to_u64(), 40 + green.to_u64(), 40 + blue.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..side {
+        for u in 0..side {
+            let light = trace(bins[v * side + u], w * h / 16)
+            if light > 0 { glow(mut out, u, side - 1 - v, light * 3 / 4, light, light * 4 / 5) }
+        }
+    }
+    out
+}

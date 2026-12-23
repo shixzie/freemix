@@ -29,6 +29,31 @@ priv fn entries() -> Vec<Entry> {
     for i in 1..=8 { add_entry(mut list, "Overlays", "Toggle Overlay ${i}", "${i}", shift, .Overlay(i.to_u8())) }
     add_entry(mut list, "Output", "Record (press twice)", "r", shift, .Record)
     add_entry(mut list, "Output", "Stream (press twice)", "s", shift, .Stream)
+    add_entry(mut list, "Guides", "Show Guides", "g", 0, .Guides)
+    add_entry(mut list, "Guides", "On Preview", "", 0, .GuideBus(false))
+    add_entry(mut list, "Guides", "On Program", "", 0, .GuideBus(true))
+    add_entry(mut list, "Guides", "Action Safe Area", "a", shift, .ActionSafe)
+    add_entry(mut list, "Guides", "Title Safe Area", "t", shift, .TitleSafe)
+    add_entry(mut list, "Guides", "Center Mark", "c", shift, .CenterMark)
+    add_entry(mut list, "Guides", "Full Frame", "", 0, .Crop(0))
+    for i in 1..6 { add_entry(mut list, "Guides", "${CROP_NAMES[i]} Crop", "", 0, .Crop(i)) }
+    add_entry(mut list, "Guides", "Next Crop", "g", shift, .CropNext)
+    add_entry(mut list, "Guides", "Fainter Guides", "[", 0, .Fainter)
+    add_entry(mut list, "Guides", "Stronger Guides", "]", 0, .Stronger)
+    add_entry(mut list, "Scopes", "Scope Off", "", 0, .Scope(0))
+    add_entry(mut list, "Scopes", "Luma Waveform", "", 0, .Scope(1))
+    add_entry(mut list, "Scopes", "RGB Parade", "", 0, .Scope(2))
+    add_entry(mut list, "Scopes", "Vectorscope", "", 0, .Scope(3))
+    add_entry(mut list, "Scopes", "Next Scope", "w", 0, .ScopeNext)
+    add_entry(mut list, "Scopes", "Measure Preview", "", 0, .ScopeBus(false))
+    add_entry(mut list, "Scopes", "Measure Program", "", 0, .ScopeBus(true))
+    add_entry(mut list, "Scopes", "Pixel Sampler", "i", 0, .Sampler)
+    add_entry(mut list, "Scopes", "Sample Preview", "", 0, .SampleBus(false))
+    add_entry(mut list, "Scopes", "Sample Program", "", 0, .SampleBus(true))
+    add_entry(mut list, "Scopes", "Move Sampler Left   ⌥←", "", 0, .SampleMove(-100, 0))
+    add_entry(mut list, "Scopes", "Move Sampler Right   ⌥→", "", 0, .SampleMove(100, 0))
+    add_entry(mut list, "Scopes", "Move Sampler Up   ⌥↑", "", 0, .SampleMove(0, -100))
+    add_entry(mut list, "Scopes", "Move Sampler Down   ⌥↓", "", 0, .SampleMove(0, 100))
     add_entry(mut list, "Devices", "Show or Hide Paired Devices", "d", cmd, .Devices)
     for i in 0..5 { add_entry(mut list, "Devices", "New ${ROLE_NAMES[i]} Code", "", 0, .Pair(i)) }
     add_entry(mut list, "Devices", "Show or Hide Code", "", 0, .Reveal)
@@ -44,7 +69,7 @@ priv fn add_entry(mut list: Vec<Entry>, menu: str, title: str, key: str, flags: 
     list.push(Entry { menu: menu.clone(), title: title.clone(), key: key.clone(), flags, action })
 }
 
-priv struct Menu { priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry> }
+priv struct Menu { priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry>, priv items: Vec<Obj>, priv ticks: Vec<bool> }
 
 priv fn selector(name: str) -> Obj needs { AppKit } {
     let bytes = std.bytes.of_str(name)
@@ -60,6 +85,8 @@ priv fn build_menu() -> Menu needs { AppKit } {
     let add = selector("addObject:")
     let bar = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns("")))
     let current = bar
+    let items: Vec<Obj> = []
+    let ticks: Vec<bool> = []
     for i in 0..list.len() {
         let entry = list[i]
         if i == 0 || list[i - 1].menu != entry.menu {
@@ -74,9 +101,22 @@ priv fn build_menu() -> Menu needs { AppKit } {
         AppKit.set_tag(item, i.to_i64())
         AppKit.target(item, chosen)
         AppKit.add_item(current, item)
+        // The menu keeps the item alive.
+        items.push(item)
+        ticks.push(false)
         AppKit.release(item)
     }
-    Menu { bar, chosen, entries: move list }
+    Menu { bar, chosen, entries: move list, items: move items, ticks: move ticks }
+}
+
+// Check marks follow the state however it was changed.
+priv fn tick_menu(mut menu: Menu, look: Look) needs { AppKit } {
+    for i in 0..menu.entries.len() {
+        let on = checked(look, menu.entries[i].action)
+        if on == menu.ticks[i] { continue }
+        menu.ticks[i] = on
+        AppKit.set_state(menu.items[i], if on { 1 } else { 0 })
+    }
 }
 
 priv fn take_choices(menu: Menu) -> Vec<Action> needs { AppKit } {

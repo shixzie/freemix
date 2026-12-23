@@ -12,7 +12,7 @@ priv struct Point { priv x: f64, priv y: f64 }
 @repr(C)
 priv struct Size { priv w: f64, priv h: f64 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 @repr(C)
 priv struct Rect { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
 
@@ -189,6 +189,8 @@ pub extern service AppKit {
     priv fn tag(item: Obj) -> i64;
     @objc("setTag:")
     priv fn set_tag(item: Obj, value: i64);
+    @objc("setState:")
+    priv fn set_state(item: Obj, value: i64);
     @objc("setTarget:")
     priv fn target(item: Obj, target: Obj);
     @objc("initWithTitle:")

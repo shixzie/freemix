@@ -24,6 +24,9 @@ priv struct Feed {
     priv png: Vec<u8> = []
 }
 
+// The scope picture on screen and what it measures.
+priv struct Chart { priv kind: u64 = 0, priv program: bool = false, priv png: Vec<u8> = [] }
+
 priv struct Traffic {
     priv polling: bool = false
     priv poll_at: u64 = 0
@@ -34,6 +37,7 @@ priv struct Traffic {
     priv meter_at: u64 = 0
     priv preview: Feed
     priv program: Feed
+    priv chart: Chart = Chart {}
 }
 
 // Offscreen sessions run `script` one settled action at a time for at least `hold` ns.
@@ -59,14 +63,17 @@ priv fn event_action(win: Obj, event: Obj, tiles: Vec<Tile>) -> Action needs { A
 }
 
 // Wait up to one frame for the first event.
-priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>, wait: f64) -> Option<Action> needs { AppKit } {
+priv fn pump(app: Obj, win: Obj, mode: Obj, tiles: Vec<Tile>, spots: Spots, wait: f64) -> Option<Action> needs { AppKit } {
     let until = AppKit.until(AppKit.date_class(), wait)
     let .Some(event) = AppKit.next_event(app, std.u64.MAX, until, mode, true) else { return .None }
     let action = event_action(win, event, tiles)
     if action == .Idle {
-        // Unused keys would only make AppKit beep.
         let ours = match AppKit.owner(event) { .Some(owner) => owner.raw == win.raw, .None => false }
-        if AppKit.kind(event) != 10 || !ours { AppKit.send(app, event) }
+        let kind = AppKit.kind(event)
+        // A press or a drag on a picture places the sampler.
+        if ours && (kind == 1 || kind == 6) { action = pick(spots, AppKit.point(event)) }
+        // Unused keys would only make AppKit beep.
+        if action == .Idle && (kind != 10 || !ours) { AppKit.send(app, event) }
     }
     .Some(action)
 }
@@ -128,7 +135,41 @@ priv fn ask(mut feed: Feed, jobs: std.sync.Channel<Job>, program: bool, desk: De
     if feed.busy || !desk.online || now < feed.due { return }
     feed.buses = buses(desk)
     feed.began = now
-    if jobs.try_send(.Monitor(program)) is .Ok(_) { feed.busy = true }
+    if jobs.try_send(.Monitor(program, inquiry(desk.look, program))) is .Ok(_) { feed.busy = true }
+}
+
+// Takes a measurement only together with the picture it was made from.
+priv fn adopt(mut desk: Desk, mut chart: Chart, view: Obj, program: bool, move study: Study) -> bool needs { AppKit } {
+    let Study { scope, chart: png, sample } = move study
+    if scoped(desk.look, program) && scope == desk.look.scope && png.len() > 0 && chart.png != png {
+        if install(view, png.view_of()) { chart = Chart { kind: scope, program, png: move png } }
+    }
+    if desk.look.sampler && desk.look.sample_program == program && desk.sample != sample {
+        desk.sample = sample
+        return true
+    }
+    false
+}
+
+// Measurements never outlive their picture or the question they answer.
+priv fn retire(mut desk: Desk, mut chart: Chart, view: Obj) -> bool needs { AppKit } {
+    let look = desk.look
+    let live = if look.scope_program { desk.program_image } else { desk.preview_image }
+    if chart.png.len() > 0 && (!live || chart.kind != look.scope || chart.program != look.scope_program) {
+        AppKit.image(view, .None)
+        chart = Chart {}
+    }
+    let sampled = look.sampler && (if look.sample_program { desk.program_image } else { desk.preview_image })
+    if sampled || desk.sample is .None { return false }
+    desk.sample = .None
+    true
+}
+
+priv fn look_marks(look: Look, spots: Spots) -> Vec<Mark> {
+    let out: Vec<Mark> = Vec.with_capacity(MARKS * 2)
+    monitor_marks(mut out, look, false, spots.preview)
+    monitor_marks(mut out, look, true, spots.program)
+    out
 }
 
 priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: Lanes, now: u64) -> bool
@@ -163,7 +204,9 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 traffic.poll_at = now
                 dirty = true
             },
-            .Monitor { program, png } => {
+            .Monitor { program, png, study } => {
+                let kept = desk.online && png.len() > 0
+                    && (if program { traffic.program.buses } else { traffic.preview.buses }) == buses(desk)
                 if program {
                     let on = show_frame(mut traffic.program, canvas.program, desk.program_image, move png, desk, now)
                     if on != desk.program_image { dirty = true }
@@ -174,6 +217,7 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                     if on != desk.preview_image { dirty = true }
                     desk.preview_image = on
                 }
+                if kept && adopt(mut desk, mut traffic.chart, canvas.scope, program, move study) { dirty = true }
             },
             .Audio(levels) => {
                 traffic.metering = false
@@ -204,7 +248,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let tiles = layout(desk, area)
     let canvas = surface(root, tiles, meter_bars(desk, area).len())
     let mode = ns("kCFRunLoopDefaultMode")
-    paint(root, canvas, [], tiles)
+    paint(root, canvas, [], tiles, desk.look)
     paint_bars(canvas, meter_bars(desk, area))
     if !offscreen {
         AppKit.center(win)
@@ -214,6 +258,9 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
     let menu = build_menu()
     if !offscreen { AppKit.main_menu(app, menu.bar) }
     let traffic = Traffic { preview: Feed {}, program: Feed {} }
+    let pictures = Spots { preview: no_box(), program: no_box() }
+    let marks = look_marks(desk.look, pictures)
+    paint_marks(canvas, [], marks)
     let started = std.sys.Clock.now()
     let step = 0u64
     let shown_left = 0u64
@@ -227,7 +274,7 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         let quit = false
         let actions: Vec<Action> = []
         for _ in 0..32 {
-            let .Some(action) = pump(app, win, mode, tiles, wait) else { break }
+            let .Some(action) = pump(app, win, mode, tiles, sample_spots(desk, pictures.preview, pictures.program), wait) else { break }
             wait = 0.0
             // A click is resolved against the tiles that were on screen.
             actions.push(action)
@@ -235,6 +282,10 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         for action in take_choices(menu) { actions.push(action) }
         let rows = panel_rows(area)
         for action in actions {
+            if look_action(mut desk.look, action) {
+                changed = true
+                continue
+            }
             if panel_action(mut desk.admin, action, desk.now, rows) {
                 changed = true
                 continue
@@ -306,15 +357,25 @@ priv fn drive(app: Obj, win: Obj, lanes: Lanes, offscreen: bool, trial: Trial, m
         if preview != desk.preview_image || program != desk.program_image { changed = true }
         desk.preview_image = preview
         desk.program_image = program
+        if retire(mut desk, mut traffic.chart, canvas.scope) { changed = true }
 
         let current = AppKit.bounds(root)
         if changed || current.w != area.w || current.h != area.h {
             area = current
             let next = layout(desk, area)
-            paint(root, canvas, tiles, next)
+            paint(root, canvas, tiles, next, desk.look)
             tiles = move next
             paint_bars(canvas, meter_bars(desk, area))
         }
+        // Picture sizes can change without any other change.
+        pictures = Spots {
+            preview: picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, desk.preview_image),
+            program: picture_box(monitor_box(desk.look, tiles[3].rect, true), traffic.program.png, desk.program_image),
+        }
+        let next_marks = look_marks(desk.look, pictures)
+        paint_marks(canvas, marks, next_marks)
+        marks = move next_marks
+        tick_menu(mut menu, desk.look)
         AppKit.update(app)
 
         // A covered, hidden or minimized window keeps its tally but fetches no media.

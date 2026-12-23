@@ -1,0 +1,238 @@
+namespace freemix.desktop
+
+// Pure state, geometry and pixels: no window, network or file.
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
+
+priv fn near_box(r: Rect, x: f64, y: f64, w: f64, h: f64) -> bool {
+    near(r.x, x) && near(r.y, y) && near(r.w, w) && near(r.h, h)
+}
+
+priv fn visible_marks(look: Look, program: bool, picture: Rect) -> u64 {
+    let marks: Vec<Mark> = []
+    monitor_marks(mut marks, look, program, picture)
+    assert marks.len() == MARKS
+    let n = 0u64
+    for mark in marks { if mark.alpha > 0.0 { n += 1 } }
+    n
+}
+
+// 4 by 2: red, green, blue, white over black, black, gray, gray.
+priv fn swatches() -> CanvasImage {
+    let rgba: Vec<u8> = []
+    for p in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [0, 0, 0], [128, 128, 128], [128, 128, 128]] {
+        for c in 0..3 { rgba.push(p[c]) }
+        rgba.push(255)
+    }
+    CanvasImage { width: 4, height: 2, rgba: move rgba }
+}
+
+test "monitor guides: start hidden and every choice makes them visible" {
+    let look = Look {}
+    let picture = box_at(0.0, 0.0, 320.0, 180.0)
+    assert visible_marks(look, false, picture) == 0 && visible_marks(look, true, picture) == 0
+    assert look_action(mut look, .Guides) && look.preview && look.program
+    assert visible_marks(look, true, picture) == 8
+    assert look_action(mut look, .GuideBus(true)) && !look.program && look.preview
+    assert visible_marks(look, true, picture) == 0 && visible_marks(look, false, picture) == 8
+    assert look_action(mut look, .Guides) && !look.preview
+    // Title safe is already on, so asking for it while hidden shows it.
+    assert look_action(mut look, .TitleSafe) && look.title_safe && look.preview
+    assert look_action(mut look, .TitleSafe) && !look.title_safe
+    look = Look {}
+    for _ in 0..6 { assert look_action(mut look, .CropNext) }
+    assert look.crop == 0 && look.program
+    for _ in 0..9 { let _ = look_action(mut look, .Stronger) }
+    assert look.strength == 3
+    for _ in 0..9 { let _ = look_action(mut look, .Fainter) }
+    assert look.strength == 0
+    assert look_action(mut look, .Crop(1)) && checked(look, .Crop(1)) && !checked(look, .Crop(0))
+}
+
+test "monitor guides: no view change can reach the switcher and no command is a view change" {
+    let desk = online(4)
+    for action in [Action.Guides, .GuideBus(true), .Crop(1), .CropNext, .ActionSafe, .TitleSafe, .CenterMark, .Fainter,
+        .Stronger, .Scope(1), .ScopeNext, .ScopeBus(false), .ScopeCycle(true), .Sampler, .SampleBus(true),
+        .SampleAt(true, 1, 1), .SampleMove(1, 1)] {
+        assert next_command(mut desk, action) is .None
+        assert desk.pending is .None && desk.note.len == 0
+        assert look_action(mut desk.look, action)
+    }
+    for action in [Action.Idle, .Cut, .Mix, .Black, .Record, .Stream, .Select(0), .Overlay(1), .Clear, .Devices, .Quit] {
+        assert !look_action(mut desk.look, action)
+    }
+}
+
+test "monitor guides: portrait and wide crops are centered in the real picture" {
+    // A 16:9 picture in a taller area is letterboxed by the image view.
+    let picture = fitted(box_at(10.0, 20.0, 320.0, 240.0), 1920.0, 1080.0)
+    assert near_box(picture, 10.0, 50.0, 320.0, 180.0)
+    let look = Look { program: true, crop: 1 }
+    assert near_box(crop_box(look, picture), 119.375, 50.0, 101.25, 180.0)
+    look.crop = 3
+    assert near_box(crop_box(look, picture), 80.0, 50.0, 180.0, 180.0)
+    look.crop = 5
+    assert near_box(crop_box(look, picture), 10.0, 50.0, 320.0, 180.0)
+    // On a portrait canvas the 9:16 crop is the whole picture and 16:9 a band.
+    let tall = fitted(box_at(0.0, 0.0, 320.0, 192.0), 1080.0, 1920.0)
+    assert near_box(tall, 106.0, 0.0, 108.0, 192.0)
+    look.crop = 1
+    assert near_box(crop_box(look, tall), 106.0, 0.0, 108.0, 192.0)
+    look.crop = 5
+    assert near_box(crop_box(look, tall), 106.0, 65.625, 108.0, 60.75)
+}
+
+test "monitor guides: marks shade only outside the crop and stay on the picture" {
+    let picture = box_at(10.0, 50.0, 320.0, 180.0)
+    for crop in 0..6 {
+        for strength in 0..4 {
+            let look = Look { program: true, crop, strength, center: true, sampler: true, sample_x: 5_000 }
+            let marks: Vec<Mark> = []
+            monitor_marks(mut marks, look, true, picture)
+            let cut = crop_box(look, picture)
+            let shaded = 0.0
+            for i in 0..MARKS {
+                let mark = marks[i]
+                if mark.alpha == 0.0 { continue }
+                let r = mark.rect
+                assert r.x >= 9.99 && r.y >= 49.99 && r.x + r.w <= 330.01 && r.y + r.h <= 230.01
+                if i < 4 {
+                    shaded += r.w * r.h
+                    assert mark.alpha == SHADE_ALPHA[strength]
+                }
+            }
+            assert near(shaded, 320.0 * 180.0 - cut.w * cut.h)
+        }
+    }
+    // Safe areas follow the crop: 90% of a 101.25 by 180 cut.
+    let marks: Vec<Mark> = []
+    monitor_marks(mut marks, Look { program: true, crop: 1 }, true, picture)
+    assert near_box(marks[12].rect, 124.4375, 59.0, 91.125, 1.0)
+    // Without a picture there is nothing to frame.
+    assert visible_marks(Look { program: true, crop: 1, sampler: true }, true, no_box()) == 0
+}
+
+test "monitor guides: keys follow the menu and only the sampler repeats" {
+    let shift = 0x20000u64
+    let option = 0x80000u64
+    assert shortcut(5, 0, false) == .Guides && shortcut(5, shift, false) == .CropNext
+    assert shortcut(0, shift, false) == .ActionSafe && shortcut(17, shift, false) == .TitleSafe
+    assert shortcut(8, shift, false) == .CenterMark && shortcut(13, 0, false) == .ScopeNext
+    assert shortcut(33, 0, false) == .Fainter && shortcut(30, 0, false) == .Stronger && shortcut(34, 0, false) == .Sampler
+    assert shortcut(5, 0, true) == .Idle
+    // Arrow events also carry the function and keypad flags.
+    assert shortcut(123, option | 0xa00000, true) == .SampleMove(-100, 0)
+    assert shortcut(126, option | shift | 0xa00000, false) == .SampleMove(0, -500)
+    assert shortcut(123, option | 0x100000, false) == .Idle && shortcut(49, option, false) == .Idle
+    // The switcher keeps its own keys.
+    assert shortcut(123, 0xa00000, false) == .Previous && shortcut(17, 0, false) == .Style
+    assert shortcut(13, 0x100000, false) == .Quit && shortcut(15, shift, false) == .Record
+    for entry in entries() {
+        if entry.key == "g" && entry.flags == 0 { assert entry.action == .Guides }
+        if entry.key == "w" { assert entry.action == .ScopeNext }
+    }
+}
+
+test "monitor guides: caption buttons fit, speak their state and yield to the Devices panel" {
+    let desk = online(4)
+    for size in [Size { w: 800.0, h: 560.0 }, Size { w: 1180.0, h: 760.0 }, Size { w: 2560.0, h: 1400.0 }] {
+        for open in [false, true] {
+            desk.admin.open = open
+            let tiles = layout(desk, box_at(0.0, 0.0, size.w, size.h))
+            let found = 0u64
+            for item in tiles {
+                let r = item.rect
+                let at = Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }
+                match item.action {
+                    .GuideBus(program) | .ScopeCycle(program) => {
+                        found += 1
+                        if program || !open { assert hit(tiles, at) == item.action }
+                        else { assert hit(tiles, at) != item.action }
+                        assert speak(item).starts_with(if program { "Program" } else { "Preview" })
+                    },
+                    _ => (),
+                }
+            }
+            assert found == 4
+        }
+    }
+    let _ = look_action(mut desk.look, .Crop(1))
+    assert monitor_label(desk.look, true) == "Program monitor, guides on, 9:16 crop, action safe, title safe"
+    let _ = look_action(mut desk.look, .GuideBus(true))
+    assert monitor_label(desk.look, true) == "Program monitor"
+}
+
+test "monitor guides: a scope moves to a monitor and leaves room for its picture" {
+    let look = Look {}
+    assert look_action(mut look, .ScopeCycle(false)) && look.scope == 1 && !look.scope_program
+    assert look_action(mut look, .ScopeCycle(true)) && look.scope == 1 && look.scope_program
+    assert look_action(mut look, .ScopeCycle(true)) && look.scope == 2
+    assert inquiry(look, true).scope == 2 && inquiry(look, false) == Inquiry { x: 5_000, y: 5_000 }
+    let area = box_at(400.0, 280.0, 370.0, 190.0)
+    let left = box_at(20.0, 280.0, 370.0, 190.0)
+    let strip = scope_box(look, left, area)
+    let rest = monitor_box(look, area, true)
+    assert strip.x == area.x && strip.y == area.y && strip.y + strip.h < rest.y && near(rest.y + rest.h, 470.0)
+    assert monitor_box(look, left, false) == left
+    look.scope = 0
+    assert monitor_box(look, area, true) == area && scope_box(look, left, area) == no_box()
+}
+
+test "monitor guides: clicks place the sampler on the picture only while it is on" {
+    let desk = online(2)
+    let preview = box_at(20.0, 100.0, 320.0, 180.0)
+    let program = box_at(400.0, 100.0, 320.0, 180.0)
+    let at = Point { x: 480.0, y: 235.0 }
+    assert pick(sample_spots(desk, preview, program), at) == .Idle
+    assert look_action(mut desk.look, .Sampler)
+    let spots = sample_spots(desk, preview, program)
+    assert pick(spots, at) == .SampleAt(true, 2_500, 2_500)
+    assert pick(spots, Point { x: 20.0, y: 279.0 }) is .SampleAt(false, 0, _)
+    assert pick(spots, Point { x: 370.0, y: 200.0 }) == .Idle && pick(spots, Point { x: 480.0, y: 280.0 }) == .Idle
+    desk.admin.open = true
+    assert pick(sample_spots(desk, preview, program), Point { x: 100.0, y: 200.0 }) == .Idle
+    let _ = look_action(mut desk.look, .SampleAt(true, 50, 9_950))
+    let _ = look_action(mut desk.look, .SampleMove(-100, 100))
+    assert desk.look.sample_x == 0 && desk.look.sample_y == 9_999
+}
+
+test "monitor guides: the sampler reads the exact decoded pixel" {
+    let png = swatches().to_png()?
+    let found = study(png.view_of(), true, Inquiry { sample: true, x: 2_600, y: 100 })
+    assert found.sample == .Some(Sample { program: true, x: 1, y: 0, width: 4, height: 2, red: 0, green: 255, blue: 0, luma: 71 })
+    assert found.chart.len() == 0
+    let desk = online(2)
+    desk.look.sampler = true
+    desk.sample = found.sample
+    assert sample_text(desk).contains("1, 0 of 4 × 2   ·   R 0  G 255  B 0   ·   #00FF00   ·   Y 71 %")
+    desk.sample = .None
+    assert sample_text(desk).contains("no picture")
+    assert hex_byte(0x0a) == "0A" && hex_byte(0xf9) == "F9"
+    // Malformed pictures and idle monitors cost nothing and claim nothing.
+    let none = study(b"not a png", true, Inquiry { scope: 1, sample: true })
+    assert none.sample is .None && none.chart.len() == 0 && none.scope == 1
+    assert study(png.view_of(), true, Inquiry {}).sample is .None
+}
+
+test "monitor guides: scopes put levels, channels and hues where an operator expects them" {
+    let picture = swatches()
+    let px = picture.rgba.view_of()
+    let wave = chart(px, 4, 2, 1)?
+    assert wave.is_valid() && wave.width == 4 && wave.height == 128
+    // White is at the top of the last column and black at the bottom of the first.
+    assert wave.rgba[3 * 4 + 1] == 255 && wave.rgba[1] < 80
+    assert wave.rgba[127 * 4 * 4 + 1] == 255 && wave.rgba[(127 * 4 + 3) * 4 + 1] < 80
+    let parade = chart(px, 4, 2, 2)?
+    assert parade.width == 20
+    // Column 0 is pure red: full in the red plane, empty at the top of the others.
+    assert parade.rgba[0] == 255 && parade.rgba[8 * 4 + 1] < 80 && parade.rgba[16 * 4 + 2] < 80
+    let gray: Vec<u8> = Vec.filled(16 * 16 * 4, 128u8)
+    let vector = chart(gray.view_of(), 16, 16, 3)?
+    assert vector.width == 128 && vector.height == 128
+    let lit = 0u64
+    for i in 0..16_384 { if vector.rgba[i * 4 + 1] == 255 { lit += 1 } }
+    assert lit == 1 && vector.rgba[(63 * 128 + 64) * 4 + 1] == 255
+    for kind in 1..4 { assert valid_png(study(picture.to_png()?.view_of(), false, Inquiry { scope: kind }).chart.view_of()) }
+    let (w, h, small) = thin(px, 4, 2, 2)
+    assert w == 2 && h == 1 && small[0] == 255 && small[4] == 0 && small[6] == 255
+}

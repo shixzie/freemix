@@ -1,0 +1,300 @@
+namespace freemix.desktop
+
+// Framing guides, colour scopes and the pixel sampler for the two operator
+// monitors. Everything here is state of this window: guides are separate views
+// above the monitor pictures and scopes read a copy, so no command is sent and
+// Program, recordings, streams and clean feeds cannot change.
+
+// Aspect crops, each the largest centered cut of the picture.
+priv const CROPS: [(u64, u64); 6] = [(0, 0), (9, 16), (4, 5), (1, 1), (4, 3), (16, 9)]
+priv const CROP_NAMES: [str; 6] = ["Full Frame", "9:16", "4:5", "1:1", "4:3", "16:9"]
+priv const SCOPE_NAMES: [str; 4] = ["Off", "Waveform", "Parade", "Vector"]
+priv const SCOPE_VECTOR: u64 = 3
+// Fractions by strength. The strongest shade leaves only the crop visible.
+priv const SHADE_ALPHA: [f64; 4] = [0.35, 0.55, 0.75, 1.0]
+priv const LINE_ALPHA: [f64; 4] = [0.35, 0.6, 0.85, 1.0]
+priv const MARKS: u64 = 22
+priv const CAPTION_BUTTONS: f64 = 148.0
+
+priv struct Look {
+    priv preview: bool = false
+    priv program: bool = false
+    priv action_safe: bool = true
+    priv title_safe: bool = true
+    priv center: bool = false
+    priv crop: u64 = 0
+    priv strength: u64 = 1
+    priv scope: u64 = 0
+    priv scope_program: bool = true
+    priv sampler: bool = false
+    priv sample_program: bool = true
+    // Basis points of the picture from its upper left corner.
+    priv sample_x: u64 = 5_000
+    priv sample_y: u64 = 5_000
+}
+
+priv fn guided(look: Look, program: bool) -> bool { if program { look.program } else { look.preview } }
+
+// Choosing a guide while all are hidden shows it; it never appears to do nothing.
+priv fn reveal_guides(mut look: Look) -> bool {
+    if look.preview || look.program { return false }
+    look.preview = true
+    look.program = true
+    true
+}
+
+priv fn moved(at: u64, by: i64) -> u64 {
+    let next = at.to_i64() + by
+    if next < 0 { 0 } else if next > 9_999 { 9_999 } else { next.to_u64() }
+}
+
+/// Returns true when `action` changed only what this window shows.
+priv fn look_action(mut look: Look, action: Action) -> bool {
+    match action {
+        .Guides => if !reveal_guides(mut look) {
+            look.preview = false
+            look.program = false
+        },
+        .GuideBus(program) => if program { look.program = !look.program } else { look.preview = !look.preview },
+        .Crop(index) if index < 6 => {
+            look.crop = index
+            if index > 0 { let _ = reveal_guides(mut look) }
+        },
+        .CropNext => {
+            look.crop = (look.crop + 1) % 6
+            let _ = reveal_guides(mut look)
+        },
+        .ActionSafe => look.action_safe = reveal_guides(mut look) || !look.action_safe,
+        .TitleSafe => look.title_safe = reveal_guides(mut look) || !look.title_safe,
+        .CenterMark => look.center = reveal_guides(mut look) || !look.center,
+        .Fainter => if look.strength > 0 { look.strength -= 1 },
+        .Stronger => if look.strength < 3 { look.strength += 1 },
+        .Scope(kind) if kind < 4 => look.scope = kind,
+        .ScopeNext => look.scope = (look.scope + 1) % 4,
+        .ScopeBus(program) => look.scope_program = program,
+        .ScopeCycle(program) => if look.scope == 0 || look.scope_program != program {
+            // The scope moves to this monitor before it changes kind.
+            look.scope_program = program
+            if look.scope == 0 { look.scope = 1 }
+        } else { look.scope = (look.scope + 1) % 4 },
+        .Sampler => look.sampler = !look.sampler,
+        .SampleBus(program) => {
+            look.sample_program = program
+            look.sampler = true
+        },
+        .SampleAt(program, x, y) => {
+            look.sample_program = program
+            look.sample_x = x
+            look.sample_y = y
+        },
+        .SampleMove(x, y) => {
+            // The arrows only act while the reticle is visible.
+            if look.sampler {
+                look.sample_x = moved(look.sample_x, x)
+                look.sample_y = moved(look.sample_y, y)
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+// Which menu items carry a check mark.
+priv fn checked(look: Look, action: Action) -> bool {
+    match action {
+        .Guides => look.preview || look.program,
+        .GuideBus(program) => guided(look, program),
+        .Crop(index) => look.crop == index,
+        .ActionSafe => look.action_safe,
+        .TitleSafe => look.title_safe,
+        .CenterMark => look.center,
+        .Scope(kind) => look.scope == kind,
+        .ScopeBus(program) => look.scope_program == program,
+        .Sampler => look.sampler,
+        .SampleBus(program) => look.sample_program == program,
+        _ => false,
+    }
+}
+
+// ---- Geometry, in AppKit points from the lower left -----------------------
+
+priv fn no_box() -> Rect { box_at(0.0, 0.0, 0.0, 0.0) }
+
+priv fn scoped(look: Look, program: bool) -> bool { look.scope > 0 && look.scope_program == program }
+
+priv fn strip_height(h: f64) -> f64 {
+    let want = h * 0.34
+    if want < 60.0 { 60.0 } else if want > 170.0 { 170.0 } else { want }
+}
+
+// The scope takes a strip below the picture instead of covering it.
+priv fn monitor_box(look: Look, area: Rect, program: bool) -> Rect {
+    if !scoped(look, program) { return area }
+    let strip = strip_height(area.h) + 4.0
+    box_at(area.x, area.y + strip, area.w, area.h - strip)
+}
+
+priv fn scope_box(look: Look, preview: Rect, program: Rect) -> Rect {
+    if look.scope == 0 { return no_box() }
+    let area = if look.scope_program { program } else { preview }
+    box_at(area.x, area.y, area.w, strip_height(area.h))
+}
+
+// The largest centered box of an aspect, as proportional image scaling and a
+// fill crop both place it.
+priv fn fitted(area: Rect, w: f64, h: f64) -> Rect {
+    if !(w > 0.0 && h > 0.0 && area.w > 0.0 && area.h > 0.0) { return no_box() }
+    let scale = std.f64.min(area.w / w, area.h / h)
+    let fw = w * scale
+    let fh = h * scale
+    box_at(area.x + (area.w - fw) / 2.0, area.y + (area.h - fh) / 2.0, fw, fh)
+}
+
+// Where the picture itself lies, from the size in its PNG header.
+priv fn picture_box(area: Rect, png: Vec<u8>, shown: bool) -> Rect {
+    if !shown || png.len() < 33 { return no_box() }
+    let bytes = png.view_of()
+    fitted(area, dimension(bytes, 16).to_f64(), dimension(bytes, 20).to_f64())
+}
+
+priv fn crop_box(look: Look, picture: Rect) -> Rect {
+    if look.crop == 0 { return picture }
+    let (w, h) = CROPS[look.crop]
+    fitted(picture, w.to_f64(), h.to_f64())
+}
+
+priv fn inset(area: Rect, part: f64) -> Rect {
+    box_at(area.x + area.w * part, area.y + area.h * part, area.w * (1.0 - part * 2.0), area.h * (1.0 - part * 2.0))
+}
+
+@derive(Copy, Eq)
+priv struct Mark { priv rect: Rect, priv color: u64, priv alpha: f64 }
+
+priv fn hidden_marks(mut out: Vec<Mark>, count: u64) {
+    for _ in 0..count { out.push(Mark { rect: no_box(), color: 0, alpha: 0.0 }) }
+}
+
+// Four one point edges inside `r`.
+priv fn ring(mut out: Vec<Mark>, shown: bool, r: Rect, color: u64, alpha: f64) {
+    if !shown || r.w < 4.0 || r.h < 4.0 {
+        hidden_marks(mut out, 4)
+        return
+    }
+    for edge in [box_at(r.x, r.y, r.w, 1.0), box_at(r.x, r.y + r.h - 1.0, r.w, 1.0),
+        box_at(r.x, r.y, 1.0, r.h), box_at(r.x + r.w - 1.0, r.y, 1.0, r.h)] {
+        out.push(Mark { rect: edge, color, alpha })
+    }
+}
+
+// Always MARKS entries in one order, so painting can compare by index. Safe
+// areas follow the crop: a portrait cut has its own title safe area.
+priv fn monitor_marks(mut out: Vec<Mark>, look: Look, program: bool, picture: Rect) {
+    let on = guided(look, program) && picture.w > 0.0
+    let cut = crop_box(look, picture)
+    let line = LINE_ALPHA[look.strength]
+    let shade = SHADE_ALPHA[look.strength]
+    let right = cut.x + cut.w
+    let top = cut.y + cut.h
+    for r in [box_at(picture.x, picture.y, cut.x - picture.x, picture.h),
+        box_at(right, picture.y, picture.x + picture.w - right, picture.h),
+        box_at(cut.x, picture.y, cut.w, cut.y - picture.y),
+        box_at(cut.x, top, cut.w, picture.y + picture.h - top)] {
+        if on && look.crop > 0 && r.w > 0.01 && r.h > 0.01 { out.push(Mark { rect: r, color: 0, alpha: shade }) }
+        else { hidden_marks(mut out, 1) }
+    }
+    ring(mut out, on && look.crop > 0, cut, WHITE, line)
+    // SMPTE ST 2046: 93% action safe and 90% title safe.
+    ring(mut out, on && look.action_safe, inset(cut, 0.035), GOLD, line)
+    ring(mut out, on && look.title_safe, inset(cut, 0.05), GREEN, line)
+    if on && look.center && cut.w > 24.0 && cut.h > 24.0 {
+        let x = cut.x + cut.w / 2.0
+        let y = cut.y + cut.h / 2.0
+        out.push(Mark { rect: box_at(x - 10.0, y - 0.5, 20.0, 1.0), color: WHITE, alpha: line })
+        out.push(Mark { rect: box_at(x - 0.5, y - 10.0, 1.0, 20.0), color: WHITE, alpha: line })
+    } else { hidden_marks(mut out, 2) }
+    let sampled = look.sampler && look.sample_program == program && picture.w > 0.0
+    let x = picture.x + picture.w * look.sample_x.to_f64() / 10_000.0
+    let y = picture.y + picture.h * (1.0 - look.sample_y.to_f64() / 10_000.0)
+    ring(mut out, sampled, box_at(x - 5.0, y - 5.0, 10.0, 10.0), 0xff4fd8, 1.0)
+}
+
+priv fn inside(r: Rect, p: Point) -> bool {
+    r.w > 0.0 && r.h > 0.0 && p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h
+}
+
+// Pictures that take sampler clicks: none while it is off, and no Preview while
+// the Devices panel covers it.
+@derive(Copy)
+priv struct Spots { priv preview: Rect, priv program: Rect }
+
+priv fn sample_spots(desk: Desk, preview: Rect, program: Rect) -> Spots {
+    Spots {
+        preview: if desk.look.sampler && !desk.admin.open { preview } else { no_box() },
+        program: if desk.look.sampler { program } else { no_box() },
+    }
+}
+
+priv fn pick(spots: Spots, p: Point) -> Action {
+    let program = inside(spots.program, p)
+    if !program && !inside(spots.preview, p) { return .Idle }
+    let r = if program { spots.program } else { spots.preview }
+    .SampleAt(program, moved(((p.x - r.x) / r.w * 10_000.0).to_u64(), 0),
+        moved(((r.y + r.h - p.y) / r.h * 10_000.0).to_u64(), 0))
+}
+
+// ---- Words -----------------------------------------------------------------
+
+priv fn monitor_label(look: Look, program: bool) -> str {
+    let text = if program { "Program monitor" } else { "Preview monitor" }
+    if guided(look, program) {
+        text.push(", guides on")
+        if look.crop > 0 { text.push(", ${CROP_NAMES[look.crop]} crop") }
+        if look.action_safe { text.push(", action safe") }
+        if look.title_safe { text.push(", title safe") }
+        if look.center { text.push(", center mark") }
+    }
+    if look.sampler && look.sample_program == program { text.push(", pixel sampler") }
+    text
+}
+
+// Two buttons at the right end of a monitor caption.
+priv fn look_tiles(mut tiles: Vec<Tile>, look: Look, program: bool, right: f64, y: f64) {
+    let bus = if program { "Program" } else { "Preview" }
+    let on = guided(look, program)
+    let guides = tile(box_at(right - 144.0, y, 66.0, 28.0), .GuideBus(program), if on { "Guides ✓" } else { "Guides" },
+        "", BUTTON, if on { GOLD } else { WHITE }, 11.0)
+    guides.spoken = "${bus} guides ${if on { "on" } else { "off" }}"
+    tiles.push(move guides)
+    let live = scoped(look, program)
+    let name = if live { SCOPE_NAMES[look.scope].clone() } else { "Scope" }
+    let scope = tile(box_at(right - 74.0, y, 74.0, 28.0), .ScopeCycle(program), name,
+        "", BUTTON, if live { GOLD } else { WHITE }, 11.0)
+    scope.spoken = "${bus} color scope ${if live { SCOPE_NAMES[look.scope] } else { "off" }}"
+    tiles.push(move scope)
+}
+
+priv fn sample_text(desk: Desk) -> str {
+    let bus = if desk.look.sample_program { "PROGRAM" } else { "PREVIEW" }
+    let .Some(s) = desk.sample else { return "SAMPLE ${bus}   ·   no picture" }
+    if s.program != desk.look.sample_program { return "SAMPLE ${bus}   ·   reading…" }
+    "SAMPLE ${bus}   ·   ${s.x}, ${s.y} of ${s.width} × ${s.height}   ·   R ${s.red}  G ${s.green}  B ${s.blue}   ·   #${hex_byte(s.red)}${hex_byte(s.green)}${hex_byte(s.blue)}   ·   Y ${s.luma} %   ·   click or ⌥ arrows"
+}
+
+priv fn hex_byte(value: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (value >> 4).to_u64()
+    let lo = (value & 15).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+// ---- AppKit ----------------------------------------------------------------
+
+priv fn paint_marks(canvas: Surface, before: Vec<Mark>, marks: Vec<Mark>) needs { AppKit } {
+    for i in 0..marks.len() {
+        let mark = marks[i]
+        if i < before.len() && before[i] == mark { continue }
+        let view = canvas.marks[i]
+        AppKit.frame(view, mark.rect)
+        if mark.alpha > 0.0 { AppKit.background(view, tint(mark.color, mark.alpha)) }
+    }
+}

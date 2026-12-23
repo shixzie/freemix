@@ -1,10 +1,13 @@
 Package {
     name: "freemix.desktop"
     deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.color" }
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.studio_admin", caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: [
@@ -28,7 +31,7 @@ Package {
             "NSDictionary", "dictionary", "bitmapImageRepForCachingDisplayInRect:",
             "cacheDisplayInRect:toBitmapImageRep:", "representationUsingType:properties:", "writeToFile:atomically:",
             "sel_registerName", "NSMenu", "NSMenuItem", "NSMutableArray", "NSPasteboard", "array", "count",
-            "objectAtIndex:", "removeAllObjects", "tag", "setTag:", "setTarget:", "initWithTitle:",
+            "objectAtIndex:", "removeAllObjects", "tag", "setTag:", "setState:", "setTarget:", "initWithTitle:",
             "initWithTitle:action:keyEquivalent:", "setKeyEquivalentModifierMask:", "addItem:", "setSubmenu:",
             "setMainMenu:", "itemAtIndex:", "submenu", "performActionForItemAtIndex:", "generalPasteboard",
             "clearContents", "setString:forType:", "setAccessibilityElement:", "setAccessibilityRole:",

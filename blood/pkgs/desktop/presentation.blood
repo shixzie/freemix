@@ -19,6 +19,8 @@ priv struct Tile {
     priv bg: u64
     priv ink: u64
     priv size: f64
+    // Replaces the visible text for VoiceOver where that is too terse.
+    priv spoken: str = ""
 }
 
 priv fn box_at(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -43,7 +45,7 @@ priv fn hit(tiles: Vec<Tile>, point: Point) -> Action {
 
 priv fn same(a: Tile, b: Tile) -> bool {
     a.action == b.action && a.bg == b.bg && a.ink == b.ink && a.size == b.size
-        && a.title == b.title && a.subtitle == b.subtitle
+        && a.title == b.title && a.subtitle == b.subtitle && a.spoken == b.spoken
         && a.rect.x == b.rect.x && a.rect.y == b.rect.y && a.rect.w == b.rect.w && a.rect.h == b.rect.h
 }
 
@@ -120,7 +122,7 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         tiles.push(tile(box_at(x + 3.0, base + 3.0, half - 6.0, h - base - 90.0), .Idle, placeholder, "", 0x06080c, DIM, 13.0))
         tiles.push(tile(box_at(x, base, half, h - base - 52.0), .Idle, "", "", accent, CANVAS, 13.0))
         let caption = if program { "PROGRAM" } else { "PREVIEW" }
-        tiles.push(tile(box_at(x + 3.0, h - 84.0, half - 6.0, 28.0), .Idle,
+        tiles.push(tile(box_at(x + 3.0, h - 84.0, half - 6.0 - CAPTION_BUTTONS, 28.0), .Idle,
             "${caption}     ${bus_name(desk, program)}", "", accent, CANVAS, 14.0))
     }
     tiles.push(tile(box_at(18.0, h - 44.0, 100.0, 34.0), .Idle, "FreeMix", "", CANVAS, WHITE, 21.0))
@@ -173,7 +175,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
         tiles.push(overlay_tile(desk, (slot + 1).to_u8(), box_at(cx, 44.0, col, 34.0)))
     }
     tiles.push(tile(box_at(18.0, 81.0, w, 19.0), .Idle,
-        "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it", "", CANVAS, DIM, 11.0))
+        if desk.look.sampler { sample_text(desk) } else { "OVERLAYS   ·   Shift + 1–8 puts the Preview source on air, or clears it" },
+        "", CANVAS, if desk.look.sampler { WHITE } else { DIM }, 11.0))
     let footer = if desk.pending is .Some(command) && desk.now > desk.sent_at + 150_000_000 {
         "Sending ${describe(command)}…"
     } else if desk.note.len > 0 { desk.note.clone() } else if live { "Ready" } else { "Controls resume when the daemon is back" }
@@ -181,6 +184,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     tiles.push(tile(box_at(18.0, 6.0, w - 254.0, 30.0), .Idle, footer, "", CANVAS, ink, 12.0))
     tiles.push(tile(box_at(w - 228.0, 6.0, 138.0, 30.0), .Idle, loudness(desk), "", CANVAS, DIM, 11.0))
     tiles.push(tile(box_at(w - 82.0, 6.0, 100.0, 30.0), .Clear, "Clear    Esc", "", PANEL, DIM, 12.0))
+    look_tiles(mut tiles, desk.look, false, 18.0 + half - 3.0, h - 84.0)
+    look_tiles(mut tiles, desk.look, true, 18.0 + half * 2.0 + 9.0, h - 84.0)
     panel_layout(mut tiles, desk, area)
     tiles
 }

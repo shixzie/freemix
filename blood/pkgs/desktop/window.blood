@@ -21,9 +21,11 @@ priv fn make_window(size: Size) -> Obj needs { AppKit } fails { DesktopError } {
     win
 }
 
-priv fn rgb(value: u64) -> Obj needs { AppKit } {
+priv fn rgb(value: u64) -> Obj needs { AppKit } { tint(value, 1.0) }
+
+priv fn tint(value: u64, alpha: f64) -> Obj needs { AppKit } {
     AppKit.color(AppKit.color_class(), ((value >> 16) & 255).to_f64() / 255.0,
-        ((value >> 8) & 255).to_f64() / 255.0, (value & 255).to_f64() / 255.0, 1.0)
+        ((value >> 8) & 255).to_f64() / 255.0, (value & 255).to_f64() / 255.0, alpha)
 }
 
 priv struct Cell { priv back: Obj, priv title: Obj, priv sub: Obj }
@@ -34,6 +36,9 @@ priv struct Surface {
     priv backdrop: Obj
     priv preview: Obj
     priv program: Obj
+    priv scope: Obj
+    // MARKS views for Preview, then as many for Program.
+    priv marks: Vec<Obj>
 }
 
 priv fn label(root: Obj) -> Obj needs { AppKit } {
@@ -61,12 +66,16 @@ priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppK
     let bars: Vec<Obj> = []
     let preview = backdrop
     let program = backdrop
+    let scope = backdrop
+    let marks: Vec<Obj> = []
     for i in 0..tiles.len() {
         // Panel tiles cover the Preview monitor.
         if i + PANEL_TILES == tiles.len() {
             for _ in 0..count { bars.push(filled(root)) }
             preview = image_view(root)
             program = image_view(root)
+            scope = image_view(root)
+            for _ in 0..MARKS * 2 { marks.push(filled(root)) }
         }
         let back = if i == 1 { borders[0] } else if i == 4 { borders[1] } else { filled(root) }
         let cell = Cell { back, title: label(root), sub: label(root) }
@@ -76,10 +85,9 @@ priv fn surface(root: Obj, tiles: Vec<Tile>, count: u64) -> Surface needs { AppK
         cells.push(cell)
     }
     for bar in bars { AppKit.ax_element(bar, false) }
+    for mark in marks { AppKit.ax_element(mark, false) }
     AppKit.ax_element(backdrop, false)
-    AppKit.ax_label(preview, ns("Preview monitor"))
-    AppKit.ax_label(program, ns("Program monitor"))
-    Surface { cells, bars, backdrop, preview, program }
+    Surface { cells, bars, backdrop, preview, program, scope, marks }
 }
 
 priv fn filled(root: Obj) -> Obj needs { AppKit } {
@@ -96,11 +104,11 @@ priv fn caption(view: Obj, rect: Rect, text: str, color: u64, size: f64) needs {
 }
 
 priv fn speak(item: Tile) -> str {
-    if item.rect.w == 0.0 { "" } else if item.subtitle.len > 0 { "${item.title}, ${item.subtitle}" } else { item.title.clone() }
+    if item.rect.w == 0.0 { "" } else if item.spoken.len > 0 { item.spoken.clone() } else if item.subtitle.len > 0 { "${item.title}, ${item.subtitle}" } else { item.title.clone() }
 }
 
 // Only touch views whose contents changed. `before` is empty on the first paint.
-priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>) needs { AppKit } {
+priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>, look: Look) needs { AppKit } {
     for i in 0..tiles.len() {
         let item = tiles[i]
         if i < before.len() && same(before[i], item) { continue }
@@ -124,8 +132,16 @@ priv fn paint(root: Obj, canvas: Surface, before: Vec<Tile>, tiles: Vec<Tile>) n
         }
     }
     AppKit.frame(canvas.backdrop, AppKit.bounds(root))
-    AppKit.frame(canvas.preview, tiles[0].rect)
-    AppKit.frame(canvas.program, tiles[3].rect)
+    AppKit.frame(canvas.preview, monitor_box(look, tiles[0].rect, false))
+    AppKit.frame(canvas.program, monitor_box(look, tiles[3].rect, true))
+    AppKit.ax_label(canvas.preview, ns(monitor_label(look, false)))
+    AppKit.ax_label(canvas.program, ns(monitor_label(look, true)))
+    let strip = scope_box(look, tiles[0].rect, tiles[3].rect)
+    AppKit.frame(canvas.scope, strip)
+    // Waveforms fill the strip; a vectorscope must stay square.
+    AppKit.scale(canvas.scope, if look.scope == SCOPE_VECTOR { 3 } else { 1 })
+    AppKit.ax_element(canvas.scope, look.scope > 0)
+    AppKit.ax_label(canvas.scope, ns("${if look.scope_program { "Program" } else { "Preview" }} ${SCOPE_NAMES[look.scope]} scope"))
 }
 
 priv fn paint_bars(canvas: Surface, bars: Vec<Bar>) needs { AppKit } {
@@ -169,11 +185,11 @@ priv fn offscreen_setup() needs { AppKit } fails { DesktopError } {
     let desk = Desk { admin: Admin {} }
     let initial = layout(desk, AppKit.bounds(root))
     let canvas = surface(root, initial, 18)
-    paint(root, canvas, [], initial)
+    paint(root, canvas, [], initial, desk.look)
     AppKit.resize(win, Size { w: 900.0, h: 600.0 })
     let bounds = AppKit.bounds(root)
     let tiles = layout(desk, bounds)
-    paint(root, canvas, initial, tiles)
+    paint(root, canvas, initial, tiles, desk.look)
     paint_bars(canvas, meter_bars(desk, bounds))
     let monitor_bounds = AppKit.bounds(canvas.program)
     if monitor_bounds.w != tiles[3].rect.w || monitor_bounds.h != tiles[3].rect.h {

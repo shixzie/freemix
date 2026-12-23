@@ -29,6 +29,8 @@ priv struct Desk {
     priv preview_image: bool = false
     priv program_image: bool = false
     priv levels: Option<Levels> = .None
+    priv look: Look = Look {}
+    priv sample: Option<Sample> = .None
     priv admin: Admin
 }
 
@@ -230,6 +232,15 @@ priv fn next_command(mut desk: Desk, action: Action) -> Option<Command> {
 
 // macOS virtual key codes. Do not translate a key repeat into multiple live takes.
 priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
+    // Option and the arrows move the sampler; holding a key repeats only this.
+    if flags & 0x80000 != 0 && flags & 0x140000 == 0 {
+        let step: i64 = if flags & 0x20000 != 0 { 500 } else { 100 }
+        return match code {
+            123 => .SampleMove(-step, 0), 124 => .SampleMove(step, 0),
+            125 => .SampleMove(0, step), 126 => .SampleMove(0, -step),
+            _ => .Idle,
+        }
+    }
     if repeated { return .Idle }
     if flags & 0x100000 != 0 {
         if flags & 0x40000 != 0 { return if code == 3 { Action.FullScreen } else { Action.Idle } }
@@ -243,12 +254,16 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
     }
     if flags & 0x20000 != 0 {
         if slot < 8 { return .Overlay((slot + 1).to_u8()) }
-        return match code { 15 => .Record, 1 => .Stream, _ => .Idle }
+        return match code {
+            15 => .Record, 1 => .Stream, 5 => .CropNext, 0 => .ActionSafe, 17 => .TitleSafe, 8 => .CenterMark,
+            _ => .Idle,
+        }
     }
     if slot < 8 { return .Select(slot) }
     match code {
         49 => .Cut, 3 | 36 | 76 => .Mix, 17 => .Style, 2 => .Speed, 11 => .Black,
         15 => .Refresh, 53 => .Clear, 123 => .Previous, 124 => .Next,
+        5 => .Guides, 33 => .Fainter, 30 => .Stronger, 13 => .ScopeNext, 34 => .Sampler,
         _ => .Idle,
     }
 }
