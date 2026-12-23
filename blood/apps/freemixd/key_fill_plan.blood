@@ -1,0 +1,184 @@
+namespace freemixd_main
+
+priv struct KeyFillPlan {
+    /// The sources these IDs named at launch.
+    source: IsoSource
+    matte: Option<IsoSource>
+    look: freemix.live_video.KeyFillLook
+    /// The first take; later file takes number the same names.
+    fill: freemix.live_sink.SinkSpec
+    key: freemix.live_sink.SinkSpec
+    /// Zero for files and HLS, whose places are used up by one take.
+    retries: u64
+    delay_ms: u64
+}
+
+priv fn kf_error(reason: str) -> MediaError { MediaError { message: "key/fill output: ${reason}" } }
+
+/// Everyday edits, such as title text or trim points, keep a source the same.
+priv fn kf_same_source(a: freemix.model.InputKind, b: freemix.model.InputKind) -> bool {
+    if a is .Title { title: x } && b is .Title { title: y } { return x.template_uri == y.template_uri }
+    if a is .Media { asset_uri: x, .. } && b is .Media { asset_uri: y, .. } { return x == y }
+    a == b
+}
+
+/// Any input with a picture can be the graphic. A device or network one must
+/// already be granted, or it could never deliver.
+priv fn kf_source(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, number: u64)
+    -> IsoSource fails { MediaError } {
+    let id = freemix.types.InputId { value: number }
+    let .Some(row) = p.input(id) else { fail input_error(id, "unknown key/fill grant") }
+    let granted = match row.kind {
+        .SystemAudio { .. } => fail input_error(id, "this input has no picture to key"),
+        .Device { .. } | .ScreenCapture { .. } => config.capture_inputs.contains(number),
+        .NetworkStream { .. } => config.network_inputs.contains(number),
+        _ => true,
+    }
+    if !granted { fail input_error(id, "the key/fill output also needs this input's capture or network grant") }
+    IsoSource { input: id, kind: row.kind.clone() }
+}
+
+priv fn kf_stream(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, id: u64)
+    -> freemix.model.StreamTarget fails { MediaError } {
+    if config.stream_targets.contains(id) { fail destination_error(id, "already granted as a program stream") }
+    for t in p.stream_targets { if t.id == id { return t.clone() } }
+    fail destination_error(id, "unknown stream target for the key/fill output")
+}
+
+priv fn kf_spec(p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: KeyFillLaunch, place: KeyFillPlace)
+    -> (freemix.live_sink.SinkSpec, u64, u64) fails { MediaError } {
+    match place {
+        .File(path) => {
+            let spec = sink_spec(p, config, file_target(path, false, 1)?, (launch.kbps ?? 6000).to_u32(), 160)
+            (move spec, 0, 0)
+        },
+        .Stream(id) => {
+            let t = kf_stream(p, config, id)?
+            let kbps = launch.kbps ?? t.video_bitrate_kbps.to_u64()
+            let spec = sink_spec(p, config, stream_target(t, t.endpoint)?, kbps.to_u32(), 160)
+            (move spec, if t.protocol == .Hls { 0 } else { t.reconnect_attempts.to_u64() }, t.reconnect_delay_ms.to_u64())
+        },
+    }
+}
+
+/// The longest queue, up to 8 frames, that both planes can have.
+priv fn kf_queue(frame: u64, used: u64) -> Option<u64> {
+    if frame == 0 { return .None }
+    let frames = freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used) / (frame * 2)
+    if frames < 3 { .None } else { .Some(std.num.min<u64>(frames, 8)) }
+}
+
+/// The folder and stem a file plane may write, or the folder an HLS one owns.
+priv fn kf_clear_of(spec: freemix.live_sink.SinkSpec, reserved: IsoReserved) fails { MediaError } {
+    let (dir, place) = match spec.target {
+        .File { path, .. } => (freemix.persistence.path_parent(path), Option.Some(iso_place(path))),
+        .Hls { dir, .. } => (dir.clone(), Option<IsoPlace>.None),
+        _ => return,
+    }
+    for part in std.text.split(dir, "/") {
+        if iso_fold(part).ends_with(".freemix") { fail kf_error("files must stay outside projects") }
+    }
+    for root in reserved.closed {
+        if iso_inside(dir, root) { fail kf_error("another output owns this directory") }
+        if place is .None && iso_inside(root, dir) { fail kf_error("another output owns this directory") }
+    }
+    for other in reserved.places {
+        if place is .Some(own) {
+            if own.dir == other.dir && iso_names_meet(own.stem, other.stem) {
+                fail kf_error("a filename could collide with another recording")
+            }
+        } else if iso_inside(other.dir, dir) { fail kf_error("another output owns this directory") }
+    }
+}
+
+/// Every rule that needs no filesystem. File paths are already real and
+/// absolute. Nothing is opened, and no message contains a path or an endpoint.
+priv fn plan_key_fill(
+    p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: KeyFillLaunch,
+    others: [Destination], isos: [IsoPlan], reserved: IsoReserved,
+) -> Option<KeyFillPlan> fails { MediaError } {
+    let .Some(input) = launch.input else { return .None }
+    let .Some(fill_place) = launch.fill else { fail kf_error("needs a fill") }
+    let .Some(key_place) = launch.key else { fail kf_error("needs a key") }
+    let source = kf_source(p, config, input)?
+    let matte: Option<IsoSource> = .None
+    if launch.matte is .Some(.Other { input: other, .. }) { matte = .Some(kf_source(p, config, other)?) }
+    let (fill, fill_retries, fill_delay) = kf_spec(p, config, launch, fill_place)?
+    let (key, key_retries, key_delay) = kf_spec(p, config, launch, key_place)?
+    if iso_other_sinks(others) + isos.len() + 2 > freemix.live_sink.SINK_MAX { fail kf_error("encoder capacity exhausted") }
+    let used = iso_other_bytes(others)
+    for iso in isos { used += iso.spec.width * iso.spec.height * 4 * iso.spec.queue_frames }
+    let .Some(queue) = kf_queue(fill.width * fill.height * 4, used) else { fail kf_error("encoder queue budget exceeded") }
+    fill.queue_frames = queue
+    key.queue_frames = queue
+    freemix.live_sink.check_key_fill(fill, key) catch {
+        freemix.live_sink.KeyFillError.InvalidPair { detail } => fail kf_error(detail),
+        freemix.live_sink.KeyFillError.InvalidPlane { .. } => fail kf_error("invalid target, picture size or encoder settings"),
+    }
+    for spec in [fill.clone(), key.clone()] {
+        kf_clear_of(spec, reserved)?
+        for d in others {
+            if d.spec.target == spec.target || d.alternate == .Some(spec.target.clone()) {
+                fail kf_error("another output already uses this target")
+            }
+        }
+    }
+    // Later takes add a number, so one name must not continue the other.
+    if fill.target is .File { path: a, .. } && key.target is .File { path: b, .. } {
+        let (x, y) = (iso_place(a), iso_place(b))
+        if x.dir == y.dir && iso_names_meet(x.stem, y.stem) { fail kf_error("the fill and key filenames could collide") }
+    }
+    if fill.target is .Hls { dir: a, .. } && key.target is .Hls { dir: b, .. } {
+        if iso_inside(a, b) || iso_inside(b, a) { fail kf_error("one HLS directory is inside the other") }
+    }
+    .Some(KeyFillPlan {
+        source: move source, matte: move matte, look: kf_look(launch), fill: move fill, key: move key,
+        retries: std.num.min<u64>(fill_retries, key_retries), delay_ms: std.num.max<u64>(fill_delay, key_delay),
+    })
+}
+
+priv fn kf_real_place(place: Option<KeyFillPlace>, cwd: str) -> Option<KeyFillPlace> needs { std.sys.Fs } fails { MediaError } {
+    if place is .Some(.File(path)) {
+        return .Some(.File(iso_real_path(path, cwd) catch { _ => fail kf_error("an output directory is missing") }))
+    }
+    place.clone()
+}
+
+priv fn kf_new_place(spec: freemix.live_sink.SinkSpec, mut seen: Vec<str>) needs { std.sys.Fs } fails { MediaError } {
+    let path = match spec.target {
+        .File { path, .. } => path.clone(),
+        .Hls { dir, .. } => dir.clone(),
+        _ => return,
+    }
+    check_new_path(path, mut seen, 0) catch { _ => fail kf_error("a file already exists or its directory cannot be used") }
+}
+
+/// Call after `prepare_destinations` and `prepare_iso`, whose lists are final
+/// by then. Checks the grant, places and limits, and starts nothing.
+priv fn prepare_key_fill(
+    others: [Destination], isos: [IsoPlan], p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+    launch: KeyFillLaunch, cwd: str,
+) -> KeyFillDesk needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
+    if launch.input.is_none() { return KeyFillDesk {} }
+    let real = launch.clone()
+    real.fill = kf_real_place(launch.fill, cwd)?
+    real.key = kf_real_place(launch.key, cwd)?
+    let reserved = iso_reserve(others, config, IsoLaunch {}, cwd) catch { _ => fail kf_error("an output directory is missing") }
+    for iso in isos {
+        let .File { path, .. } = iso.spec.target else { continue }
+        reserved.places.push(iso_place(path))
+        if iso.spec.recording is .Some(plan) && plan.fallback is .Some(dir) {
+            reserved.places.push(iso_place(std.path.join(dir, freemix.persistence.path_leaf(path))))
+        }
+    }
+    let plan = plan_key_fill(p, config, real, others, isos, reserved)?
+    if plan is .Some(ready) {
+        let caps = freemix.live_sink.Sinks.probe() catch { error => fail kf_error(iso_sink_token(error)) }
+        let seen: Vec<str> = []
+        for spec in [ready.fill.clone(), ready.key.clone()] {
+            caps.require_spec(spec) catch { error => fail kf_error(iso_sink_token(error)) }
+            kf_new_place(spec, mut seen)?
+        }
+    }
+    KeyFillDesk { plan: move plan, requested: true }
+}

@@ -1,0 +1,171 @@
+namespace freemix.live_video
+
+// Key/fill graphics output (GX-009): one transparent input as two opaque
+// pictures, for a downstream keyer. Both come from a single draw, so they
+// always show the same instant of the same acquisition.
+//
+//   coverage = the input's own alpha x the chosen matte
+//   key      = coverage as grey, or its complement
+//   fill     = the input's colour, straight or multiplied by coverage
+//
+// The program grade, overlays and Fade to Black belong to buses and are not
+// applied. The input's own grade, crop, effects and pause are.
+
+/// How the fill carries colour. It must match the downstream keyer's setting.
+@derive(Copy, Eq, Show)
+pub enum KeyFillColor {
+    /// Unmultiplied, for a keyer that multiplies the fill by the key.
+    Straight
+    /// Already multiplied by coverage, for an additive ("shaped") keyer.
+    Premultiplied
+}
+
+/// Ramp from `low` over `softness` steps, falling again above `high` unless
+/// that is 255. The defaults pass a level through unchanged.
+@derive(Copy, Eq, Show)
+pub struct KeyFillLevels {
+    pub low: u8 = 0
+    pub high: u8 = 255
+    pub softness: u8 = 255
+    /// Turns the matte around before it meets the input's own alpha.
+    pub invert: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyFillMatte {
+    /// The input's own alpha is the whole key.
+    Alpha
+    /// The input's own brightness.
+    Luma(KeyFillLevels)
+    /// Another input's brightness or alpha, drawn at the same frame.
+    External { input: freemix.types.InputId, channel: freemix.model.KeyChannel, levels: KeyFillLevels }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyFillLook {
+    pub color: KeyFillColor = .Straight
+    pub matte: KeyFillMatte = .Alpha
+    /// Sends black where the graphic is solid, for a keyer wired that way.
+    /// It changes the key signal only, never the fill.
+    pub invert_key: bool = false
+}
+
+/// Two opaque RGBA8 pictures with one format, PTS and duration.
+@derive(Eq, Show)
+pub struct KeyFillPair {
+    pub fill: freemix.types.RawVideo
+    pub key: freemix.types.RawVideo
+    pub frame: u64
+    /// Acquisition of the filled input, from the same show both were drawn from.
+    pub generation: u64
+    /// Acquisition of the external matte's input.
+    pub matte_generation: Option<u64> = .None
+}
+
+/// The generation of an open input whose whole alias chain is open too.
+priv fn key_fill_generation(show: freemix.engine.ShowState, id: freemix.types.InputId) -> u64 fails { VideoError } {
+    let .Some(i) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
+    if acquisition(show, i)?.closed { fail VideoError.ProviderRequired(id.value) }
+    show.inputs[i].generation
+}
+
+/// A provider without a picture draws as transparent elsewhere. Inverted, such
+/// a matte would switch the whole fill on, so here it is a missing source.
+priv fn key_fill_ready(
+    cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], id: freemix.types.InputId,
+) fails { VideoError } {
+    let .Some(source) = open_source(show, id) else { fail VideoError.ProviderRequired(id.value) }
+    if !cache.providers.contains(source) || show.title_index(source).is_some() { return }
+    if provided_index(sources, source)? is .None { fail VideoError.ProviderRequired(id.value) }
+}
+
+priv fn key_fill_spec(levels: KeyFillLevels) -> freemix.compositor.KeySpec {
+    .Luma(freemix.compositor.LumaKey.new(levels.low, levels.softness, levels.invert).with_high(levels.high))
+}
+
+/// Splits straight RGBA8 in place: `fill` keeps the colour, the result is the
+/// key. Both end up opaque, because a video signal has no alpha.
+priv fn split_key_fill(mut fill: [u8], matte: Option<Vec<u8>>, look: KeyFillLook) -> Vec<u8> {
+    let key: Vec<u8> = Vec.filled(fill.len(), 255u8)
+    let shaped = look.color == .Premultiplied
+    let i = 0u64
+    while i + 4 <= fill.len() {
+        let cover = fill[i + 3]
+        if matte is .Some(m) { cover = freemix.video.multiply_u8(cover, m[i / 4]) }
+        if shaped {
+            fill[i] = freemix.video.multiply_u8(fill[i], cover)
+            fill[i + 1] = freemix.video.multiply_u8(fill[i + 1], cover)
+            fill[i + 2] = freemix.video.multiply_u8(fill[i + 2], cover)
+        }
+        fill[i + 3] = 255
+        let level = if look.invert_key { 255u8 - cover } else { cover }
+        key[i] = level
+        key[i + 1] = level
+        key[i + 2] = level
+        i += 4
+    }
+    move key
+}
+
+priv fn key_fill_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
+) -> KeyFillPair needs { Raster } fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    let generation = key_fill_generation(show, input)?
+    key_fill_ready(cache, show, sources, input)?
+    let fill = source_frame(mut cache, c, show, project, sources, input, 0)?
+    let matte: Option<Vec<u8>> = .None
+    let matte_generation: Option<u64> = .None
+    match look.matte {
+        .Alpha => {}
+        .Luma(levels) => { matte = .Some(freemix.compositor.key_matte(fill.data, key_fill_spec(levels), false)) }
+        .External { input: other, channel, levels } => {
+            matte_generation = .Some(key_fill_generation(show, other)?)
+            key_fill_ready(cache, show, sources, other)?
+            let picture = source_frame(mut cache, c, show, project, sources, other, 0)?
+            matte = .Some(freemix.compositor.key_matte(picture.data, key_fill_spec(levels), channel == .Alpha))
+        }
+    }
+    let data = split_key_fill(mut fill.data, matte, look)
+    stamp(c, mut fill)
+    let key = freemix.types.RawVideo {
+        data: move data, format: fill.format, pts_ns: fill.pts_ns, duration_ns: fill.duration_ns, keyframe: fill.keyframe
+    }
+    KeyFillPair { fill: move fill, key: move key, frame: c.frame, generation, matte_generation }
+}
+
+/// Draw `input` as a synchronized key and fill, with no authority. A missing,
+/// closed or not yet delivering input fails; no older picture stands in.
+pub fn render_key_fill(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
+) -> KeyFillPair fails { VideoError } {
+    provide { Raster.Cpu } { key_fill_on(mut cache, show, project, sources, input, look, width, height)? }
+}
+
+/// `render_key_fill`, trying Metal first for scenes like `render_local`.
+pub fn render_key_fill_local(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], input: freemix.types.InputId, look: KeyFillLook, width: u64, height: u64,
+) -> KeyFillPair needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    provide { Raster.Cpu, Raster.Accelerated } {
+        key_fill_on(mut cache, show, project, sources, input, look, width, height)?
+    }
+}
+
+/// The pair for "nothing on air": a black fill and a key that shows none of
+/// it. Send it while the source is lost, so a keyer never holds a stale
+/// graphic. `generation` is the acquisition it stands in for.
+pub fn clear_key_fill(
+    show: freemix.engine.ShowState, look: KeyFillLook, generation: u64, width: u64, height: u64,
+) -> KeyFillPair fails { VideoError } {
+    let project = freemix.model.Project {}
+    let c = begin(mut Cache.new(), show, project, width, height)?
+    let fill = solid(c, 0, 0, 0, 255)
+    stamp(c, mut fill)
+    let level: u8 = if look.invert_key { 255 } else { 0 }
+    let key = solid(c, level, level, level, 255)
+    stamp(c, mut key)
+    KeyFillPair { fill: move fill, key: move key, frame: c.frame, generation }
+}

@@ -1,0 +1,282 @@
+namespace freemix.live_sink
+
+priv struct KfCall {
+    pushed: u64 = 0
+    values: u64 = 0
+    pixel: u8 = 0
+    left: f32 = 0.0
+    queued: u64 = 0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+/// What goes wrong, by sink: 1 is the fill and 2 the key. Zero is never.
+@derive(Copy)
+priv struct KfScript {
+    unopened: u64 = 0
+    /// Holds every frame instead of encoding it.
+    slow: u64 = 0
+    /// Fails by itself once it has two frames.
+    dying: u64 = 0
+    /// Says it has room, then refuses its third frame.
+    lying: u64 = 0
+}
+
+priv fn kf_answer(c: KfCall, handle: SinkHandle, script: KfScript) -> SinkStatus {
+    let dead = handle.id == script.dying && c.pushed == 2
+    let phase: SinkPhase = if dead { .Failed { reason: .Pipe } } else if c.aborted { .Failed { reason: .Aborted } }
+        else if c.stopped { .Finished } else { .Running }
+    SinkStatus {
+        handle, phase, ended: dead || c.aborted || c.stopped, accepted_frames: c.pushed, accepted_samples: c.values / 2,
+        dropped_frames: 0, repaired_values: 0, queued_frames: c.queued, queued_bytes: 0, encoded_frames: c.pushed,
+        encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Counts calls and answers from the script. It launches and stores nothing.
+/// A pump empties every queue but that of the slow sink, which gives up one.
+priv layer KfEncoders(script: KfScript): Sinks {
+    let calls: std.sync.Mutex<Vec<KfCall>> = std.sync.Mutex.new([])
+    fn probe() -> SinkCaps fails { SinkError } { fail .TooManySinks }
+    fn open(_spec: SinkSpec) -> SinkHandle fails { SinkError } {
+        let id = calls.with { mut all =>
+            all.push(KfCall {})
+            all.len()
+        }
+        if id == script.unopened { fail .TooManySinks }
+        SinkHandle { id }
+    }
+    fn push(handle: SinkHandle, rgba: [u8], master: [f32]) -> PushOutcome fails { SinkError } {
+        calls.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped || all[i].aborted { return .Ended }
+            if handle.id == script.lying && all[i].pushed == 2 { return .Dropped }
+            all[i].pushed += 1
+            all[i].queued += 1
+            all[i].values += master.len()
+            all[i].pixel = rgba[0]
+            all[i].left = master[0]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { SinkError } {
+        calls.with { mut all =>
+            for i in 0..all.len() {
+                if i + 1 != script.slow { all[i].queued = 0 } else if all[i].queued > 0 { all[i].queued -= 1 }
+            }
+        }
+    }
+    fn status(handle: SinkHandle) -> SinkStatus fails { SinkError } {
+        calls.with { mut all => kf_answer(all[handle.id - 1], handle, script) }
+    }
+    fn log(_handle: SinkHandle) -> str fails { SinkError } { "" }
+    fn stop(handle: SinkHandle) fails { SinkError } { calls.with { mut all => all[handle.id - 1].stopped = true } }
+    fn abort(handle: SinkHandle) fails { SinkError } { calls.with { mut all => all[handle.id - 1].aborted = true } }
+    fn reap(handle: SinkHandle) -> SinkReport fails { SinkError } {
+        calls.with { mut all =>
+            let c = all[handle.id - 1]
+            // The report carries the last push out of the layer.
+            SinkReport { status: kf_answer(c, handle, script), log: "", outputs: ["${c.pixel} ${c.left}"] }
+        }
+    }
+}
+
+priv fn kf_spec(name: str) -> SinkSpec {
+    SinkSpec {
+        target: .File { path: "/air/${name}.mp4", container: .Mp4, wav: .None }
+        width: 16, height: 16, fps_num: 30_000, fps_den: 1001, queue_frames: 3
+    }
+}
+
+priv fn kf_at(tick: u64) -> KeyFillStamp { KeyFillStamp { generation: 7, tick, pts_ns: (tick * 1000).to_i64() } }
+
+priv fn kf_flat(v: u8) -> Vec<u8> { Vec.filled(1024, v) }
+
+priv fn kf_open() -> KeyFillSink needs { Sinks } fails { KeyFillError } { KeyFillSink.start(kf_spec("fill"), kf_spec("key"), 7)? }
+
+priv fn kf_send(mut s: KeyFillSink, tick: u64) -> KeyFillOffer needs { Sinks } {
+    s.offer(kf_flat(9), kf_at(tick), kf_flat(200), kf_at(tick), [])
+}
+
+priv fn kf_level(s: KeyFillStatus) -> bool {
+    s.fill is .Some(a) && s.key is .Some(b) && a.accepted_frames == b.accepted_frames && a.accepted_samples == b.accepted_samples
+}
+
+test "key fill: specs that could drift apart, collide or differ in latency are refused" {
+    check_key_fill(kf_spec("fill"), kf_spec("key"))?
+    let size = kf_spec("key")
+    size.width = 32
+    let rate = kf_spec("key")
+    rate.fps_num = 25_000
+    let queue = kf_spec("key")
+    queue.queue_frames = 4
+    let gop = kf_spec("key")
+    gop.keyframe_s = 1
+    let coder = kf_spec("key")
+    coder.encoder = .VideoToolbox
+    let other = kf_spec("key")
+    other.target = .Hls { dir: "/air/key", seconds: 2, window: 6 }
+    let wav = kf_spec("key")
+    wav.target = .File { path: "/air/key.mp4", container: .Mp4, wav: .Some("/air/key.wav") }
+    let managed = kf_spec("key")
+    managed.recording = .Some(RecordPlan {})
+    for bad in [size, rate, queue, gop, coder, other, wav, managed, kf_spec("FILL")] {
+        assert (try check_key_fill(kf_spec("fill"), bad)) is .Err(.InvalidPair { .. })
+    }
+    let odd = kf_spec("key")
+    odd.width = 17
+    assert (try check_key_fill(kf_spec("fill"), odd)) is .Err(.InvalidPlane { plane: .Key, .. })
+    // One SRT listener port cannot serve two streams; two callers can share a host.
+    let a = kf_spec("fill")
+    let b = kf_spec("key")
+    for (mode, fits) in [(SrtMode.Listener, false), (SrtMode.Caller, true)] {
+        a.target = .Srt { host: "192.0.2.1", port: 9000, mode, latency_ms: 200, stream_id: .Some(SinkSecret.new("fill")), passphrase: .None }
+        b.target = .Srt { host: "192.0.2.1", port: 9000, mode, latency_ms: 200, stream_id: .Some(SinkSecret.new("key")), passphrase: .None }
+        assert (try check_key_fill(a, b)).is_ok() == fits
+    }
+    assert (try check_key_fill(a, a)).is_err()
+}
+
+test "key fill: both encoders get the same ticks and samples, with sound on the fill alone" {
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        let total = 0u64
+        for n in 0..5 {
+            let due = (n + 1) * 48_000 * 1001 / 30_000 - total
+            total += due
+            let sound: Vec<f32> = Vec.filled(due * 2, 0.25f32)
+            assert s.offer(kf_flat(9), kf_at(40 + n), kf_flat(200), kf_at(40 + n), sound) == .Queued
+            Sinks.pump(0)?
+            s.poll()
+        }
+        assert s.status().phase == .Running && s.status().end is .None
+        s.stop()
+        assert s.status().phase == .Draining && kf_send(mut s, 50) == .Ended
+        s.poll()
+        let r = s.status()
+        assert r.phase == .Ended && r.complete && r.end == .Some(.Stopped) && r.first_tick == .Some(40)
+        assert r.pairs == 5 && r.silent == 0 && r.skipped == 0 && kf_level(r)
+        assert r.fill is .Some(st) && st.accepted_samples == total
+        assert r.fill_outputs == ["9 ${0.25f32}"] && r.key_outputs == ["200 ${0.0f32}"]
+    }
+}
+
+test "key fill: pictures of different instants, sources or sizes are refused before either encoder" {
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 10) == .Queued
+        let f = kf_flat(9)
+        let stale = KeyFillStamp { generation: 6, tick: 11, pts_ns: 11_000 }
+        let late = KeyFillStamp { generation: 7, tick: 11, pts_ns: 11_001 }
+        let back = KeyFillStamp { generation: 7, tick: 11, pts_ns: 10_000 }
+        assert s.offer(f, kf_at(11), f, kf_at(12), []) == .Refused(.Mismatched)
+        assert s.offer(f, kf_at(11), f, stale, []) == .Refused(.Mismatched)
+        assert s.offer(f, kf_at(11), f, late, []) == .Refused(.Mismatched)
+        assert s.offer(f, stale, f, stale, []) == .Refused(.WrongGeneration)
+        assert s.offer(f, kf_at(10), f, kf_at(10), []) == .Refused(.NotLater)
+        assert s.offer(f, back, f, back, []) == .Refused(.NotLater)
+        assert s.offer(f, kf_at(11), f[0..1020], kf_at(11), []) == .Refused(.BadPicture)
+        // None of that used up tick 11.
+        assert kf_send(mut s, 11) == .Queued && kf_send(mut s, 14) == .Queued
+        s.poll()
+        let r = s.status()
+        assert r.refused == 7 && r.pairs == 3 && r.skipped == 2 && r.phase == .Running && kf_level(r)
+    }
+}
+
+test "key fill: one slow encoder drops whole pairs and the two stay level" {
+    for slow in [1u64, 2] {
+        provide { KfEncoders(KfScript { slow }) } {
+            let s = kf_open()?
+            // Nothing is pumped, so three frames fill the queue.
+            for n in 0..3 { assert kf_send(mut s, n) == .Queued }
+            for n in 3..6 { assert kf_send(mut s, n) == .Dropped }
+            Sinks.pump(0)?
+            assert kf_send(mut s, 6) == .Queued && kf_send(mut s, 7) == .Dropped
+            s.poll()
+            let r = s.status()
+            assert r.pairs == 4 && r.dropped == 4 && r.end is .None && kf_level(r)
+        }
+    }
+}
+
+test "key fill: dropped ticks never bend the sound past one sample of the picture" {
+    provide { KfEncoders(KfScript { slow: 2 }) } {
+        let s = kf_open()?
+        let total = 0u64
+        for n in 0..400 {
+            let due = (n + 1) * 48_000 * 1001 / 30_000 - total
+            total += due
+            let sound: Vec<f32> = Vec.filled(due * 2, 0.5f32)
+            let _ = s.offer(kf_flat(1), kf_at(n), kf_flat(2), kf_at(n), sound)
+            if n % 3 > 0 { Sinks.pump(0)? }
+            s.poll()
+            let r = s.status()
+            let .Some(st) = r.fill else { continue }
+            let exact = r.pairs * 48_000 * 1001 / 30_000
+            assert kf_level(r) && st.accepted_samples + 1 >= exact && st.accepted_samples <= exact + 1
+        }
+        let r = s.status()
+        assert r.dropped > 100 && r.pairs + r.dropped == 400 && r.silent < r.pairs
+    }
+}
+
+test "key fill: a failed, torn or unopened plane ends both and is named" {
+    provide { KfEncoders(KfScript { dying: 2 }) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 0) == .Queued && kf_send(mut s, 1) == .Queued
+        assert kf_send(mut s, 2) == .Ended
+        s.poll()
+        let r = s.status()
+        assert r.end == .Some(.Failed { plane: .Key, reason: .Pipe }) && r.phase == .Ended && !r.complete
+        // The fill did not go on alone.
+        assert r.fill is .Some(st) && st.accepted_frames == 2 && st.phase == .Failed { reason: .Aborted }
+    }
+    provide { KfEncoders(KfScript { lying: 2 }) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 0) == .Queued && kf_send(mut s, 1) == .Queued && kf_send(mut s, 2) == .Ended
+        s.poll()
+        let r = s.status()
+        assert r.end == .Some(.Torn { plane: .Key, tick: 2 }) && r.phase == .Ended && !r.complete && r.pairs == 2
+    }
+    provide { KfEncoders(KfScript { lying: 1 }) } {
+        let s = kf_open()?
+        for n in 0..3 { let _ = kf_send(mut s, n) }
+        s.poll()
+        let r = s.status()
+        assert r.end == .Some(.Failed { plane: .Fill, reason: .Stalled }) && r.phase == .Ended && kf_level(r)
+    }
+    for (unopened, plane) in [(1u64, KeyFillPlane.Fill), (2, KeyFillPlane.Key)] {
+        provide { KfEncoders(KfScript { unopened }) } {
+            let s = kf_open()?
+            let r = s.status()
+            assert r.end == .Some(.NotOpened { plane, error: .TooManySinks }) && r.phase == .Ended
+            assert kf_send(mut s, 0) == .Ended && s.status().pairs == 0
+        }
+    }
+}
+
+test "key fill: revoking finalizes what was sent, and an empty or aborted pair leaves nothing running" {
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 0) == .Queued
+        s.revoke()
+        s.stop()
+        s.poll()
+        let r = s.status()
+        assert r.end == .Some(.Revoked) && r.complete && r.pairs == 1
+        assert kf_send(mut s, 1) == .Ended
+    }
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        s.stop()
+        s.poll()
+        assert s.finished() && !s.status().complete && s.status().fill is .Some(st) && st.phase == .Failed { reason: .Aborted }
+    }
+    provide { KfEncoders(KfScript {}) } {
+        let s = kf_open()?
+        assert kf_send(mut s, 0) == .Queued
+        s.abort()
+        assert s.finished() && !s.status().complete
+    }
+}

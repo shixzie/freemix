@@ -1,0 +1,346 @@
+namespace freemixd_main
+
+// Service of the key/fill output (GX-009). Once per media tick `feed_key_fill`
+// draws the granted input as one pair and hands both pictures to one paired
+// sink; after every `Sinks.pump`, `poll_key_fill` collects the outcome.
+//
+// While the graphic cannot be drawn the pair is black with an empty key, so a
+// downstream keyer shows clean picture instead of the last graphic.
+
+priv const KEY_FILL_STOP_MS: u64 = 18_000
+priv const KEY_FILL_MAX_DELAY_MS: u64 = 30_000
+
+/// Draws the pair. A service so that tests need no GPU.
+pub service KeyFillPictures {
+    fn pair(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], input: freemix.types.InputId, look: freemix.live_video.KeyFillLook)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError }
+}
+
+pub layer KeyFillPictures.Local: KeyFillPictures needs { freemix.metal.MetalCompositor } {
+    fn pair(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], input: freemix.types.InputId, look: freemix.live_video.KeyFillLook)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+        let d = project.settings.video.dims
+        freemix.live_video.render_key_fill_local(mut cache, show, project, frames, input, look, d.width, d.height)?
+    }
+}
+
+pub layer KeyFillPictures.Cpu: KeyFillPictures {
+    fn pair(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], input: freemix.types.InputId, look: freemix.live_video.KeyFillLook)
+        -> freemix.live_video.KeyFillPair fails { freemix.live_video.VideoError } {
+        let d = project.settings.video.dims
+        freemix.live_video.render_key_fill(mut cache, show, project, frames, input, look, d.width, d.height)?
+    }
+}
+
+/// Safe for the HTTP status: numbers and fixed tokens only.
+@derive(Eq, Show, std.Json)
+pub struct KeyFillReport {
+    pub input: u64
+    pub matte: Option<u64> = .None
+    /// off, waiting_for_source, starting, live, congested, draining,
+    /// waiting_to_reconnect, finished or failed.
+    pub state: str
+    /// Why the output last stopped, and which plane failed first.
+    pub reason: Option<str> = .None
+    pub plane: Option<str> = .None
+    /// Set while an empty key is sent because the graphic cannot be drawn.
+    pub source_fault: Option<str> = .None
+    pub take: u64 = 0
+    pub reconnects: u64 = 0
+    /// Counted over all takes; each is one fill and one key.
+    pub pairs: u64 = 0
+    pub dropped: u64 = 0
+    pub gaps: u64 = 0
+    /// Of the current or last take.
+    pub skipped: u64 = 0
+    pub fill_queued: u64 = 0
+    pub key_queued: u64 = 0
+    pub fill_encoded: u64 = 0
+    pub key_encoded: u64 = 0
+}
+
+priv struct KeyFillDesk {
+    plan: Option<KeyFillPlan> = .None
+    /// A take waits for its source, its retry time and the previous take.
+    requested: bool = false
+    /// Shutdown has begun.
+    closed: bool = false
+    sink: Option<freemix.live_sink.KeyFillSink> = .None
+    last: Option<freemix.live_sink.KeyFillStatus> = .None
+    /// Kept apart from Program's, whose title diagnostics a draw would clear.
+    rasters: Option<freemix.live_video.Cache> = .None
+    generation: u64 = 0
+    take: u64 = 0
+    waiting: bool = false
+    stopping: bool = false
+    deadline_ms: u64 = 0
+    /// Gave up until the next request.
+    latched: bool = false
+    /// The last failure nothing has recovered from yet.
+    fault: Option<str> = .None
+    plane: Option<str> = .None
+    attempts: u64 = 0
+    reconnects: u64 = 0
+    retry_ms: u64 = 0
+    frame: Option<u64> = .None
+    source_fault: Option<str> = .None
+    pairs: u64 = 0
+    dropped: u64 = 0
+    gaps: u64 = 0
+}
+
+/// The open input a plan was granted, or `.None` if its ID now holds another.
+priv fn kf_bound(show: freemix.engine.ShowState, p: freemix.model.Project, source: IsoSource) -> Option<u64> {
+    let .Some(row) = p.input(source.input) else { return .None }
+    if !kf_same_source(row.kind, source.kind) || freemix.live_video.open_source(show, source.input) is .None { return .None }
+    let .Some(i) = show.input_index(source.input) else { return .None }
+    .Some(show.inputs[i].generation)
+}
+
+priv fn kf_take_spec(spec: freemix.live_sink.SinkSpec, take: u64) -> freemix.live_sink.SinkSpec {
+    let out = spec.clone()
+    if spec.target is .File { path, .. } && (try file_target(path, false, take)) is .Ok(next) { out.target = move next }
+    move out
+}
+
+priv fn start_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, p: freemix.model.Project, now_ms: u64)
+    needs { freemix.live_sink.Sinks } {
+    if !desk.requested || desk.closed || desk.latched || desk.sink is .Some(_) || now_ms < desk.retry_ms { return }
+    let .Some(plan) = desk.plan else { return }
+    let .Some(generation) = kf_bound(show, p, plan.source) else {
+        desk.waiting = true
+        return
+    }
+    desk.waiting = false
+    desk.take += 1
+    desk.stopping = false
+    desk.generation = generation
+    desk.frame = .None
+    let fill = kf_take_spec(plan.fill, desk.take)
+    let key = kf_take_spec(plan.key, desk.take)
+    match (try freemix.live_sink.KeyFillSink.start(fill, key, generation)) {
+        .Ok(sink) => desk.sink = .Some(move sink),
+        // The plan has already passed every rule this could refuse.
+        .Err(_) => {
+            desk.latched = true
+            desk.fault = .Some("settings")
+        },
+    }
+}
+
+/// `true` is the daemon's or an operator's order to send, also after a
+/// failure. `false` is the daemon's shutdown and is final.
+priv fn request_key_fill(mut desk: KeyFillDesk, on: bool, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if desk.plan is .None { return }
+    if on {
+        if desk.closed { return }
+        desk.requested = true
+        desk.latched = false
+        desk.attempts = 0
+        desk.retry_ms = 0
+        return
+    }
+    desk.requested = false
+    desk.closed = true
+    if desk.stopping { return }
+    if desk.sink.take() is .Some(s) {
+        s.stop()
+        desk.sink = .Some(move s)
+        desk.stopping = true
+        desk.deadline_ms = now_ms.saturating_add(KEY_FILL_STOP_MS)
+    }
+}
+
+/// Ends the take when its exact acquisition is gone. Call it when the roster
+/// changes; `feed_key_fill` repeats it, so no successor is ever sent under it.
+priv fn revoke_key_fill(mut desk: KeyFillDesk, show: freemix.engine.ShowState, now_ms: u64) needs { freemix.live_sink.Sinks } {
+    if desk.stopping { return }
+    let .Some(plan) = desk.plan else { return }
+    if owns_input(show, InputTicket { input: plan.source.input, generation: desk.generation }) { return }
+    if desk.sink.take() is .Some(s) {
+        s.revoke()
+        desk.sink = .Some(move s)
+        desk.stopping = true
+        desk.deadline_ms = now_ms.saturating_add(KEY_FILL_STOP_MS)
+    }
+}
+
+priv fn kf_picture_fault(error: freemix.live_video.VideoError) -> str {
+    match error {
+        .ProviderRequired(_) | .MissingInput(_) | .MissingScene(_) => "source_missing",
+        _ => "render",
+    }
+}
+
+priv fn kf_draw(mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
+    p: freemix.model.Project, frames: [freemix.render.SourceFrame])
+    -> freemix.live_video.KeyFillPair needs { KeyFillPictures } fails { freemix.live_video.VideoError } {
+    let .Some(plan) = desk.plan else { fail freemix.live_video.VideoError.MissingBus }
+    desk.source_fault = .None
+    if plan.matte is .Some(matte) && kf_bound(show, p, matte) is .None { desk.source_fault = .Some("matte_missing") }
+    if desk.source_fault is .None {
+        let rasters = desk.rasters.take() ?? freemix.live_video.Cache.new()
+        video.swap_rasters(mut rasters)
+        let drawn = try KeyFillPictures.pair(mut video, show, p, frames, plan.source.input, plan.look)
+        video.swap_rasters(mut rasters)
+        desk.rasters = .Some(move rasters)
+        match drawn {
+            .Ok(pair) => return move pair,
+            .Err(error) => desk.source_fault = .Some(kf_picture_fault(error)),
+        }
+    }
+    desk.gaps += 1
+    let d = p.settings.video.dims
+    freemix.live_video.clear_key_fill(show, plan.look, desk.generation, d.width, d.height)?
+}
+
+/// Once per media tick, after the sources delivered. `master` is interleaved
+/// 48 kHz stereo for the fill, such as `mixer.program()`, or empty for
+/// silence. Launching the encoders blocks the tick that starts a take. Never
+/// pumps, and holds no picture afterwards.
+priv fn feed_key_fill(
+    mut desk: KeyFillDesk, mut video: freemix.live_video.Cache, show: freemix.engine.ShowState,
+    p: freemix.model.Project, frames: [freemix.render.SourceFrame], master: [f32], now_ms: u64,
+) needs { freemix.live_sink.Sinks, KeyFillPictures } {
+    if desk.plan is .None { return }
+    revoke_key_fill(mut desk, show, now_ms)
+    start_key_fill(mut desk, show, p, now_ms)
+    if desk.stopping || desk.sink is .None { return }
+    if desk.frame is .Some(old) && show.current_frame <= old { return }
+    desk.frame = .Some(show.current_frame)
+    let drawn = try kf_draw(mut desk, mut video, show, p, frames)
+    let .Some(s) = desk.sink.take() else { return }
+    match drawn {
+        .Ok(pair) => {
+            // Each stamp comes from its own picture, so the sink really checks them.
+            let fill = freemix.live_sink.KeyFillStamp { generation: pair.generation, tick: pair.frame, pts_ns: pair.fill.pts_ns }
+            let key = freemix.live_sink.KeyFillStamp { generation: pair.generation, tick: pair.frame, pts_ns: pair.key.pts_ns }
+            match s.offer(pair.fill.data, fill, pair.key.data, key, master) {
+                .Queued => desk.pairs += 1,
+                .Dropped => desk.dropped += 1,
+                _ => (),
+            }
+        },
+        // Not even an empty pair fits this show's canvas or clock.
+        .Err(_) => s.abort(),
+    }
+    desk.sink = .Some(move s)
+}
+
+priv fn kf_end(end: freemix.live_sink.KeyFillEnd) -> (str, Option<freemix.live_sink.KeyFillPlane>) {
+    match end {
+        .Stopped => ("stopped", .None),
+        .Revoked => ("source_revoked", .None),
+        .NotOpened { plane, error } | .Encoder { plane, error } => (iso_sink_token(error), .Some(plane)),
+        .Failed { plane, reason } => (failure_for(reason).token(), .Some(plane)),
+        .Torn { plane, .. } => ("planes_out_of_step", .Some(plane)),
+    }
+}
+
+priv fn kf_failed(mut desk: KeyFillDesk, reason: str, plane: Option<freemix.live_sink.KeyFillPlane>, now_ms: u64) {
+    desk.fault = .Some(reason.clone())
+    desk.plane = match plane { .Some(.Fill) => .Some("fill"), .Some(.Key) => .Some("key"), .None => .None }
+    let retries: u64 = 0
+    let delay: u64 = 0
+    if desk.plan is .Some(plan) {
+        retries = plan.retries
+        delay = std.num.max<u64>(plan.delay_ms, 100)
+    }
+    if desk.closed { return }
+    if desk.attempts >= retries {
+        desk.latched = true
+        return
+    }
+    for _ in 0..std.num.min<u64>(desk.attempts, 9) { delay = std.num.min<u64>(delay * 2, KEY_FILL_MAX_DELAY_MS) }
+    desk.attempts += 1
+    desk.reconnects += 1
+    desk.retry_ms = now_ms.saturating_add(delay)
+}
+
+/// One finished take. Both connections are always reopened together.
+priv fn kf_settle(mut desk: KeyFillDesk, st: freemix.live_sink.KeyFillStatus, killed: bool, now_ms: u64) {
+    desk.stopping = false
+    desk.last = .Some(st.clone())
+    let (reason, plane) = if st.end is .Some(end) { kf_end(end) } else { ("encoder", Option<freemix.live_sink.KeyFillPlane>.None) }
+    let meant = st.end is .Some(.Stopped) | .Some(.Revoked)
+    if !meant {
+        kf_failed(mut desk, reason, plane, now_ms)
+    } else if killed || (st.pairs > 0 && !st.complete) {
+        kf_failed(mut desk, "incomplete", .None, now_ms)
+    }
+    // After a revocation the same source may open again, and a new take
+    // follows. `kf_bound` refuses whatever else the ID may hold by then.
+}
+
+/// After every `Sinks.pump`. True while the encoders still need pumping.
+priv fn poll_key_fill(mut desk: KeyFillDesk, now_ms: u64) -> bool needs { freemix.live_sink.Sinks } {
+    let .Some(s) = desk.sink.take() else { return false }
+    s.poll()
+    let killed = false
+    if desk.stopping && !s.finished() && now_ms >= desk.deadline_ms {
+        s.abort()
+        killed = true
+    }
+    let st = s.status()
+    if s.finished() || killed {
+        // A child that will not die is left to the sink layer.
+        kf_settle(mut desk, st, killed, now_ms)
+        return false
+    }
+    if st.phase == .Running && st.fill is .Some(a) && st.key is .Some(b) && a.phase == .Running && b.phase == .Running {
+        desk.attempts = 0
+        desk.fault = .None
+        desk.plane = .None
+    }
+    desk.sink = .Some(move s)
+    true
+}
+
+/// False after a failure nothing has recovered from.
+priv fn key_fill_ok(desk: KeyFillDesk) -> bool { desk.fault is .None }
+
+/// Extra time for each output pump: two whole raw frames per tick.
+priv fn key_fill_pump_us(desk: KeyFillDesk) -> u64 { if desk.sink is .Some(_) { 2000 } else { 0 } }
+
+priv fn kf_state(desk: KeyFillDesk) -> str {
+    if desk.sink is .Some(s) {
+        let st = s.status()
+        if st.phase != .Running { return "draining" }
+        let .Some(a) = st.fill else { return "starting" }
+        let .Some(b) = st.key else { return "starting" }
+        if a.phase == .Stalled || b.phase == .Stalled { return "congested" }
+        return if a.phase == .Running && b.phase == .Running { "live" } else { "starting" }
+    }
+    if desk.latched || (desk.closed && desk.fault is .Some(_)) { return "failed" }
+    if desk.closed { return if desk.take > 0 { "finished" } else { "off" } }
+    if desk.fault is .Some(_) { return "waiting_to_reconnect" }
+    if desk.waiting || desk.take > 0 { "waiting_for_source" } else { "off" }
+}
+
+/// `.None` without a grant.
+priv fn describe_key_fill(desk: KeyFillDesk) -> Option<KeyFillReport> {
+    let .Some(plan) = desk.plan else { return .None }
+    let r = KeyFillReport {
+        input: plan.source.input.value, state: kf_state(desk), reason: desk.fault.clone(), plane: desk.plane.clone(),
+        source_fault: desk.source_fault.clone(), take: desk.take, reconnects: desk.reconnects, pairs: desk.pairs,
+        dropped: desk.dropped, gaps: desk.gaps,
+    }
+    if plan.matte is .Some(matte) { r.matte = .Some(matte.input.value) }
+    let st = if desk.sink is .Some(s) { Option.Some(s.status()) } else { desk.last.clone() }
+    if st is .Some(now) {
+        if r.reason is .None && now.end is .Some(end) { r.reason = .Some(kf_end(end).0) }
+        r.skipped = now.skipped
+        if now.fill is .Some(a) {
+            r.fill_queued = a.queued_frames
+            r.fill_encoded = a.encoded_frames
+        }
+        if now.key is .Some(b) {
+            r.key_queued = b.queued_frames
+            r.key_encoded = b.encoded_frames
+        }
+    }
+    .Some(move r)
+}

@@ -1,0 +1,380 @@
+namespace freemixd_main
+
+priv struct KfSeen {
+    frames: u64 = 0
+    pixel: u8 = 0
+    left: f32 = 0.0
+    stopped: bool = false
+    aborted: bool = false
+}
+
+@derive(Copy)
+priv struct KfTrouble {
+    /// This sink, counted from 1 over all takes, fails after its first frame.
+    dying: u64 = 0
+    /// This one never makes room again after its second frame.
+    full: u64 = 0
+    /// A stop never completes; only an abort ends a sink.
+    stuck: bool = false
+}
+
+priv fn kf_answer(c: KfSeen, handle: freemix.live_sink.SinkHandle, t: KfTrouble) -> freemix.live_sink.SinkStatus {
+    let dead = handle.id == t.dying && c.frames == 1
+    let done = c.stopped && !t.stuck
+    let phase: freemix.live_sink.SinkPhase = if dead { .Failed { reason: .Pipe } }
+        else if c.aborted { .Failed { reason: .Aborted } } else if done { .Finished }
+        else if c.stopped { .Draining } else if c.frames == 0 { .Starting } else { .Running }
+    freemix.live_sink.SinkStatus {
+        handle, phase, ended: dead || c.aborted || done, accepted_frames: c.frames, accepted_samples: 0,
+        dropped_frames: 0, repaired_values: 0, queued_frames: if handle.id == t.full && c.frames >= 2 { 8 } else { 0 },
+        queued_bytes: 0, encoded_frames: c.frames, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+/// Answers calls from counters. It launches, encodes and stores nothing.
+priv layer KfCalls(trouble: KfTrouble): freemix.live_sink.Sinks {
+    let seen: std.sync.Mutex<Vec<KfSeen>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        freemix.live_sink.SinkCaps { version: "script", x264: true, videotoolbox: true, aac: true, files: true,
+            segments: true, hls: true, rtmp: true, rtmps: true, srt: true, private_options: true }
+    }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            all.push(KfSeen {})
+            freemix.live_sink.SinkHandle { id: all.len() }
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let i = handle.id - 1
+            if all[i].stopped || all[i].aborted { return .Ended }
+            all[i].frames += 1
+            all[i].pixel = rgba[0]
+            all[i].left = master[0]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => kf_answer(all[handle.id - 1], handle, trouble) }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "/private/log" }
+    fn stop(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].stopped = true }
+    }
+    fn abort(handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {
+        seen.with { mut all => all[handle.id - 1].aborted = true }
+    }
+    fn reap(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let c = all[handle.id - 1]
+            // Carries the last push out of the layer in place of a file name.
+            freemix.live_sink.SinkReport { status: kf_answer(c, handle, trouble), log: "/private/log",
+                outputs: ["${c.pixel} ${c.left}"] }
+        }
+    }
+}
+
+/// Input 1 is a granted camera with alpha, input 2 a granted matte camera and
+/// input 3 a stream without a grant. Stream targets 5 and 6 are the planes.
+priv fn kf_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    for i in 0..2 {
+        p.inputs[i].kind = .Device { stable_key: "cam${i}", capture: freemix.model.CaptureConfig {} }
+    }
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://camera.test/a" } }
+    p.stream_targets = [
+        freemix.model.StreamTarget { id: 5, protocol: .Srt, endpoint: "srt://192.0.2.1:9000", key: .Some("secret-fill"), reconnect_attempts: 2 },
+        freemix.model.StreamTarget { id: 6, protocol: .Srt, endpoint: "srt://192.0.2.1:9001", key: .Some("secret-key"), reconnect_attempts: 3 },
+    ]
+    move p
+}
+
+/// The demo project has no outputs for the stream targets to belong to, and
+/// only the planner reads them.
+priv fn kf_show(p: freemix.model.Project) -> freemix.engine.ShowState fails { freemix.engine.EngineLoadError } {
+    let bare = p.clone()
+    bare.stream_targets = []
+    freemix.engine.from_project(bare)?
+}
+
+priv fn kf_config(p: freemix.model.Project) -> freemix.daemon_arguments.DaemonConfig {
+    let c = freemix.daemon_arguments.DaemonConfig.new("/show.freemix")
+    c.capture_inputs = [p.inputs[0].id.value, p.inputs[1].id.value]
+    move c
+}
+
+priv fn kf_files(p: freemix.model.Project) -> KeyFillLaunch {
+    KeyFillLaunch { input: .Some(p.inputs[0].id.value), fill: .Some(.File("/air/fill.mp4")), key: .Some(.File("/air/key.mp4")) }
+}
+
+priv fn kf_streams(p: freemix.model.Project) -> KeyFillLaunch {
+    KeyFillLaunch { input: .Some(p.inputs[0].id.value), fill: .Some(.Stream(5)), key: .Some(.Stream(6)) }
+}
+
+priv fn kf_picture(id: u64, red: u8, alpha: u8) -> freemix.render.SourceFrame {
+    let f = iso_picture(16, red)
+    for i in 0..256 { f.data[i * 4 + 3] = alpha }
+    freemix.render.SourceFrame { input: id, frame: move f }
+}
+
+priv fn kf_desk(p: freemix.model.Project, launch: KeyFillLaunch) -> KeyFillDesk fails { MediaError } {
+    KeyFillDesk { plan: plan_key_fill(p, kf_config(p), launch, [], [], IsoReserved {})?, requested: true }
+}
+
+priv fn kf_run(mut desk: KeyFillDesk, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], now_ms: u64) needs { freemix.live_sink.Sinks, KeyFillPictures } {
+    show.current_frame += 1
+    feed_key_fill(mut desk, mut freemix.live_video.Cache.new(), show, p, frames, [], now_ms)
+    let _ = poll_key_fill(mut desk, now_ms)
+}
+
+priv fn kf_report(desk: KeyFillDesk) -> KeyFillReport {
+    describe_key_fill(desk) ?? KeyFillReport { input: 0, state: "no report" }
+}
+
+priv fn kf_flag(name: str, value: str) -> bool { (try key_fill_option(mut KeyFillLaunch {}, name, value)).is_ok() }
+
+test "key fill: options describe one grant and never repeat a value in an error" {
+    let l = KeyFillLaunch {}
+    for (name, value) in [("--key-fill-input", "2"), ("--key-fill-fill", "/air/fill.mp4"), ("--key-fill-key", "stream:6"),
+        ("--key-fill-color", "premultiplied"), ("--key-fill-matte", "4:luma"), ("--key-fill-levels", "16,235,40"),
+        ("--key-fill-invert", "both"), ("--key-fill-bitrate-kbps", "9000")] {
+        assert is_key_fill_option(name)
+        key_fill_option(mut l, name, value)?
+        assert (try key_fill_option(mut l, name, value)).is_err()
+    }
+    let look = kf_look(l)
+    assert look.color == .Premultiplied && look.invert_key
+    let levels = freemix.live_video.KeyFillLevels { low: 16, high: 235, softness: 40, invert: true }
+    assert look.matte == .External { input: freemix.types.InputId { value: 4 }, channel: .Luma, levels }
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    check_key_fill_launch(l, .Some(c.clone()))?
+    check_key_fill_launch(KeyFillLaunch {}, .None)?
+    assert (try check_key_fill_launch(l, .None)).is_err()
+    c.stream_targets = [6]
+    assert (try check_key_fill_launch(l, .Some(c.clone()))).is_err()
+    c.stream_targets = []
+    // Levels and matte inversion need a matte; a lone option needs the rest.
+    l.matte = .None
+    assert (try check_key_fill_launch(l, .Some(c.clone()))).is_err()
+    l.levels = .None
+    l.invert = .Some((false, true))
+    check_key_fill_launch(l, .Some(c.clone()))?
+    l.matte = .Some(.Other { input: 2, alpha: true })
+    assert (try check_key_fill_launch(l, .Some(c.clone()))).is_err()
+    assert (try check_key_fill_launch(KeyFillLaunch { color: .Some(.Straight) }, .Some(c.clone()))).is_err()
+    for (name, value) in [("--key-fill-input", "0"), ("--key-fill-fill", "srt://host:1"), ("--key-fill-fill", "/a.mov"),
+        ("--key-fill-key", "stream:x"), ("--key-fill-color", "shaped"), ("--key-fill-matte", "4"), ("--key-fill-matte", "x:luma"),
+        ("--key-fill-levels", "1,2"), ("--key-fill-levels", "9,9,0"), ("--key-fill-levels", "0,256,0"),
+        ("--key-fill-invert", "fill"), ("--key-fill-bitrate-kbps", "49")] {
+        assert !kf_flag(name, value)
+    }
+    let secret = try key_fill_option(mut KeyFillLaunch {}, "--key-fill-fill", "/private/name.mov")
+    assert secret is .Err(e) && !e.message.contains("private")
+}
+
+test "key fill: plans need the input's own grant, matching targets and places nothing else can reach" {
+    let p = kf_project()?
+    let c = kf_config(p)
+    let files = kf_files(p)
+    let .Some(plan) = plan_key_fill(p, c, files, [], [], IsoReserved {})? else { assert false; return }
+    assert plan.retries == 0 && plan.fill.queue_frames == 8 && plan.key.queue_frames == 8
+    let .Some(live) = plan_key_fill(p, c, kf_streams(p), [], [], IsoReserved {})? else { assert false; return }
+    // The more cautious of the two targets' settings.
+    assert live.retries == 2 && live.delay_ms == 200 && live.fill.video_kbps == 4500
+    assert plan_key_fill(p, c, KeyFillLaunch {}, [], [], IsoReserved {})? is .None
+
+    let bare = c.clone()
+    bare.capture_inputs = []
+    assert (try plan_key_fill(p, bare, files, [], [], IsoReserved {})).is_err()
+    let matte = files.clone()
+    matte.matte = .Some(.Other { input: p.inputs[2].id.value, alpha: false })
+    assert (try plan_key_fill(p, c, matte, [], [], IsoReserved {})).is_err()
+    let taken = c.clone()
+    taken.stream_targets = [6]
+    assert (try plan_key_fill(p, taken, kf_streams(p), [], [], IsoReserved {})).is_err()
+    for (fill, key) in [(KeyFillPlace.File("/air/a.mp4"), KeyFillPlace.File("/air/A.mp4")), (.File("/air/a.mp4"), .File("/air/a-002.mp4")),
+        (.File("/air/a.mp4"), .File("/air/b.mkv")), (.File("/air/a.mp4"), .Stream(6)), (.Stream(5), .Stream(5)),
+        (.Stream(5), .Stream(99)), (.File("/air/x.freemix/a.mp4"), .File("/air/b.mp4"))] {
+        let bad = KeyFillLaunch { input: files.input, fill: .Some(fill.clone()), key: .Some(key.clone()) }
+        let result = try plan_key_fill(p, c, bad, [], [], IsoReserved {})
+        assert result is .Err(e) && !e.message.contains("/air") && !e.message.contains("secret")
+    }
+    for (place, clash) in [("/air/fill.mp4", true), ("/AIR/Key-004.mp4", true), ("/air/program.mp4", false), ("/iso/fill.mp4", false)] {
+        assert (try plan_key_fill(p, c, files, [], [], IsoReserved { places: [iso_place(place)] })).is_err() == clash
+    }
+    for (root, clash) in [("/air", true), ("/air/hls", false)] {
+        assert (try plan_key_fill(p, c, files, [], [], IsoReserved { closed: [root.clone()] })).is_err() == clash
+    }
+    // Fourteen other encoders leave exactly two.
+    let others: Vec<Destination> = []
+    for n in 0..14 {
+        others.push(Destination { status: DestinationStatus { kind: "stream", id: n + 1, output: .None },
+            spec: plan.fill.clone(), route: .Bus(.Program), recorder: false })
+    }
+    for d in mut others { d.spec.target = .Hls { dir: "/other", seconds: 2, window: 6 } }
+    let _ = plan_key_fill(p, c, files, others, [], IsoReserved {})?
+    others[0].alternate = .Some(plan.key.target.clone())
+    assert (try plan_key_fill(p, c, files, others, [], IsoReserved {})).is_err()
+    others[0].alternate = .None
+    others[0].segment_frames = 30
+    assert (try plan_key_fill(p, c, files, others, [], IsoReserved {})).is_err()
+    let uhd = 3840u64 * 2160 * 4
+    assert kf_queue(uhd, 0) == .Some(8) && kf_queue(uhd, 1_000_000_000) is .None && kf_queue(0, 0) is .None
+}
+
+test "key fill: preparing resolves places in memory, refuses existing files and names no path" {
+    provide { std.sys.MemFs, KfCalls(KfTrouble {}) } {
+        std.sys.Fs.make_dir_all("/show.freemix")?
+        std.sys.Fs.make_dir_all("/air")?
+        let p = kf_project()?
+        let desk = prepare_key_fill([], [], p, kf_config(p), kf_files(p), "/")?
+        assert desk.requested && desk.sink is .None && kf_report(desk).state == "off"
+        let none = prepare_key_fill([], [], p, kf_config(p), KeyFillLaunch {}, "/")?
+        assert describe_key_fill(none) is .None && key_fill_ok(none) && key_fill_pump_us(none) == 0
+        let lost = kf_files(p)
+        lost.key = .Some(.File("/nowhere/key.mp4"))
+        let missing = try prepare_key_fill([], [], p, kf_config(p), lost, "/")
+        assert missing is .Err(e) && !e.message.contains("nowhere")
+        std.sys.Fs.write_atomic("/air/key.mp4", b"old")?
+        let exists = try prepare_key_fill([], [], p, kf_config(p), kf_files(p), "/")
+        assert exists is .Err(e) && !e.message.contains("air")
+        assert std.sys.Fs.read_text("/air/key.mp4")? == "old"
+    }
+}
+
+test "key fill: a live transparent input reaches both encoders as one pair, and loss sends an empty key" {
+    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let launch = kf_files(p)
+        launch.color = .Some(.Premultiplied)
+        let desk = kf_desk(p, launch)?
+        let id = p.inputs[0].id.value
+        let frames = [kf_picture(id, 200, 128)]
+        let video = freemix.live_video.Cache.new()
+        let sound: Vec<f32> = Vec.filled(3200, 0.5f32)
+        feed_key_fill(mut desk, mut video, show, p, frames, sound, 0)
+        // The same frame again is not another tick.
+        feed_key_fill(mut desk, mut video, show, p, frames, sound, 0)
+        assert poll_key_fill(mut desk, 0) && key_fill_pump_us(desk) > 0
+        assert kf_report(desk).state == "live" && kf_report(desk).pairs == 1
+        request_key_fill(mut desk, false, 0)
+        assert !poll_key_fill(mut desk, 0) && key_fill_ok(desk)
+        assert kf_report(desk).state == "finished" && kf_report(desk).reason == .Some("stopped")
+        let .Some(last) = desk.last else { assert false; return }
+        assert last.complete && last.fill_outputs == ["${freemix.video.multiply_u8(200, 128)} ${0.5f32}"]
+        assert last.key_outputs == ["128 ${0.0f32}"]
+        // Shutdown is final.
+        request_key_fill(mut desk, true, 0)
+        kf_run(mut desk, mut show, p, frames, 0)
+        assert desk.take == 1 && desk.sink is .None
+
+        let inverted = kf_files(p)
+        inverted.invert = .Some((false, true))
+        desk = kf_desk(p, inverted)?
+        kf_run(mut desk, mut show, p, frames, 0)
+        kf_run(mut desk, mut show, p, [], 0)
+        let r = kf_report(desk)
+        assert r.state == "live" && r.pairs == 2 && r.gaps == 1 && r.source_fault == .Some("source_missing")
+        kf_run(mut desk, mut show, p, frames, 0)
+        assert kf_report(desk).source_fault is .None
+        kf_run(mut desk, mut show, p, [], 0)
+        request_key_fill(mut desk, false, 0)
+        let _ = poll_key_fill(mut desk, 0)
+        // White is this keyer's empty key.
+        assert desk.last is .Some(st) && st.fill_outputs == ["0 ${0.0f32}"] && st.key_outputs == ["255 ${0.0f32}"]
+    }
+}
+
+test "key fill: a replaced input ends the take, only the same source opens the next and a lost matte empties the key" {
+    provide { KfCalls(KfTrouble {}), KeyFillPictures.Cpu } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let (a, b) = (p.inputs[0].id, p.inputs[1].id)
+        let launch = kf_files(p)
+        launch.matte = .Some(.Other { input: b.value, alpha: false })
+        let desk = kf_desk(p, launch)?
+        let frames = [kf_picture(a.value, 200, 255), kf_picture(b.value, 255, 255)]
+        kf_run(mut desk, mut show, p, frames, 0)
+        let other = p.clone()
+        other.inputs[1].kind = .Device { stable_key: "someone else", capture: freemix.model.CaptureConfig {} }
+        kf_run(mut desk, mut show, other, frames, 0)
+        assert kf_report(desk).source_fault == .Some("matte_missing") && kf_report(desk).gaps == 1
+
+        // Another camera takes over the graphic's ID, frames and all.
+        show.inputs[show.input_index(a) ?? 99].generation += 1
+        other = p.clone()
+        other.inputs[0].kind = .Device { stable_key: "someone else", capture: freemix.model.CaptureConfig {} }
+        kf_run(mut desk, mut show, other, frames, 0)
+        assert kf_report(desk).reason == .Some("source_revoked") && kf_report(desk).pairs == 2
+        kf_run(mut desk, mut show, other, frames, 0)
+        assert desk.take == 1 && kf_report(desk).state == "waiting_for_source" && key_fill_ok(desk)
+        kf_run(mut desk, mut show, p, frames, 0)
+        assert desk.take == 2 && kf_report(desk).pairs == 3 && kf_report(desk).state == "live"
+        let .Some(plan) = desk.plan else { assert false; return }
+        assert kf_take_spec(plan.key, 2).target is .File { path, .. } && path == "/air/key-002.mp4"
+        let text = std.json.encode(describe_key_fill(desk))
+        assert !text.contains("/") && !text.contains("cam")
+    }
+}
+
+test "key fill: title text and trim edits keep a source, another template or file does not" {
+    let one: freemix.model.InputKind = .Title { title: freemix.model.TitleInput { template_uri: "a" } }
+    let edited: freemix.model.InputKind = .Title { title: freemix.model.TitleInput { template_uri: "a", field_revision: 4 } }
+    let two: freemix.model.InputKind = .Title { title: freemix.model.TitleInput { template_uri: "b" } }
+    assert kf_same_source(one, edited) && !kf_same_source(one, two) && !kf_same_source(one, .Color)
+    let clip: freemix.model.InputKind = .Media { asset_uri: "a", playback: freemix.model.MediaPlaybackSettings {} }
+    let film: freemix.model.InputKind = .Media { asset_uri: "b", playback: freemix.model.MediaPlaybackSettings {} }
+    assert kf_same_source(clip, clip) && !kf_same_source(clip, film)
+}
+
+test "key fill: one lost connection reopens both, and a file output fails for good" {
+    provide { KfCalls(KfTrouble { dying: 2 }), KeyFillPictures.Cpu } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
+        let desk = kf_desk(p, kf_streams(p))?
+        kf_run(mut desk, mut show, p, frames, 1000)
+        let r = kf_report(desk)
+        assert r.state == "waiting_to_reconnect" && r.plane == .Some("key") && r.reconnects == 1 && !key_fill_ok(desk)
+        assert !std.json.encode(describe_key_fill(desk)).contains("secret")
+        kf_run(mut desk, mut show, p, frames, 1199)
+        assert desk.take == 1
+        kf_run(mut desk, mut show, p, frames, 1200)
+        assert desk.take == 2 && key_fill_ok(desk) && kf_report(desk).state == "live" && desk.attempts == 0
+    }
+    provide { KfCalls(KfTrouble { dying: 1 }), KeyFillPictures.Cpu } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
+        let desk = kf_desk(p, kf_files(p))?
+        kf_run(mut desk, mut show, p, frames, 0)
+        kf_run(mut desk, mut show, p, frames, 90_000)
+        assert desk.take == 1 && kf_report(desk).state == "failed" && kf_report(desk).plane == .Some("fill")
+        // An explicit order tries once more, under the next name.
+        request_key_fill(mut desk, true, 90_000)
+        kf_run(mut desk, mut show, p, frames, 90_000)
+        assert desk.take == 2 && key_fill_ok(desk)
+    }
+}
+
+test "key fill: a full plane drops the pair and a stuck stop is killed at its deadline" {
+    provide { KfCalls(KfTrouble { full: 2, stuck: true }), KeyFillPictures.Cpu } {
+        let p = kf_project()?
+        let show = kf_show(p)?
+        let frames = [kf_picture(p.inputs[0].id.value, 200, 255)]
+        let desk = kf_desk(p, kf_files(p))?
+        for _ in 0..5 { kf_run(mut desk, mut show, p, frames, 0) }
+        let r = kf_report(desk)
+        assert r.pairs == 2 && r.dropped == 3 && r.fill_encoded == r.key_encoded && r.state == "live"
+        request_key_fill(mut desk, false, 1000)
+        assert poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS - 1) && kf_report(desk).state == "draining"
+        assert !poll_key_fill(mut desk, 1000 + KEY_FILL_STOP_MS) && !key_fill_ok(desk)
+        assert kf_report(desk).state == "failed" && kf_report(desk).reason == .Some("incomplete")
+    }
+}

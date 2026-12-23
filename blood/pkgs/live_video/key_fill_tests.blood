@@ -1,0 +1,176 @@
+namespace freemix.live_video
+
+/// Camera 20 is the graphic and camera 23 a separate matte, on an 8x4 canvas.
+priv fn kf_rig() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = camera_show()
+    show.inputs[at(show, 20)].generation = 5
+    let other = freemix.engine.ShowInput.initial(vid(23), "Matte", .Device { stable_key: "matte" })
+    other.generation = 9
+    show.inputs.push(move other)
+    show.current_frame = 12
+    (show, project)
+}
+
+/// Orange with alpha 8 * pixel number, so 0 to 248.
+priv fn kf_graphic(id: u64 = 20) -> freemix.render.SourceFrame {
+    let f = camera(id, 0)
+    for i in 0..32 {
+        f.frame.data[i * 4] = 200
+        f.frame.data[i * 4 + 1] = 100
+        f.frame.data[i * 4 + 2] = 40
+        f.frame.data[i * 4 + 3] = (i * 8).to_u8()
+    }
+    f.frame.pts_ns = 777
+    move f
+}
+
+/// Opaque grey of 8 * pixel number.
+priv fn kf_grey(id: u64) -> freemix.render.SourceFrame {
+    let f = camera(id, 0)
+    for i in 0..32 { for c in 0..3 { f.frame.data[i * 4 + c] = (i * 8).to_u8() } }
+    move f
+}
+
+priv fn kf_draw(show: freemix.engine.ShowState, project: freemix.model.Project, frames: [freemix.render.SourceFrame],
+    look: KeyFillLook) -> KeyFillPair fails { VideoError } {
+    render_key_fill(mut Cache.new(), show, project, frames, vid(20), look, 8, 4)?
+}
+
+priv fn kf_opaque(data: [u8]) -> bool {
+    for i in 0..data.len() / 4 { if data[i * 4 + 3] != 255 { return false } }
+    true
+}
+
+test "key fill: live alpha becomes the key, and straight or premultiplied fill keeps every colour" {
+    let (show, project) = kf_rig()
+    let frames = [kf_graphic()]
+    let straight = kf_draw(show, project, frames, KeyFillLook {})?
+    let shaped = kf_draw(show, project, frames, KeyFillLook { color: .Premultiplied })?
+    assert straight.key == shaped.key
+    for i in 0..32 {
+        let a = (i * 8).to_u8()
+        assert px(straight.key.data, i % 8, i / 8) == (a, a, a)
+        // Straight colour survives where the graphic is fully transparent.
+        assert px(straight.fill.data, i % 8, i / 8) == (200u8, 100u8, 40u8)
+        assert px(shaped.fill.data, i % 8, i / 8) == (freemix.video.multiply_u8(200, a),
+            freemix.video.multiply_u8(100, a), freemix.video.multiply_u8(40, a))
+    }
+    for p in [straight, shaped] { assert kf_opaque(p.fill.data) && kf_opaque(p.key.data) }
+}
+
+test "key fill: both pictures carry one generation, frame, format and show timestamp" {
+    let (show, project) = kf_rig()
+    let look = KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: KeyFillLevels {} } }
+    let p = kf_draw(show, project, [kf_graphic(), kf_grey(23)], look)?
+    assert p.frame == 12 && p.generation == 5 && p.matte_generation == .Some(9)
+    // The provider's own 777 never leaks into either picture.
+    assert p.fill.pts_ns == show.frame_rate.pts_ns(12) && p.key.pts_ns == p.fill.pts_ns
+    assert p.key.duration_ns == p.fill.duration_ns && p.key.format == p.fill.format
+    assert p.key.keyframe && p.fill.keyframe && p.key.data.len() == p.fill.data.len()
+}
+
+test "key fill: separate mattes use their own levels, and inversion happens before the input's alpha" {
+    let (show, project) = kf_rig()
+    let opaque = kf_graphic()
+    for i in 0..32 { opaque.frame.data[i * 4 + 3] = 255 }
+    let frames = [opaque.clone(), kf_grey(23)]
+    let plain = KeyFillLevels {}
+    let p = kf_draw(show, project, frames, KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: plain } })?
+    for i in 0..32 { assert px(p.key.data, i % 8, i / 8).0 == (i * 8).to_u8() }
+    // A hard cut at 100, then the same cut turned around.
+    let cut = KeyFillLevels { low: 100, softness: 0 }
+    let hard = kf_draw(show, project, frames, KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: cut } })?
+    assert px(hard.key.data, 0, 0).0 == 0 && px(hard.key.data, 7, 3).0 == 255
+    cut.invert = true
+    let turned = kf_draw(show, project, frames, KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: cut } })?
+    for i in 0..32 { assert px(turned.key.data, i % 8, i / 8).0 == 255 - px(hard.key.data, i % 8, i / 8).0 }
+    // The upper bound closes the band again.
+    let band = KeyFillLevels { low: 60, high: 180, softness: 0 }
+    let mid = kf_draw(show, project, frames, KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: band } })?
+    assert px(mid.key.data, 0, 0).0 == 0 && px(mid.key.data, 7, 1).0 == 255 && px(mid.key.data, 7, 3).0 == 0
+    // The matte's alpha is another channel altogether.
+    let alpha = kf_draw(show, project, frames, KeyFillLook { matte: .External { input: vid(23), channel: .Alpha, levels: plain } })?
+    assert px(alpha.key.data, 0, 0).0 == 255
+    // An inverted matte cannot show what the graphic itself hides.
+    let clear = kf_draw(show, project, [kf_graphic(), kf_grey(23)],
+        KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: KeyFillLevels { invert: true } } })?
+    assert px(clear.key.data, 0, 0).0 == 0
+}
+
+test "key fill: own brightness can key, and an inverted key signal leaves the fill alone" {
+    let (show, project) = kf_rig()
+    let grey = kf_grey(20)
+    let look = KeyFillLook { color: .Premultiplied, matte: .Luma(KeyFillLevels {}) }
+    let p = kf_draw(show, project, [grey.clone()], look)?
+    assert px(p.key.data, 4, 2).0 == 160 && px(p.fill.data, 4, 2).0 == freemix.video.multiply_u8(160, 160)
+    look.invert_key = true
+    let q = kf_draw(show, project, [grey.clone()], look)?
+    assert q.fill == p.fill
+    for i in 0..32 { assert px(q.key.data, i % 8, i / 8).0 == 255 - px(p.key.data, i % 8, i / 8).0 }
+}
+
+test "key fill: lost, closed and unknown sources fail instead of keying a transparent matte" {
+    let (show, project) = kf_rig()
+    let look = KeyFillLook { matte: .External { input: vid(23), channel: .Luma, levels: KeyFillLevels { invert: true } } }
+    let cache = Cache.new()
+    cache.bind_providers([vid(20), vid(23)])
+    // Elsewhere a registered provider without a picture draws as transparent.
+    let lost = try render_key_fill(mut cache, show, project, [kf_graphic()], vid(20), look, 8, 4)
+    assert lost is .Err(e) && e == .ProviderRequired(23)
+    let blind = try render_key_fill(mut cache, show, project, [kf_grey(23)], vid(20), look, 8, 4)
+    assert blind is .Err(e) && e == .ProviderRequired(20)
+    let frames = [kf_graphic(), kf_grey(23)]
+    let _ = render_key_fill(mut cache, show, project, frames, vid(20), look, 8, 4)?
+    let missing = try render_key_fill(mut cache, show, project, frames, vid(88), look, 8, 4)
+    assert missing is .Err(e) && e == .MissingInput(88)
+    show.inputs[at(show, 23)].lifecycle.closed = true
+    let closed = try render_key_fill(mut cache, show, project, frames, vid(20), look, 8, 4)
+    assert closed is .Err(e) && e == .ProviderRequired(23)
+    // Closing a target withdraws it from its aliases too.
+    show.inputs[at(show, 20)].lifecycle.closed = true
+    let alias = try render_key_fill(mut cache, show, project, frames, vid(21), KeyFillLook {}, 8, 4)
+    assert alias is .Err(e) && e == .ProviderRequired(21)
+    assert (try render_key_fill(mut cache, show, project, frames, vid(20), look, 0, 4)) is .Err(.InvalidCanvas)
+}
+
+test "key fill: a transparent scene keeps its soft edge and an alias its own opacity" {
+    let half = box(0, 0, 32, 32)
+    half.opacity = 128
+    let (show, project) = rig([half])
+    show.scenes[0].background = freemix.model.Rgba8 { red: 0, green: 0, blue: 0, alpha: 0 }
+    show.inputs[2].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    let id = show.inputs[2].id
+    let p = render_key_fill(mut Cache.new(), show, project, [], id, KeyFillLook {}, W, H)?
+    let level = p.key.data[4 * (W * 5 + 5)]
+    assert level >= 127 && level <= 129
+    assert p.key.data[4 * (W * 5 + 50)] == 0
+    // Input 2 is (200, 40, 40); unpremultiplying loses at most one step.
+    let red = p.fill.data[4 * (W * 5 + 5)]
+    assert red >= 199 && red <= 201
+    let (cams, small) = kf_rig()
+    cams.inputs[at(cams, 21)].saved_kind = .Some(.Alias { target: vid(20), crop: .None, effects: [], opacity: 100, mask: .None })
+    let opaque = kf_graphic()
+    for i in 0..32 { opaque.frame.data[i * 4 + 3] = 255 }
+    let q = render_key_fill(mut Cache.new(), cams, small, [opaque], vid(21), KeyFillLook {}, 8, 4)?
+    assert px(q.key.data, 3, 3) == (100u8, 100u8, 100u8)
+}
+
+test "key fill: the clear pair hides everything under either key polarity" {
+    let (show, _) = kf_rig()
+    for invert_key in [false, true] {
+        let p = clear_key_fill(show, KeyFillLook { invert_key }, 5, 8, 4)?
+        let level: u8 = if invert_key { 255 } else { 0 }
+        assert px(p.key.data, 3, 2) == (level, level, level) && px(p.fill.data, 3, 2) == (0u8, 0u8, 0u8)
+        assert p.generation == 5 && p.frame == 12 && p.key.pts_ns == p.fill.pts_ns && p.fill.pts_ns == show.frame_rate.pts_ns(12)
+        assert kf_opaque(p.fill.data) && kf_opaque(p.key.data)
+    }
+}
+
+test "key fill: the local renderer without a GPU equals the reference" {
+    provide { freemix.metal.MetalCompositor.Unavailable } {
+        let (show, project) = kf_rig()
+        let look = KeyFillLook { color: .Premultiplied, invert_key: true }
+        let a = render_key_fill_local(mut Cache.new(), show, project, [kf_graphic()], vid(20), look, 8, 4)?
+        assert a == kf_draw(show, project, [kf_graphic()], look)?
+    }
+}

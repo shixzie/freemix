@@ -1,0 +1,378 @@
+namespace freemix.live_sink
+
+// Two encoders that carry one graphic to a downstream keyer (GX-009). A key
+// without its own fill is worse than no graphic, so every rule here treats
+// the two as one output: they open together, take the same ticks, drop the
+// same ticks, and the loss of either one ends both.
+//
+// Frame n of the key is always frame n of the fill. The encoders are still two
+// processes and, on a network, two connections: the receiver has to line them
+// up by timestamp, as both start at zero with the same tick.
+
+@derive(Copy, Eq, Show)
+pub enum KeyFillPlane { Fill, Key }
+
+/// The instant a picture belongs to. Both pictures of a pair must agree on
+/// all three fields, or neither is sent.
+@derive(Copy, Eq, Show)
+pub struct KeyFillStamp {
+    pub generation: u64
+    pub tick: u64
+    pub pts_ns: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyFillRefusal {
+    /// The fill and key are from different instants or acquisitions.
+    Mismatched
+    /// Not the acquisition this pair was opened for.
+    WrongGeneration
+    /// This tick or timestamp does not follow the last one offered.
+    NotLater
+    /// A picture is not exactly one tightly packed RGBA8 frame.
+    BadPicture
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyFillOffer {
+    /// Both encoders took the pair.
+    Queued
+    /// One queue was full, so neither encoder got this pair.
+    Dropped
+    /// Nothing was sent. The pair stays open.
+    Refused(KeyFillRefusal)
+    /// The pair has just stopped or had already stopped; see its status.
+    Ended
+}
+
+/// Why the pair stopped. `plane` is the one that failed first.
+@derive(Eq, Show)
+pub enum KeyFillEnd {
+    Stopped
+    Revoked
+    NotOpened { plane: KeyFillPlane, error: SinkError }
+    Failed { plane: KeyFillPlane, reason: SinkFailure }
+    Encoder { plane: KeyFillPlane, error: SinkError }
+    /// One encoder took a frame the other did not. Both were killed at once,
+    /// since from here on every frame would be keyed by its neighbour.
+    Torn { plane: KeyFillPlane, tick: u64 }
+}
+
+@derive(Eq, Show)
+pub enum KeyFillError {
+    InvalidPlane { plane: KeyFillPlane, error: SinkError }
+    InvalidPair { detail: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyFillPhase { Running, Draining, Ended }
+
+@derive(Eq, Show)
+pub struct KeyFillStatus {
+    pub phase: KeyFillPhase
+    pub end: Option<KeyFillEnd>
+    /// Both encoders finished and each encoded every accepted pair.
+    pub complete: bool
+    pub generation: u64
+    pub first_tick: Option<u64>
+    /// Pairs both encoders took.
+    pub pairs: u64
+    /// Pairs neither encoder took because a queue was full.
+    pub dropped: u64
+    pub refused: u64
+    /// Ticks the caller never offered. Both outputs lack them equally.
+    pub skipped: u64
+    /// Pairs whose sound did not fit the frame rate and became silence.
+    pub silent: u64
+    pub fill: Option<SinkStatus>
+    pub key: Option<SinkStatus>
+    /// Known once ended.
+    pub fill_outputs: Vec<str>
+    pub key_outputs: Vec<str>
+}
+
+priv struct KeyFillLane {
+    plane: KeyFillPlane
+    handle: Option<SinkHandle> = .None
+    sink: Option<SinkStatus> = .None
+    outputs: Vec<str> = []
+}
+
+/// Once per frame `offer`, then the owner's usual `Sinks.pump`, then `poll`.
+/// It never pumps, sleeps or keeps a picture: the only buffers are the two
+/// sinks' queues, each bounded by its spec. Finish with `stop`, then pump and
+/// `poll` until `finished`, or `abort`.
+pub struct KeyFillSink {
+    fill: KeyFillLane = KeyFillLane { plane: .Fill }
+    key: KeyFillLane = KeyFillLane { plane: .Key }
+    generation: u64
+    frame_bytes: u64
+    queue_frames: u64
+    num: u64
+    den: u64
+    skew: i64 = 0
+    end: Option<KeyFillEnd> = .None
+    first: Option<u64> = .None
+    last: Option<KeyFillStamp> = .None
+    pairs: u64 = 0
+    dropped: u64 = 0
+    refused: u64 = 0
+    skipped: u64 = 0
+    silent: u64 = 0
+    quiet: Vec<f32> = []
+}
+
+priv fn kf_bad(detail: str) fails { KeyFillError } { fail KeyFillError.InvalidPair { detail: detail.clone() } }
+
+/// Whether two targets could name one place. Case is folded because the usual
+/// macOS and Windows volumes ignore it.
+priv fn kf_same_place(a: SinkTarget, b: SinkTarget) -> bool {
+    match (a, b) {
+        (.File { path: x, .. }, .File { path: y, .. }) => std.text.ascii_lower_str(x) == std.text.ascii_lower_str(y),
+        (.Hls { dir: x, .. }, .Hls { dir: y, .. }) => std.text.ascii_lower_str(x) == std.text.ascii_lower_str(y),
+        (.Rtmp { url: x, key: p, .. }, .Rtmp { url: y, key: q, .. }) => x == y && p == q,
+        (.Srt { host: x, port: m, mode, stream_id: p, .. }, .Srt { host: y, port: n, stream_id: q, .. }) =>
+            x == y && m == n && (mode != .Caller || p == q),
+        _ => false,
+    }
+}
+
+/// Everything that can be refused before an encoder starts.
+pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
+    check_sink_spec(fill) catch { error => fail KeyFillError.InvalidPlane { plane: .Fill, error } }
+    check_sink_spec(key) catch { error => fail KeyFillError.InvalidPlane { plane: .Key, error } }
+    if fill.width != key.width || fill.height != key.height { kf_bad("fill and key must have one size")? }
+    if fill.fps_num != key.fps_num || fill.fps_den != key.fps_den { kf_bad("fill and key must have one frame rate")? }
+    // Another encoder or keyframe distance is another latency.
+    if fill.encoder != key.encoder || fill.keyframe_s != key.keyframe_s || fill.queue_frames != key.queue_frames {
+        kf_bad("fill and key must use the same encoder, keyframe interval and queue")?
+    }
+    let alike = match (fill.target, key.target) {
+        (.File { container: a, wav: .None, .. }, .File { container: b, wav: .None, .. }) => a == b,
+        (.Hls { seconds: a, window: m, .. }, .Hls { seconds: b, window: n, .. }) => a == b && m == n,
+        (.Rtmp { .. }, .Rtmp { .. }) => true,
+        (.Srt { mode: a, latency_ms: m, .. }, .Srt { mode: b, latency_ms: n, .. }) => a == b && m == n,
+        _ => false,
+    }
+    if !alike { kf_bad("fill and key must use the same kind of file, HLS, RTMP or SRT target")? }
+    if kf_same_place(fill.target, key.target) { kf_bad("fill and key must go to different places")? }
+    if fill.recording is .Some(_) || key.recording is .Some(_) { kf_bad("fill and key cannot be managed recordings")? }
+}
+
+/// Opens both encoders for one acquisition. An invalid pair opens nothing. If
+/// an encoder does not start, the other is killed and `status` says which one
+/// failed. Launching may block.
+pub fn KeyFillSink.start(fill: SinkSpec, key: SinkSpec, generation: u64) -> KeyFillSink needs { Sinks } fails { KeyFillError } {
+    check_key_fill(fill, key)?
+    let s = KeyFillSink {
+        generation, frame_bytes: fill.width * fill.height * 4, queue_frames: fill.queue_frames,
+        num: fill.fps_num, den: fill.fps_den,
+    }
+    match (try Sinks.open(fill)) {
+        .Ok(handle) => s.fill.handle = .Some(handle),
+        .Err(error) => {
+            s.end = .Some(.NotOpened { plane: .Fill, error })
+            return move s
+        },
+    }
+    match (try Sinks.open(key)) {
+        .Ok(handle) => s.key.handle = .Some(handle),
+        .Err(error) => {
+            s.end = .Some(.NotOpened { plane: .Key, error })
+            kf_kill(s)
+            s.poll()
+        },
+    }
+    move s
+}
+
+priv fn kf_kill(s: KeyFillSink) needs { Sinks } {
+    for handle in [s.fill.handle, s.key.handle] {
+        if handle is .Some(h) { let _ = try Sinks.abort(h) }
+    }
+}
+
+/// The first reason wins. A deliberate end drains what was accepted. After a
+/// failure the survivor is killed: its queue would air a lone fill or key.
+priv fn kf_finish(mut s: KeyFillSink, end: KeyFillEnd) needs { Sinks } {
+    if s.end is .Some(_) { return }
+    s.end = .Some(end.clone())
+    let drains = s.pairs > 0 && (end is .Stopped | .Revoked)
+    if !drains {
+        kf_kill(s)
+        return
+    }
+    for handle in [s.fill.handle, s.key.handle] {
+        if handle is .Some(h) && (try Sinks.stop(h)).is_err() { let _ = try Sinks.abort(h) }
+    }
+}
+
+/// The caller's block length, unless dropped or skipped ticks have broken the
+/// 1601/1602 alternation of a fractional rate. Then the nearest count that
+/// keeps both outputs on time.
+priv fn kf_samples(s: KeyFillSink, given: u64) -> u64 {
+    let step = SINK_AUDIO_RATE * s.den
+    let low = step / s.num
+    for n in [given, low, low + 1] {
+        if n > SINK_AUDIO_RATE * 2 { continue }
+        let next = s.skew + (n * s.num).to_i64() - step.to_i64()
+        if next < s.num.to_i64() && next > 0 - s.num.to_i64() { return n }
+    }
+    low
+}
+
+/// Whether the encoder can take one more frame, or why it never will.
+priv fn kf_room(s: KeyFillSink, lane: KeyFillLane) -> Result<bool, KeyFillEnd> needs { Sinks } {
+    let .Some(handle) = lane.handle else { return .Err(.Stopped) }
+    match (try Sinks.status(handle)) {
+        .Err(error) => .Err(.Encoder { plane: lane.plane, error }),
+        .Ok(st) => match st.phase {
+            .Failed { reason } => .Err(.Failed { plane: lane.plane, reason }),
+            .Draining | .Finished => .Err(.Failed { plane: lane.plane, reason: .Aborted }),
+            _ => .Ok(st.queued_frames < s.queue_frames),
+        },
+    }
+}
+
+priv fn kf_refuse(mut s: KeyFillSink, why: KeyFillRefusal) -> KeyFillOffer {
+    s.refused += 1
+    .Refused(why)
+}
+
+/// Offers one pair. `master` is the interleaved stereo that goes with the
+/// fill, or empty for silence; the key is always silent. Both queues are
+/// checked before either is given anything, so overload loses whole pairs.
+pub fn KeyFillSink.offer(
+    mut s: KeyFillSink, fill: [u8], fill_stamp: KeyFillStamp, key: [u8], key_stamp: KeyFillStamp, master: [f32],
+) -> KeyFillOffer needs { Sinks } {
+    if s.end is .Some(_) { return .Ended }
+    if fill_stamp != key_stamp { return kf_refuse(mut s, .Mismatched) }
+    if fill_stamp.generation != s.generation { return kf_refuse(mut s, .WrongGeneration) }
+    if s.last is .Some(old) && (fill_stamp.tick <= old.tick || fill_stamp.pts_ns <= old.pts_ns) {
+        return kf_refuse(mut s, .NotLater)
+    }
+    if fill.len() != s.frame_bytes || key.len() != s.frame_bytes { return kf_refuse(mut s, .BadPicture) }
+    if s.last is .Some(old) { s.skipped += fill_stamp.tick - old.tick - 1 }
+    s.last = .Some(fill_stamp)
+
+    let full = false
+    for lane in [s.fill.clone(), s.key.clone()] {
+        match kf_room(s, lane) {
+            .Ok(room) => if !room { full = true },
+            .Err(end) => {
+                kf_finish(mut s, end)
+                return .Ended
+            },
+        }
+    }
+    if full {
+        s.dropped += 1
+        return .Dropped
+    }
+
+    let samples = kf_samples(s, master.len() / 2)
+    s.quiet.clear()
+    for _ in 0..samples * 2 { s.quiet.push(0.0) }
+    let heard = !master.is_empty() && master.len() == samples * 2
+    let .Some(first) = s.fill.handle else { return .Ended }
+    let .Some(second) = s.key.handle else { return .Ended }
+    let sent = if heard { try Sinks.push(first, fill, master) } else { try Sinks.push(first, fill, s.quiet) }
+    if !(sent is .Ok(.Queued)) {
+        // The key has not been touched, so the two are still level.
+        return kf_unsent(mut s, .Fill, sent)
+    }
+    let matched = try Sinks.push(second, key, s.quiet)
+    if !(matched is .Ok(.Queued)) {
+        s.end = .Some(.Torn { plane: .Key, tick: fill_stamp.tick })
+        kf_kill(s)
+        return .Ended
+    }
+    s.skew += (samples * s.num).to_i64() - (SINK_AUDIO_RATE * s.den).to_i64()
+    if !master.is_empty() && !heard { s.silent += 1 }
+    if s.first is .None { s.first = .Some(fill_stamp.tick) }
+    s.pairs += 1
+    .Queued
+}
+
+/// The first encoder refused although it had room for a picture. A sink counts
+/// a refused block towards its own sample phase, so the pair cannot go on.
+priv fn kf_unsent(mut s: KeyFillSink, plane: KeyFillPlane, sent: Result<PushOutcome, SinkError>) -> KeyFillOffer needs { Sinks } {
+    match sent {
+        .Err(error) => kf_finish(mut s, .Encoder { plane, error: error.clone() }),
+        .Ok(_) => {
+            kf_poll_lane(mut s.fill)
+            let reason: SinkFailure = if s.fill.sink is .Some(st) && st.phase is .Failed { reason: why } { why } else { .Stalled }
+            kf_finish(mut s, .Failed { plane, reason })
+        },
+    }
+    .Ended
+}
+
+/// Answers how the encoder ended, once it has.
+priv fn kf_poll_lane(mut lane: KeyFillLane) -> Option<KeyFillEnd> needs { Sinks } {
+    let .Some(handle) = lane.handle else { return .None }
+    let st = Sinks.status(handle) catch {
+        error => {
+            lane.handle = .None
+            return .Some(.Encoder { plane: lane.plane, error })
+        }
+    }
+    lane.sink = .Some(st)
+    let out: Option<KeyFillEnd> = .None
+    if st.phase is .Failed { reason } { out = .Some(.Failed { plane: lane.plane, reason }) }
+    else if st.ended { out = .Some(.Stopped) }
+    if st.ended && (try Sinks.reap(handle)) is .Ok(report) {
+        lane.sink = .Some(report.status)
+        lane.outputs = report.outputs.clone()
+        lane.handle = .None
+    }
+    out
+}
+
+/// Collects failures and finished outputs after `Sinks.pump`. When one encoder
+/// has failed the other is killed at once.
+pub fn KeyFillSink.poll(mut s: KeyFillSink) needs { Sinks } {
+    let a = kf_poll_lane(mut s.fill)
+    let b = kf_poll_lane(mut s.key)
+    if a is .Some(end) { kf_finish(mut s, end) }
+    if b is .Some(end) { kf_finish(mut s, end) }
+    if a is .Some(_) || b is .Some(_) {
+        // Collect the one just killed, so a reconnect need not wait a tick.
+        let _ = kf_poll_lane(mut s.fill)
+        let _ = kf_poll_lane(mut s.key)
+    }
+    if s.finished() { s.quiet = [] }
+}
+
+/// Finalizes both encoders while the owner keeps pumping.
+pub fn KeyFillSink.stop(mut s: KeyFillSink) needs { Sinks } { kf_finish(mut s, .Stopped) }
+
+/// The input was closed, replaced or lost its grant. What was already accepted
+/// is still sent; nothing of the successor ever is.
+pub fn KeyFillSink.revoke(mut s: KeyFillSink) needs { Sinks } { kf_finish(mut s, .Revoked) }
+
+/// Kills both now. If the system will not release a child yet, `finished`
+/// stays false; pump and poll again.
+pub fn KeyFillSink.abort(mut s: KeyFillSink) needs { Sinks } {
+    if s.end is .None { s.end = .Some(.Stopped) }
+    kf_kill(s)
+    s.poll()
+}
+
+/// Neither plane owns an encoder any more.
+pub fn KeyFillSink.finished(s: KeyFillSink) -> bool { s.fill.handle is .None && s.key.handle is .None }
+
+priv fn kf_whole(lane: KeyFillLane, pairs: u64) -> bool {
+    lane.sink is .Some(st) && st.phase == .Finished && st.accepted_frames == pairs && st.encoded_frames == pairs
+}
+
+pub fn KeyFillSink.status(s: KeyFillSink) -> KeyFillStatus {
+    let phase: KeyFillPhase = if s.finished() { .Ended } else if s.end is .Some(_) { .Draining } else { .Running }
+    KeyFillStatus {
+        phase, end: s.end.clone(),
+        complete: phase == .Ended && s.pairs > 0 && kf_whole(s.fill, s.pairs) && kf_whole(s.key, s.pairs),
+        generation: s.generation, first_tick: s.first, pairs: s.pairs, dropped: s.dropped, refused: s.refused,
+        skipped: s.skipped, silent: s.silent, fill: s.fill.sink, key: s.key.sink,
+        fill_outputs: s.fill.outputs.clone(), key_outputs: s.key.outputs.clone(),
+    }
+}

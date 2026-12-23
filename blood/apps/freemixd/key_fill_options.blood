@@ -1,0 +1,157 @@
+namespace freemixd_main
+
+/// Where one plane goes: a new file, or a stream target saved in the project.
+/// Endpoints and keys are taken from the project, never from the command line.
+@derive(Eq)
+priv enum KeyFillPlace { File(str), Stream(u64) }
+
+/// Launch grant for the key/fill output. It can hold paths, so there is no
+/// Show and nothing here may be persisted, advertised or put in an error.
+@derive(Eq)
+priv struct KeyFillLaunch {
+    input: Option<u64> = .None
+    fill: Option<KeyFillPlace> = .None
+    key: Option<KeyFillPlace> = .None
+    color: Option<freemix.live_video.KeyFillColor> = .None
+    matte: Option<KeyFillMatteGrant> = .None
+    /// Low, high and softness of the matte.
+    levels: Option<(u8, u8, u8)> = .None
+    /// Whether to turn around the matte, and the finished key signal.
+    invert: Option<(bool, bool)> = .None
+    kbps: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum KeyFillMatteGrant { Alpha, Luma, Other { input: u64, alpha: bool } }
+
+priv const KEY_FILL_HELP: str = "  --key-fill-input ID            send this input's graphic as a separate fill and key\n                                (needs --native-media, --key-fill-fill and --key-fill-key)\n  --key-fill-fill PLACE          a new FILE.mp4 or FILE.mkv, or stream:ID for a stream target\n  --key-fill-key PLACE           of the project that is not also given to --allow-stream\n  --key-fill-color MODE          straight (default) or premultiplied, as the keyer expects\n  --key-fill-matte SOURCE        alpha (default), luma, or another input as ID:luma or ID:alpha\n  --key-fill-levels LOW,HIGH,SOFTNESS\n                                levels of a luma or other-input matte, 0 to 255 (default 0,255,255)\n  --key-fill-invert WHAT         matte, key (the finished signal) or both\n  --key-fill-bitrate-kbps N      video bitrate of each (default 6000, or the stream target's)\n"
+
+priv fn is_key_fill_option(name: str) -> bool {
+    name == "--key-fill-input" || name == "--key-fill-fill" || name == "--key-fill-key" || name == "--key-fill-color" ||
+        name == "--key-fill-matte" || name == "--key-fill-levels" || name == "--key-fill-invert" ||
+        name == "--key-fill-bitrate-kbps"
+}
+
+priv fn kf_refused(message: str) fails { freemix.daemon_arguments.ArgError } {
+    fail freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn kf_once(taken: bool, name: str) fails { freemix.daemon_arguments.ArgError } {
+    if taken { kf_refused("duplicate option `${name}`")? }
+}
+
+priv fn kf_id(text: str, name: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > std.u32.MAX.to_u64() { kf_refused("${name} needs a number above zero")? }
+    n
+}
+
+priv fn kf_place(text: str, name: str) -> KeyFillPlace fails { freemix.daemon_arguments.ArgError } {
+    if text.starts_with("stream:") { return .Stream(kf_id(text[7..].clone(), name)?) }
+    if text.len() <= 4 || !(text.ends_with(".mp4") || text.ends_with(".mkv")) || text.contains("://") {
+        kf_refused("${name} needs a .mp4 or .mkv file, or stream:ID")?
+    }
+    .File(text.clone())
+}
+
+priv fn kf_matte(text: str, name: str) -> KeyFillMatteGrant fails { freemix.daemon_arguments.ArgError } {
+    if text == "alpha" { return .Alpha }
+    if text == "luma" { return .Luma }
+    let parts = std.text.split(text, ":")
+    if parts.len() != 2 || (parts[1] != "luma" && parts[1] != "alpha") {
+        kf_refused("${name} needs alpha, luma, ID:luma or ID:alpha")?
+    }
+    .Other { input: kf_id(parts[0], name)?, alpha: parts[1] == "alpha" }
+}
+
+priv fn kf_levels(text: str, name: str) -> (u8, u8, u8) fails { freemix.daemon_arguments.ArgError } {
+    let parts = std.text.split(text, ",")
+    let out: [u64; 3] = [256, 256, 256]
+    if parts.len() == 3 { for i in 0..3 { out[i] = std.num.parse_u64(parts[i]) ?? 256 } }
+    if out[0] > 255 || out[1] > 255 || out[2] > 255 || out[0] >= out[1] {
+        kf_refused("${name} needs LOW,HIGH,SOFTNESS from 0 to 255 with LOW below HIGH")?
+    }
+    (out[0].to_u8(), out[1].to_u8(), out[2].to_u8())
+}
+
+/// One `is_key_fill_option` with its value, which no error repeats.
+priv fn key_fill_option(mut launch: KeyFillLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--key-fill-input" {
+        kf_once(launch.input.is_some(), name)?
+        launch.input = .Some(kf_id(value, name)?)
+    } else if name == "--key-fill-fill" {
+        kf_once(launch.fill.is_some(), name)?
+        launch.fill = .Some(kf_place(value, name)?)
+    } else if name == "--key-fill-key" {
+        kf_once(launch.key.is_some(), name)?
+        launch.key = .Some(kf_place(value, name)?)
+    } else if name == "--key-fill-color" {
+        kf_once(launch.color.is_some(), name)?
+        if value != "straight" && value != "premultiplied" { kf_refused("${name} needs straight or premultiplied")? }
+        launch.color = .Some(if value == "straight" { .Straight } else { .Premultiplied })
+    } else if name == "--key-fill-matte" {
+        kf_once(launch.matte.is_some(), name)?
+        launch.matte = .Some(kf_matte(value, name)?)
+    } else if name == "--key-fill-levels" {
+        kf_once(launch.levels.is_some(), name)?
+        launch.levels = .Some(kf_levels(value, name)?)
+    } else if name == "--key-fill-invert" {
+        kf_once(launch.invert.is_some(), name)?
+        if value != "matte" && value != "key" && value != "both" { kf_refused("${name} needs matte, key or both")? }
+        launch.invert = .Some((value != "key", value != "matte"))
+    } else {
+        kf_once(launch.kbps.is_some(), name)?
+        let kbps = std.num.parse_u64(value) ?? 0
+        if kbps < 50 || kbps > 200_000 { kf_refused("${name} must be 50 to 200000")? }
+        launch.kbps = .Some(kbps)
+    }
+}
+
+/// After every option is known. The grant never opens an input: a camera or
+/// network graphic still needs its own permission, which `prepare_key_fill`
+/// checks against the loaded project.
+priv fn check_key_fill_launch(launch: KeyFillLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    if launch == (KeyFillLaunch {}) { return }
+    if launch.input.is_none() || launch.fill.is_none() || launch.key.is_none() {
+        kf_refused("a key/fill output needs --key-fill-input, --key-fill-fill and --key-fill-key")?
+    }
+    let .Some(config) = native else {
+        fail freemix.daemon_arguments.ArgError { message: "--key-fill-input requires --native-media" }
+    }
+    if launch.fill == launch.key { kf_refused("the fill and key must go to different places")? }
+    for place in [launch.fill.clone(), launch.key.clone()] {
+        if place is .Some(.Stream(id)) && config.stream_targets.contains(id) {
+            kf_refused("stream target ${id} cannot serve both --allow-stream and the key/fill output")?
+        }
+    }
+    let plain = launch.matte is .None | .Some(.Alpha)
+    if plain && (launch.levels.is_some() || (launch.invert is .Some(what) && what.0)) {
+        kf_refused("matte levels and inversion need --key-fill-matte luma, ID:luma or ID:alpha")?
+    }
+    if launch.matte is .Some(.Other { input, .. }) && launch.input == .Some(input) {
+        kf_refused("the graphic is its own matte; use --key-fill-matte alpha or luma")?
+    }
+}
+
+priv fn kf_look(launch: KeyFillLaunch) -> freemix.live_video.KeyFillLook {
+    let levels = freemix.live_video.KeyFillLevels {}
+    if launch.levels is .Some((low, high, softness)) {
+        levels.low = low
+        levels.high = high
+        levels.softness = softness
+    }
+    let look = freemix.live_video.KeyFillLook { color: launch.color ?? .Straight }
+    if launch.invert is .Some((matte, key)) {
+        levels.invert = matte
+        look.invert_key = key
+    }
+    look.matte = match launch.matte ?? .Alpha {
+        .Alpha => .Alpha,
+        .Luma => .Luma(levels),
+        .Other { input, alpha } => .External {
+            input: freemix.types.InputId { value: input }, channel: if alpha { .Alpha } else { .Luma }, levels,
+        },
+    }
+    look
+}
