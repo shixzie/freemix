@@ -2,7 +2,8 @@ namespace freemix_capture_node
 
 // Thin composition root for `freemix-capture-node`: parse process arguments,
 // provide the deterministic IoRig + TelemetryRig layers, dispatch through the
-// library, and print diagnostics with the captured exit status.
+// library, and print diagnostics with the captured exit status. `relay` and
+// `relay-sources` use real devices and the studio's relay port instead.
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let argv = std.os.args()
@@ -11,6 +12,27 @@ pub fn main() -> u8 needs { std.sys.Host } {
     while i < argv.len() {
         args.push(argv[i].clone())
         i += 1u64
+    }
+    match (try freemix.capture_node.parse_relay_host(args)) {
+        .Ok(.None) => ()
+        .Ok(.Some(command)) => {
+            let code = provide { std.os.Libc, std.sys.ProcSys, ScreenSys } {
+                provide { freemix.process.Processes.Posix, ScreenAccess.Mac, freemix.capture_node.RelaySeal.Nothing } {
+                    provide { freemix.capture_node.RelayLink.Tcp } {
+                        match command {
+                            .Sources { camera_helper, screen_helper, request } => relay_sources(camera_helper, screen_helper, request)
+                            .Run { options } => relay_run(options)
+                        }
+                    }
+                }
+            }
+            return code
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error: ${freemix.capture_node.ArgsError.message(error)}")
+            std.sys.Stdio.eprintln("run `freemix-capture-node help` for usage")
+            return 2u8
+        }
     }
     let parsed = try freemix.capture_node.parse_args(args)
     let command = match parsed {
@@ -22,6 +44,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 2u8
         }
     }
+    let help = command is .Help
     let outcome = provide { freemix.io.IoRig, freemix.observability.TelemetryRig } {
         freemix.capture_node.execute_command(command, "macos", 256u64, 0u64)
     }
@@ -32,7 +55,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         .None => {
             if outcome.output.len() > 0u64 {
-                let text = if outcome.output.ends_with("\n") {
+                let text = if help {
+                    "${outcome.output}\n\n${freemix.capture_node.RELAY_HOST_HELP}\n"
+                } else if outcome.output.ends_with("\n") {
                     outcome.output.clone()
                 } else {
                     "${outcome.output}\n"

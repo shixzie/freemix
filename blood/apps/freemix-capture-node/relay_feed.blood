@@ -1,0 +1,228 @@
+namespace freemix_capture_node
+
+// One running helper child and what it feeds. Reads never wait and never go
+// past the current record, and nothing is reserved before its size is known
+// to match the stream.
+
+@derive(Copy, Eq, Show)
+priv enum FeedKind { Camera, Microphone, Screen, Desktop }
+
+@derive(Copy, Eq)
+priv enum FeedStage { Magic, Header, Body }
+
+priv const FRAME_HEADER: u64 = 4 + freemix.io.MAC_FRAME_METADATA_BYTES
+priv const BLOCK_HEADER: u64 = 4 + freemix.io.MAC_AUDIO_BLOCK_METADATA_BYTES
+priv const DESKTOP_BYTES: u64 = 38_400
+
+priv struct Feed {
+    stream: u64
+    kind: FeedKind
+    args: Vec<str>
+    width: u64 = 0
+    height: u64 = 0
+    child: Option<u64> = .None
+    /// When to start it, or start it again.
+    due_ms: u64 = 0
+    heard_ms: u64 = 0
+    records: u64 = 0
+    stage: FeedStage = .Magic
+    bytes: Vec<u8> = []
+    filled: u64 = 0
+    moved: bool = false
+    frames: freemix.io.MacFrameReader
+    blocks: freemix.io.MacAudioBlockReader
+    /// The latest picture time, or where the next desktop sample belongs.
+    clock_ns: i64 = 0
+}
+
+priv fn feed_expect(mut f: Feed, stage: FeedStage, n: u64) {
+    f.stage = stage
+    f.bytes = Vec.zeroed_u8(n)
+    f.filled = 0
+}
+
+priv fn feed_new(stream: u64, kind: FeedKind, args: Vec<str>, format: Option<freemix.io.CaptureFormat>,
+    sound: Option<freemix.capture_node.RelaySound>) -> Feed {
+    let size: Option<freemix.io.MacDimensions> = if format is .Some(f) {
+        .Some(freemix.io.MacDimensions { width: f.width, height: f.height })
+    } else { .None }
+    let audio: Option<freemix.io.MacAudioFormat> = if sound is .Some(s) {
+        .Some(freemix.io.MacAudioFormat { sample_rate: s.sample_rate, channels: s.channels })
+    } else { .None }
+    Feed {
+        stream, kind, args: args.clone(),
+        width: if format is .Some(f) { f.width } else { 0 }, height: if format is .Some(f) { f.height } else { 0 },
+        frames: freemix.io.MacFrameReader.new(stream, size), blocks: freemix.io.MacAudioBlockReader.new(stream, audio),
+    }
+}
+
+priv fn feed_open(mut f: Feed, program: HostProgram, now_ms: u64)
+    needs { std.sys.Fs, freemix.process.Processes } fails { HostFault } {
+    f.child = .Some(host_spawn(program, f.args)?)
+    f.heard_ms = now_ms
+    f.records = 0
+    f.frames = freemix.io.MacFrameReader.new(f.stream, f.frames.expected)
+    f.blocks = freemix.io.MacAudioBlockReader.new(f.stream, f.blocks.expected_format)
+    match f.kind {
+        .Camera | .Microphone => feed_expect(mut f, .Magic, 8),
+        .Screen => feed_expect(mut f, .Body, f.width * f.height * 4),
+        .Desktop => feed_expect(mut f, .Body, DESKTOP_BYTES),
+    }
+}
+
+/// Whether the expected bytes are complete.
+priv fn feed_fill(mut f: Feed, child: u64) -> bool needs { freemix.process.Processes } fails { HostFault } {
+    for _ in 0..64 {
+        if f.filled == f.bytes.len() { return true }
+        let got = freemix.process.Processes.read(child, .Stdout, mut f.bytes[f.filled..]) catch { _ => fail HostFault.Transport }
+        match got {
+            .Moved { bytes } => {
+                f.filled += bytes
+                f.moved = true
+            }
+            .Blocked => return false,
+            .Closed => fail HostFault.Transport,
+        }
+    }
+    f.filled == f.bytes.len()
+}
+
+priv fn feed_magic(mut f: Feed, magic: [u8; 8], next: u64) fails { HostFault } {
+    for i in 0..8 { if f.bytes[i] != magic[i] { fail HostFault.Protocol } }
+    feed_expect(mut f, .Header, next)
+}
+
+/// Makes room for a whole record behind its header.
+priv fn feed_body(mut f: Feed, extra: u64) {
+    let head = std.mem.take(mut f.bytes)
+    feed_expect(mut f, .Body, head.len() + extra)
+    for i in 0..head.len() { f.bytes[i] = head[i] }
+    f.filled = head.len()
+}
+
+priv fn feed_heard(mut f: Feed, now_ns: u64) {
+    f.heard_ms = now_ns / 1_000_000
+    f.records += 1
+}
+
+priv fn feed_accepted(r: freemix.capture_node.RelayOffered) fails { HostFault } {
+    // A stream that just closed reports that with its own event.
+    if r == .Refused { fail HostFault.Protocol }
+}
+
+priv fn feed_camera(mut f: Feed, child: u64, mut node: freemix.capture_node.RelayNode, now_ns: u64)
+    needs { freemix.process.Processes } fails { HostFault } {
+    for _ in 0..3 {
+        if !feed_fill(mut f, child)? { return }
+        match f.stage {
+            .Magic => feed_magic(mut f, freemix.io.MAC_CAPTURE_MAGIC, FRAME_HEADER)?,
+            .Header => {
+                let m = freemix.io.mac_frame_header(f.bytes) catch { _ => fail HostFault.Protocol }
+                if m.width != f.width || m.height != f.height || m.stride > m.width * 4 + 4_096 { fail HostFault.Protocol }
+                feed_body(mut f, m.payload_len)
+            }
+            .Body => {
+                let record = f.frames.read_frame(f.bytes) catch { _ => fail HostFault.Protocol }
+                feed_expect(mut f, .Header, FRAME_HEADER)
+                let row = record.metadata.width * 4
+                let stride = record.metadata.stride
+                let pixels = std.mem.take(mut record.payload)
+                if stride != row {
+                    let packed: Vec<u8> = Vec.with_capacity(row * record.metadata.height)
+                    for y in 0..record.metadata.height { packed.push_bytes(pixels[y * stride..y * stride + row]) }
+                    pixels = move packed
+                }
+                feed_heard(mut f, now_ns)
+                feed_accepted(node.picture(f.stream, f.frames.previous_pts_nanos ?? 0, now_ns, move pixels))?
+                return
+            }
+        }
+    }
+}
+
+/// Sends interleaved samples in blocks the relay takes.
+priv fn feed_samples(stream: u64, mut node: freemix.capture_node.RelayNode, payload: [u8], rate: u64, channels: u64,
+    pts_ns: i64, now_ns: u64) fails { HostFault } {
+    let frames = payload.len() / (channels * 4)
+    let at: u64 = 0
+    while at < frames {
+        let n = std.num.min<u64>(frames - at, freemix.capture_node.RELAY_BLOCK_FRAMES)
+        let samples: Vec<f32> = Vec.with_capacity(n * channels)
+        for i in 0..n * channels {
+            samples.push(std.f32.from_bits(std.bytes.load_u32_le(payload, (at * channels + i) * 4)))
+        }
+        let pts = pts_ns.saturating_add((at * 1_000_000_000 / rate).to_i64())
+        feed_accepted(node.sound(stream, pts, now_ns, samples))?
+        at += n
+    }
+}
+
+priv fn feed_microphone(mut f: Feed, child: u64, mut node: freemix.capture_node.RelayNode, now_ns: u64)
+    needs { freemix.process.Processes } fails { HostFault } {
+    for _ in 0..32 {
+        if !feed_fill(mut f, child)? { return }
+        match f.stage {
+            .Magic => feed_magic(mut f, freemix.io.MAC_AUDIO_CAPTURE_MAGIC, BLOCK_HEADER)?,
+            .Header => {
+                let m = freemix.io.mac_decode_audio_block_metadata(f.bytes[4..]) catch { _ => fail HostFault.Protocol }
+                let n = std.bytes.load_u32_le(f.bytes, 0).to_u64()
+                if n != freemix.io.MAC_AUDIO_BLOCK_METADATA_BYTES + m.payload_len { fail HostFault.Protocol }
+                feed_body(mut f, m.payload_len)
+            }
+            .Body => {
+                let block = f.blocks.read_block(f.bytes) catch { _ => fail HostFault.Protocol }
+                feed_expect(mut f, .Header, BLOCK_HEADER)
+                feed_heard(mut f, now_ns)
+                feed_samples(f.stream, mut node, block.payload, block.metadata.sample_rate, block.metadata.channels,
+                    f.blocks.previous_pts_nanos ?? 0, now_ns)?
+            }
+        }
+    }
+}
+
+/// Raw pictures carry no time, so they get the time they arrive.
+priv fn feed_screen(mut f: Feed, child: u64, mut node: freemix.capture_node.RelayNode, now_ns: u64)
+    needs { freemix.process.Processes } fails { HostFault } {
+    if !feed_fill(mut f, child)? { return }
+    let pixels = std.mem.take(mut f.bytes)
+    feed_expect(mut f, .Body, pixels.len())
+    feed_heard(mut f, now_ns)
+    f.clock_ns = std.num.max<i64>(f.clock_ns + 1, now_ns.to_i64())
+    feed_accepted(node.picture(f.stream, f.clock_ns, now_ns, move pixels))?
+}
+
+/// Raw 48 kHz stereo carries no time either. Its clock counts samples, and
+/// starts again from the arrival time after a gap.
+priv fn feed_desktop(mut f: Feed, child: u64, mut node: freemix.capture_node.RelayNode, now_ns: u64)
+    needs { freemix.process.Processes } fails { HostFault } {
+    let _ = feed_fill(mut f, child)?
+    let whole = f.filled / 8 * 8
+    if whole == 0 { return }
+    let long = (whole / 8 * 1_000_000_000 / 48_000).to_i64()
+    let arrived = std.num.max<i64>(0, now_ns.to_i64() - long)
+    if arrived > f.clock_ns + 100_000_000 { f.clock_ns = arrived }
+    let payload = f.bytes[0..whole].to_vec()
+    let rest = f.bytes[whole..f.filled].to_vec()
+    for i in 0..rest.len() { f.bytes[i] = rest[i] }
+    f.filled = rest.len()
+    feed_heard(mut f, now_ns)
+    let pts = f.clock_ns
+    f.clock_ns = pts + long
+    feed_samples(f.stream, mut node, payload, 48_000, 2, pts, now_ns)?
+}
+
+priv fn feed_read(mut f: Feed, child: u64, mut node: freemix.capture_node.RelayNode, now_ns: u64)
+    needs { freemix.process.Processes } fails { HostFault } {
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail HostFault.Transport }
+    if status.phase is .Exited { .. } { fail HostFault.Transport }
+    match f.kind {
+        .Camera => feed_camera(mut f, child, mut node, now_ns)?,
+        .Microphone => feed_microphone(mut f, child, mut node, now_ns)?,
+        .Screen => feed_screen(mut f, child, mut node, now_ns)?,
+        .Desktop => feed_desktop(mut f, child, mut node, now_ns)?,
+    }
+    // An application that plays nothing may send nothing.
+    if f.kind == .Desktop { return }
+    let patience: u64 = if f.records == 0 { 12_000 } else { 3_000 }
+    if (now_ns / 1_000_000).saturating_sub(f.heard_ms) >= patience { fail HostFault.Timeout }
+}

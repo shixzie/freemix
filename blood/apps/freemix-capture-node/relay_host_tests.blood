@@ -1,0 +1,367 @@
+namespace freemix_capture_node
+
+// Helpers are scripted answers, the network is byte vectors and files are in
+// memory. Nothing starts a process or reaches a device, socket or disk.
+
+priv struct ToolChild { args: Vec<str>, out: Vec<u8>, exited: bool, gone: bool = false }
+
+priv service ToolBench {
+    fn permission(p: freemix.io.MacHelperPermission)
+    /// The first arguments of every helper started, in order.
+    fn started() -> Vec<str>
+    fn live() -> u64
+    fn quit(verb: str)
+}
+
+priv fn tool_answer(args: Vec<str>, p: freemix.io.MacHelperPermission) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    let done = false
+    let made = try {
+        match args[0] {
+            "discover" => {
+                done = true
+                out = freemix.io.mac_encode_discovery(freemix.io.MacHelperDiscovery {
+                    permission: p, devices: if p != .Granted { [] } else { [freemix.io.MacHelperDevice {
+                        id: "Cam-1", name: "Desk camera",
+                        formats: [freemix.io.MacHelperFormat { width: 16, height: 16, rate_num: 30, rate_den: 1 }],
+                    }] },
+                })?
+            }
+            "discover-audio" => {
+                done = true
+                out = freemix.io.mac_encode_audio_discovery(freemix.io.MacAudioDiscovery {
+                    permission: p, devices: if p != .Granted { [] } else { [freemix.io.MacAudioDevice {
+                        id: "Mic-1", name: "Desk mic", formats: [freemix.io.MacAudioFormat { sample_rate: 48_000, channels: 2 }],
+                    }] },
+                })?
+            }
+            "list" => {
+                done = true
+                out.push_bytes(b"S\t0\t1\t0\t0\t16\t16\tDisplay 1\nW\t77\t900\t-5\t0\t20\t16\tEditor\tSecret plan\nEND\n")
+            }
+            "capture" => {
+                if args[1] == "display" {
+                    for _ in 0..256 { out.push_bytes([1u8, 2, 3, 0]) }
+                } else {
+                    // Rows with four bytes of padding.
+                    out.push_bytes(freemix.io.MAC_CAPTURE_MAGIC)
+                    let rows: Vec<u8> = []
+                    for _ in 0..16 {
+                        for _ in 0..16 { rows.push_bytes([20u8, 40, 60, 255]) }
+                        rows.push_bytes([9u8, 9, 9, 9])
+                    }
+                    out.push_bytes(freemix.io.mac_encode_frame_record(freemix.io.MacFrameMetadata {
+                        sequence: 0, native_dropped_total: 0, pts_value: 30, pts_timescale: 30, duration_value: 1,
+                        duration_timescale: 30, width: 16, height: 16, stride: 68, payload_len: 1_088, primaries: 1, transfer: 1,
+                    }, rows)?)
+                }
+            }
+            "capture-audio" => {
+                out.push_bytes(freemix.io.MAC_AUDIO_CAPTURE_MAGIC)
+                let sound: Vec<u8> = []
+                for _ in 0..12_000 { sound.push_u32_le(0.25f32.to_bits()) }
+                out.push_bytes(freemix.io.mac_encode_audio_block_record(freemix.io.MacAudioBlockMetadata {
+                    sequence: 0, native_dropped_total: 0, pts_value: 48_000, pts_timescale: 48_000, sample_rate: 48_000,
+                    channels: 2, sample_count: 6_000, payload_len: 48_000,
+                }, sound)?)
+            }
+            _ => {
+                for _ in 0..1_600 { out.push_u32_le(0.5f32.to_bits()) }
+                out.push_bytes([1u8, 2, 3])
+            }
+        }
+    }
+    assert made.is_ok()
+    (out, done)
+}
+
+priv layer ToolBench.Memory: freemix.process.Processes, ToolBench {
+    let rows: std.sync.Mutex<Vec<ToolChild>> = std.sync.Mutex.new([])
+    let allowed: std.sync.Mutex<freemix.io.MacHelperPermission> = std.sync.Mutex.new(freemix.io.MacHelperPermission.Granted)
+    fn permission(p: freemix.io.MacHelperPermission) { allowed.with { mut a => a = p } }
+    fn started() -> Vec<str> {
+        rows.with { list =>
+            let out: Vec<str> = []
+            for c in list { out.push(if c.args.len() > 1 { "${c.args[0]} ${c.args[1]}" } else { c.args[0].clone() }) }
+            out
+        }
+    }
+    fn live() -> u64 {
+        rows.with { list =>
+            let n: u64 = 0
+            for c in list { if !c.gone { n += 1 } }
+            n
+        }
+    }
+    fn quit(verb: str) { rows.with { mut list => for c in mut list { if c.args[0] == verb { c.exited = true } } } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        assert spec.env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
+        let p = allowed.with { a => a }
+        let (out, exited) = tool_answer(spec.args, p)
+        rows.with { mut list =>
+            list.push(ToolChild { args: spec.args.clone(), out: out.clone(), exited })
+            list.len()
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        // Short reads split every header and record.
+        let room = std.num.min<u64>(into.len(), 509)
+        let (bytes, ended) = rows.with { mut list =>
+            let n = std.num.min<u64>(room, list[id - 1].out.len())
+            let data = list[id - 1].out[0..n].to_vec()
+            list[id - 1].out.consume(n)
+            (data, list[id - 1].exited)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if ended { .Closed } else { .Blocked }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exited = rows.with { list => list[id - 1].exited }
+        freemix.process.ProcStatus {
+            id, pid: 123, phase: if exited { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { rows.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { rows.with { mut list => list[id - 1].gone = true } }
+    fn abort(id: u64) { rows.with { mut list => list[id - 1].gone = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv layer FixedAccess(on: bool): ScreenAccess { fn allowed() -> bool { on } }
+
+/// One connection: end 2 is the node's, end 3 the studio's.
+priv struct BenchLine { up: Vec<u8> = [], down: Vec<u8> = [], dialed: bool = false, taken: bool = false }
+
+priv layer BenchLink: freemix.capture_node.RelayLink {
+    let line: std.sync.Mutex<BenchLine> = std.sync.Mutex.new(BenchLine {})
+    fn dial(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 {
+        line.with { mut l =>
+            l.dialed = true
+            2
+        }
+    }
+    fn ready(_id: u64) -> Option<freemix.capture_node.RelayTrust> { .Some(.Loopback) }
+    fn listen(_endpoint: freemix.capture_node.BrokerEndpoint) -> u64 { 1 }
+    fn port(_listener: u64) -> u16 { 9_480u16 }
+    fn accept(_listener: u64) -> Option<freemix.capture_node.RelayArrival> {
+        line.with { mut l =>
+            if !l.dialed || l.taken { return Option<freemix.capture_node.RelayArrival>.None }
+            l.taken = true
+            Option.Some(freemix.capture_node.RelayArrival { id: 3, trust: .Loopback })
+        }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 {
+        let data = bytes.to_vec()
+        line.with { mut l => if id == 2 { l.up.push_bytes(data) } else { l.down.push_bytes(data) } }
+        data.len()
+    }
+    fn recv(id: u64, max_bytes: u64) -> freemix.capture_node.RelayRead {
+        line.with { mut l =>
+            let n = std.num.min<u64>(max_bytes, if id == 2 { l.down.len() } else { l.up.len() })
+            if n == 0 { return freemix.capture_node.RelayRead.Idle }
+            let bytes: Vec<u8> = []
+            if id == 2 {
+                bytes = l.down[0..n].to_vec()
+                l.down.consume(n)
+            } else {
+                bytes = l.up[0..n].to_vec()
+                l.up.consume(n)
+            }
+            freemix.capture_node.RelayRead.Data { bytes }
+        }
+    }
+    fn close(_id: u64) {}
+}
+
+priv const BENCH_TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+priv fn bench_grants() -> Vec<freemix.capture_node.RelayGrant> {
+    let .Some(token) = freemix.capture_node.RelayToken.of(BENCH_TOKEN) else { return [] }
+    [freemix.capture_node.RelayGrant { node_id: "edit", token, sources: [.Camera, .Screen] }]
+}
+
+priv fn bench_args() -> Vec<str> {
+    ["relay", "--studio", "127.0.0.1:9480", "--trust-loopback", "--node-id=edit", "--token-file", "token",
+        "--camera-helper", "/opt/cam", "--camera", "av:video:uid:Cam-1", "--microphone", "av:audio:uid:Mic-1",
+        "--screen-helper", "/opt/screen", "--screen", "0", "--desktop-sound"]
+}
+
+priv fn bench_host() -> RelayHost needs { std.sys.Fs }
+    fails { std.sys.IoError, freemix.capture_node.ArgsError, freemix.capture_node.RelayFault } {
+    let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(bench_args())? else {
+        fail freemix.capture_node.RelayFault.Config
+    }
+    std.sys.Fs.write_atomic("token", b"0123456789abcdef0123456789abcdef\n")?
+    let .Some(token) = read_relay_token(options.token_file) else { fail freemix.capture_node.RelayFault.Denied }
+    std.sys.Fs.write_atomic("helper", b"fixture")?
+    let h = relay_host_new(options, token)?
+    h.camera = .Some(HostProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? })
+    h.screen = .Some(HostProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? })
+    h.node.start()
+    h
+}
+
+priv fn bench_desk() -> freemix.capture_node.RelayDesk
+    needs { freemix.capture_node.RelayLink } fails { freemix.capture_node.RelayFault } {
+    let d = freemix.capture_node.RelayDesk.new(freemix.capture_node.RelayDeskConfig {
+        listen: freemix.capture_node.BrokerEndpoint { host: "127.0.0.1", port: 9_480 },
+        engine: freemix.capture_node.EngineIdentity { engine_id: "studio", state_epoch: 1, log_id: "log" },
+    })?
+    let _ = d.open()?
+    d
+}
+
+priv fn bench_choice(key: str) -> freemix.capture_node.RelayChoice {
+    freemix.capture_node.RelayChoice {
+        node_id: "edit", key: key.clone(),
+        target: freemix.io.capture_target(16, 16, freemix.types.FrameRate { num: 30, den: 1 }),
+    }
+}
+
+/// Ten milliseconds a turn. Returns the time after.
+priv fn bench_run(mut h: RelayHost, mut d: freemix.capture_node.RelayDesk, from: u64, turns: u64) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, freemix.process.Processes, ScreenAccess, freemix.capture_node.RelayLink,
+        freemix.capture_node.RelayGate } {
+    for i in 0..turns {
+        let now = (from + i * 10) * 1_000_000
+        let _ = host_step(mut h, now)
+        d.pump(now)
+    }
+    from + turns * 10
+}
+
+test "relay app: options name every source and never repeat a value" {
+    let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(bench_args())? else { assert false; return }
+    assert options.studio.port == 9_480 && options.node_id == "edit" && options.node_name == "edit"
+    assert options.cameras.len() == 1 && options.screens == [0u64] && options.desktop_sound && options.screen_fps == 30
+    // Every other command still belongs to the ordinary parser.
+    assert freemix.capture_node.parse_relay_host(["serve", "--sim"])? is .None
+    assert freemix.capture_node.parse_relay_host(["help"])? is .None
+
+    // Trust is never assumed, and only loopback can be trusted.
+    let no_trust = bench_args()
+    let _ = no_trust.try_remove(3)
+    assert (try freemix.capture_node.parse_relay_host(no_trust)) is .Err(.MissingOption { option }) && option == "--trust-loopback"
+    for host in ["192.168.1.9:9480", "studio.example:9480", "0.0.0.0:9480"] {
+        let far = bench_args()
+        far[2] = host.clone()
+        assert (try freemix.capture_node.parse_relay_host(far)).is_err()
+    }
+    // A token on the command line is refused and not shown again.
+    for extra in ["--token=${BENCH_TOKEN}", BENCH_TOKEN] {
+        let args = bench_args()
+        args.push(extra.clone())
+        let .Err(error) = (try freemix.capture_node.parse_relay_host(args)) else { assert false; return }
+        assert !freemix.capture_node.ArgsError.message(error).contains(BENCH_TOKEN)
+    }
+    assert freemix.capture_node.relay_host_token(b"0123456789abcdef0123456789abcdef\r\n") == .Some(BENCH_TOKEN)
+    assert freemix.capture_node.relay_host_token(b"short\n").is_none()
+    assert freemix.capture_node.relay_host_token(b"0123456789abcdef 0123456789abcdef").is_none()
+    // A cut-off list is not a list.
+    assert freemix.capture_node.relay_screen_list(b"S\t0\t1\t0\t0\t16\t16\tDisplay 1\n").is_none()
+}
+
+test "relay app: the studio opens a camera and a screen and gets their pictures and sound" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(true), BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        let h = bench_host()?
+        let d = bench_desk()?
+        let now = bench_run(mut h, mut d, 0, 40)
+        // Offered, but nothing is captured before the studio asks.
+        assert ToolBench.started() == ["discover", "discover-audio", "list"].to_vec()
+        assert d.listings().len() == 2 && d.listings()[1].offer.key == "screen:0"
+        d.choose(1, bench_choice("av:video:uid:Cam-1"))?
+        d.choose(2, bench_choice("screen:0"))?
+        d.tally(2, false, true)
+        now = bench_run(mut h, mut d, now, 40)
+        let started = ToolBench.started()
+        for call in ["capture Cam-1", "capture-audio Mic-1", "capture display", "audio --display"] { assert started.contains(call) }
+        assert started.len() == 7
+        let camera: Vec<u8> = []
+        let screen: Vec<u8> = []
+        let spoken: u64 = 0
+        let played: u64 = 0
+        let blocks: Vec<i64> = []
+        for e in d.take_events() {
+            match e {
+                .Picture { input, frame } => if input == 1 {
+                    assert frame.pts_ns == 1_000_000_000
+                    camera = frame.data.clone()
+                } else { screen = frame.data.clone() }
+                .Sound { input, block } => if input == 1 {
+                    assert block.samples[0] == 0.25f32
+                    spoken += block.samples.len()
+                    blocks.push(block.pts_ns)
+                } else {
+                    assert block.samples[0] == 0.5f32
+                    played += block.samples.len()
+                }
+                _ => ()
+            }
+        }
+        // Padding is gone and the last pixel is right.
+        assert camera.len() == 1_024 && camera[1_020..1_024].to_vec() == [60u8, 40, 20, 255].to_vec()
+        assert screen.len() == 1_024 && screen[0..4].to_vec() == [3u8, 2, 1, 255].to_vec()
+        assert spoken == 12_000 && blocks == [1_000_000_000i64, 1_100_000_000]
+        assert played == 1_600
+
+        // Releasing the camera ends its two helpers only.
+        d.release(1)
+        now = bench_run(mut h, mut d, now, 5)
+        assert h.feeds.len() == 2 && h.feeds[0].stream == h.feeds[1].stream && ToolBench.live() == 2
+        host_finish(mut h, now * 1_000_000)
+        assert ToolBench.live() == 0
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("offering relay:edit:screen:0") && said.contains("screen:0 is on air")
+        assert !said.contains(BENCH_TOKEN) && !said.contains("Secret plan")
+    }
+}
+
+test "relay app: nothing is listed or captured without the system's permission" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(false), BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        ToolBench.permission(.PromptRequired)
+        let h = bench_host()?
+        let d = bench_desk()?
+        d.choose(1, bench_choice("av:video:uid:Cam-1"))?
+        d.choose(2, bench_choice("screen:0"))?
+        let _ = bench_run(mut h, mut d, 0, 700)
+        assert h.node.status().phase == .Live && d.listings().is_empty() && h.feeds.is_empty()
+        // No permission request, no desktop listing and no capture.
+        for call in ToolBench.started() { assert call == "discover" || call == "discover-audio" }
+        let refused = host_list_screens(HostProgram { path: "helper", stamp: std.sys.Fs.lstat("helper")? }, false)?
+        assert refused.contains("--request-permission") && !ToolBench.started().contains("list")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--request-permission")
+    }
+}
+
+test "relay app: a stopped helper is replaced and a changed one is not run" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, ToolBench.Memory, FixedAccess(true), BenchLink,
+        freemix.capture_node.RelayGate.Table(bench_grants()) } {
+        let h = bench_host()?
+        let d = bench_desk()?
+        d.choose(2, bench_choice("screen:0"))?
+        let now = bench_run(mut h, mut d, 0, 150)
+        assert d.report(2) is .Some(r) && r.live && r.opens == 1 && r.pictures == 1
+        // Sound comes back alone.
+        ToolBench.quit("audio")
+        now = bench_run(mut h, mut d, now, 130)
+        assert d.report(2) is .Some(r) && r.live && r.opens == 1 && r.sounds == 2
+        // Without a picture the studio asks again.
+        ToolBench.quit("capture")
+        now = bench_run(mut h, mut d, now, 150)
+        assert d.report(2) is .Some(r) && r.live && r.opens == 2 && r.pictures == 2
+        std.sys.Fs.write_atomic("helper", b"replacement")?
+        let before = ToolBench.started().len()
+        ToolBench.quit("capture")
+        now = bench_run(mut h, mut d, now, 400)
+        assert ToolBench.started().len() == before
+        assert d.report(2) is .Some(r) && r.pictures == 2
+        host_finish(mut h, now * 1_000_000)
+        assert ToolBench.live() == 0
+    }
+}

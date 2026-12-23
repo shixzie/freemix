@@ -1,0 +1,232 @@
+namespace freemix_capture_node
+
+// The two native capture helpers and the questions asked of them. A helper
+// runs only from a file checked at startup, with a fixed environment, and
+// none of its error output is shown.
+
+@derive(Copy, Eq, Show)
+priv enum HostFault {
+    /// The helper's file is not the one checked at startup.
+    Changed
+    Launch
+    /// It ended or closed its output.
+    Transport
+    Protocol
+    Timeout
+}
+
+priv fn host_fault(f: HostFault) -> str {
+    match f {
+        .Changed => "the helper file changed; restart to use the new one",
+        .Launch => "the helper could not be started",
+        .Transport => "the helper stopped",
+        .Protocol => "the helper sent invalid data",
+        .Timeout => "the helper stopped responding",
+    }
+}
+
+/// It only reads this process's own permission, from any thread.
+pub shareable extern service ScreenSys {
+    @target(os: "macos")
+    priv fn preflight() -> u8 = "CGPreflightScreenCaptureAccess";
+}
+
+/// Asks without ever showing a dialog.
+pub service ScreenAccess {
+    fn allowed() -> bool
+}
+
+pub layer ScreenAccess.Mac: ScreenAccess needs { ScreenSys } {
+    fn allowed() -> bool { if std.os.macos() { ScreenSys.preflight() != 0 } else { false } }
+}
+
+@derive(Eq)
+priv struct HostProgram { path: str, stamp: std.sys.Stat }
+
+/// Links are resolved once, here. Later only the resolved file is run.
+priv fn host_program(path: str) -> Option<HostProgram> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { _ => return .None }
+    let stamp = std.sys.Fs.lstat(real) catch { _ => return .None }
+    if !real.starts_with("/") || stamp.kind != .File || stamp.file_id().is_none() ||
+        stamp.mode & 0o111 == 0 || stamp.mode & 0o6022 != 0 { return .None }
+    .Some(HostProgram { path: real, stamp })
+}
+
+priv fn host_spawn(program: HostProgram, args: Vec<str>) -> u64
+    needs { std.sys.Fs, freemix.process.Processes } fails { HostFault } {
+    if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail HostFault.Changed }
+    freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.path.clone(), args: args.clone(), stdout: true, stderr_limit: 4096,
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+    }) catch { _ => fail HostFault.Launch }
+}
+
+/// Ends a child without waiting; `host_reap` collects it.
+priv fn host_retire(mut retiring: Vec<u64>, child: u64) needs { freemix.process.Processes } {
+    let _ = try freemix.process.Processes.close(child, .Stdout)
+    let _ = try freemix.process.Processes.stop(child, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 200 })
+    retiring.push(child)
+}
+
+priv fn host_reap(mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    let i: u64 = 0
+    while i < retiring.len() {
+        let child = retiring[i]
+        if (try freemix.process.Processes.poll_once(child)) is .Ok(status) {
+            if !(status.phase is .Exited { .. }) {
+                i += 1
+                continue
+            }
+            let _ = try freemix.process.Processes.release(child)
+        }
+        let _ = retiring.try_remove(i)
+    }
+}
+
+/// One question whose whole answer is the helper's output.
+priv struct HostProbe {
+    child: Option<u64> = .None
+    bytes: Vec<u8> = []
+    filled: u64 = 0
+    deadline: u64 = 0
+    due: u64 = 0
+}
+
+priv fn host_forget(mut p: HostProbe, mut retiring: Vec<u64>, due: u64) needs { freemix.process.Processes } {
+    if p.child.take() is .Some(child) { host_retire(mut retiring, child) }
+    p.bytes = []
+    p.filled = 0
+    p.due = due
+}
+
+/// The answer once complete. After a fault call `host_forget`.
+priv fn host_ask(mut p: HostProbe, program: HostProgram, verb: str, wait_ms: u64, now: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs, freemix.process.Processes } fails { HostFault } {
+    if p.child.is_none() {
+        if now < p.due { return .None }
+        p.child = .Some(host_spawn(program, [verb.clone()])?)
+        p.deadline = now.saturating_add(wait_ms)
+        p.bytes = Vec.zeroed_u8(freemix.io.MAC_MAX_DISCOVERY_BYTES + 1)
+        p.filled = 0
+    }
+    let .Some(child) = p.child else { return .None }
+    if now >= p.deadline { fail HostFault.Timeout }
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail HostFault.Transport }
+    if status.phase is .Exited { exit } && !(exit is .Code { code: 0 }) { fail HostFault.Transport }
+    for _ in 0..64 {
+        if p.filled == p.bytes.len() { fail HostFault.Protocol }
+        let got = freemix.process.Processes.read(child, .Stdout, mut p.bytes[p.filled..]) catch { _ => fail HostFault.Transport }
+        match got {
+            .Moved { bytes } => p.filled += bytes,
+            .Blocked => return .None,
+            .Closed => {
+                if !(status.phase is .Exited { .. }) { return .None }
+                let _ = try freemix.process.Processes.release(child)
+                p.child = .None
+                let answer = p.bytes[0..p.filled].to_vec()
+                p.bytes = []
+                p.filled = 0
+                return .Some(answer)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- relay-sources
+
+priv fn host_ask_now(program: HostProgram, verb: str, wait_ms: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { HostFault } {
+    let p = HostProbe {}
+    loop {
+        let got = try host_ask(mut p, program, verb, wait_ms, std.sys.Clock.now() / 1_000_000)
+        match got {
+            .Ok(.Some(answer)) => return answer,
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(10)),
+            .Err(fault) => {
+                if p.child.take() is .Some(child) { let _ = try freemix.process.Processes.abort(child) }
+                fail fault
+            }
+        }
+    }
+}
+
+priv fn host_words(p: freemix.io.MacHelperPermission) -> str {
+    match p {
+        .Granted => "allowed",
+        .PromptRequired => "not asked yet; run again with --request-permission",
+        .Denied => "denied; allow it in System Settings, Privacy & Security",
+        .Restricted => "restricted by this Mac's administrator",
+    }
+}
+
+priv fn host_list_cameras(program: HostProgram, request: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { HostFault } {
+    if request {
+        // Refusals show up in the listings below.
+        let _ = try host_ask_now(program, "request-permission", 120_000)
+        let _ = try host_ask_now(program, "request-audio-permission", 120_000)
+    }
+    let out = ""
+    let video = freemix.io.mac_parse_discovery(host_ask_now(program, "discover", 10_000)?) catch { _ => fail HostFault.Protocol }
+    let cameras = freemix.io.mac_video_inventory(video) catch { _ => fail HostFault.Protocol }
+    out.push("cameras: ${host_words(video.permission)}\n")
+    for d in cameras {
+        out.push("  --camera ${d.info.stable_key}  ${freemix.capture_node.cn_encode_report_field(d.info.name)}\n")
+        for f in d.info.formats { out.push("      ${f.width}x${f.height}@${f.rate.num}/${f.rate.den}\n") }
+    }
+    let audio = freemix.io.mac_parse_audio_discovery(host_ask_now(program, "discover-audio", 10_000)?) catch { _ => fail HostFault.Protocol }
+    let microphones = freemix.io.mac_audio_inventory(audio) catch { _ => fail HostFault.Protocol }
+    out.push("microphones: ${host_words(audio.permission)}\n")
+    for i in 0..microphones.len() {
+        if microphones[i].format is .Some(f) {
+            let name = freemix.capture_node.cn_encode_report_field(audio.devices[i].name)
+            out.push("  --microphone ${microphones[i].key}  ${name}  ${f.sample_rate} Hz, ${f.channels} channels\n")
+        }
+    }
+    out
+}
+
+priv fn host_list_screens(program: HostProgram, request: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes, ScreenAccess } fails { HostFault } {
+    // Listing the desktop makes macOS ask, so it waits for --request-permission.
+    if !request && !ScreenAccess.allowed() {
+        return "screens: not allowed; run again with --request-permission, or allow it in System Settings\n"
+    }
+    let answer = host_ask_now(program, "list", if request { 120_000 } else { 15_000 })?
+    let .Some(rows) = freemix.capture_node.relay_screen_list(answer) else { fail HostFault.Protocol }
+    let out = "screens and windows:\n"
+    for r in rows {
+        let name = freemix.capture_node.cn_encode_report_field(r.name)
+        let title = freemix.capture_node.cn_encode_report_field(r.title)
+        out.push("  --${if r.window { "window" } else { "screen" }} ${r.id}  ${r.width}x${r.height}  ${name}  ${title}\n")
+    }
+    out
+}
+
+priv fn relay_sources(camera: Option<str>, screen: Option<str>, request: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, freemix.process.Processes, ScreenAccess } {
+    let code: u8 = 0
+    for screens in [false, true] {
+        let chosen: Option<str> = if screens { screen.clone() } else { camera.clone() }
+        let .Some(path) = chosen else { continue }
+        let kind = if screens { "screen" } else { "camera" }
+        let .Some(program) = host_program(path) else {
+            std.sys.Stdio.eprintln("error: the ${kind} helper must be an executable file that other users cannot change")
+            return 2
+        }
+        let listed = if screens { try host_list_screens(program, request) } else { try host_list_cameras(program, request) }
+        match listed {
+            .Ok(text) => {
+                let bytes = std.bytes.of_str(text)
+                if (try std.sys.Stdio.write_out(bytes.view_of())).is_err() { return 1 }
+            }
+            .Err(fault) => {
+                let hint = if screens { " (screen recording may be denied in System Settings)" } else { "" }
+                std.sys.Stdio.eprintln("error: ${kind} helper: ${host_fault(fault)}${hint}")
+                code = 1
+            }
+        }
+    }
+    code
+}
