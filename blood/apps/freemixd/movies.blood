@@ -71,7 +71,9 @@ priv fn reload_movie(
     let spec = movie_spec(binding, next, settings, pause) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
     let frame = next.position().value.saturating_sub(next.trim_in)
     let at = source_ms(frame, next.source_rate) catch { _ => fail freemix.live_source.SourceError.InvalidSpec }
+    spec.audio_channels = feed.sound.want
     freemix.live_source.Sources.reconfigure(feed.handle, spec, 0, at)?
+    feed.sound.now = feed.sound.want
     feed.cue = slot.cue_generation
     feed.loops = next.loop_count()
     feed.speed = spec.speed_basis_points

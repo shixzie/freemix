@@ -1,0 +1,44 @@
+namespace freemixd_main
+
+// Use the production gather and render order with a scripted decoder. This
+// also catches an accidental return to the stereo-only block.audio path.
+test "discrete driver: a live movie and an alias share one multichannel read across a roster edit" {
+    provide { ReelHost, freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off } {
+        provide { freemix.live_source.Sources.Ffmpeg } {
+            let p = reel_project()?
+            let show = freemix.engine.from_project(p)?
+            let live = test_roster(p)?
+            show.inputs[0].source = .Media { asset_uri: "asset://6.mkv" }
+            show.inputs[0].playback = .Some(freemix.model.MediaPlaybackSettings {})
+            reel_movie(mut live, mut show, p, freemix.model.MediaPlaybackSettings {})?
+            reel_map(mut show, 0, 6, 4, 5)?
+            add_alias(mut show, 30, 1)
+            reel_map(mut show, row_at(show, 30), 4, 2, 3)?
+            let id = live.feeds[0].handle
+            for n in 1..=3 {
+                show.current_frame = n
+                if n == 3 { add_alias(mut show, 31, 1) }
+                for i in 0..60 {
+                    if i % 2 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                    freemix.live_source.Sources.poll(0)
+                }
+                let (count, blocks, _) = gather_sources(mut live, show, p, n * 33)
+                assert count == REEL_TICK && live.feeds.len() == 1 && live.feeds[0].handle == id
+                if n > 1 {
+                    assert blocks.len() == 1 && blocks[0].channels == 6 && blocks[0].samples.len() == count * 6
+                    let .Some(a) = live.audio else { assert false; return }
+                    let first = a.source_samples(show, aid(1), blocks)?
+                    let second = a.source_samples(show, aid(30), blocks)?
+                    for i in [0u64, 75, 1599] {
+                        assert first[i * 2] == blocks[0].samples[i * 6 + 4] && first[i * 2 + 1] == blocks[0].samples[i * 6 + 5]
+                        assert second[i * 2] == blocks[0].samples[i * 6 + 2] && second[i * 2 + 1] == blocks[0].samples[i * 6 + 3]
+                    }
+                    assert first[1] != second[1]
+                }
+                advance_media(mut live, show, p, blocks)
+                assert live.meters.error.is_none() && live.meters.samples_processed == count * n
+            }
+            close_feed(mut live.feeds[0])
+        }
+    }
+}

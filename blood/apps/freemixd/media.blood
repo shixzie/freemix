@@ -137,16 +137,17 @@ priv fn render_audio(
 ) fails { freemix.live_audio.RenderError } {
     let mixer = match live.audio.take() {
         .Some(current) => current,
-        .None => freemix.live_audio.LiveAudio.new(project, show)?,
+        .None => freemix.live_audio.LiveAudio.new_patched(project, show, sound_patches(show, live.feeds))?,
     }
     // Preserve delay lines, meters and filters across ordinary commands.
     // Only a structural edit requires rebuilding the strip graph.
     let report = try {
+        if !live.native { mixer.reconcile_patches(sound_patches(show, live.feeds))? }
         mixer.reconcile_outputs(project)?
         mixer.render_with_stingers(show, sources, live.stingers.tracks)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
-            mixer = mixer.rebuild(project, show)?
+            mixer = mixer.rebuild_patched(project, show, sound_patches(show, live.feeds))?
             mixer.render_with_stingers(show, sources, live.stingers.tracks)?
         },
         error => fail error,

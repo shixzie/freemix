@@ -134,7 +134,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     let project = core.project_template
     live.native = true
     live.disk.thresholds = remaining_thresholds(std.sys.Env.var("FREEMIXD_RECORDER_REMAINING_MINUTES"))
-    live.audio = .Some(freemix.live_audio.LiveAudio.new(project, prepared) catch {
+    live.audio = .Some(freemix.live_audio.LiveAudio.new_patched(project, prepared, sound_patches(prepared, live.feeds)) catch {
         error => fail MediaError { message: "audio graph: ${std.text.show(error)}" }
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
@@ -339,9 +339,7 @@ priv fn receive(
             block.image.take() is .Some(first) { put_picture(mut frames, id.value, move first) }
         return
     }
-    if block.audio.take() is .Some(data) {
-        audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })
-    }
+    if feed_sound(mut feed, mut block) is .Some(sound) { audio.push(move sound) }
     if !feed.video || freezes_slot(show, input) { return }
     if block.image.take() is .Some(picture) {
         deliver_picture(mut feed.queue, mut frames, input, move picture)?
@@ -359,7 +357,20 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
     // Replay borrows pre-fader strips before render_audio. Give it the
     // current roster, including generation changes that preserve ID/order.
     if live.audio is .Some(previous) && !previous.matches_inputs(show) {
-        if (try previous.rebuild(project, show)) is .Ok(next) { live.audio = .Some(move next) }
+        live.audio = match (try previous.rebuild_patched(project, show, sound_patches(show, live.feeds))) {
+            .Ok(next) => .Some(move next),
+            .Err(_) => .None,
+        }
+    }
+    if live.audio.is_none() {
+        if (try freemix.live_audio.LiveAudio.new_patched(project, show, sound_patches(show, live.feeds))) is .Ok(mixer) {
+            live.audio = .Some(move mixer)
+        }
+    }
+    // A refused patch must not let a replacement inherit the old mapping.
+    // The render will attempt a fresh graph, reporting a persistent fault.
+    if prepare_sound(mut live, show, project).is_some() {
+        live.audio = .None
     }
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
@@ -381,11 +392,15 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
             }
         }
     }
+    // A malformed reader loses only its own sound. Neither replay nor ISO
+    // should see samples the mixer would reject.
+    if live.audio.is_none() { blocks.clear() } else { drop_refused_sound(mut live, mut blocks) }
     if live.replay.take() is .Some(session) {
         if live.audio is .Some(mixer) {
             session.frame(show, project, mut live.video, mixer, mut live.frames, mut blocks, now_ms)
         }
         live.replay = .Some(move session)
+        drop_refused_sound(mut live, mut blocks)
     }
     (samples, move blocks, move delivered)
 }

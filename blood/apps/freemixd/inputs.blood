@@ -21,6 +21,10 @@ pub struct FeedStatus {
     pub dropped: u64 = 0
     pub underruns: u64 = 0
     pub reconnects: u64 = 0
+    /// Channels in the last sound block; 2 unless a channel map widened it.
+    pub sound_channels: u64 = 0
+    /// Why a channel map cannot be heard. The pictures are unaffected.
+    pub sound_fault: Option<str> = .None
 }
 
 priv struct Feed {
@@ -40,6 +44,7 @@ priv struct Feed {
     list: Option<ListReader> = .None
     movie: Option<MovieBinding> = .None
     loops: u64 = 0
+    sound: FeedSound = FeedSound {}
 }
 
 priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fails { MediaError } {
@@ -186,6 +191,7 @@ priv fn open_feed(
         id, handle, status: FeedStatus { input: id.value, kind: kind.clone() },
         video: spec.video is .Some(_),
         paused: spec.paused, loss_slate, speed: spec.speed_basis_points, muted_at_speed: spec.mute_at_speed,
+        sound: FeedSound { now: spec.audio_channels, want: spec.audio_channels },
     })
     handle
 }
@@ -203,6 +209,7 @@ priv fn inspect_movie(root: str, id: freemix.types.InputId, uri: str, canvas: fr
 priv fn install_movie(
     mut live: MediaState, show: freemix.engine.ShowState, id: freemix.types.InputId, binding: MovieBinding,
     info: freemix.codec.MediaProbe, settings: freemix.model.MediaPlaybackSettings, paused: bool,
+    sound: freemix.live_source.AudioChannels = .Stereo,
 ) -> freemix.engine.ShowMedia needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
     let canvas = binding.canvas
     // Input pause gates the reader independently of the operator's transport.
@@ -218,6 +225,7 @@ priv fn install_movie(
     if settings.is_growing() && spec.input is .Clips { clips, .. } {
         clips[0].verify_asset(true) catch { e => fail decoder_error(id, "media", e) }
     }
+    spec.audio_channels = sound
     spec.speed_basis_points = (playback.rate.numerator * 10_000 / playback.rate.denominator).to_u32()
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
@@ -259,7 +267,7 @@ priv fn inspect_list(root: str, id: freemix.types.InputId, list: freemix.model.M
 
 priv fn install_list(
     mut live: MediaState, slot: freemix.engine.ShowMediaList, move clips: Vec<freemix.live_source.Clip>,
-    paused: bool, canvas: freemix.live_source.Canvas,
+    paused: bool, canvas: freemix.live_source.Canvas, sound: freemix.live_source.AudioChannels = .Stereo,
 ) needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
     let id = slot.input
     let list = slot.list
@@ -270,7 +278,7 @@ priv fn install_list(
         if list.items[i].id == list.active { clips[i].verify_asset(false) catch { e => fail decoder_error(id, "list", e) } }
     }
     let reader = ListReader {
-        clips: move clips, canvas, active: list.active, cycle: list.cycle, position: active,
+        clips: move clips, canvas, sound, active: list.active, cycle: list.cycle, position: active,
         next: list.forward(true),
     }
     let spec = list_source(reader, list, list.active, paused || !slot.playing) catch { _ => fail input_error(id, "unknown list item") }
@@ -283,7 +291,7 @@ priv fn install_list(
 
 priv fn open_network(
     mut live: MediaState, id: freemix.types.InputId, net: freemix.model.NetworkStreamConfig,
-    paused: bool, canvas: freemix.live_source.Canvas,
+    paused: bool, canvas: freemix.live_source.Canvas, sound: freemix.live_source.AudioChannels = .Stereo,
 ) needs { freemix.live_source.Sources } fails { MediaError } {
     if net.mode != .Caller || net.jitter_ms != 0 { fail input_error(id, "only caller mode with automatic jitter buffering is enabled") }
     if net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) ||
@@ -293,11 +301,13 @@ priv fn open_network(
     let rtsp: freemix.live_source.RtspTransport = match net.transport {
         .Tcp | .RtspTcp => .Tcp, .Udp | .RtspUdp => .Udp, .Auto => .Auto,
     }
-    let _ = open_feed(mut live, id, "network", freemix.live_source.SourceSpec {
-        input: .Url(net.url.clone()), video: .Some(canvas), audio: true, paused, rtsp_transport: rtsp,
+    let spec = freemix.live_source.SourceSpec {
+        input: .Url(net.url.clone()), video: .Some(canvas), audio: true, audio_channels: sound, paused, rtsp_transport: rtsp,
         retries: net.reconnect_attempts.to_u64(), retry_delay_ms: net.reconnect_delay_ms.to_u64(),
         stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
-    }, net.loss_slate)?
+    }
+    let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
+    live.feeds[live.feeds.len() - 1].sound.network = .Some(move spec)
 }
 
 /// Prepare topology before the reactor starts. A grant never applies to a new

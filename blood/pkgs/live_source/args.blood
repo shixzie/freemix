@@ -123,8 +123,9 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
     .Audio { rate: RATE, channels: 2, samples: 1 }
 }
 
-/// FFmpeg options for one run. `video` and `audio` say which streams this run decodes.
-priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
+/// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
+/// `channels` how many of a discrete source's channels.
+priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2) -> Vec<str> fails { SourceError } {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
     if spec.require_video { args.push("-xerror") }
     let audio_input = 0u64
@@ -147,6 +148,8 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
                 e => fail SourceError.Device(e),
             }
+            // PulseAudio otherwise mixes down to its own default of two before FFmpeg sees the sound.
+            if d.backend == .Pulse && spec.audio_channels is .Discrete { .. } { pair(mut args, "-channels", "${channels}") }
             for a in more { args.push(a.clone()) }
         }
         .Url(url) => {
@@ -192,9 +195,11 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
                 let mute = if spec.mute_at_speed { ",volume=0" } else { "" }
                 "aresample=50000:async=1:first_pts=0,asetrate=${spec.speed_basis_points * 5},aresample=48000${mute}"
             }
-        pair(mut args, "-af", filter)
+        let discrete = spec.audio_channels is .Discrete { .. }
+        let map = if !discrete { "" } else if spec.input is .Clips { .. } { channel_map(channels) } else { channel_pan(channels) }
+        pair(mut args, "-af", "${map}${filter}")
         pair(mut args, "-ar", "48000")
-        pair(mut args, "-ac", "2")
+        if !discrete { pair(mut args, "-ac", "2") }
         pair(mut args, "-c:a", "pcm_f32le")
         pair(mut args, "-f", "f32le")
         args.push("pipe:3")
@@ -205,7 +210,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration,format_name",
+        "-show_entries", "stream=index,codec_type,channels,channel_layout:stream_disposition=attached_pic:format=duration,format_name",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -214,7 +219,7 @@ priv fn probe_args(clip: Clip) -> Vec<str> {
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", seconds(from_us)) }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type:stream_disposition=attached_pic:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_type,channels,channel_layout:stream_disposition=attached_pic:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -250,6 +255,9 @@ priv struct Streams {
     duration_ms: Option<u64> = .None
     video_index: Option<u64> = .None
     audio_index: Option<u64> = .None
+    /// Of the chosen audio stream.
+    channels: Option<u64> = .None
+    layout: Option<freemix.types.ChannelLayout> = .None
     /// An MPEG stream, where seeking ignores key frames.
     unindexed: bool = false
     start_us: i64 = 0
@@ -260,18 +268,27 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
     let pending = false
     let selected = stream is .None
+    let sounding = false
     let index: Option<u64> = .None
     for raw in text.split("\n") {
         let line = raw.trim()
         if line.starts_with("index=") {
+            sounding = false
             index = try std.num.parse_u64(line[6..])
             if stream is .Some(wanted) { selected = line == "index=${wanted}" }
         } else if line.starts_with("codec_type=") {
             pending = line == "codec_type=video"
+            sounding = false
             if selected && line == "codec_type=audio" && !out.audio {
                 out.audio = true
                 out.audio_index = index
+                sounding = true
             }
+        } else if sounding && line.starts_with("channels=") {
+            let count = std.num.parse_u64(line[9..]) ?? 0
+            if count > 0 { out.channels = .Some(count) }
+        } else if sounding && line.starts_with("channel_layout=") {
+            out.layout = known_layout(line[15..], out.channels ?? 0)
         } else if line == "DISPOSITION:attached_pic=0" && pending {
             if !out.video { out.video_index = index }
             out.video = true
@@ -317,6 +334,9 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
     if spec.speed_basis_points < 2500 || spec.speed_basis_points > 40000 ||
         spec.retry_delay_ms < 1 || spec.retry_delay_ms > 300_000 ||
         (spec.audio_stream is .Some(_) && !spec.audio) { fail SourceError.InvalidSpec }
+    if spec.audio_channels is .Discrete { channels } && (!spec.audio || channels == 0 || channels > MAX_SOURCE_CHANNELS) {
+        fail SourceError.InvalidSpec
+    }
     if !(spec.input is .Clips { .. }) && (spec.speed_basis_points != 10000 || spec.audio_stream is .Some(_)) {
         fail SourceError.InvalidSpec
     }
@@ -361,7 +381,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         .Device(_) => {
             // A device carries pictures or sound, never both. Open two sources instead.
             if spec.video is .Some(_) && spec.audio { fail SourceError.InvalidSpec }
-            let _ = decode_args(spec, 0, Span { at_us: 0 }, !spec.audio, spec.audio)?
+            let _ = decode_args(spec, 0, Span { at_us: 0 }, !spec.audio, spec.audio, bus_width(spec))?
         }
     }
 }

@@ -1,12 +1,12 @@
 namespace freemix.live_source
 
 pub const RATE: u64 = 48_000
-/// The most stereo sample frames one `read` may ask for.
+/// The most sample frames one `read` may ask for.
 pub const MAX_READ: u64 = 4096
 pub const MAX_SOURCES: u64 = 32
 pub const MAX_CLIPS: u64 = 1024
 pub const MAX_BUFFER_FRAMES: u64 = 64
-/// Decoded video all open sources may hold between them.
+/// Decoded video and discrete sound all open sources may hold between them.
 pub const MAX_VIDEO_BYTES: u64 = 1_610_612_736
 
 /// Failures never carry FFmpeg's text, because it can quote URLs and their credentials.
@@ -102,6 +102,8 @@ pub struct SourceSpec {
     /// synthesizing pictures. For independently armed, finite video clips.
     pub require_video: bool = false
     pub audio: bool = false
+    /// Needs `audio` unless Stereo.
+    pub audio_channels: AudioChannels = .Stereo
     pub paused: bool = false
     /// False ends playback after each clip, whatever `repeat` says; `seek` starts another.
     pub auto_next: bool = true
@@ -147,6 +149,8 @@ pub struct Block {
     pub image: Option<freemix.types.RawVideo> = .None
     /// Interleaved stereo at 48 kHz, exactly the requested count.
     pub audio: Option<Vec<f32>> = .None
+    /// Replaces `audio` when the spec asks for Discrete channels, under the same rules.
+    pub embedded: Option<EmbeddedSound> = .None
     /// Sample frames of silence added at the very end of the media.
     pub padded: u64 = 0
     pub clip: u64 = 0
@@ -190,6 +194,8 @@ pub struct SourceStatus {
     pub last_error: Option<SourceError>
     /// Nonzero when FFmpeg reported problems in the current clip or connection.
     pub message_bytes: u64
+    /// The current clip's own audio channel count, once known. Always None for live inputs.
+    pub channels: Option<u64> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
@@ -201,7 +207,7 @@ pub service Sources {
     /// nonblocking pass. Returns early once every buffer is full. A pipe holds far less than one
     /// frame, so video needs a nonzero budget or many calls per tick.
     fn poll(budget_ms: u64)
-    /// Takes one tick: the next video frame, if requested, with exactly `frames` stereo sample
+    /// Takes one tick: the next video frame, if requested, with exactly `frames` sample
     /// frames, if requested. Both arrive or neither does.
     fn read(id: u64, frames: u64) -> Block fails { SourceError }
     fn pause(id: u64) fails { SourceError }
@@ -212,6 +218,8 @@ pub service Sources {
     /// Replaces a clip source's whole spec under the same ID and continues at `at_ms` into `clip`,
     /// paused as the new spec says. Held media is dropped and the generation rises. The new spec
     /// is budgeted in place of the old one. On failure nothing changes.
+    /// A URL source accepts only its own URL again, with `clip` and `at_ms` zero. It drops the
+    /// connection before the next poll opens another, with fresh retries.
     fn reconfigure(id: u64, spec: SourceSpec, clip: u64, at_ms: u64) fails { SourceError }
     /// Changes speed at the reader position, invalidating prefetched media.
     fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError }

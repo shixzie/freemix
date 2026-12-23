@@ -1,0 +1,210 @@
+namespace freemixd_main
+
+// Saved channel maps decide how wide a movie, media list or network reader
+// decodes. Without a map every reader stays stereo. The foreground calls, per
+// media tick and in this order: `prepare_sound` once the mixer has the current
+// roster, `feed_sound` on each block read, and `drop_refused_sound` before
+// anything hands the blocks to the mixer.
+
+/// What a decoder needs to change its sound without changing its source.
+priv struct FeedSound {
+    /// What the open decoder delivers.
+    now: freemix.live_source.AudioChannels = .Stereo
+    /// What the show's channel maps ask for.
+    want: freemix.live_source.AudioChannels = .Stereo
+    /// A network reader's granted descriptor. Never shown in a report.
+    network: Option<freemix.live_source.SourceSpec> = .None
+    refused: Option<freemix.live_source.SourceError> = .None
+    retry_frame: u64 = 0
+}
+
+/// The bus every strip hearing `input` can share, aliases included. The mixer
+/// checks a block against closed strips too, so those count as well. A map of
+/// two channels is drawn on ordinary stereo. When maps disagree the widest wins.
+priv fn required_sound(show: freemix.engine.ShowState, input: freemix.types.InputId) -> freemix.live_source.AudioChannels {
+    let widest: u64 = 0
+    for row in show.inputs {
+        let .Some(strip) = row.saved_strip else { continue }
+        let .Some(map) = strip.state.channel_map else { continue }
+        if map.channels > widest && freemix.live_video.acquired_input(show, row.id) == .Some(input) { widest = map.channels }
+    }
+    if widest == 0 || widest == 2 { .Stereo } else { .Discrete { channels: widest } }
+}
+
+priv fn sound_width(sound: freemix.live_source.AudioChannels) -> u64 {
+    if sound is .Discrete { channels } { channels } else { 2 }
+}
+
+/// Only these readers follow the maps. Captures stay stereo.
+priv fn follows_maps(feed: Feed) -> bool {
+    !feed.closed && (feed.movie.is_some() || feed.list.is_some() || feed.sound.network.is_some())
+}
+
+/// A network reader that is already wide enough keeps its connection: the
+/// decoder drops channels beyond a bus anyway, so a narrower one sounds alike.
+priv fn sound_settled(feed: Feed) -> bool {
+    if feed.sound.now == feed.sound.want { return true }
+    feed.sound.network.is_some() && feed.sound.now is .Discrete { channels: now } &&
+        feed.sound.want is .Discrete { channels: want } && now >= want
+}
+
+/// Continues the same source on the wanted bus, under the same handle. False
+/// leaves it for later: an ended reader or a lost connection must not be
+/// started by a wiring edit. A failure leaves the old decoder running.
+priv fn change_sound(mut feed: Feed, show: freemix.engine.ShowState)
+    -> bool needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
+    let status = freemix.live_source.Sources.status(feed.handle)?
+    if status.state == .Ended { return false }
+    let want = feed.sound.want
+    if feed.sound.network is .Some(granted) {
+        if status.state is .Failed { .. } { return false }
+        let spec = granted.clone()
+        spec.audio_channels = want
+        spec.paused = feed.paused
+        freemix.live_source.Sources.reconfigure(feed.handle, spec, 0, 0)?
+        feed.sound.now = want
+        return true
+    }
+    // The reader's own position, so the transport, which counts delivered
+    // frames, needs no correction. It is in whole milliseconds; the clip's frame
+    // clock recovers the exact frame when the position is one of its frames.
+    let at = status.position_ms
+    if status.duration_ms is .Some(length) && length > 0 { at = std.num.min<u64>(at, length - 1) }
+    let next: Option<freemix.live_source.SourceSpec> = .None
+    if feed.list is .Some(reader) {
+        let .Some(i) = show.media_list_index(feed.id) else { return false }
+        next = .Some(list_source(reader, show.media_lists[i].list, reader.active, feed.paused)?)
+    } else if feed.movie is .Some(binding) {
+        // An input is installed just before its transport.
+        let .Some(i) = show.media_index(feed.id) else { return false }
+        let .Some(settings) = feed.status.settings else { return false }
+        let spec = movie_spec(binding, show.media[i].playback, settings, feed.paused) catch {
+            _ => fail freemix.live_source.SourceError.InvalidSpec
+        }
+        spec.speed_basis_points = feed.speed
+        spec.mute_at_speed = feed.muted_at_speed
+        next = .Some(move spec)
+    }
+    let .Some(spec) = next else { return false }
+    spec.audio_channels = want
+    freemix.live_source.Sources.reconfigure(feed.handle, spec, 0, at)?
+    feed.sound.now = want
+    true
+}
+
+priv fn match_feed(mut feed: Feed, show: freemix.engine.ShowState) needs { freemix.live_source.Sources } {
+    if !follows_maps(feed) { return }
+    // `receive` is about to close a reader whose input has been replaced.
+    let .Some(i) = show.input_index(feed.id) else { return }
+    if show.inputs[i].generation != feed.owner || show.inputs[i].lifecycle.closed { return }
+    let want = required_sound(show, feed.id)
+    if want != feed.sound.want {
+        feed.sound.want = want
+        feed.sound.refused = .None
+        feed.sound.retry_frame = 0
+    }
+    if feed.list.take() is .Some(reader) {
+        if reader.sound != want {
+            reader.sound = want
+            // The pre-rolled item reopens on the new bus. An outgoing one
+            // plays out its picture; its sound no longer fits.
+            if !reader.fading { close_spare(mut reader) }
+        }
+        feed.list = .Some(move reader)
+    }
+    if sound_settled(feed) { feed.sound.refused = .None }
+    else if show.current_frame >= feed.sound.retry_frame {
+        match (try change_sound(mut feed, show)) {
+            .Ok(_) => feed.sound.refused = .None,
+            .Err(error) => {
+                feed.sound.refused = .Some(error)
+                feed.sound.retry_frame = show.current_frame.saturating_add(show.frame_rate.fps_nominal())
+            },
+        }
+    }
+    feed.status.sound_fault = .None
+    if feed.sound.refused is .Some(error) {
+        feed.status.sound_fault = .Some(std.text.show(error))
+    } else if feed.sound.now is .Discrete { channels: bus } {
+        if (try freemix.live_source.Sources.status(feed.handle)) is .Ok(status) && status.channels is .Some(own) && own > bus {
+            feed.status.sound_fault = .Some("TooManyChannels")
+        }
+    }
+}
+
+/// The saved maps as mixer patches. A map narrower than its source's open bus
+/// is widened to it, since channel numbers mean the same on both; this lets
+/// disagreeing maps and a kept wide connection share one block.
+priv fn sound_patches(show: freemix.engine.ShowState, feeds: [Feed]) -> Vec<freemix.live_audio.ChannelPatch> {
+    let patches = freemix.live_audio.channel_patches(show)
+    for patch in mut patches {
+        let .Some(source) = freemix.live_video.acquired_input(show, patch.input) else { continue }
+        for feed in feeds {
+            if feed.id != source || !follows_maps(feed) { continue }
+            patch.channels = std.num.max<u64>(patch.channels, sound_width(feed.sound.now))
+        }
+    }
+    move patches
+}
+
+/// Brings the readers and then the mixer to the saved channel maps. Call it
+/// every media tick, after the mixer was rebuilt for the current roster and
+/// before any source is read. An unchanged show allocates only its patch list.
+/// An error means the mixer kept its former patches.
+priv fn prepare_sound(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    -> Option<freemix.live_audio.RenderError> needs { freemix.live_source.Sources } {
+    for feed in mut live.feeds { match_feed(mut feed, show) }
+    let .Some(mixer) = live.audio.take() else { return .None }
+    let patches = sound_patches(show, live.feeds)
+    let problem: Option<freemix.live_audio.RenderError> = .None
+    match (try mixer.reconcile_patches(patches)) {
+        .Ok(_) => (),
+        // The edit changes what a mix-minus output excludes.
+        .Err(.Topology) => match (try mixer.rebuild_patched(project, show, patches)) {
+            .Ok(next) => mixer = move next,
+            .Err(error) => problem = .Some(error),
+        },
+        .Err(error) => problem = .Some(error),
+    }
+    live.audio = .Some(move mixer)
+    problem
+}
+
+/// Takes a block's sound for the mixer, whichever width it was read at.
+priv fn feed_sound(mut feed: Feed, mut block: freemix.live_source.Block) -> Option<freemix.live_audio.SourceBlock> {
+    let .Some(sound) = block.take_sound() else { return .None }
+    feed.status.sound_channels = sound.channels
+    .Some(freemix.live_audio.SourceBlock {
+        input: feed.id, channels: sound.channels, layout: sound.layout, samples: move sound.samples,
+    })
+}
+
+/// The mixer refuses a whole tick over one bad block. Leaves out what it would
+/// refuse, so that source falls silent and the rest of the show keeps its sound.
+priv fn drop_refused_sound(mut live: MediaState, mut blocks: Vec<freemix.live_audio.SourceBlock>) {
+    let .Some(mixer) = live.audio.take() else { return }
+    let i: u64 = 0
+    while i < blocks.len() {
+        if (try mixer.check_block(blocks[i])).is_ok() { i += 1; continue }
+        let input = blocks[i].input
+        let _ = blocks.try_remove(i)
+        for feed in mut live.feeds {
+            if feed.id == input && feed.status.sound_channels > 0 && feed.status.sound_fault.is_none() {
+                feed.status.sound_fault = .Some("ChannelMapMismatch")
+            }
+        }
+    }
+    live.audio = .Some(move mixer)
+}
+
+/// Crossfades list sound in place. Sound on another bus is left out: its
+/// channels would land in the wrong slots.
+priv fn blend_sound(mut incoming: freemix.live_source.Block, previous: Option<freemix.live_source.EmbeddedSound>, a: f32, b: f32) {
+    let discrete = incoming.embedded.is_some()
+    let .Some(sound) = incoming.take_sound() else { return }
+    for i in 0..sound.samples.len() { sound.samples[i] *= b }
+    if previous is .Some(old) && old.channels == sound.channels {
+        for i in 0..std.num.min<u64>(sound.samples.len(), old.samples.len()) { sound.samples[i] += old.samples[i] * a }
+    }
+    if discrete { incoming.embedded = .Some(move sound) } else { incoming.audio = .Some(move sound.samples) }
+}

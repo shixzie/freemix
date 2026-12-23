@@ -1,0 +1,338 @@
+namespace freemix.live_source
+
+/// Every scripted stream is this long and then ends inside a sample frame.
+priv const TAKE: u64 = 3000
+
+/// Names one channel of one sample frame exactly.
+priv fn coded(channel: u64, frame: u64) -> f32 { (frame * 16 + channel + 1).to_f32() / 1048576.0 }
+
+priv fn coded_pcm(channels: u64, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for f in from..to { for c in 0..channels { out.push_bytes(sample_bytes(coded(c, f))) } }
+    out
+}
+
+priv fn sample_bytes(v: f32) -> [u8; 4] {
+    let bits = std.f32.to_bits(v)
+    [(bits & 255).to_u8(), (bits >> 8 & 255).to_u8(), (bits >> 16 & 255).to_u8(), (bits >> 24 & 255).to_u8()]
+}
+
+priv struct Script {
+    spec: freemix.process.ProcSpec
+    out: Vec<u8> = []
+    sound: Vec<u8> = []
+    reads: u64 = 0
+}
+
+priv service ScriptLog {
+    fn launched() -> Vec<freemix.process.ProcSpec>
+}
+
+/// The number in a clip called "file:<channels>.<extension>".
+priv fn clip_channels(args: Vec<str>) -> u64 {
+    for a in args {
+        if a.starts_with("file:") {
+            let dot = std.text.find(a, ".") ?? 5
+            return std.num.parse_u64(a[5..dot]) ?? 0
+        }
+    }
+    0
+}
+
+/// Answers for ffprobe and ffmpeg from memory; it cannot start a process. An .mkv also has two
+/// 2x2 pictures.
+priv fn script(spec: freemix.process.ProcSpec) -> Script {
+    let result = Script { spec: spec.clone() }
+    let channels = clip_channels(spec.args)
+    let video = spec.args.any { a => a.ends_with(".mkv") }
+    if spec.program == "ffprobe" {
+        let name = if channels == 6 { "5.1(side)" } else { "unknown" }
+        let text = "index=1\ncodec_type=audio\nchannels=${channels}\nchannel_layout=${name}\nDISPOSITION:attached_pic=0\n"
+        if video { result.out.push_bytes(std.bytes.of_str("index=0\ncodec_type=video\nDISPOSITION:attached_pic=0\n")) }
+        result.out.push_bytes(std.bytes.of_str(text))
+        return result
+    }
+    if !(spec.args.any { a => a.starts_with("channelmap=") }) { channels = 2 }
+    let from: u64 = 0
+    for i in 1..spec.args.len() {
+        if spec.args[i - 1] == "-ss" { from = ((std.num.parse_f64(spec.args[i]) ?? 0.0) * 48000.0 + 0.5).to_u64() }
+    }
+    result.sound = coded_pcm(channels, from, TAKE)
+    result.sound.push_bytes([255u8, 255, 255])
+    if spec.args.contains("0:V:0") { result.out.resize_u8(32, 9) }
+    result
+}
+
+priv layer ScriptedPipes: freemix.process.Processes, ScriptLog {
+    let children: std.sync.Mutex<Vec<Script>> = std.sync.Mutex.new([])
+    fn launched() -> Vec<freemix.process.ProcSpec> { children.with { list => list.map { c => c.spec.clone() } } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        let child = script(spec)
+        children.with { mut list =>
+            list.push(child.clone())
+            list.len()
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let space = into.len()
+        let bytes = children.with { mut list =>
+            let sizes = [1u64, 7, 61, 4093, 3, 9001]
+            let room = std.num.min<u64>(space, sizes[list[id - 1].reads % 6])
+            list[id - 1].reads += 1
+            if port == .Extra {
+                let n = std.num.min<u64>(room, list[id - 1].sound.len())
+                let data = list[id - 1].sound[0..n].to_vec()
+                list[id - 1].sound.consume(n)
+                data
+            } else {
+                let n = std.num.min<u64>(room, list[id - 1].out.len())
+                let data = list[id - 1].out[0..n].to_vec()
+                list[id - 1].out.consume(n)
+                data
+            }
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if bytes.is_empty() { .Closed } else { .Moved { bytes: bytes.len() } }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        freemix.process.ProcStatus { id, pid: 1, phase: .Exited { exit: .Code { code: 0 } },
+            stdin_open: false, stdout_open: true, extra_open: true, stderr_bytes: 0 }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) {}
+    fn release(id: u64) {}
+    fn abort(id: u64) {}
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+}
+
+priv bundle Synthetic = { ScriptedPipes, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.MemFs }
+
+priv fn wide(paths: Vec<str>, channels: u64, repeat: bool = false) -> SourceSpec {
+    SourceSpec { input: clips(paths, repeat), audio: true, audio_channels: .Discrete { channels } }
+}
+
+/// The next block that is not Buffering.
+priv fn next_block(id: u64, n: u64) -> Block needs { Sources } fails { SourceError } {
+    for _ in 0..2000 {
+        Sources.poll(0)
+        let b = Sources.read(id, n)?
+        if b.state != .Buffering { return b }
+    }
+    fail SourceError.Stalled
+}
+
+/// Whether sample frame `at` of the block is frame `frame` of a clip with `decoded` channels.
+priv fn carries(sound: EmbeddedSound, at: u64, decoded: u64, frame: u64) -> bool {
+    for c in 0..sound.channels {
+        let want: f32 = if c < decoded { coded(c, frame) } else { 0.0 }
+        if sound.samples[at * sound.channels + c] != want { return false }
+    }
+    true
+}
+
+test "source channels: torn reads, unequal playlist entries and a loop keep every channel in its slot" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(wide(["16.wav", "6.wav"], 16, true))?
+        let at: u64 = 0
+        for _ in 0..13 {
+            let b = next_block(id, 700)?
+            assert b.state == .Playing && b.audio.is_none() && b.padded == 0
+            let .Some(sound) = b.take_sound() else { fail SourceError.MissingStream }
+            assert sound.channels == 16 && sound.samples.len() == 700 * 16 && sound.layout.is_none()
+            for f in 0..700 {
+                assert carries(sound, f, if at / TAKE % 2 == 0 { 16 } else { 6 }, at % TAKE)
+                at += 1
+            }
+        }
+        assert at > 3 * TAKE
+    } }
+}
+
+test "source channels: seek discards held and half-received frames, speed keeps the width, the end is padded" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(wide(["6.wav"], 6))?
+        let first = next_block(id, 1000)?
+        assert first.embedded is .Some(x) && carries(x, 999, 6, 999) && x.layout == .Some(.FiveOne)
+        Sources.seek(id, 0, 25)?
+        let b = next_block(id, 1000)?
+        assert b.position_ms == 25 && b.generation > first.generation
+        assert b.embedded is .Some(y) && carries(y, 0, 6, 1200) && carries(y, 999, 6, 2199)
+        let last = next_block(id, 1000)?
+        assert last.padded == 200
+        if last.embedded is .Some(z) {
+            assert z.samples.len() == 6000 && carries(z, 799, 6, 2999)
+            for i in 4800..6000 { assert z.samples[i] == 0.0 }
+        }
+        assert next_block(id, 1000)?.state == .Ended
+        Sources.seek(id, 0, 0)?
+        Sources.set_speed(id, 20000, false)?
+        assert next_block(id, 480)?.embedded is .Some(w) && w.channels == 6 && w.samples.len() == 2880
+        assert Sources.status(id)?.position_ms == 20
+    } }
+}
+
+test "source channels: sound shorter than its pictures leaves a silent gap and the next clip stays aligned" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        let spec = wide(["6.mkv", "2.mkv"], 6)
+        spec.video = .Some(Canvas { width: 2, height: 2, rate: freemix.types.FPS_25 })
+        let id = Sources.open(spec)?
+        for tick in 0..4 {
+            let b = next_block(id, 1920)?
+            assert b.state == .Playing && b.image.is_some() && b.clip == tick / 2
+            let .Some(sound) = b.take_sound() else { fail SourceError.MissingStream }
+            assert sound.layout == (if tick < 2 { .Some(freemix.types.ChannelLayout.FiveOne) } else { .None })
+            for f in 0..1920 {
+                let frame = tick % 2 * 1920 + f
+                let decoded: u64 = if frame >= TAKE { 0 } else if tick < 2 { 6 } else { 2 }
+                assert carries(sound, f, decoded, frame)
+            }
+        }
+        assert next_block(id, 1920)?.state == .Ended
+    } }
+}
+
+test "source channels: stereo stays the default, with its own field and options" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(SourceSpec { input: clips(["6.wav"], false), audio: true })?
+        let b = next_block(id, 1000)?
+        assert b.embedded.is_none() && b.audio is .Some(xs) && xs.len() == 2000 && xs[1999] == coded(1, 999)
+        assert b.take_sound() is .Some(s) && s.channels == 2 && s.layout.is_none()
+        assert b.take_sound().is_none()
+        let _ = next_block(Sources.open(wide(["6.wav"], 8))?, 1000)?
+        let runs = ScriptLog.launched()
+        assert runs.len() == 4
+        assert runs[1].args.contains("aresample=48000:async=1:first_pts=0") && runs[1].args.contains("-ac")
+        assert runs[3].args.contains("channelmap=map=0|1|2|3|4|5,aresample=48000:async=1:first_pts=0")
+        assert !runs[3].args.contains("-ac")
+    } }
+}
+
+test "source channels: a clip wider than its bus is refused before decoding" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        for path in ["6.wav", "0.wav"] {
+            let id = Sources.open(wide([path.clone()], 4))?
+            assert next_block(id, 1000)?.state == .Failed { error: .UnsupportedMedia }
+        }
+        for run in ScriptLog.launched() { assert run.program == "ffprobe" }
+        for bad in [0u64, 17] { assert (try Sources.open(wide(["6.wav"], bad))) is .Err(.InvalidSpec) }
+        let mute = wide(["6.wav"], 6)
+        mute.audio = false
+        mute.video = .Some(SMALL)
+        assert (try Sources.open(mute)) is .Err(.InvalidSpec)
+    } }
+}
+
+test "source channels: any split of the pipe gives the same frames" (seed: u64, mut t: std.Tape) {
+    for _ in 0..6 {
+        let decoded = t.uint_span(1, 16)
+        let bus = t.uint_span(decoded, 16)
+        let data = coded_pcm(decoded, 0, 12)
+        let s = Source { id: 1, spec: wide(["a"], bus), repeat: false, paused: false, probes: Map.new(), run_channels: decoded }
+        s.skip_samples = t.uint_span(0, 5)
+        let skipped = s.skip_samples
+        let at: u64 = 0
+        while at < data.len() {
+            let n = std.num.min<u64>(t.uint_span(1, 90), data.len() - at)
+            take_pcm(mut s, data[at..at + n])
+            at += n
+            assert s.sound.len() % (bus * 4) == 0 && s.carry.len() == at % (decoded * 4)
+        }
+        assert held(s) == 12 - skipped && s.skip_samples == 0
+        let sound = EmbeddedSound { channels: bus, samples: take_sound(mut s, 12 - skipped) }
+        for f in 0..12 - skipped { assert carries(sound, f, decoded, f + skipped) }
+    }
+}
+
+test "source channels: a tick dropped inside a sample frame resumes on a whole later one" {
+    let s = Source { id: 1, spec: wide(["a"], 16), repeat: false, paused: false, probes: Map.new(), run_channels: 16 }
+    s.spec.input = .Url("srt://h:1")
+    let data = coded_pcm(16, 0, 1000)
+    // 100 whole frames and 30 bytes of the next.
+    take_pcm(mut s, data[0..6430])
+    drop_tick(mut s)
+    assert s.samples_out == 480 && s.skip_samples == 380 && held(s) == 0 && s.carry.len() == 30
+    take_pcm(mut s, data[6430..])
+    assert held(s) == 520 && s.carry.len() == 0
+    let sound = EmbeddedSound { channels: 16, samples: take_sound(mut s, 520) }
+    assert carries(sound, 0, 16, 480) && carries(sound, 519, 16, 999)
+    take_pcm(mut s, data[0..30])
+    flush(mut s)
+    assert s.carry.len() == 0
+}
+
+test "source channels: discrete queues are budgeted with pictures and stereo is not" {
+    let spec = wide(["a"], 16)
+    assert reserved(spec) == (9600 + READ_OVERRUN) * 64
+    spec.audio_channels = .Stereo
+    assert reserved(spec) == 0
+    spec = wide(["a"], 16)
+    let t = Table {}
+    let _ = open_source(mut t, spec)?
+    reserve_clips(mut t, MAX_VIDEO_BYTES - 2 * reserved(spec))?
+    let second = open_source(mut t, spec)?
+    assert (try open_source(mut t, spec)) is .Err(.Capacity)
+    let narrow = wide(["a"], 2)
+    check_budget(t, narrow, second)?
+}
+
+test "source channels: probes read the chosen stream and state only complete layouts" {
+    let text = "index=0\ncodec_type=video\nindex=1\ncodec_type=audio\nchannels=2\nchannel_layout=stereo\nindex=2\ncodec_type=audio\nchannels=6\nchannel_layout=5.1\nindex=3\ncodec_type=audio\nchannels=5\nchannel_layout=5.0\n"
+    let first = parse_probe(text, .None)
+    assert first.channels == .Some(2) && first.layout == .Some(.Stereo)
+    let second = parse_probe(text, .Some(2))
+    assert second.channels == .Some(6) && second.layout == .Some(.FiveOne) && second.audio_index == .Some(2)
+    let third = parse_probe(text, .Some(3))
+    assert third.channels == .Some(5) && third.layout.is_none()
+}
+
+test "source channels: a clip too wide for its bus keeps its pictures, stays silent and reports its count" {
+    provide { Synthetic } { provide { Sources.Ffmpeg } {
+        let spec = wide(["6.mkv"], 4)
+        spec.video = .Some(Canvas { width: 2, height: 2, rate: freemix.types.FPS_25 })
+        let id = Sources.open(spec)?
+        for _ in 0..2 {
+            let b = next_block(id, 1920)?
+            assert b.state == .Playing && b.image.is_some()
+            assert b.embedded is .Some(s) && s.channels == 4 && carries(s, 0, 0, 0) && carries(s, 1919, 0, 0)
+        }
+        assert next_block(id, 1920)?.state == .Ended
+        let status = Sources.status(id)?
+        assert status.channels == .Some(6) && status.last_error.is_none()
+        assert !(ScriptLog.launched()[1].args.contains("pipe:3"))
+    } }
+}
+
+test "source channels: a live width change keeps the URL and handle, and an unknown count cannot fail the graph" {
+    let spec = SourceSpec { input: .Url("srt://h:1"), audio: true }
+    let t = Table {}
+    let id = open_source(mut t, spec)?
+    provide { Synthetic } {
+        t.sources[0].attempts = 5
+        t.sources[0].stage = .Stopped
+        spec.audio_channels = .Discrete { channels: 3 }
+        reconfigure_source(mut t, id, spec, 0, 0)?
+        assert t.sources[0].stage == .Waiting { until: 0 } && t.sources[0].attempts == 0
+        assert t.sources[0].generation == 2 && reserved(t.sources[0].spec) > 0
+        for at in [(1u64, 0u64), (0, 1)] {
+            assert (try reconfigure_source(mut t, id, spec, at.0, at.1)) is .Err(.InvalidSpec)
+        }
+        let other = spec.clone()
+        other.input = .Url("srt://h:2")
+        assert (try reconfigure_source(mut t, id, other, 0, 0)) is .Err(.NotSupported)
+        let file = wide(["6.wav"], 3)
+        assert (try reconfigure_source(mut t, id, file, 0, 0)) is .Err(.NotSupported)
+        assert t.sources[0].generation == 2
+    }
+    let args = decode_args(spec, 0, Span { at_us: 0 }, false, true, 3)?
+    assert args.contains("pan=3c|c0=c0|c1=c1|c2=c2,aresample=48000:async=1:first_pts=0") && !args.contains("-ac")
+}
+
+test "source channels: an inspected file names the bus that carries its stream" {
+    let text = "{\"format\":{\"format_name\":\"mxf\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"disposition\":{\"default\":0,\"attached_pic\":0}},{\"index\":1,\"codec_type\":\"audio\",\"channels\":16,\"disposition\":{\"default\":0,\"attached_pic\":0}},{\"index\":2,\"codec_type\":\"audio\",\"channels\":24,\"disposition\":{\"default\":0,\"attached_pic\":0}}]}"
+    let probe = freemix.codec.parse_probe_bytes(std.bytes.of_str(text), 128)?
+    assert discrete_channels(probe, .None) == .Some(.Discrete { channels: 16 })
+    assert discrete_channels(probe, .Some(1)) == .Some(.Discrete { channels: 16 })
+    assert discrete_channels(probe, .Some(2)).is_none() && discrete_channels(probe, .Some(0)).is_none()
+}

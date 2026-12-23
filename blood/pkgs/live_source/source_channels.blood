@@ -1,0 +1,130 @@
+namespace freemix.live_source
+
+/// The widest discrete sound one source may carry: an embedded SDI or HDMI bus.
+pub const MAX_SOURCE_CHANNELS: u64 = 16
+
+/// How a source's sound reaches its reader.
+@derive(Copy, Eq, Show)
+pub enum AudioChannels {
+    /// FFmpeg's downmix or upmix to two channels, in `Block.audio`.
+    Stereo
+    /// A fixed bus of `channels` (1..=MAX_SOURCE_CHANNELS), in `Block.embedded`. Channel c of
+    /// the media is always slot c, with no mixing or reordering. Media with fewer channels
+    /// leaves the upper slots silent. A clip with more plays its pictures without sound, which
+    /// `SourceStatus.channels` shows, or fails with UnsupportedMedia when it has no pictures.
+    /// A device or URL cannot be counted beforehand: channels beyond the bus are dropped.
+    Discrete { channels: u64 }
+}
+
+/// Discrete sound of one tick, in the shape of `freemix.live_audio.SourceBlock`.
+@derive(Eq, Show)
+pub struct EmbeddedSound {
+    /// Constant for the life of a spec, across clips, gaps and reconnects.
+    pub channels: u64
+    /// Interleaved at 48 kHz, exactly the requested sample frames.
+    pub samples: Vec<f32>
+    /// Stated only when the clip declares a known layout that fills the whole bus. Belongs to
+    /// the clip playing at the start of the block.
+    pub layout: Option<freemix.types.ChannelLayout> = .None
+}
+
+/// The block's sound in either form; stereo reports two channels. Leaves the block without any.
+pub fn Block.take_sound(mut b: Block) -> Option<EmbeddedSound> {
+    if b.embedded.take() is .Some(sound) { return .Some(move sound) }
+    if b.audio.take() is .Some(samples) { return .Some(EmbeddedSound { channels: 2, samples: move samples }) }
+    .None
+}
+
+/// The bus that carries every channel of the stream a spec with this `audio_stream` would play.
+/// None without such a stream, or when its channel count is unknown or above the maximum.
+pub fn discrete_channels(probe: freemix.codec.MediaProbe, stream: Option<u32>) -> Option<AudioChannels> {
+    for s in probe.streams {
+        if s.kind != .Audio { continue }
+        if stream is .Some(wanted) && s.index != wanted.to_u64() { continue }
+        let channels = s.channels ?? 0
+        if channels == 0 || channels > MAX_SOURCE_CHANNELS { return .None }
+        return .Some(.Discrete { channels })
+    }
+    .None
+}
+
+/// Channels per sample frame held for and given to the reader.
+priv fn bus_width(spec: SourceSpec) -> u64 {
+    if spec.audio_channels is .Discrete { channels } { channels } else { 2 }
+}
+
+/// Bytes in one held sample frame.
+priv fn stride(spec: SourceSpec) -> u64 { bus_width(spec) * 4 }
+
+/// The most sample frames one pipe read can add beyond a full queue: 32 KiB of mono.
+priv const READ_OVERRUN: u64 = 8192
+
+/// Sound a discrete source may hold. Stereo queues stay outside the budget, as they always were.
+priv fn reserved_sound(spec: SourceSpec) -> u64 {
+    if spec.audio && spec.audio_channels is .Discrete { .. } { (sample_cap(spec) + READ_OVERRUN) * stride(spec) } else { 0 }
+}
+
+/// Selects channels by index, which FFmpeg refuses when the input has fewer. `-ac` would
+/// instead remix whenever the layout differs from the default one of that count.
+priv fn channel_map(channels: u64) -> str {
+    let map = "channelmap=map=0".clone()
+    for c in 1..channels { map.push("|${c}") }
+    map.push(",")
+    map
+}
+
+/// The same for media whose count is unknown. `pan` leaves a missing input channel silent
+/// where `channelmap` would refuse the whole graph, and so the pictures with it.
+priv fn channel_pan(channels: u64) -> str {
+    let map = "pan=${channels}c".clone()
+    for c in 0..channels { map.push("|c${c}=c${c}") }
+    map.push(",")
+    map
+}
+
+/// The probed layout, if it names every one of `channels`.
+priv fn known_layout(name: str, channels: u64) -> Option<freemix.types.ChannelLayout> {
+    let (_, layout) = freemix.codec.map_audio_layout(.Some(name.clone()), channels) catch { _ => return .None }
+    if layout.channels() == channels { .Some(layout) } else { .None }
+}
+
+priv fn block_layout(s: Source, clip: u64) -> Option<freemix.types.ChannelLayout> {
+    let .Some(found) = s.probes.lookup(clip) else { return .None }
+    if found.channels == .Some(bus_width(s.spec)) { found.layout } else { .None }
+}
+
+/// Queues whole sample frames of the run, less those owed to dropped ticks, widened to the bus.
+priv fn keep_frames(mut s: Source, data: [u8]) {
+    let width = s.run_channels * 4
+    let count = data.len() / width
+    let skip = std.num.min<u64>(s.skip_samples, count)
+    s.skip_samples -= skip
+    let missing = stride(s.spec) - width
+    if missing == 0 {
+        s.sound.push_bytes(data[skip * width..count * width])
+        return
+    }
+    for i in skip..count {
+        s.sound.push_bytes(data[i * width..(i + 1) * width])
+        let filled = s.sound.len() + missing
+        s.sound.resize_u8(filled, 0)
+    }
+}
+
+/// Accepts bytes as the pipe delivers them. An unfinished sample frame waits in `carry`, so
+/// `sound` always holds whole ones and neither a gap nor a dropped tick can shift channels.
+priv fn take_pcm(mut s: Source, data: [u8]) {
+    let width = s.run_channels * 4
+    let at: u64 = 0
+    if s.carry.len() > 0 {
+        at = std.num.min<u64>(width - s.carry.len(), data.len())
+        s.carry.push_bytes(data[0..at])
+        if s.carry.len() < width { return }
+        let whole: Vec<u8> = []
+        std.mem.swap(mut whole, mut s.carry)
+        keep_frames(mut s, whole.view_of())
+    }
+    let end = at + (data.len() - at) / width * width
+    keep_frames(mut s, data[at..end])
+    s.carry.push_bytes(data[end..])
+}

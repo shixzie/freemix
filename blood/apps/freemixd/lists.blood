@@ -5,6 +5,8 @@ namespace freemixd_main
 priv struct ListReader {
     clips: Vec<freemix.live_source.Clip>
     canvas: freemix.live_source.Canvas
+    /// The bus the next decoder opens on. Items may differ in channel count.
+    sound: freemix.live_source.AudioChannels = .Stereo
     active: u32
     cycle: u64
     position: u64
@@ -27,7 +29,7 @@ priv fn list_source(
         if list.items[i].id == item && i < reader.clips.len() {
             return freemix.live_source.SourceSpec {
                 input: .Clips { clips: [reader.clips[i].clone()], repeat: false },
-                video: .Some(reader.canvas), audio: true, paused,
+                video: .Some(reader.canvas), audio: true, audio_channels: reader.sound, paused,
             }
         }
     }
@@ -82,6 +84,7 @@ priv fn cue_list(
         let _ = try freemix.live_source.Sources.close(feed.handle)
     }
     feed.handle = handle
+    feed.sound.now = reader.sound
     feed.paused = false
     feed.cue = slot.cue_generation
     feed.queue.pending.clear()
@@ -97,7 +100,7 @@ priv fn cue_list(
 
 priv fn mix_list_frame(
     mut incoming: freemix.live_source.Block, outgoing: Option<freemix.types.RawVideo>,
-    previous: Option<Vec<f32>>, transition: freemix.model.MediaListTransition, step: u32,
+    previous: Option<freemix.live_source.EmbeddedSound>, transition: freemix.model.MediaListTransition, step: u32,
 ) fails { freemix.live_source.SourceError } {
     let kind: freemix.video.ItemTransition = match transition.kind {
         .Cut => .Cut, .Fade => .Mix, .Dip => .Dip, .Wipe => .Wipe,
@@ -113,14 +116,8 @@ priv fn mix_list_frame(
         b.data = move pixels
         incoming.image = .Some(move b)
     }
-    if incoming.audio.take() is .Some(samples) {
-        let (a, b) = kind.audio_gains(weight)
-        for i in 0..samples.len() { samples[i] *= b }
-        if previous is .Some(data) {
-            for i in 0..std.num.min<u64>(samples.len(), data.len()) { samples[i] += data[i] * a }
-        }
-        incoming.audio = .Some(move samples)
-    }
+    let (a, b) = kind.audio_gains(weight)
+    blend_sound(mut incoming, previous, a, b)
 }
 
 priv fn read_transition(
@@ -137,7 +134,7 @@ priv fn read_transition(
     let prior = freemix.live_source.Sources.read(outgoing, samples)?
     if prior.image.take() is .Some(image) { reader.held = .Some(move image) }
     reader.step += 1
-    mix_list_frame(mut incoming, reader.held, prior.audio, transition, reader.step)?
+    mix_list_frame(mut incoming, reader.held, prior.take_sound(), transition, reader.step)?
     if reader.step >= transition.blend_frames() { close_spare(mut reader) }
 }
 
