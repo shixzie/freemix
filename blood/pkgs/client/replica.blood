@@ -241,6 +241,10 @@ pub fn Replica.apply_event(
         fail ClientError.ResyncRequired { expected_revision, received_revision }
     }
     let kind = freemix.protocol.EventPayload.kind(event.payload.clone())
+    if event.payload is .InputLifecycleChanged { history, .. } &&
+        (history != event.edit_history || (try freemix.protocol.validate_edit_history(history, received_revision)).is_err()) {
+        fail ClientError.InvalidEvent { reason: "input history disagrees with the carrying revision" }
+    }
     apply_payload(mut replica, mut snapshot, event.payload)?
     snapshot.revision = received_revision
     snapshot.edit_history = event.edit_history
@@ -254,6 +258,11 @@ pub fn Replica.apply_event(
 priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.SnapshotMessage,
     payload: freemix.protocol.EventPayload) fails { ClientError } {
     match payload.clone() {
+        .InputLifecycleChanged { change, history } => {
+            apply_catalogue(mut replica, mut snapshot, change)?
+            snapshot.edit_history = history
+            replica.last_edit_history = .Some(history)
+        }
         .InputOrderChanged { inputs } => {
             if inputs.len() != snapshot.inputs.len() {
                 fail ClientError.InvalidEvent { reason: "input order length does not match inputs" }
@@ -277,6 +286,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 }
             }
             snapshot.inputs = ordered
+            order_delays(mut snapshot)
         }
         .InputRenamed { input, name } => {
             let found = false
@@ -308,8 +318,8 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 input,
                 name: name.clone(),
                 lifecycle: freemix.protocol.InputLifecycleStatus {
-                    category: "unknown".clone(),
-                    color_label: "gray".clone(),
+                    category: "",
+                    color_label: "none",
                     paused: false,
                     closed: false,
                     offline: Option.None,
@@ -357,7 +367,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             if (try snapshot.validate_routes()).is_err() || (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "input still in use by an output" }
             }
-            let _ = replica.input_audio.remove(input.value)
+            forget_source(mut replica, input, true)
         }
         .PlaylistChanged { playlist, program, preview } => {
             if (try playlist.validate()).is_err() || !playlist.references_exist(snapshot.inputs) ||
@@ -553,7 +563,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
 /// and cue execution. They consume a sequence number but carry no projection.
 priv fn is_projection(kind: str) -> bool {
     match kind {
-        "input_order_changed" | "input_renamed" | "input_added" | "input_removed"
+        "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"

@@ -1,0 +1,113 @@
+namespace freemix.protocol
+
+priv fn catalogue_row(n: u64) -> InputUpdate {
+    InputUpdate { row: InputStatus {
+        input: WireInputId { value: n }, name: "Input ${n}", movie: true,
+        lifecycle: InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None },
+    } }
+}
+
+test "input catalogue: round-trip typed commands, preserve 64-bit categories and leave per-item validation to the planner" {
+    let cat = InputCategoryStatus { id: 0x100000111, name: "Météo" }
+    let cases: Vec<InputCommand> = [
+        .Create { input: id2(), name: "Two", source: .Image { uri: "asset://中.png" } },
+        .Duplicate { input: id2(), source: id1(), name: .None },
+        .Rename { input: id1(), name: "Exterior" }, .Reorder { inputs: [id2(), id1()] },
+        .Replace { input: id2(), source: .Generator { video: .Solid { red: 50, green: 70, blue: 61, alpha: 0 }, tone_hz: .Some(123) } },
+        .Color { input: id1(), color: .Some(.Purple) }, .Color { input: id1(), color: .None },
+        .Category { input: id1(), category: .Some(cat.id) }, .Category { input: id1(), category: .None },
+        .Categories { categories: [cat.clone()] },
+        .Pause { input: id2(), paused: true }, .Close { input: id1(), closed: false },
+        .Import { items: [WireImportItem { input: WireInputId { value: 0 }, uri: "" },
+            WireImportItem { input: id2(), uri: "asset://Intro.mp4" }] },
+        .Remove { inputs: [id1(), id2()] },
+    ]
+    for op in cases {
+        let msg = ClientMessage.Command(media_command(.Inputs { operation: op.clone() }))
+        assert decode_client_line(encode_client_line(msg)?)? == msg
+    }
+    let bad: Vec<InputCommand> = [
+        .Duplicate { input: id1(), source: id1(), name: .None },
+        .Rename { input: id1(), name: " " }, .Reorder { inputs: [id2(), id2()] },
+        .Create { input: id2(), name: "A", source: .Media { uri: "/private/x" } },
+        .Replace { input: id2(), source: .Network { endpoint: "rtsp://user:secret@device" } },
+        .Replace { input: id2(), source: .Device { stable_key: "USB\ncam" } },
+        .Category { input: id1(), category: .Some(0) },
+        .Categories { categories: [cat.clone(), InputCategoryStatus { id: 2, name: "météo" }] },
+        .Categories { categories: [cat.clone(), InputCategoryStatus { id: cat.id, name: "Other" }] },
+        .Categories { categories: [InputCategoryStatus { id: 0, name: "Unknown" }] },
+        .Remove { inputs: [id2(), id2()] }, .Import { items: [] },
+    ]
+    for op in bad {
+        let msg = ClientMessage.Command(media_command(.Inputs { operation: op.clone() }))
+        assert (try encode_client_line(msg)).is_err()
+        assert (try decode_client_line("${std.json.encode(WireMessage.Client(msg))}\n")).is_err()
+    }
+}
+
+test "input catalogue: validate before swapping rows and reject forged history, duplicate rows and refusal indices" {
+    let history = EditHistoryStatus.empty()
+    let update = catalogue_row(5)
+    let rows = [update.row.clone()].to_vec()
+    let groups: Vec<InputCategoryStatus> = []
+    let offline = update.row.clone()
+    offline.lifecycle.offline = .Some("source_missing")
+    validate_catalogue([offline.clone()], groups)?
+    offline.lifecycle.closed = true
+    assert (try validate_catalogue([offline.clone()], groups)).is_err()
+    offline.lifecycle.closed = false
+    offline.lifecycle.offline = .Some("asset://private.mov")
+    assert (try validate_catalogue([offline], groups)).is_err()
+    let bad = update.clone()
+    bad.row.lifecycle.category = "Eco"
+    bad.row.lifecycle.category_id = .Some(2)
+    let change = InputChange.Updated { row: bad.clone(), replaced: false }
+    assert (try change.apply(mut rows, mut groups)).is_err() && rows == [update.row.clone()]
+    groups.push(InputCategoryStatus { id: 2, name: "Eco" })
+    change.apply(mut rows, mut groups)?
+    assert rows[0] == bad.row
+    let drop = InputChange.Categories { categories: [] }
+    assert (try drop.apply(mut rows, mut groups)).is_err() && groups.len() == 1
+    let rename = InputChange.Categories { categories: [InputCategoryStatus { id: 2, name: "Economy" }] }
+    rename.apply(mut rows, mut groups)?
+    assert rows[0].lifecycle.category == "Economy"
+    let f = WireImportRefusal { index: 1, issue: "invalid_uri" }
+    let invalid: Vec<InputChange> = [
+        .Added { rows: [update.clone(), update.clone()], refused: [] },
+        .Added { rows: [update.clone()], refused: [f.clone(), f.clone()] },
+        .Added { rows: [update.clone()], refused: [WireImportRefusal { index: 2, issue: "invalid_uri" }] },
+        .Added { rows: [update.clone()], refused: [WireImportRefusal { index: 0, issue: "/private/secret" }] },
+        .Updated { row: InputUpdate { delay: 601, ..update.clone() }, replaced: true },
+    ]
+    for c in invalid {
+        assert (try c.validate()).is_err()
+        let batch = DurableEventBatch { cursor: ResumeCursor { server: test_server(), revision: 7 }, events: [
+            DurableEvent { sequence: 0, event_type: "input_lifecycle_changed",
+                payload: std.json.encode(EventPayload.InputLifecycleChanged { change: c.clone(), history }) },
+        ] }
+        assert (try batch.validate()).is_err()
+    }
+    let event = EventMessage {
+        cursor: EventCursor { engine: test_engine(), revision: 7 },
+        payload: .InputLifecycleChanged { change, history }, edit_history: history,
+    }
+    validate_server_message(.Event(event.clone()))?
+    event.edit_history.undo_depth = 1
+    event.edit_history.next_undo = .Some(4)
+    assert (try validate_server_message(.Event(event))).is_err()
+}
+
+test "input catalogue: a 64-item import projection fits even with maximal JSON escaping in each name" {
+    let rows: Vec<InputUpdate> = []
+    for i in 0..64 {
+        let row = catalogue_row(0xffffffffffffffffu64 - i)
+        row.row.name = "${std.text.repeat("\"", 124)}${i}"
+        rows.push(move row)
+    }
+    let payload = EventPayload.InputLifecycleChanged { change: .Added { rows, refused: [] }, history: EditHistoryStatus.empty() }
+    let batch = DurableEventBatch { cursor: ResumeCursor { server: test_server(), revision: 9 }, events: [
+        DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) },
+    ] }
+    let wire = encode_server_line(.DurableEventBatch(batch.clone()))?
+    assert wire.len() <= MAX_LINE_BYTES && decode_server_line(wire)? == .DurableEventBatch(batch)
+}

@@ -5,6 +5,7 @@ priv fn studio_demo_input_status(value: u64, name: str, category: str, color_lab
         input: freemix.protocol.WireInputId { value },
         name: name.clone(),
         lifecycle: freemix.protocol.InputLifecycleStatus {
+            category_id: .Some(if value <= 2 { 1 } else { value }),
             category: category.clone(),
             color_label: color_label.clone(),
             paused: false,
@@ -38,6 +39,11 @@ pub fn studio_demo_snapshot(
             studio_demo_input_status(2u64, "Cam 2".clone(), "Camera".clone(), "blue".clone()),
             studio_demo_input_status(3u64, "Slides".clone(), "Image".clone(), "green".clone()),
             studio_demo_input_status(4u64, "Lower Third".clone(), "Title".clone(), "purple".clone()),
+        ],
+        input_categories: [
+            freemix.protocol.InputCategoryStatus { id: 1, name: "Camera" },
+            freemix.protocol.InputCategoryStatus { id: 3, name: "Image" },
+            freemix.protocol.InputCategoryStatus { id: 4, name: "Title" },
         ],
         outputs: [
             freemix.protocol.OutputStatus {

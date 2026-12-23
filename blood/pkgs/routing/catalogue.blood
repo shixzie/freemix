@@ -1,0 +1,153 @@
+namespace freemix.routing
+
+pub const INPUT_USAGE: str = "input list | add ID NAME SOURCE | duplicate ID NEW_ID [NAME] | replace ID SOURCE | rename ID NAME | reorder ID... | remove ID... | pause ID | resume ID | close ID | reopen ID"
+pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - | category ID CATEGORY_ID|- | color ID red|orange|yellow|green|teal|blue|purple|pink|- | import ID~NAME_OR_DASH~URI..."
+pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay"
+
+priv fn nibble(byte: u8) -> u8 fails { Usage } {
+    if byte >= '0' && byte <= '9' { return byte - '0' }
+    if byte >= 'A' && byte <= 'F' { return byte - 'A' + 10 }
+    if byte >= 'a' && byte <= 'f' { return byte - 'a' + 10 }
+    fail problem(SOURCE_USAGE)
+}
+
+priv fn color_byte(text: str, offset: u64) -> u8 fails { Usage } {
+    nibble(text.byte(offset))? * 16 + nibble(text.byte(offset + 1))?
+}
+
+pub fn input_source(text: str) -> freemix.protocol.WireInputSource fails { Usage } {
+    if text == "replay" { return .Replay }
+    if text == "bars" || text.starts_with("bars:") || text.starts_with("solid:") {
+        let parts = text.split(":")
+        let solid = parts[0] == "solid"
+        let at: u64 = if solid { 2 } else { 1 }
+        if parts.len() < at || parts.len() > at + 1 { fail problem(SOURCE_USAGE) }
+        let tone_hz: Option<u32> = if parts.len() > at {
+            .Some(bounded(parts[at], "tone in Hz", 1, 20_000)?.to_u32())
+        } else { .None }
+        let video: freemix.protocol.WireGeneratorVideo = if solid {
+            let rgba = parts[1]
+            if rgba.len() != 8 { fail problem(SOURCE_USAGE) }
+            .Solid { red: color_byte(rgba, 0)?, green: color_byte(rgba, 2)?,
+                blue: color_byte(rgba, 4)?, alpha: color_byte(rgba, 6)? }
+        } else { .Bars }
+        return .Generator { video, tone_hz }
+    }
+    let pair = std.text.split_once(text, ":") catch { _ => fail problem(SOURCE_USAGE) }
+    let value = pair.after.clone()
+    let src: freemix.protocol.WireInputSource = match pair.before {
+        "media" => .Media { uri: value },
+        "image" => .Image { uri: value },
+        "device" => .Device { stable_key: value },
+        "system-audio" => .SystemAudio { device: value },
+        "network" => .Network { endpoint: value },
+        _ => fail problem(SOURCE_USAGE),
+    }
+    // Share validation with graphical editing, including private URL fields.
+    let check = freemix.protocol.InputCommand.Replace {
+        input: freemix.protocol.WireInputId { value: 1 }, source: src.clone(),
+    }
+    check.validate() catch { _ => fail problem(SOURCE_USAGE) }
+    move src
+}
+
+pub fn input_color(text: str) -> Option<freemix.protocol.InputColorLabel> fails { Usage } {
+    if text == "-" { return .None }
+    for c in [freemix.protocol.InputColorLabel.Red, .Orange, .Yellow, .Green, .Teal, .Blue, .Purple, .Pink] {
+        if text == c.token() { return .Some(c) }
+    }
+    fail problem(INPUT_GROUP_USAGE)
+}
+
+priv fn input_id(text: str) -> freemix.protocol.WireInputId fails { Usage } {
+    freemix.protocol.WireInputId { value: positive(text, "input ID")? }
+}
+
+priv fn optional_label(text: str) -> Option<str> {
+    if text == "-" { .None } else { .Some(text.clone()) }
+}
+
+pub fn import_item(text: str) -> freemix.protocol.WireImportItem fails { Usage } {
+    let first = std.text.split_once(text, "~") catch { _ => fail problem(INPUT_GROUP_USAGE) }
+    let rest = std.text.split_once(first.after, "~") catch { _ => fail problem(INPUT_GROUP_USAGE) }
+    // Keep the original ordinal even for a bad ID or a missing file.
+    freemix.protocol.WireImportItem {
+        input: freemix.protocol.WireInputId { value: std.num.parse_u64(first.before) ?? 0 },
+        name: optional_label(rest.before), uri: rest.after.clone(),
+    }
+}
+
+priv fn input_edit(verb: str, args: [str]) -> freemix.protocol.InputCommand fails { Usage } {
+    let count = args.len()
+    if count == 0 { fail problem(INPUT_USAGE) }
+    match verb {
+        "import" => {
+            if count > freemix.protocol.MAX_BATCH_IMPORT_ITEMS { fail problem("import at most 64 files at once") }
+            let items: Vec<freemix.protocol.WireImportItem> = []
+            for word in args { items.push(import_item(word)?) }
+            return .Import { items }
+        },
+        "categories" => {
+            if count == 1 && args[0] == "-" { return .Categories { categories: [] } }
+            if count > freemix.protocol.MAX_INPUT_CATEGORIES { fail problem(INPUT_GROUP_USAGE) }
+            let categories: Vec<freemix.protocol.InputCategoryStatus> = []
+            for word in args {
+                let pair = std.text.split_once(word, "~") catch { _ => fail problem(INPUT_GROUP_USAGE) }
+                categories.push(freemix.protocol.InputCategoryStatus {
+                    id: positive(pair.before, "category ID")?, name: pair.after.clone(),
+                })
+            }
+            return .Categories { categories }
+        },
+        "remove" | "reorder" => {
+            if count > freemix.protocol.MAX_LIST_ITEMS { fail problem(INPUT_USAGE) }
+            let inputs: Vec<freemix.protocol.WireInputId> = []
+            for word in args { inputs.push(input_id(word)?) }
+            return if verb == "remove" { .Remove { inputs } } else { .Reorder { inputs } }
+        },
+        _ => {},
+    }
+    let input = input_id(args[0])?
+    match verb {
+        "add" if count == 3 => .Create { input, name: args[1].clone(), source: input_source(args[2])? },
+        "duplicate" if count == 2 || count == 3 => .Duplicate { source: input, input: input_id(args[1])?,
+            name: if count == 3 { optional_label(args[2]) } else { .None } },
+        "rename" if count == 2 => .Rename { input, name: args[1].clone() },
+        "replace" if count == 2 => .Replace { input, source: input_source(args[1])? },
+        "category" if count == 2 => .Category { input,
+            category: if args[1] == "-" { .None } else { .Some(positive(args[1], "category ID")?) } },
+        "color" if count == 2 => .Color { input, color: input_color(args[1])? },
+        "pause" | "resume" if count == 1 => .Pause { input, paused: verb == "pause" },
+        "close" | "reopen" if count == 1 => .Close { input, closed: verb == "close" },
+        _ => fail problem(INPUT_USAGE),
+    }
+}
+
+priv fn parse_input(words: [str]) -> Action fails { Usage } {
+    if words.len() == 2 && words[1] == "list" { return .Catalogue }
+    if words.len() < 3 { fail problem(INPUT_USAGE) }
+    let operation = input_edit(words[1], words[2..])?
+    operation.validate() catch { _ => fail problem("check input IDs, names, source and category assignments") }
+    .Inputs(move operation)
+}
+
+pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.protocol.InputCategoryStatus]) -> str {
+    let out = ""
+    for group in groups { out.push("category id=${group.id} name=${std.json.encode(group.name)}\n") }
+    for row in inputs {
+        let s = row.lifecycle
+        let group = if s.category_id is .Some(id) { "${id}" } else { "-" }
+        let state = if s.closed { "closed" } else if s.paused { "paused" } else { "open" }
+        out.push("input id=${row.input.value} name=${std.json.encode(row.name)} state=${state}")
+        out.push(" category=${group} color=${s.color_label} movie=${row.movie}")
+        if s.offline is .Some(reason) { out.push(" offline=${reason}") }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn import_refusals_text(refused: [freemix.protocol.WireImportRefusal]) -> str {
+    let text = ""
+    for item in refused { text.push("item ${item.index + 1} refused: ${item.issue}\n") }
+    text
+}

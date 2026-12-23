@@ -1,0 +1,60 @@
+namespace freemix_cli_main
+
+test "CLI inputs: guarded edits, private source data, exact retries, partial imports and ordered metadata survive reload" {
+    provide { std.sys.MemFs } {
+        let p = "Local.freemix"
+        assert run_cli(["new", p.clone()]).exit_code == 0
+        let create = ["input-add", p.clone(), "5", "Opening", "media:asset://private/intro.mp4",
+            "--key", "insert", "--expect", "0"].to_vec()
+        assert run_cli(create).stdout.contains("input_add saved revision=1")
+        assert run_cli(create).stdout.contains("already saved revision=1")
+        let other = create.clone()
+        other[4] = "media:asset://private/different.mp4"
+        assert run_cli(other).stderr.contains("different change")
+        assert run_cli(["input", p.clone(), "close", "5", "--expect", "0"]).exit_code == 1
+        assert run_cli(["input-categories", p.clone(), "4294967400~Movie clips", "2~GFX"]).exit_code == 0
+        assert run_cli(["input-category", p.clone(), "5", "4294967400"]).exit_code == 0
+        assert run_cli(["input-color", p.clone(), "5", "pink"]).exit_code == 0
+        assert run_cli(["input-pause", p.clone(), "5"]).exit_code == 0
+        assert run_cli(["input-duplicate", p.clone(), "5", "6"]).exit_code == 0
+        assert run_cli(["input-close", p.clone(), "5"]).exit_code == 0
+        let list = std.json.decode<InputList>(run_cli(["inputs", p.clone(), "--json"]).stdout)?
+        assert list.revision == 7 && list.inputs[4].lifecycle.closed && !list.inputs[4].lifecycle.paused
+        assert list.inputs[5].lifecycle.category == "Movie clips" && list.inputs[5].lifecycle.color_label == "pink"
+        assert list.inputs[5].movie && list.inputs[5].name == "Opening 2" && !list.inputs[5].lifecycle.paused
+        assert run_cli(["input-categories", p.clone(), "-"]).exit_code == 1
+        assert run_cli(["input-reopen", p.clone(), "5"]).exit_code == 0
+        assert run_cli(["input-replace", p.clone(), "5", "solid:010203ff:400"]).exit_code == 0
+        assert run_cli(["input-rename", p.clone(), "6", "Title sequence"]).exit_code == 0
+        assert run_cli(["input-reorder", p.clone(), "6", "1", "2", "3", "5", "4"]).exit_code == 0
+        let batch = ["input-import", p.clone(), "7~-~asset://private/intro.mp4", "7~-~asset://private/end.mov",
+            "7~-~asset://private/other.mov", "8~Test~asset://private/end.fff", "8~Credits~asset://private/final.mov", "--json"].to_vec()
+        let out = run_cli(batch)
+        let receipt = std.json.decode<RemoteReceipt>(out.stdout)?
+        assert receipt.revision == 12 && receipt.confirmed && !out.stdout.contains("private")
+        let .Some(report) = receipt.items else { assert false; return }
+        assert report.added.len() == 2 && report.added[1].value == 8 && report.refused.len() == 3
+        assert report.refused[0].index == 0 && report.refused[0].issue == "duplicate_source"
+        assert report.refused[1].index == 2 && report.refused[1].issue == "duplicate_input"
+        assert report.refused[2].index == 3 && report.refused[2].issue == "unsupported_type"
+        let saved = load_session(p)?
+        assert saved.project.inputs[0].name == "Title sequence" && saved.project.inputs[0].kind is .Media { .. }
+        assert saved.project.inputs[4].kind is .Simulated { audio: .Sine { frequency_hz: 400 }, .. }
+        assert saved.project.inputs[7].name == "Credits"
+        assert run_cli(["input-remove", p.clone(), "8", "1"]).exit_code == 1
+        assert load_session(p)?.project == saved.project
+        assert run_cli(["input-remove", p.clone(), "7", "8"]).exit_code == 0
+        let text = run_cli(["input-list", p.clone()]).stdout
+        assert text.contains("revision=13") && text.contains("category=4294967400 color=pink movie=true")
+        assert !text.contains("private") && !text.contains("Credits")
+        for r in freemix.persistence.scan_journal(p)?.records { assert !r.payload.contains("private") }
+    }
+}
+
+test "CLI inputs: URL credentials and unguarded destructive options do not become input names" {
+    assert remote_role(remote_parsed("localhost:9 input list")?.action) == .Viewer
+    assert remote_role(remote_parsed("localhost:9 input-close 3")?.action) == .Graphics
+    for line in ["input-remove 1 1", "input list --key abc", "input close 2 --expect", "input add 3 Item network:rtsp://private@cam"] {
+        assert remote_refused("localhost:9 ${line}")
+    }
+}

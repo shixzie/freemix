@@ -1,0 +1,36 @@
+namespace freemix.studio_admin
+
+test "Studio catalogue: wait for commit and apply undo with its authoritative history without a reconnect" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let id = freemix.protocol.WireInputId { value: 8 }
+        let op = freemix.protocol.InputCommand.Create { input: id, name: "Cue", source: .Media { uri: "asset://private/outro.mov" } }
+        assert !s.act(.Inputs { operation: op.clone(), revision: 4 }, 3)
+        assert s.act(.Inputs { operation: op.clone(), revision: 5 }, 4)
+        let cmd = last_command()?
+        assert cmd.payload == .Inputs { operation: op } && cmd.expected_revision == .Some(5)
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 5)
+        assert !s.settled() && s.view().catalogue.is_empty()
+        let history = freemix.protocol.EditHistoryStatus { undo_depth: 1, next_undo: .Some(2), redo_depth: 0, next_redo: .None }
+        let row = freemix.protocol.InputStatus { input: id, name: "Cue", movie: true, lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "none", paused: false, closed: false, offline: .None,
+        } }
+        inject(batch(6, .InputLifecycleChanged { change: .Added { rows: [freemix.protocol.InputUpdate { row }], refused: [] }, history }))?
+        s.step(target()?, 6)
+        assert s.settled() && s.view().catalogue[0].movie && s.view().undo_refusal.is_none()
+        assert !std.text.show(s.view()).contains("private")
+        assert s.act(.Undo, 7)
+        let undo = last_command()?
+        assert undo.payload == .Undo { expected_edit: 2 }
+        answer(.Accepted { id: undo.id, revision: 7, scheduled_frame: .None })?
+        let redo = freemix.protocol.EditHistoryStatus { undo_depth: 0, next_undo: .None, redo_depth: 1, next_redo: .Some(2) }
+        let .DurableEventBatch(b) = batch(7, .InputLifecycleChanged { change: .Removed { inputs: [id] }, history: redo })
+            else { assert false; return }
+        b.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: "undo", payload: "{\"Undo\":{\"edit\":2}}" })
+        inject(.DurableEventBatch(b))?
+        s.step(target()?, 1500)
+        assert s.settled() && s.view().redo_refusal.is_none() && s.view().inputs.is_empty()
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+}

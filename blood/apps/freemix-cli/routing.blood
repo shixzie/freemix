@@ -24,6 +24,9 @@ priv fn routing_words(command: str) -> Option<Vec<str>> {
         "stinger" | "stinger-fire" => .Some(["stinger", "fire"]),
         "stinger-configure" => .Some(["stinger", "configure"]),
         "stinger-remove" => .Some(["stinger", "remove"]),
+        "input" => .Some(["input"]),
+        "inputs" => .Some(["input", "list"]),
+        _ if command.starts_with("input-") => .Some(["input", command[6..].clone()]),
         "playlist" => .Some(["playlist"]),
         _ if command.starts_with("playlist-") => .Some(["playlist", command[9..].clone()]),
         _ if command.starts_with("secondary-mix-") => .Some(["mix", command[14..].clone()]),
@@ -145,13 +148,15 @@ priv fn remote_inventory(fd: std.os.Fd, mut w: RemoteWire, json: bool, until: u6
     fail CliFailure.domain("display inventory timed out")
 }
 
-priv fn routing_receipt(token: str, revision: u64, json: bool, replayed: bool) -> CliOutcome {
+priv fn routing_receipt(token: str, revision: u64, json: bool, replayed: bool,
+    report: Option<ImportReport> = .None) -> CliOutcome {
     if json {
-        let receipt = RemoteReceipt { command: token.clone(), revision, confirmed: true, changed: [] }
+        let receipt = RemoteReceipt { command: token.clone(), revision, confirmed: true, changed: [], items: report.clone() }
         return CliOutcome.success("${std.json.encode(receipt)}\n")
     }
     let result = if replayed { "already saved" } else { "saved" }
-    CliOutcome.success("${token} ${result} revision=${revision}\n")
+    let detail = if token == "input_import_batch" { import_text(report) } else { "" }
+    CliOutcome.success("${token} ${result} revision=${revision}\n${detail}")
 }
 
 priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>,
@@ -160,7 +165,7 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
     if action is .Bank(op) && op.action() != .Edit {
         return rehearse(path, op, following, expected, json)?
     }
-    if action == .Displays || action == .Routes || action == .Mixes || action == .PlaylistStatus {
+    if action == .Displays || action == .Routes || action == .Mixes || action == .PlaylistStatus || action == .Catalogue {
         let session = load_session(path)?
         if action == .Displays {
             let bindings = freemix.control.editor_display_bindings(session.project.display_outputs)
@@ -172,6 +177,7 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
             return CliOutcome.success(out)
         }
         let view = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        if action == .Catalogue { return CliOutcome.success(input_list(view, json)) }
         if action == .PlaylistStatus { return CliOutcome.success(playlist_list(view, freemix.control.playlist_status(session.show.playlist), json)) }
         if action == .Mixes { return CliOutcome.success(bank_list(view, json, false)) }
         return CliOutcome.success(route_list(view, json))
@@ -198,7 +204,7 @@ priv fn local_routing(path: str, action: freemix.routing.Action, json: bool, exp
         .Ok(c) => move c, .Err(error) => fail CliFailure.domain(error.message),
     }
     let next = apply_engine_command(path, session, command, 0, payload.token(), retry, fingerprint)?
-    routing_receipt(payload.token(), next.revision, json, false)
+    routing_receipt(payload.token(), next.revision, json, false, next.imported)
 }
 
 priv fn routing_id(payload: freemix.protocol.CommandPayload) -> str {

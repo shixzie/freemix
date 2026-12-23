@@ -38,7 +38,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     if words.is_empty() { return .None }
     let count = words.len()
     match words[0] {
-        "route" | "display" | "mix" | "stinger" | "playlist" => .Some(parse_routing_line(line, words)),
+        "route" | "display" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
         "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
         "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
         "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
@@ -255,6 +255,11 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Routing(.Inventory) => return inspect_displays(mut s, target),
         .Routing(.Displays) => return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${freemix.routing.displays_text(view.displays, view.signals)}", stderr: "" },
         .Routing(.Routes) => return StudioRunResult { exit_code: 0, stdout: route_choices(view), stderr: "" },
+        .Routing(.Catalogue) => {
+            let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories)
+            return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
+        }
+        .Routing(.Inputs(operation)) => .Inputs { operation: operation.clone(), revision: view.revision },
         .Routing(.PlaylistStatus) => {
             let text = freemix.routing.playlist_text(view.playlist, view.mix_frame)
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision} frame=${view.mix_frame} rate=${view.show_rate.num}/${view.show_rate.den}\n${text}", stderr: "" }
@@ -275,10 +280,19 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         .Usage(_) | .List => return failed(2, "expected an output operation"),
     }
     if s.act(action, std.sys.Clock.now() / 1_000_000) {
-        let _ = run_until(mut s, target, 7_000, |s| !s.view().busy)
+        if command is .Routing(.Inputs(_)) {
+            let _ = run_until(mut s, target, 7_000, |s| s.settled() || (!s.view().busy && s.view().tone != .Good))
+        } else {
+            let _ = run_until(mut s, target, 7_000, |s| !s.view().busy)
+        }
     }
     let result = s.view()
-    StudioRunResult { exit_code: if result.tone == .Good { 0 } else { 1 }, stdout: "${result.note}\n", stderr: "" }
+    let out = "${result.note}\n"
+    if result.tone == .Good && command is .Routing(.Inputs(.Import { .. })) {
+        if s.settled() { out.push(freemix.routing.import_refusals_text(result.import_refusals)) }
+        else { out.push("Item results unavailable. Check input list before retrying.\n") }
+    }
+    StudioRunResult { exit_code: if result.tone == .Good { 0 } else { 1 }, stdout: out, stderr: "" }
 }
 
 // The window's unsaved LiveLAN settings. Not `Show`: `pin` is a secret.

@@ -1,0 +1,74 @@
+namespace freemix.client
+
+priv fn forget_source(mut replica: Replica, id: freemix.protocol.WireInputId, removed: bool) {
+    let _ = replica.media_frames.remove(id.value)
+    let _ = replica.paged_pages.remove(id.value)
+    if removed {
+        let _ = replica.input_audio.remove(id.value)
+        if replica.optimistic_preview == .Some(id) {
+            replica.optimistic_preview = .None
+            replica.optimistic_command_id = .None
+        }
+    }
+}
+
+priv fn order_delays(mut snapshot: freemix.protocol.SnapshotMessage) {
+    let ordered: Vec<freemix.protocol.WireInputVideoDelay> = []
+    for row in snapshot.inputs {
+        for delay in snapshot.input_video_delays {
+            if delay.input == row.input { ordered.push(delay); break }
+        }
+    }
+    snapshot.input_video_delays = move ordered
+}
+
+priv fn update_input(mut snapshot: freemix.protocol.SnapshotMessage, update: freemix.protocol.InputUpdate) {
+    let id = update.row.input
+    snapshot.input_video_delays.retain { d => d.input != id }
+    snapshot.input_video_delays.push(freemix.protocol.WireInputVideoDelay { input: id, frames: update.delay })
+    snapshot.frozen_inputs.retain { input => input != id }
+    if update.frozen {
+        let at = 0
+        while at < snapshot.frozen_inputs.len() && snapshot.frozen_inputs[at] < id { at += 1 }
+        try { snapshot.frozen_inputs.insert(at, id)? } catch { _ => {} }
+    }
+}
+
+/// Apply to the temporary snapshot before touching any of the replica's
+/// auxiliary state. This also covers single-event intake without a batch.
+priv fn apply_catalogue(mut replica: Replica, mut snapshot: freemix.protocol.SnapshotMessage,
+    change: freemix.protocol.InputChange) fails { ClientError } {
+    if (try change.apply(mut snapshot.inputs, mut snapshot.input_categories)).is_err() ||
+        !replica.playlist.references_exist(snapshot.inputs) || (try snapshot.validate_routes()).is_err() ||
+        (try snapshot.validate_banks()).is_err() {
+        fail ClientError.InvalidEvent { reason: "input change disagrees with the current roster or routes" }
+    }
+    match change {
+        .Added { rows, .. } => for row in rows { update_input(mut snapshot, row) },
+        .Updated { row, replaced } => {
+            update_input(mut snapshot, row)
+            order_delays(mut snapshot)
+            if replaced || row.row.lifecycle.closed {
+                snapshot.media_reload.retain { id => id != row.row.input }
+                forget_source(mut replica, row.row.input, false)
+            }
+        },
+        .Removed { inputs } => {
+            if inputs.contains(snapshot.desired_program) || inputs.contains(snapshot.desired_preview) {
+                fail ClientError.InvalidEvent { reason: "input still used by a Main bus" }
+            }
+            for output in snapshot.outputs {
+                if output.mix_minus is .Some(id) && inputs.contains(id) {
+                    fail ClientError.InvalidEvent { reason: "input still used by mix-minus" }
+                }
+            }
+            snapshot.input_video_delays.retain { d => !inputs.contains(d.input) }
+            snapshot.frozen_inputs.retain { id => !inputs.contains(id) }
+            snapshot.media_reload.retain { id => !inputs.contains(id) }
+            snapshot.edit_locks.inputs.retain { id => !inputs.contains(id) }
+            for input in inputs { forget_source(mut replica, input, true) }
+        },
+        .Reordered { .. } => order_delays(mut snapshot),
+        .Renamed { .. } | .Categories { .. } => {},
+    }
+}

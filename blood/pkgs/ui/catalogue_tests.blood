@@ -1,0 +1,63 @@
+namespace freemix.ui
+
+priv fn input_event(rev: u64, change: freemix.protocol.InputChange) -> freemix.protocol.ServerMessage {
+    .Event(t_event(rev, .InputLifecycleChanged { change: change.clone(), history: freemix.protocol.EditHistoryStatus.empty() }))
+}
+
+test "Studio input edits respect permissions, locks, current revision, closed Preview and public category references" {
+    let model = t_studio_ready()
+    let id = wire_input(input_from_u64(2))
+    let close = StudioMsg.Inputs(.Close { input: id, closed: true })
+    assert update(model, close).refused
+    model = update(model, .RoleGranted { role: .Admin }).model
+    model.edit_locks_inputs = [input_from_wire(id)]
+    assert update(model, close).refused
+    assert update(model, .Inputs(.Duplicate { source: id, input: wire_input(input_from_u64(5)), name: .None })).refused
+    model.edit_locks_inputs.clear()
+    let sent = update(model, close)
+    assert !sent.refused && sent.commands.len() == 1 && sent.commands[0].expected_revision == .Some(3)
+    assert !sent.model.inputs[1].lifecycle.closed
+    let row = t_input_status(2, "Cam 2")
+    row.lifecycle.category = ""
+    row.lifecycle.closed = true
+    let change = input_event(4, .Updated { row: freemix.protocol.InputUpdate { row: row.clone() }, replaced: false })
+    model = apply_server_message(sent.model, change, 21).model
+    assert model.revision == 4 && model.inputs[1].lifecycle.closed
+    assert !apply_server_message(model, change, 22).handled
+    assert update(model, .SelectPreview(input_from_wire(id))).refused && update(model, .Cut).refused
+    assert update(model, .Inputs(.Pause { input: id, paused: true })).refused
+    assert !update(model, .Inputs(.Close { input: id, closed: false })).refused
+    let category = freemix.protocol.InputCategoryStatus { id: 77, name: "Remote" }
+    let assign = StudioMsg.Inputs(.Category { input: id, category: .Some(77) })
+    assert update(model, assign).refused
+    model = apply_server_message(model, input_event(5, .Categories { categories: [category] }), 23).model
+    assert !update(model, assign).refused
+    row.lifecycle.category = "Remote"
+    row.lifecycle.category_id = .Some(77)
+    model = apply_server_message(model, input_event(6, .Updated {
+        row: freemix.protocol.InputUpdate { row }, replaced: false,
+    }), 24).model
+    assert model.inputs[1].lifecycle.category == "Remote"
+    assert update(model, .Inputs(.Categories { categories: [] })).refused
+    let rejected = apply_server_message(model, input_event(7, .Categories { categories: [] }), 25)
+    assert !rejected.handled && rejected.model == model
+}
+
+test "Studio input edits reconcile selection, mixer, eligibility and per-item refusals together" {
+    let m = t_studio_ready()
+    let row = t_input_status(10, "Recap")
+    row.lifecycle.category = ""
+    row.movie = true
+    let added = apply_server_message(m, input_event(4, .Added {
+        rows: [freemix.protocol.InputUpdate { row }], refused: [
+            freemix.protocol.WireImportRefusal { index: 0, issue: "duplicate_source" },
+        ],
+    }), 1)
+    assert added.handled && added.notices.len() == 1 && added.model.import_refusals.len() == 1
+    assert added.model.inputs[3].movie && added.model.mixer.strips[3].name == "Recap"
+    let selected = update(added.model, .SelectClick { id: input_from_u64(10), shift: false, toggle: false }).model
+    let event = input_event(5, .Removed { inputs: [wire_input(input_from_u64(10))] })
+    let after = apply_server_message(selected, event, 2)
+    assert after.handled && after.model.selection.anchor.is_none() && after.model.selection.ids.is_empty()
+    assert after.model.mixer.strips.len() == 3 && after.model.inputs == m.inputs
+}

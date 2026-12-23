@@ -565,6 +565,7 @@ pub fn OverlayStatus.empty_channels() -> Vec<OverlayStatus> {
 
 @derive(Eq, Show, std.Json)
 pub struct InputLifecycleStatus {
+    pub category_id: Option<u64> = .None,
     pub category: str,
     pub color_label: str,
     pub paused: bool,
@@ -676,6 +677,7 @@ pub struct SnapshotMessage {
     pub overlays: Vec<OverlayStatus> = [],
     pub show_name: str,
     pub inputs: Vec<InputStatus>,
+    pub input_categories: Vec<InputCategoryStatus> = [],
     pub outputs: Vec<OutputStatus>,
     pub desired_program: WireInputId,
     pub desired_preview: WireInputId,
@@ -710,6 +712,7 @@ pub struct SnapshotMessage {
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
+    validate_catalogue(msg.inputs, msg.input_categories)?
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?
     msg.validate_routes()?
@@ -838,6 +841,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     }
     for i in 0..delta.events.len() {
         let event = delta.events[i]
+        validate_input_event(event)?
         validate_bank_event(event.payload)?
         validate_playlist_event(event.payload)?
         if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
@@ -1049,6 +1053,7 @@ pub struct ScriptStateMessage {
 /// One command payload on the wire.
 @derive(Eq, Show, std.Json)
 pub enum CommandPayload {
+    Inputs { operation: InputCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
     AddInput { input: WireInputId, name: str, source: LiveInputSource }
@@ -1091,6 +1096,7 @@ pub enum CommandPayload {
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
     match payload {
+        .Inputs { operation } => operation.token(),
         .ReorderInputs { .. } => "input_reorder",
         .RenameInput { .. } => "input_rename",
         .AddInput { .. } => "input_add",
@@ -1156,6 +1162,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
     match command.payload {
+        .Inputs { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
         .Replay { operation } => if !operation.is_valid() {
@@ -1287,6 +1294,7 @@ pub enum CommandResult {
 @derive(Eq, Show, std.Json)
 pub enum EventPayload {
     InputOrderChanged { inputs: Vec<WireInputId> }
+    InputLifecycleChanged { change: InputChange, history: EditHistoryStatus }
     InputRenamed { input: WireInputId, name: str }
     InputAdded { input: WireInputId, name: str }
     InputRemoved { input: WireInputId }
@@ -1323,6 +1331,7 @@ pub enum EventPayload {
 pub fn EventPayload.kind(payload: EventPayload) -> str {
     match payload {
         .InputOrderChanged { .. } => "input_order_changed",
+        .InputLifecycleChanged { .. } => "input_lifecycle_changed",
         .InputRenamed { .. } => "input_renamed",
         .InputAdded { .. } => "input_added",
         .InputRemoved { .. } => "input_removed",
@@ -1387,6 +1396,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
         }
         let kind = batch.events[i].event_type
+        if kind == "input_lifecycle_changed" {
+            let .Ok(.InputLifecycleChanged { change, history }) = (try std.json.decode<EventPayload>(batch.events[i].payload))
+                else { fail catalogue_error("input_lifecycle") }
+            validate_edit_history(history, batch.cursor.revision)?
+            change.validate()?
+        }
         if kind == "playlist_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_playlist() }
             if payload.kind() != kind { fail bad_playlist() }

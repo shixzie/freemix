@@ -10,7 +10,7 @@ priv fn greeting_sheet() -> OutputSession needs { freemix.client.ClientTransport
     data.playlist_follows = true
     data.inputs = [1u64, 2].to_vec().map { n => freemix.protocol.InputStatus {
         input: freemix.protocol.WireInputId { value: n }, name: "Input ${n}",
-        lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "", paused: false, closed: false, offline: .None },
+        lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None },
     } }
     inject(.Snapshot(data))?
     s.step(target()?, 2)

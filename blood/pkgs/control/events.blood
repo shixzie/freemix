@@ -171,8 +171,17 @@ fn script_run_status_from_show(
 pub fn engine_event_to_payload_in(
     show: freemix.engine.ShowState,
     event: freemix.engine.EngineEvent,
+    revision: u64 = 18_446_744_073_709_551_615,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
+        .InputLifecycleChanged { input, .. } => .Some(.InputLifecycleChanged {
+            change: .Updated { row: public_input_update(show, input)?, replaced: false },
+            history: edit_history_from_show(show, revision),
+        }),
+        .CatalogueChanged { operation, inputs, refused } => .Some(.InputLifecycleChanged {
+            change: public_catalogue_change(show, operation, inputs, refused)?,
+            history: edit_history_from_show(show, revision),
+        }),
         .PlaylistChanged | .PlaylistEntryChanged { .. } => .Some(.PlaylistChanged {
             playlist: playlist_status(show.playlist), program: desired_program_wire(show), preview: desired_preview_wire(show),
         }),
@@ -196,13 +205,14 @@ pub fn engine_event_to_payload_in(
                 },
             }
         }
-        .InputAdded { input } => match show.input_by_id(input) {
-            .Some(found) => .Some(freemix.protocol.EventPayload.InputAdded {
-                input: snapshot_wire_input(input)
-                name: found.name.clone()
-            }),
-            .None => .None,
-        },
+        .InputAdded { input } => .Some(.InputLifecycleChanged {
+            change: .Added { rows: [public_input_update(show, input)?], refused: [] },
+            history: edit_history_from_show(show, revision),
+        }),
+        .InputRemoved { input } => .Some(.InputLifecycleChanged {
+            change: .Removed { inputs: [snapshot_wire_input(input)] },
+            history: edit_history_from_show(show, revision),
+        }),
         .InputsReordered => {
             let ids: Vec<freemix.protocol.WireInputId> = Vec.new()
             for input in show.inputs {
@@ -337,7 +347,26 @@ pub fn durable_events_from_engine(
         // One complete bank sample per group take. Retain the other targets'
         // individual audit records without repeating the entire projection.
         let bank = engine_event is .Switcher(inner) && secondary_event(inner)
-        let projection: Option<freemix.protocol.EventPayload> = if bank && projected { .None } else { engine_event_to_payload_in(show, engine_event) }
+        if engine_event is .CatalogueChanged { operation: .Remove, .. } && !show.secondary_mixes.is_empty() {
+            let sample = freemix.protocol.EventPayload.SecondaryMixLive { states: secondary_states(show) }
+            out.push(freemix.protocol.DurableEvent { sequence, event_type: sample.kind(), payload: std.json.encode(sample) })
+            if out.len() >= limit { break }
+            sequence = out.len().to_u16()
+        }
+        // Unlike a standalone EventMessage, a batch has no edit history
+        // envelope. Carry it with the roster change for Undo and Redo.
+        let projection: Option<freemix.protocol.EventPayload> = match engine_event {
+            .InputRenamed { input, name } => .Some(.InputLifecycleChanged {
+                change: .Renamed { input: snapshot_wire_input(input), name: name.clone() },
+                history: edit_history_from_show(show, event.revision.value),
+            }),
+            .InputsReordered => .Some(.InputLifecycleChanged {
+                change: .Reordered { inputs: show.inputs.map { row => snapshot_wire_input(row.id) } },
+                history: edit_history_from_show(show, event.revision.value),
+            }),
+            _ if bank && projected => .None,
+            _ => engine_event_to_payload_in(show, engine_event, event.revision.value),
+        }
         if bank { projected = true }
         match projection {
             .Some(payload) => out.push(freemix.protocol.DurableEvent {

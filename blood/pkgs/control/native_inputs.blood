@@ -1,5 +1,20 @@
 namespace freemix.control
 
+/// This limit also bounds the per-frame strip and source arrays in LiveAudio.
+pub const MAX_NATIVE_INPUTS: u64 = 64
+
+priv fn needs_grant(row: freemix.engine.ShowInput) -> bool {
+    if row.source is .Device { .. } | .Network { .. } { return true }
+    row.saved_kind is .Some(.SystemAudio { .. }) | .Some(.ScreenCapture { .. })
+}
+
+priv fn catalogue_limit(message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: "resource_exhausted", field: "inputs", issue: "bounds_exceeded",
+        message: message.clone(), retryable: false, reason: .Some(.ResourceExhausted),
+    }
+}
+
 /// Bind the launcher's grants once. A newly created input must never inherit
 /// the open reader of an earlier input with the same number. In particular,
 /// removal and replacement may occur between two media ticks or via history.
@@ -28,13 +43,32 @@ pub fn ControlCore.bind_native_inputs(mut core: ControlCore, capture: [u64], net
 priv fn native_input_restriction(core: ControlCore, draft: freemix.engine.ShowState) -> Option<ControlRefusal> {
     let .Some(ids) = core.native_inputs else { return .None }
     let current = freemix.engine.authority_show_view(core.engine)
+    if draft.inputs.len() > MAX_NATIVE_INPUTS {
+        return .Some(catalogue_limit("native playback supports at most 64 input strips"))
+    }
     for id in ids {
         if current.input_index(id) is .Some(a) && draft.input_index(id) is .Some(b) &&
-            current.inputs[a].source == draft.inputs[b].source { continue }
+            current.inputs[a].source == draft.inputs[b].source &&
+            current.inputs[a].saved_kind == draft.inputs[b].saved_kind &&
+            current.inputs[a].required_capabilities == draft.inputs[b].required_capabilities &&
+            (current.inputs[a].generation == draft.inputs[b].generation ||
+             current.inputs[a].lifecycle.closed != draft.inputs[b].lifecycle.closed) { continue }
         return .Some(ControlRefusal {
             code: "conflict", field: "input", issue: "source_granted",
             message: "restart without this input's capture or network grant before removing or replacing it",
             retryable: false, reason: .Some(.Conflict),
+        })
+    }
+    // Offline projects may have closed, ungranted sources. An edit or
+    // history replay cannot activate one, or arm a new capture on restart.
+    for row in draft.inputs {
+        if !needs_grant(row) || ids.contains(row.id) { continue }
+        if row.lifecycle.closed && current.input_index(row.id) is .Some(i) &&
+            current.inputs[i].generation == row.generation && current.inputs[i].lifecycle.closed { continue }
+        return .Some(ControlRefusal {
+            code: "unavailable", field: "input", issue: "runtime_unsupported",
+            message: "this source needs an explicit capture or network grant at startup",
+            retryable: false, reason: .Some(.Unavailable),
         })
     }
     .None

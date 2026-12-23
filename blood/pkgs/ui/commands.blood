@@ -240,7 +240,8 @@ pub fn CommandTracker.queue(
 ) -> Result<(CommandTracker, freemix.protocol.CommandMessage), CommandQueueError> {
     let id = tracker.next_id + 1
     let command = build_command(payload, id, id)
-    if payload is .SetLogicalOutput { .. } | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. } | .Bank { .. } {
+    if payload is .SetLogicalOutput { .. } | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } |
+        .ClearDisplayOutput { .. } | .Bank { .. } | .Inputs { .. } {
         command.expected_revision = .Some(tracker.known_revision)
     }
     let next = CommandTracker.track(tracker, command.clone(), optimistic)?

@@ -29,6 +29,7 @@ pub enum OutputAction {
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
     Bank { operation: freemix.protocol.BankCommand, revision: u64 }
+    Inputs { operation: freemix.protocol.InputCommand, revision: u64 }
     Playlist { operation: freemix.protocol.PlaylistOperation, revision: u64 }
     Undo
     Redo
@@ -122,6 +123,9 @@ pub struct OutputView {
     pub recorders: Vec<RecorderRow> = []
     pub streams: Vec<StreamRow> = []
     pub inputs: Vec<OutputChoice> = []
+    pub catalogue: Vec<freemix.protocol.InputStatus> = []
+    pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
+    pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = []
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = []
     /// Why no current multiview picture is available, or empty.
     pub picture_problem: str = ""
@@ -201,6 +205,10 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         can_take_mix: secondary.transition_available(), can_preview_mix: secondary.preview_available(),
         displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone(), movie: row.movie } },
+        catalogue: m.inputs.map { row => freemix.protocol.InputStatus {
+            input: freemix.ui.wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
+        } },
+        input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
@@ -428,7 +436,7 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
 // Changes only an operation in progress. Undo history is not affected.
 priv fn is_live_event(kind: str) -> bool {
     match kind {
-        "switcher_event" | "desired_switcher" | "overlay_changed" | "input_audio_changed" | "strip_changed"
+        "switcher_event" | "overlay_changed" | "input_audio_changed" | "strip_changed"
             | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
             | "replay_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "title_taken" | "title_off_air"
             | "title_playback_changed" | "outcome" => true,
@@ -447,33 +455,38 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     // Stage the inspected view. Even a structurally valid update can name an
     // input missing from this session's roster. No prefix may reach the desk.
     let next = s.model.clone()
+    let catalogue = batch.events.any { e => e.event_type == "input_lifecycle_changed" }
     for event in batch.events {
         if is_live_event(event.event_type) { continue }
+        if catalogue && (event.event_type == "undo" || event.event_type == "redo") { continue }
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
             if event.event_type != payload.kind() { s.resync = true; return }
-            let live = payload is .RecordingChanged { .. } | .StreamChanged { .. } | .SecondaryMixLive { .. } | .PlaylistChanged { .. }
-            if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
+            let live = payload is .RecordingChanged { .. } | .StreamChanged { .. } | .SecondaryMixLive { .. } |
+                .DesiredSwitcher { .. } | .PlaylistChanged { .. }
+            let has_history = payload is .InputLifecycleChanged { .. }
+            if live || has_history || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
                 || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. }
                 || payload is .SecondaryMixChanged { .. } || payload is .StingerSlotsChanged { .. } {
                 // All members of the batch share one transition in revision.
                 next.revision = s.model.revision
                 let applied = freemix.ui.apply_server_message(next, .Event(freemix.protocol.EventMessage {
                     cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
-                    payload, edit_history: s.model.edit_history,
+                    edit_history: if payload is .InputLifecycleChanged { history, .. } { history } else { next.edit_history },
+                    payload,
                 }), now_ms)
                 if !applied.handled { s.resync = true; return }
                 next = move applied.model
-                if event.event_type == "playlist_changed" {
+                if event.event_type == "playlist_changed" || event.event_type == "desired_switcher" {
                     // Like the initial view, this desk reflects the desired
                     // routing. Main occupancy comes from the live sample.
                     next.realized_program = next.program
                     next.realized_preview = next.preview
                     // A sheet replacement can clear redo without adding an
                     // undo record. Refresh if there is history to invalidate.
-                    if next.edit_history.redo_depth > 0 && next.playlist_status.state == .Stopped { s.resync = true }
+                    if event.event_type == "playlist_changed" && next.edit_history.redo_depth > 0 && next.playlist_status.state == .Stopped { s.resync = true }
                 }
             }
-            if live { continue }
+            if live || has_history { continue }
         } else if event.event_type == "playlist_changed" {
             s.resync = true
             return
@@ -520,6 +533,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .Bank { operation, .. } => operation.token().replace("_", " "),
+        .Inputs { operation, .. } => operation.token().replace("_", " "),
         .Playlist { operation, .. } => match operation {
             .Set { .. } => "Save playlist", .Start { .. } => "Start playlist", .Stop => "Stop playlist",
             .Pause => "Pause playlist", .Resume => "Resume playlist", .Jump { entry } => "Take entry ${entry}",
@@ -550,7 +564,8 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
-        .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } | .Playlist { revision, .. } => .Some(revision),
+        .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } |
+        .Playlist { revision, .. } | .Inputs { revision, .. } => .Some(revision),
         _ => .None,
     }
     if base_revision is .Some(revision) {
@@ -584,6 +599,10 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         .Bank { operation, .. } => {
             guarded = true
             .Bank(operation.clone())
+        }
+        .Inputs { operation, .. } => {
+            guarded = true
+            .Inputs(operation.clone())
         }
         .Playlist { operation, .. } => {
             guarded = true

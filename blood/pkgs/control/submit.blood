@@ -408,6 +408,17 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         return refused_result(cmd.id, refusal, core.revision())
                     }
                     let new_revision = acceptance.revision.value
+                    let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
+                        .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .CatalogueChanged { .. } }
+                    let staged: Option<freemix.protocol.DurableEventBatch> = .None
+                    let draft_project = project_from_show(core.project_template, draft_show)
+                    if catalogue {
+                        match catalogue_admission(core.project_template, draft_project, draft_show, core.server,
+                            new_revision, prepared.events()) {
+                            .Ok(batch) => staged = .Some(move batch),
+                            .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
+                        }
+                    }
                     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result.clone())
                     let target_frame: u64 = match scheduled_frame {
                         .Some(value) => value
@@ -417,15 +428,17 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         .Some(root) => {
                             confirm_checkpoint(mut core, root)?
                             // Recovery uses the project delta, which already contains
-                            // the private setting. Omit PINs and display selectors from the audit payload.
+                            // private settings. Omit PINs, display selectors,
+                            // device keys and source locators from audit data.
                             let payload_json = match cmd.origin {
+                                .Peer(.Inputs { operation }) => "{\"operation\":\"${operation.token()}\"}",
+                                .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
                                 .Peer(.LiveLanSet { .. }) => std.json.encode(public_live_lan(draft_show.live_lan)),
                                 .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
                                 .Peer(payload) => std.json.encode(payload),
                                 .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
                             }
                             let base_revision = new_revision - 1
-                            let draft_project = project_from_show(core.project_template, draft_show)
                             let mutation = try {
                                 freemix.persistence.ProjectPersistence.append_project(
                                     root.clone()
@@ -447,18 +460,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                             core.project_sha256 = if mutation.project_delta is .Some(delta) { delta.after.clone() } else { "" }
                             after_append(mut core, root, mutation.sequence, now_ms)
                         }
-                        .None => {
-                            // In-memory hosts also render and hit-test the committed layout.
-                            core.project_template.multiviews = draft_show.multiviews.clone()
-                            core.project_template.secondary_mixes = draft_show.secondary_mixes.clone()
-                            core.project_template.stingers = freemix.engine.saved_stingers(draft_show)
-                            core.project_template.display_outputs = draft_show.display_outputs.clone()
-                            if freemix.engine.saved_logical_outputs(draft_show) is .Some(routes) {
-                                core.project_template.logical_outputs = move routes
-                            }
-                            core.project_template.replay = draft_show.replay_settings.clone()
-                            core.project_template.playlist = draft_show.playlist.clone()
-                        }
+                        .None => core.project_template = move draft_project,
                     }
 
                     // Commit staged draft in memory.
@@ -478,22 +480,17 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     }
                     observe_program(mut core)
                     let committed_receipt = committed.receipt.clone()
-                    let committed_events = committed.events.clone()
                     let accepted_id = match committed_receipt.clone() {
                         .Accepted { command_id: actual_id, .. } => actual_id.as_str(),
                         .Rejected { .. } => command_id.as_str(),
                     }
 
                     // Publish durable batch (one per revision; >=1 event).
-                    let new_show = freemix.engine.authority_show(core.engine)
-                    let summary = "{\"revision\":${new_revision}}"
-                    let batch = durable_batch_from_engine(
-                        core.server.clone()
-                        new_revision
-                        new_show.clone()
-                        committed_events
-                        summary,
-                    )
+                    let batch = match move staged {
+                        .Some(value) => value,
+                        .None => durable_batch_from_engine(core.server, new_revision,
+                            freemix.engine.authority_show_view(core.engine), committed.events, "{\"revision\":${new_revision}}"),
+                    }
                     core.retain_batch(batch)
 
                     // Schedule volatile realization tracking for the commit.

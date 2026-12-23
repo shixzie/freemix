@@ -173,7 +173,7 @@ pub fn integration_input_status(
         input: integration_input_id(value),
         name: name.clone(),
         lifecycle: freemix.protocol.InputLifecycleStatus {
-            category: "camera".clone(),
+            category: "",
             color_label: "blue".clone(),
             paused: false,
             closed: false,

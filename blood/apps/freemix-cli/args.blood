@@ -211,6 +211,8 @@ pub fn help_text() -> str {
     out.push("  freemix-cli playlist-VERB <show.freemix> [ARGS] [--expect N] [--key KEY] [--json]\n")
     out.push("  Local playlist controls save the cursor and destination at the saved frame. The clock runs in freemixd.\n")
     out.push("  Example: playlist-set show.freemix all 10:1:150 20:3:240:fade:12\n")
+    out.push("  freemix-cli input-VERB <show.freemix> [ARGS] [--expect N] [--key KEY] [--json]\n")
+    out.push("  Example: input-add show.freemix 5 Intro media:asset://intro.mov\n")
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")

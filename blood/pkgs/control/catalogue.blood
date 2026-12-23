@@ -1,0 +1,134 @@
+namespace freemix.control
+
+priv fn bad_source() -> ControlRefusal {
+    ControlRefusal.invalid("source", "invalid_source", "invalid or unsafe input source")
+}
+
+priv fn input_source(source: freemix.protocol.WireInputSource) -> freemix.model.InputSourceSpec {
+    match source {
+        .Generator { video, tone_hz } => .Generator { tone_hz, video: match video {
+            .Solid { red, green, blue, alpha } => .Solid { red, green, blue, alpha },
+            .Bars => .Bars,
+        } },
+        .Media { uri } => .Media { asset_uri: uri.clone() },
+        .Device { stable_key } => .Device { stable_key: stable_key.clone() },
+        .Network { endpoint } => .Network { config: freemix.model.NetworkStreamConfig { url: endpoint.clone() } },
+        .SystemAudio { device } => .SystemAudio { config: freemix.model.SystemAudioConfig { device: device.clone() } },
+        .Image { uri } => .Image { config: freemix.model.ImageInputConfig { asset_uri: uri.clone() } },
+        .Replay => .Replay,
+    }
+}
+
+priv fn catalogue_plan(operation: freemix.protocol.InputCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try operation.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("inputs", "invalid_operation", "invalid catalogue operation"))
+    }
+    let command: freemix.engine.EngineCommand = match operation {
+        .Create { input, name, source } => .Catalogue { edit: .Create {
+            input: wire_input(input)?, name: name.clone(), source: input_source(source),
+        } },
+        .Replace { input, source } => .Catalogue { edit: .Replace { input: wire_input(input)?, source: input_source(source) } },
+        .Duplicate { source, input, name } => .Catalogue { edit: .Duplicate {
+            source: wire_input(source)?, input: wire_input(input)?, name: name.clone(),
+        } },
+        .Rename { input, name } => .RenameInput { input: wire_input(input)?, name: name.clone() },
+        .Reorder { inputs } => .ReorderInputs { inputs: wire_inputs(inputs)? },
+        .Pause { input, paused } => .SetInputLifecycle { edit: .SetPaused { input: wire_input(input)?, paused } },
+        .Close { input, closed } => .SetInputLifecycle { edit: .SetClosed { input: wire_input(input)?, closed } },
+        .Color { input, color } => .SetInputLifecycle { edit: .SetColor {
+            input: wire_input(input)?, color: if color is .Some(c) { freemix.model.InputColorLabel.from_token(c.token()) } else { .None },
+        } },
+        .Category { input, category } => .SetInputLifecycle { edit: .SetCategory { input: wire_input(input)?, category } },
+        .Categories { categories } => {
+            let rows: Vec<freemix.model.InputCategory> = []
+            for c in categories {
+                let .Some(id) = freemix.model.InputCategoryId.check(c.id) else {
+                    return .Err(ControlRefusal.invalid("category", "invalid_id", "a category needs a positive ID"))
+                }
+                rows.push(freemix.model.InputCategory { id, name: c.name.clone() })
+            }
+            .SetInputLifecycle { edit: .SetCategories { categories: move rows } }
+        },
+        .Import { items } => .Catalogue { edit: .Import { items: items.map { item =>
+            freemix.engine.ImportItem { input: freemix.types.InputId { value: item.input.value },
+                uri: item.uri.clone(), name: item.name.clone() }
+        } } },
+        .Remove { inputs } => .Catalogue { edit: .Remove { inputs: wire_inputs(inputs)? } },
+    }
+    .Ok(ControlCommandPlan { commands: [move command] })
+}
+
+priv fn public_categories(show: freemix.engine.ShowState) -> Vec<freemix.protocol.InputCategoryStatus> {
+    show.categories.map { c => freemix.protocol.InputCategoryStatus { id: c.id, name: c.name.clone() } }
+}
+
+priv fn public_input(show: freemix.engine.ShowState, input: freemix.engine.ShowInput) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: snapshot_wire_input(input.id), name: input.name.clone(),
+        movie: input.source is .Media { .. } && show.media_list_index(input.id).is_none(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category_id: input.lifecycle.category,
+            category: snapshot_category_name(show, input.lifecycle.category),
+            color_label: snapshot_color_label(input.lifecycle),
+            paused: input.lifecycle.paused, closed: input.lifecycle.closed, offline: .None,
+        },
+    }
+}
+
+priv fn public_input_update(show: freemix.engine.ShowState, id: freemix.types.InputId) -> Option<freemix.protocol.InputUpdate> {
+    let i = show.input_index(id)?
+    .Some(freemix.protocol.InputUpdate { row: public_input(show, show.inputs[i]), delay: show.inputs[i].video_delay_frames,
+        frozen: show.inputs[i].frozen })
+}
+
+priv fn import_issue(issue: freemix.engine.ImportIssue) -> str {
+    match issue {
+        .InvalidUri => "invalid_uri", .Unavailable => "unavailable", .UnsupportedType => "unsupported_type",
+        .InvalidInput => "invalid_input", .DuplicateSource => "duplicate_source", .DuplicateInput => "duplicate_input",
+        .InvalidName => "invalid_name", .DuplicateName => "duplicate_name", .TooManyInputs => "too_many_inputs",
+    }
+}
+
+/// An offline editor and a daemon must admit the same public roster. In
+/// particular, a successful edit must still permit a complete reconnect.
+pub fn catalogue_admission(before: freemix.model.Project, after: freemix.model.Project, show: freemix.engine.ShowState,
+    server: freemix.protocol.ServerIdentity, revision: u64,
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>)
+    -> Result<freemix.protocol.DurableEventBatch, ControlRefusal> {
+    for row in before.inputs {
+        if !show.has_input(row.id) && after.input_is_referenced(row.id) {
+            return .Err(ControlRefusal {
+                code: "conflict", field: "input", issue: "input_referenced",
+                message: "remove this input from the saved project settings first",
+                retryable: false, reason: .Some(.Conflict),
+            })
+        }
+    }
+    if !after.validate().is_valid() {
+        return .Err(ControlRefusal.invalid("inputs", "invalid_catalogue",
+            "this change would leave the project with invalid inputs or references"))
+    }
+    let batch = durable_batch_from_engine(server, revision, show, events, "{}")
+    let snapshot = snapshot_from_show(show, revision, server.engine_identity())
+    if (try freemix.protocol.encode_server_line(.Snapshot(snapshot))).is_err() ||
+        (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
+        return .Err(catalogue_limit("the input catalogue exceeds the control record limit"))
+    }
+    .Ok(move batch)
+}
+
+priv fn public_catalogue_change(show: freemix.engine.ShowState, operation: freemix.engine.CatalogueOperation,
+    inputs: Vec<freemix.types.InputId>, refused: Vec<freemix.engine.ImportRefusal>) -> Option<freemix.protocol.InputChange> {
+    match operation {
+        .Categories => .Some(.Categories { categories: public_categories(show) }),
+        .Remove => .Some(.Removed { inputs: inputs.map { id => snapshot_wire_input(id) } }),
+        .Replace => .Some(.Updated { row: public_input_update(show, inputs.get_cloned(0)?)?, replaced: true }),
+        .Create | .Duplicate | .Import => {
+            let rows: Vec<freemix.protocol.InputUpdate> = []
+            for input in inputs { rows.push(public_input_update(show, input)?) }
+            .Some(.Added { rows: move rows, refused: refused.map { item =>
+                freemix.protocol.WireImportRefusal { index: item.index, issue: import_issue(item.issue) }
+            } })
+        },
+    }
+}

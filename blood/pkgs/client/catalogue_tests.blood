@@ -1,0 +1,47 @@
+namespace freemix.client
+
+priv fn change_payload(change: freemix.protocol.InputChange) -> freemix.protocol.EventPayload {
+    .InputLifecycleChanged { change: change.clone(), history: freemix.protocol.EditHistoryStatus.empty() }
+}
+
+test "input catalogue client: invalid revisions and late failures preserve roster, media transport, pending preview and history" {
+    let s = ts_ready_session(7)?
+    let row = ts_input_status(7, "Movie")
+    row.lifecycle.category = ""
+    row.movie = true
+    let update = freemix.protocol.InputUpdate { row: row.clone(), delay: 7, frozen: true }
+    let add = change_payload(.Added { rows: [update.clone()], refused: [] })
+    let bad = ts_event(8, add.clone())
+    bad.edit_history.next_undo = .Some(3)
+    bad.edit_history.undo_depth = 1
+    assert (try s.replica.apply_event(bad)).is_err()
+    s.replica.apply_event(ts_event(8, add))?
+    let id = row.input
+    s.replica.track_command("next", .SelectPreview { input: id })
+    s.replica.media_frames.insert(id.value, MediaFrameReplica { operation: "seek", frame: 555 })
+    s.replica.input_audio.insert(id.value, InputAudioState { gain_millidb: -4000, muted: true, soloed: false })
+    let before = s.replica.snapshot.clone()
+    let gone = change_payload(.Removed { inputs: [id] })
+    let wrong = ts_batch(9, gone.kind())
+    wrong.events[0].payload = std.json.encode(gone)
+    wrong.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: gone.kind(), payload: std.json.encode(gone) })
+    assert (try s.replica.apply_durable_batch(wrong)).is_err()
+    assert s.replica.snapshot == before && s.replica.revision == 8 && s.replica.optimistic_preview == .Some(id)
+    assert s.replica.media_frames.contains(7) && s.replica.input_audio.contains(7)
+    update.row.movie = false
+    update.frozen = false
+    let replace = change_payload(.Updated { row: update.clone(), replaced: true })
+    assert (try s.replica.apply_event(ts_event(9, change_payload(.Updated { row: update, replaced: false })))).is_err()
+    s.replica.playlist.entries = [freemix.protocol.WirePlaylistEntry { input: id, id: 1, duration_frames: 1, follow_media: true }]
+    assert (try s.replica.apply_event(ts_event(9, replace.clone()))).is_err()
+    assert s.replica.snapshot == before && s.replica.media_frames.contains(7)
+    s.replica.playlist.entries.clear()
+    s.replica.apply_event(ts_event(9, replace))?
+    assert !s.replica.media_frames.contains(7) && s.replica.input_audio.contains(7)
+    assert s.replica.snapshot is .Some(v) && !v.inputs[2].movie && v.frozen_inputs.is_empty() &&
+        v.input_video_delays[0].frames == 7
+    s.replica.apply_event(ts_event(10, gone))?
+    assert s.replica.optimistic_command_id.is_none() && s.replica.optimistic_preview.is_none()
+    assert !s.replica.input_audio.contains(7)
+    assert s.replica.snapshot is .Some(v) && v.inputs.len() == 2 && v.input_video_delays.is_empty()
+}

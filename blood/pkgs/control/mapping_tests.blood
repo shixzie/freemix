@@ -107,9 +107,7 @@ test "mapping: input catalogue commands" {
         source: freemix.protocol.LiveInputSource.SystemAudio { device: "default".clone() }
     }) {
         .Ok(plan) => match plan.commands[0] {
-            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Device {
-                stable_key: "system-audio:default".clone()
-            },
+            .Catalogue { edit: .Create { source: .SystemAudio { config }, .. } } => assert config.device == "default",
             _ => assert false,
         }
         .Err(_) => assert false,
@@ -120,9 +118,7 @@ test "mapping: input catalogue commands" {
         source: freemix.protocol.LiveInputSource.Image { uri: "asset://img/logo.png".clone() }
     }) {
         .Ok(plan) => match plan.commands[0] {
-            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Media {
-                asset_uri: "asset://img/logo.png".clone()
-            },
+            .Catalogue { edit: .Create { source: .Image { config }, .. } } => assert config.asset_uri == "asset://img/logo.png",
             _ => assert false,
         }
         .Err(_) => assert false,

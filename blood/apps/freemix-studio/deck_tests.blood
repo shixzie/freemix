@@ -97,8 +97,8 @@ priv fn td_hello(role: freemix.protocol.Role, follows: bool = false) needs { fre
     let ftb = freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() }
     td_inject(.Snapshot(freemix.protocol.SnapshotMessage {
         engine: td_server().engine_identity(), revision: 5, show_name: "Match", outputs: [],
-        inputs: [1u64, 2, 5, 6].to_vec().map { id => freemix.protocol.InputStatus { input: deck_wire(id), name: "Input", lifecycle: freemix.protocol.InputLifecycleStatus {
-            category: "", color_label: "", paused: false, closed: false, offline: .None } } },
+        inputs: [1u64, 2, 5, 6].to_vec().map { id => freemix.protocol.InputStatus { input: deck_wire(id), name: "Input ${id}", lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "none", paused: false, closed: false, offline: .None } } },
         desired_program: deck_wire(2), desired_preview: deck_wire(1), realized_program: deck_wire(2), realized_preview: deck_wire(1),
         desired_manual_transition: .Inactive, realized_manual_transition: .Inactive, desired_fade_to_black: ftb, realized_fade_to_black: ftb,
         streams: [], recordings: [], edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },

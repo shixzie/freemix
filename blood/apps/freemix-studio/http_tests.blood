@@ -331,6 +331,7 @@ test "status sync: ApiStatusView feeds StudioModel snapshot and overlay projecti
     assert state.model.show_name == "Morning Show"
     assert state.model.inputs.len() == 4u64
     assert state.model.inputs[3].name == "Lower Third"
+    assert state.model.input_categories.len() == 3 && state.model.inputs[3].lifecycle.category_id == .Some(4)
     assert freemix.ui.studio_effective_program(state.model.clone()).value == 3u64
     assert freemix.ui.studio_effective_preview(state.model.clone()).value == 1u64
     assert freemix.ui.studio_effective_ftb_target(state.model.clone())

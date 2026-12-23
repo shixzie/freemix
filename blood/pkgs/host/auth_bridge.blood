@@ -111,7 +111,7 @@ pub bundle AuthBridgeRig = { freemix.api.TokenAuthenticator.FromAuth }
 /// that the authority policy evaluates for it.
 pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> freemix.auth.Action {
     match payload {
-        .ReorderInputs { .. } => .EditProject,
+        .Inputs { .. } | .ReorderInputs { .. } => .EditProject,
         .RenameInput { .. } => .EditProject,
         .AddInput { .. } => .EditProject,
         .RemoveInput { .. } => .EditProject,

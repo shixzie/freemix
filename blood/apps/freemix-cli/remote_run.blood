@@ -57,6 +57,7 @@ pub struct RemoteReceipt {
     pub revision: u64
     pub changed: Vec<str>
     pub confirmed: bool
+    items: Option<ImportReport> = .None
 }
 
 priv struct RemoteReports {
@@ -169,6 +170,7 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
             ""
         }
         .Routing(.Inventory) => remote_inventory(fd, mut w, call.json, until)?,
+        .Routing(.Catalogue) => input_list(snapshot, call.json),
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),
@@ -411,12 +413,16 @@ priv fn remote_change(
         .Some(call.expect_revision ?? snapshot.revision)
     } else { call.expect_revision }
     let revision = remote_submit(fd, mut w, payload, expected, until, call.retry_key)?
+    let importing = payload is .Inputs { operation: .Import { .. } }
+    let items: Option<ImportReport> = .None
     let reports = RemoteReports { live_lan: .None, recorders: [], streams: [], seen: false }
     let changed: Vec<str> = []
     let confirmed = false
     let failures: u64 = 0
     let applied = "applied at revision ${revision}"
-    let end = if call.wait { remote_now() + call.timeout_ms } else { std.num.min<u64>(until, remote_now() + 500) }
+    let end = if call.wait { remote_now() + call.timeout_ms } else if importing && revision > snapshot.revision {
+        until
+    } else { std.num.min<u64>(until, remote_now() + 500) }
     let lan: Option<bool> = .None
     if payload is .LiveLanSet { settings } { lan = .Some(settings.enabled) }
     let was_on = snapshot.live_lan.enabled
@@ -440,8 +446,10 @@ priv fn remote_change(
             confirmed = quiet && silent_at <= end
             break
         }
-        if frame is .Server(.DurableEventBatch(batch)) && batch.cursor.revision == revision {
+        if frame is .Server(.DurableEventBatch(batch)) && batch.cursor.revision == revision &&
+            w.server == .Some(batch.cursor.server.clone()) {
             changed = remote_kinds(batch)
+            if importing { items = import_report(batch) }
             if !call.wait { break }
         }
         let report = frame is .Server(.RecorderStatus(_)) && call.action is .Record { .. }
@@ -469,11 +477,12 @@ priv fn remote_change(
     }
     let command = payload.token()
     if call.json {
-        return "${std.json.encode(RemoteReceipt { command, revision, changed, confirmed })}\n"
+        return "${std.json.encode(RemoteReceipt { command, revision, changed, confirmed, items })}\n"
     }
     let out = "${command} accepted revision=${revision}"
     if changed.len() > 0 { out.push(" changed=${std.text.join(changed, ",")}") }
     if confirmed { out.push(" confirmed") }
     out.push("\n")
+    if importing { out.push(import_text(items)) }
     out
 }

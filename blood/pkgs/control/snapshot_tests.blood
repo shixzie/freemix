@@ -187,8 +187,8 @@ test "events: engine event mapping covers exact payloads and show-aware projecti
     assert engine_event_to_payload(freemix.engine.EngineEvent.InputAdded { input: i2 }) is .None
     let show = freemix.engine.ShowState.demo()
     match engine_event_to_payload_in(show.clone(), freemix.engine.EngineEvent.InputAdded { input: i2 }) {
-        .Some(freemix.protocol.EventPayload.InputAdded { input, name }) => {
-            assert input == st_id(2) && name == "Camera 2"
+        .Some(.InputLifecycleChanged { change: .Added { rows, .. }, .. }) => {
+            assert rows.len() == 1 && rows[0].row.input == st_id(2) && rows[0].row.name == "Camera 2"
         }
         _ => assert false,
     }

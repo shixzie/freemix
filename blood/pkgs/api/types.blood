@@ -89,6 +89,8 @@ pub struct ApiCommandAck {
 pub struct ApiInputView {
     pub id: u64
     pub name: str
+    pub movie: bool = false
+    pub category_id: Option<u64> = .None
     pub category: str
     pub color_label: str
     pub paused: bool
@@ -126,9 +128,13 @@ pub struct ApiStatusView {
     pub streaming_active: bool
     pub undo_depth: u16
     pub redo_depth: u16
+    pub next_undo: Option<u64> = .None
+    pub next_redo: Option<u64> = .None
+    pub edit_locks: freemix.protocol.EditLockStatus = freemix.protocol.EditLockStatus { project: false, inputs: [] }
     pub frame_rate_num: u64
     pub frame_rate_den: u64
     pub inputs: Vec<ApiInputView>
+    pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub overlays: Vec<ApiOverlayView>
 }
 
@@ -137,6 +143,7 @@ pub struct ApiStatusView {
 pub struct ApiInputsView {
     pub revision: u64
     pub inputs: Vec<ApiInputView>
+    pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
 }
 
 /// Overlay list served by `/api/overlays`.
@@ -206,6 +213,8 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
     ApiInputView {
         id: status.input.value,
         name: status.name.clone(),
+        movie: status.movie,
+        category_id: status.lifecycle.category_id,
         category: status.lifecycle.category.clone(),
         color_label: status.lifecycle.color_label.clone(),
         paused: status.lifecycle.paused,
@@ -286,9 +295,13 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         streaming_active,
         undo_depth: snapshot.edit_history.undo_depth,
         redo_depth: snapshot.edit_history.redo_depth,
+        next_undo: snapshot.edit_history.next_undo,
+        next_redo: snapshot.edit_history.next_redo,
+        edit_locks: snapshot.edit_locks.clone(),
         frame_rate_num: snapshot.frame_rate.num,
         frame_rate_den: snapshot.frame_rate.den,
         inputs,
+        input_categories: snapshot.input_categories.clone(),
         overlays: snapshot_overlay_views(snapshot),
     }
 }
@@ -320,7 +333,7 @@ pub fn api_inputs_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiInputsV
     for status in snapshot.inputs {
         inputs.push(api_input_view(status.clone()))
     }
-    ApiInputsView { revision: snapshot.revision, inputs }
+    ApiInputsView { revision: snapshot.revision, inputs, input_categories: snapshot.input_categories.clone() }
 }
 
 pub fn api_overlays_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiOverlaysView {

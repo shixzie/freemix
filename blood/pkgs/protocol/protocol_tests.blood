@@ -101,7 +101,7 @@ priv fn test_snapshot() -> SnapshotMessage {
                 input: id1(),
                 name: "CAM 1",
                 lifecycle: InputLifecycleStatus {
-                    category: "camera",
+                    category_id: .Some(1), category: "camera",
                     color_label: "blue",
                     paused: false,
                     closed: false,
@@ -109,6 +109,7 @@ priv fn test_snapshot() -> SnapshotMessage {
                 },
             },
         ],
+        input_categories: [InputCategoryStatus { id: 1, name: "camera" }],
         outputs: [
             OutputStatus {
                 output: out1(),

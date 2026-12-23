@@ -326,7 +326,9 @@ pub fn studio_apply_api_status(
         inputs.push(freemix.protocol.InputStatus {
             input: freemix.protocol.WireInputId { value: view.id },
             name: view.name.clone(),
+            movie: view.movie,
             lifecycle: freemix.protocol.InputLifecycleStatus {
+                category_id: view.category_id,
                 category: view.category.clone(),
                 color_label: view.color_label.clone(),
                 paused: view.paused,
@@ -357,6 +359,7 @@ pub fn studio_apply_api_status(
         revision: status.revision,
         show_name: status.show_name.clone(),
         inputs,
+        input_categories: status.input_categories.clone(),
         outputs,
         desired_program: freemix.protocol.WireInputId { value: status.desired_program },
         desired_preview: freemix.protocol.WireInputId { value: status.desired_preview },
@@ -368,12 +371,12 @@ pub fn studio_apply_api_status(
         realized_fade_to_black: ftb,
         streams: [],
         recordings: [],
-        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_locks: status.edit_locks.clone(),
         edit_history: freemix.protocol.EditHistoryStatus {
             undo_depth: status.undo_depth,
-            next_undo: .None,
+            next_undo: status.next_undo,
             redo_depth: status.redo_depth,
-            next_redo: .None,
+            next_redo: status.next_redo,
         },
         input_video_delays: [],
         frame_rate: freemix.types.FrameRate { num: status.frame_rate_num, den: status.frame_rate_den },

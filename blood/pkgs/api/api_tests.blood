@@ -9,6 +9,7 @@ priv fn api_input_status(id: u64, name: str, category: str, color: str) -> freem
         input: api_id(id),
         name: name.clone(),
         lifecycle: freemix.protocol.InputLifecycleStatus {
+            category_id: .Some(id),
             category: category.clone(),
             color_label: color.clone(),
             paused: false,
@@ -28,6 +29,11 @@ priv fn api_snapshot(revision: u64) -> freemix.protocol.SnapshotMessage {
             api_input_status(2, "Lower Third", "GT", "green"),
             api_input_status(3, "Logo", "Image", "blue"),
         ].to_vec(),
+        input_categories: [
+            freemix.protocol.InputCategoryStatus { id: 1, name: "Camera" },
+            freemix.protocol.InputCategoryStatus { id: 2, name: "GT" },
+            freemix.protocol.InputCategoryStatus { id: 3, name: "Image" },
+        ],
         outputs: [],
         desired_program: api_id(1),
         desired_preview: api_id(2),

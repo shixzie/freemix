@@ -1,0 +1,93 @@
+namespace freemix.ui
+
+priv fn ui_input(row: freemix.protocol.InputStatus) -> UiInputEntry {
+    UiInputEntry {
+        input: input_from_wire(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
+    }
+}
+
+priv fn input_closed(model: StudioModel, input: freemix.types.InputId) -> bool {
+    model.inputs.any { row => row.input == input && row.lifecycle.closed }
+}
+
+priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.InputChange) -> bool {
+    let rows = model.inputs.map { row => freemix.protocol.InputStatus {
+        input: wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
+    } }
+    if (try change.apply(mut rows, mut model.input_categories)).is_err() ||
+        !model.playlist_status.references_exist(rows) { return false }
+    model.inputs = rows.map { row => ui_input(row) }
+    if !valid_bank_view(model, model.secondary_mix_states, model.stingers) ||
+        !studio_routes_valid(model, model.logical_outputs) { return false }
+    if change is .Removed { inputs } {
+        if inputs.contains(wire_input(model.program)) || inputs.contains(wire_input(model.preview)) { return false }
+        model.edit_locks_inputs.retain { id => !inputs.contains(wire_input(id)) }
+        model.selection.ids.retain { id => !inputs.contains(wire_input(id)) }
+        if model.selection.anchor is .Some(id) && inputs.contains(wire_input(id)) { model.selection.anchor = .None }
+    }
+    if change is .Added { refused, .. } { model.import_refusals = refused.clone() }
+    if change is .Renamed { input, name } {
+        for i in 0..model.playlist_status.entries.len() {
+            if model.playlist_status.entries[i].input == input && i < model.playlist.rows.len() {
+                model.playlist.rows[i].name = name.clone()
+            }
+        }
+    }
+    true
+}
+
+/// Local checks are for the operator's benefit. Nested scenes, active
+/// transitions and resource admission remain the authority's responsibility.
+priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCommand) -> UiStep {
+    let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
+    if gate.control_refusal(.EditProject) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if (try operation.validate()).is_err() { return studio_step_refused(model, ["Check the input settings."]) }
+    let targets: Vec<freemix.protocol.WireInputId> = match operation {
+        .Duplicate { source, .. } => [source],
+        .Rename { input, .. } | .Replace { input, .. } | .Color { input, .. } | .Category { input, .. } |
+        .Pause { input, .. } | .Close { input, .. } => [input],
+        .Remove { inputs } | .Reorder { inputs } => inputs.clone(),
+        _ => [],
+    }
+    for target in targets {
+        let id = input_from_wire(target)
+        if model.edit_locks_inputs.contains(id) { return studio_step_refused(model, [INPUT_LOCKED_REASON]) }
+        if !(model.inputs.any { row => row.input == id }) { return studio_step_refused(model, ["The input was removed."]) }
+        if operation is .Pause { .. } && input_closed(model, id) {
+            return studio_step_refused(model, ["Reopen this input before changing its pause state."])
+        }
+        if id == model.program && operation is .Replace { .. } | .Close { closed: true, .. } | .Remove { .. } {
+            return studio_step_refused(model, ["Take this input off Program first."])
+        }
+        if operation is .Remove { .. } && (id == model.preview ||
+            (model.playlist_status.entries.any { row => row.input == target })) {
+            return studio_step_refused(model, ["Clear this input from Preview and the playlist first."])
+        }
+    }
+    match operation {
+        .Reorder { inputs } if inputs.len() != model.inputs.len() =>
+            return studio_step_refused(model, ["Include every input exactly once."]),
+        .Create { input, .. } | .Duplicate { input, .. } => {
+            if (model.inputs.any { row => row.input.value == input.value }) {
+                return studio_step_refused(model, ["Choose an unused input ID."])
+            }
+        },
+        .Category { category: .Some(id), .. } => {
+            if !(model.input_categories.any { c => c.id == id }) {
+                return studio_step_refused(model, ["Choose an existing category."])
+            }
+        },
+        .Categories { categories } => {
+            for row in model.inputs {
+                if row.lifecycle.category_id is .Some(id) && !(categories.any { c => c.id == id }) {
+                    return studio_step_refused(model, ["${row.name} still uses that category."])
+                }
+            }
+        },
+        _ => {},
+    }
+    studio_project_edit(model, .Inputs { operation: operation.clone() })
+}

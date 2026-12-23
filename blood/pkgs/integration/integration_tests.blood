@@ -773,9 +773,23 @@ test "wire interop scenario 5: malformed and oversize client lines produce decod
 }
 
 test "wire interop property: server outbound byte streams decode across arbitrary chunk partitions" (seed: u64, mut t: std.Tape) {
-    for _ in 0..24 {
+    outbound_partitions(mut t, 6)?
+}
+
+// The VM retains the tape and allocations for every small fragment. Run
+// the full-length streams against the native allocator as well.
+test "wire interop: 192 seeded server streams match the client at arbitrary byte boundaries" {
+    for n in 0..8 {
+        let tape = std.tape.fresh_biased(0x5749_5245_0000_0000u64 + n)
+        outbound_partitions(mut tape, 24)?
+    }
+}
+
+priv fn outbound_partitions(mut t: std.Tape, trials: u64)
+    needs { std.test.Asserts } fails { freemix.protocol.WireError, freemix.client.ClientError } {
+    for _ in 0..trials {
         let expected: Vec<freemix.client.InboundFrame> = Vec.new()
-        let lines: Vec<str> = Vec.new()
+        let bytes = std.bytes.Bytes.new()
         let count = t.uint_span(1, 5)
         let i: u64 = 0
         while i < count {
@@ -863,42 +877,27 @@ test "wire interop property: server outbound byte streams decode across arbitrar
                     )?
                 }
             }
-            lines.push(line.clone())
+            bytes.push_str(line)
             i += 1
         }
-        let stream = "".clone()
-        for index in 0..lines.len() {
-            match lines.get_cloned(index) {
-                .Some(line) => stream = "${stream}${line}",
-                .None => (),
-            }
-        }
-        let bytes = std.bytes.of_str(stream)
+        let stream = std.bytes.Bytes.into_vec(move bytes)
         let decoder = freemix.client.LineFrameDecoder.new()
-        let decoded: Vec<freemix.client.InboundFrame> = Vec.new()
+        let decoded = 0u64
         let position: u64 = 0
-        while position < bytes.len() {
-            let remaining = bytes.len() - position
+        while position < stream.len() {
+            let remaining = stream.len() - position
             let limit = if remaining < 23 { remaining } else { 23 }
             let take = t.uint_span(1, limit)
-            let frames = decoder.push_chunk(bytes[position..position + take])?
-            for j in 0..frames.len() {
-                match frames.get_cloned(j) {
-                    .Some(frame) => decoded.push(frame),
-                    .None => (),
-                }
+            let frames = decoder.push_chunk(stream[position..position + take])?
+            for frame in frames {
+                assert decoded < expected.len() && frame == expected[decoded]
+                decoded += 1
             }
             position += take
         }
         decoder.finish()?
         assert decoder.buffered_len() == 0
-        assert decoded.len() == expected.len()
-        for index in 0..expected.len() {
-            match (decoded.get_cloned(index), expected.get_cloned(index)) {
-                (.Some(got), .Some(want)) => assert got == want,
-                _ => assert false,
-            }
-        }
+        assert decoded == expected.len()
     }
 }
 

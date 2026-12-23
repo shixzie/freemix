@@ -65,12 +65,17 @@ pub fn engine_source_from_live(
             a: alpha,
         }),
         .Bars => .Ok(freemix.engine.EngineInputSource.Bars),
-        .NetworkStream { url } => .Ok(freemix.engine.EngineInputSource.Network { url: url.clone() }),
-        .Capture { device } => .Ok(freemix.engine.EngineInputSource.Device { stable_key: device.clone() }),
-        .SystemAudio { device } => .Ok(freemix.engine.EngineInputSource.Device {
-            stable_key: "system-audio:${device}",
-        }),
-        .Image { uri } => .Ok(freemix.engine.EngineInputSource.Media { asset_uri: uri.clone() }),
+        .NetworkStream { url } => {
+            let spec = input_source(.Network { endpoint: url.clone() })
+            if (try spec.validate()).is_err() { return .Err(bad_source()) }
+            .Ok(.Network { url: url.clone() })
+        },
+        .Capture { device } => {
+            let spec = input_source(.Device { stable_key: device.clone() })
+            if (try spec.validate()).is_err() { return .Err(bad_source()) }
+            .Ok(.Device { stable_key: device.clone() })
+        },
+        .SystemAudio { .. } | .Image { .. } => .Err(ControlRefusal.unsupported("source", "typed_source", "use typed input creation for this source")),
         .Replay => .Ok(freemix.engine.EngineInputSource.Replay),
         .ProgramFeed => .Err(ControlRefusal.unsupported(
             "source",
@@ -287,6 +292,7 @@ pub fn command_payload_to_engine_plan(
     now_frame: u64,
 ) -> Result<ControlCommandPlan, ControlRefusal> {
     match payload.clone() {
+        .Inputs { operation } => catalogue_plan(operation),
         .ReorderInputs { inputs } => {
             match wire_inputs(inputs.clone()) {
                 .Ok(ids) => .Ok(ControlCommandPlan {
@@ -302,6 +308,12 @@ pub fn command_payload_to_engine_plan(
             .Err(error) => .Err(error),
         },
         .AddInput { input, name, source } => {
+            if source is .Image { uri } {
+                return catalogue_plan(.Create { input, name: name.clone(), source: .Image { uri: uri.clone() } })
+            }
+            if source is .SystemAudio { device } {
+                return catalogue_plan(.Create { input, name: name.clone(), source: .SystemAudio { device: device.clone() } })
+            }
             let id = match wire_input(input.clone()) {
                 .Ok(value) => value,
                 .Err(error) => return .Err(error),
@@ -617,7 +629,7 @@ pub fn payload_required_action(
     payload: freemix.protocol.CommandPayload,
 ) -> freemix.auth.Action {
     match payload.clone() {
-        .ReorderInputs { .. } | .RenameInput { .. } | .AddInput { .. } | .RemoveInput { .. } => {
+        .Inputs { .. } | .ReorderInputs { .. } | .RenameInput { .. } | .AddInput { .. } | .RemoveInput { .. } => {
             freemix.auth.Action.EditProject
         }
         .SelectPreview { .. } => freemix.auth.Action.SelectPreview,

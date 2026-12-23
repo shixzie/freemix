@@ -385,7 +385,8 @@ priv fn deck_commit(mut s: DeckSession, batch: freemix.protocol.DurableEventBatc
                 s.view.program = program.value
                 deck_note_live(mut s)
             }
-            .InputAdded { .. } | .InputRenamed { .. } | .InputRemoved { .. } | .InputOrderChanged { .. } => s.resync = true,
+            .InputLifecycleChanged { .. } | .InputAdded { .. } | .InputRenamed { .. } |
+            .InputRemoved { .. } | .InputOrderChanged { .. } => s.resync = true,
             .ReplayChanged { operation, .. } if operation == "replay_return" => s.resync = true,
             _ => (),
         }

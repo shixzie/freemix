@@ -410,18 +410,7 @@ pub fn snapshot_from_show(
     let locked: Vec<freemix.types.InputId> = Vec.new()
     let frozen_values: Vec<u64> = Vec.new()
     for input in show.inputs {
-        inputs.push(freemix.protocol.InputStatus {
-            input: snapshot_wire_input(input.id)
-            name: input.name.clone()
-            movie: input.source is .Media { .. } && show.media_list_index(input.id).is_none()
-            lifecycle: freemix.protocol.InputLifecycleStatus {
-                category: snapshot_category_name(show, input.lifecycle.category)
-                color_label: snapshot_color_label(input.lifecycle)
-                paused: input.lifecycle.paused
-                closed: input.lifecycle.closed
-                offline: .None
-            }
-        })
+        inputs.push(public_input(show, input))
         let frames: u32 = if input.video_delay_frames > 600 { 600 } else { input.video_delay_frames }
         delays.push(freemix.protocol.WireInputVideoDelay {
             input: snapshot_wire_input(input.id)
@@ -457,6 +446,7 @@ pub fn snapshot_from_show(
         overlays: overlay_statuses_from_show(show)
         show_name: show.name.clone()
         inputs
+        input_categories: public_categories(show)
         outputs: snapshot_outputs(show)
         desired_program: program.clone()
         desired_preview: preview.clone()

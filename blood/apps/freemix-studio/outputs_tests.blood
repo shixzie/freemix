@@ -1,5 +1,19 @@
 namespace freemix_studio_main
 
+test "Studio input console preserves quoted names, paths and indices without echoing a broken selector" {
+    assert parse_output_line("input list") == .Some(.Routing(.Catalogue))
+    let .Some(.Routing(.Inputs(.Create { name, source, .. }))) =
+        parse_output_line("input add 21 \"朝の  \\\"News\\\"\" \"media:asset://Morning  clip.mov\"") else { assert false; return }
+    assert name == "朝の  \"News\"" && source == .Media { uri: "asset://Morning  clip.mov" }
+    let .Some(.Routing(.Inputs(.Import { items }))) =
+        parse_output_line(" input import 23~-~asset://B.mp4 \"24~Late Show~asset://A mov.mov\" ") else { assert false; return }
+    assert items[1].name == .Some("Late Show") && items[1].uri == "asset://A mov.mov"
+    for line in ["input add 6 Name \"device:private", "input add 6 \"Bad\"extra device:private",
+        "input replace 2 network:rtsp://private@host", "input rename 2 \"private\\"] {
+        assert parse_output_line(line) is .Some(.Usage(message)) && !message.contains("private")
+    }
+}
+
 test "Studio console: live playlist scheduling and editing use the same entry grammar as the CLI" {
     assert parse_output_line("playlist list") == .Some(.Routing(.PlaylistStatus))
     let .Some(.Routing(.Playlist(.Set { entries, loop_mode }))) =

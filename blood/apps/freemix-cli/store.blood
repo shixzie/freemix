@@ -30,6 +30,7 @@ pub struct CliSession {
     pub head_sequence: u64
     pub progress: Option<freemix.persistence.JournalProgress> = .None
     pub prior: Option<freemix.persistence.PersistedReceipt> = .None
+    imported: Option<ImportReport> = .None
 }
 
 pub fn input_id(value: u64) -> freemix.types.InputId {
@@ -274,6 +275,8 @@ pub fn apply_engine_command(
                     // Project edits must preserve unrelated model fields, including
                     // an absent main_mix on a bundle created without a switcher.
                     let updated_project = match command {
+                        .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. } =>
+                            catalogue_project(session.project, staged_show),
                         .SetPlaylist { .. } | .PlaylistControl { .. } => {
                             let next = session.project.clone()
                             if staged_show.playlist.next_take != session.show.playlist.next_take {
@@ -309,6 +312,15 @@ pub fn apply_engine_command(
                     // next edit. Keep session.project as the exact splice base.
                     updated_project.playlist = staged_show.playlist.clone()
                     updated_project.playlist.movie = staged_show.playlist_movie_position()
+                    let imported: Option<ImportReport> = .None
+                    if command is .Catalogue { .. } | .SetInputLifecycle { .. } | .ReorderInputs { .. } | .RenameInput { .. } {
+                        let batch = match freemix.control.catalogue_admission(session.project, updated_project, staged_show,
+                            freemix.control.ControlConfig.demo().server, new_revision, prepared.events()) {
+                            .Ok(value) => move value,
+                            .Err(e) => fail CliFailure.domain("${e.code}: ${e.message}"),
+                        }
+                        if command is .Catalogue { edit: .Import { .. } } { imported = import_report(batch) }
+                    }
                     let mutation = try {
                         freemix.persistence.append_project(
                             path,
@@ -342,6 +354,7 @@ pub fn apply_engine_command(
                         show: staged_show
                         revision: new_revision
                         head_sequence: session.head_sequence + 1u64
+                        imported
                     }
                 },
                 .Rejected { rejection, .. } => {

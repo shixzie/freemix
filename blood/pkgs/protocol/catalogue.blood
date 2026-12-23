@@ -1,0 +1,295 @@
+namespace freemix.protocol
+
+@derive(Eq, Show, std.Json)
+pub struct WireImportItem {
+    pub input: WireInputId
+    pub name: Option<str> = .None
+    pub uri: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum InputCommand {
+    Create { input: WireInputId, name: str, source: WireInputSource }
+    Duplicate { source: WireInputId, input: WireInputId, name: Option<str> }
+    Rename { input: WireInputId, name: str }
+    Reorder { inputs: Vec<WireInputId> }
+    Replace { input: WireInputId, source: WireInputSource }
+    Category { input: WireInputId, category: Option<u64> }
+    Color { input: WireInputId, color: Option<InputColorLabel> }
+    Pause { input: WireInputId, paused: bool }
+    Close { input: WireInputId, closed: bool }
+    Categories { categories: Vec<InputCategoryStatus> }
+    Import { items: Vec<WireImportItem> }
+    Remove { inputs: Vec<WireInputId> }
+}
+
+pub fn InputCommand.token(cmd: InputCommand) -> str {
+    match cmd {
+        .Create { .. } => "input_add",
+        .Duplicate { .. } => "input_duplicate",
+        .Rename { .. } => "input_rename",
+        .Reorder { .. } => "input_reorder",
+        .Replace { .. } => "input_replace_source",
+        .Category { .. } => "input_category_set",
+        .Color { .. } => "input_color_set",
+        .Pause { .. } => "input_pause_set",
+        .Close { .. } => "input_close_set",
+        .Categories { .. } => "input_categories_set",
+        .Import { .. } => "input_import_batch",
+        .Remove { .. } => "inputs_remove",
+    }
+}
+
+priv fn catalogue_error(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid input catalogue" }
+}
+
+priv fn valid_label(label: str, limit: u64) -> bool {
+    if label.len() > limit || label.trim().is_empty() { return false }
+    for c in label.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn category_key(label: str) -> str {
+    let lower = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    lower.to_str() ?? ""
+}
+
+priv fn categories_valid(categories: [InputCategoryStatus]) -> bool {
+    if categories.len() > MAX_INPUT_CATEGORIES { return false }
+    let names: Vec<str> = []
+    for i in 0..categories.len() {
+        let row = categories[i]
+        if row.id == 0 || !valid_label(row.name, MAX_INPUT_CATEGORY_NAME_BYTES) { return false }
+        let key = category_key(row.name)
+        if names.contains(key) { return false }
+        names.push(move key)
+        for j in 0..i { if categories[j].id == row.id { return false } }
+    }
+    true
+}
+
+priv fn source_valid(source: WireInputSource) -> bool {
+    match source {
+        .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
+        .Generator { .. } | .Replay => true,
+        .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
+        .Device { stable_key } => valid_label(stable_key, MAX_INPUT_SOURCE_BYTES),
+        .SystemAudio { device } => valid_label(device, MAX_INPUT_SOURCE_BYTES),
+        .Network { endpoint } => valid_label(endpoint, MAX_INPUT_SOURCE_BYTES) && !endpoint.contains("@") &&
+            !endpoint.contains("?") && !endpoint.contains("#"),
+    }
+}
+
+pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
+    let valid = match cmd {
+        .Create { input, name, source } => input.value != 0 && valid_label(name, 128) && source_valid(source),
+        .Rename { input, name } => input.value != 0 && valid_label(name, 128),
+        .Duplicate { source, input, name } => source.value != 0 && input.value != 0 && source != input &&
+            (name.is_none() || (name is .Some(label) && valid_label(label, 128))),
+        .Replace { input, source } => input.value != 0 && source_valid(source),
+        .Category { input, category } => input.value != 0 && category != .Some(0),
+        .Color { input, .. } | .Pause { input, .. } | .Close { input, .. } => input.value != 0,
+        .Categories { categories } => categories_valid(categories),
+        // Item validation belongs to the ordered planner. Rejecting one
+        // malformed row here would discard the rest of the batch.
+        .Import { items } => !items.is_empty() && items.len() <= MAX_BATCH_IMPORT_ITEMS,
+        .Remove { inputs } | .Reorder { inputs } => {
+            let limit = if cmd is .Remove { .. } { MAX_BATCH_IMPORT_ITEMS } else { MAX_LIST_ITEMS }
+            if inputs.is_empty() || inputs.len() > limit { fail catalogue_error("inputs") }
+            for i in 0..inputs.len() {
+                if inputs[i].value == 0 { fail catalogue_error("inputs") }
+                for j in 0..i { if inputs[j] == inputs[i] { fail catalogue_error("inputs") } }
+            }
+            true
+        },
+    }
+    if !valid { fail catalogue_error("inputs") }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputUpdate {
+    pub row: InputStatus
+    pub delay: u32 = 0
+    pub frozen: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireImportRefusal {
+    pub index: u64
+    pub issue: str
+}
+
+/// Only public data crosses the event boundary. All rows of an import are
+/// installed in one revision; source locators stay in the private project.
+@derive(Eq, Show, std.Json)
+pub enum InputChange {
+    Added { rows: Vec<InputUpdate>, refused: Vec<WireImportRefusal> }
+    Updated { row: InputUpdate, replaced: bool }
+    Renamed { input: WireInputId, name: str }
+    Reordered { inputs: Vec<WireInputId> }
+    Removed { inputs: Vec<WireInputId> }
+    Categories { categories: Vec<InputCategoryStatus> }
+}
+
+pub fn InputOfflineReason.from_token(value: str) -> Option<InputOfflineReason> {
+    match value {
+        "source_missing" => .Some(.SourceMissing),
+        "source_changed" => .Some(.SourceChanged),
+        "unsupported" => .Some(.Unsupported),
+        "decode_failed" => .Some(.DecodeFailed),
+        "tool_unavailable" => .Some(.ToolUnavailable),
+        "device_unavailable" => .Some(.DeviceUnavailable),
+        "network_unavailable" => .Some(.NetworkUnavailable),
+        _ => .None,
+    }
+}
+
+priv fn validate_public_row(row: InputStatus) fails { WireError } {
+    let state = row.lifecycle
+    if row.input.value == 0 || !valid_label(row.name, 128) || (state.paused && state.closed) ||
+        state.category_id == .Some(0) || (state.category_id.is_none() && !state.category.is_empty()) ||
+        (state.category_id.is_some() && !valid_label(state.category, MAX_INPUT_CATEGORY_NAME_BYTES)) {
+        fail catalogue_error("input_lifecycle")
+    }
+    if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
+        fail catalogue_error("input_availability")
+    }
+    match state.color_label {
+        "none" | "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink" => {},
+        _ => fail catalogue_error("input_color"),
+    }
+}
+
+pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatus]) fails { WireError } {
+    if !categories_valid(categories) || inputs.len() > MAX_LIST_ITEMS { fail catalogue_error("input_categories") }
+    for i in 0..inputs.len() {
+        let row = inputs[i]
+        let state = row.lifecycle
+        validate_public_row(row)?
+        for j in 0..i {
+            if row.input == inputs[j].input || row.name == inputs[j].name { fail catalogue_error("inputs") }
+        }
+        if state.category_id is .Some(id) {
+            let found = false
+            for c in categories { if c.id == id && c.name == state.category { found = true } }
+            if !found { fail catalogue_error("input_categories") }
+        }
+    }
+}
+
+priv fn check_public_update(update: InputUpdate) fails { WireError } {
+    validate_public_row(update.row)?
+    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() {
+        fail catalogue_error("input_lifecycle")
+    }
+}
+
+pub fn InputChange.validate(change: InputChange) fails { WireError } {
+    match change {
+        .Added { rows, refused } => {
+            let total = rows.len() + refused.len()
+            if rows.is_empty() || total > MAX_BATCH_IMPORT_ITEMS { fail catalogue_error("added") }
+            for i in 0..rows.len() {
+                check_public_update(rows[i])?
+                for j in 0..i {
+                    if rows[j].row.input == rows[i].row.input || rows[j].row.name == rows[i].row.name {
+                        fail catalogue_error("added")
+                    }
+                }
+            }
+            let next = 0u64
+            for item in refused {
+                if item.index < next || item.index >= total { fail catalogue_error("refused") }
+                next = item.index + 1
+                match item.issue {
+                    "invalid_uri" | "unsupported_type" | "unavailable" | "duplicate_source" | "invalid_input"
+                    | "duplicate_input" | "invalid_name" | "duplicate_name" | "too_many_inputs" => {},
+                    _ => fail catalogue_error("refused"),
+                }
+            }
+        },
+        .Updated { row, .. } => check_public_update(row)?,
+        .Renamed { input, name } => InputCommand.validate(.Rename { input, name: name.clone() })?,
+        .Reordered { inputs } => InputCommand.validate(.Reorder { inputs: inputs.clone() })?,
+        .Removed { inputs } => InputCommand.validate(.Remove { inputs: inputs.clone() })?,
+        .Categories { categories } => if !categories_valid(categories) { fail catalogue_error("input_categories") },
+    }
+}
+
+priv fn validate_input_event(event: EventMessage) fails { WireError } {
+    if event.payload is .InputLifecycleChanged { change, history } {
+        if history != event.edit_history { fail catalogue_error("edit_history") }
+        validate_edit_history(history, event.cursor.revision)?
+        change.validate()?
+    }
+}
+
+/// Both replicas and operator views apply the same checked catalogue change.
+/// Validate the final rows before handing ownership back to the caller.
+pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut categories: Vec<InputCategoryStatus>)
+    fails { WireError } {
+    change.validate()?
+    let next = inputs.clone()
+    let groups = categories.clone()
+    match change {
+        .Added { rows, .. } => {
+            for item in rows {
+                if (next.any { r => r.input == item.row.input || r.name == item.row.name }) { fail catalogue_error("added") }
+                next.push(item.row.clone())
+            }
+        },
+        .Updated { row, replaced } => {
+            let found = false
+            for current in mut next {
+                if current.input != row.row.input { continue }
+                if current.name != row.row.name || (!replaced && current.movie != row.row.movie) {
+                    fail catalogue_error("updated")
+                }
+                let offline = current.lifecycle.offline.clone()
+                current = row.row.clone()
+                if !replaced && !current.lifecycle.closed { current.lifecycle.offline = offline }
+                found = true
+            }
+            if !found { fail catalogue_error("updated") }
+        },
+        .Renamed { input, name } => {
+            let found = false
+            for row in mut next {
+                if row.input == input { row.name = name.clone(); found = true }
+                else if row.name == name { fail catalogue_error("renamed") }
+            }
+            if !found { fail catalogue_error("renamed") }
+        },
+        .Reordered { inputs: order } => {
+            if order.len() != next.len() { fail catalogue_error("reordered") }
+            let ordered: Vec<InputStatus> = []
+            for id in order {
+                for row in next { if row.input == id { ordered.push(row.clone()); break } }
+            }
+            if ordered.len() != next.len() { fail catalogue_error("reordered") }
+            next = move ordered
+        },
+        .Removed { inputs: removed } => {
+            let kept: Vec<InputStatus> = []
+            for row in next { if !removed.contains(row.input) { kept.push(row.clone()) } }
+            if kept.len() + removed.len() != next.len() { fail catalogue_error("removed") }
+            next = move kept
+        },
+        .Categories { categories: replacement } => {
+            groups = replacement.clone()
+            for row in mut next {
+                if row.lifecycle.category_id is .Some(id) {
+                    for group in groups { if group.id == id { row.lifecycle.category = group.name.clone() } }
+                }
+            }
+        },
+    }
+    validate_catalogue(next, groups)?
+    inputs = move next
+    categories = move groups
+}

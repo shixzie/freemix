@@ -8,6 +8,9 @@ pub struct UiInputEntry {
     pub input: freemix.types.InputId,
     pub name: str,
     pub movie: bool = false,
+    pub lifecycle: freemix.protocol.InputLifecycleStatus = freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None,
+    },
 }
 
 @derive(Eq, Show)
@@ -67,6 +70,8 @@ pub struct StudioModel {
     pub permissions: SessionPermissions,
     pub show_name: str,
     pub inputs: Vec<UiInputEntry>,
+    pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = [],
+    pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = [],
     pub outputs: Vec<UiOutputEntry>,
     pub program: freemix.types.InputId,
     pub preview: freemix.types.InputId,
@@ -372,13 +377,8 @@ fn studio_apply_snapshot(
         return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid mix snapshot"] }
     }
     let next = model.clone()
-    let inputs: Vec<UiInputEntry> = Vec.with_capacity(snapshot.inputs.len())
-    for input_status in snapshot.inputs.clone() {
-        inputs.push(UiInputEntry {
-            input: input_from_wire(input_status.input),
-            name: input_status.name.clone(),
-            movie: input_status.movie,
-        })
+    if (try freemix.protocol.validate_catalogue(snapshot.inputs, snapshot.input_categories)).is_err() {
+        return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid input catalogue"] }
     }
     let outputs: Vec<UiOutputEntry> = Vec.with_capacity(snapshot.outputs.len())
     for out in snapshot.outputs.clone() {
@@ -420,7 +420,9 @@ fn studio_apply_snapshot(
     next.recordings = snapshot.recordings.map { row => UiRecordingView {
         slot: row.recorder.value, desired_active: row.desired_active,
     } }
-    next.inputs = inputs
+    next.inputs = snapshot.inputs.map { row => ui_input(row) }
+    next.input_categories = snapshot.input_categories.clone()
+    next.import_refusals.clear()
     next.outputs = outputs
     next.program = input_from_wire(snapshot.desired_program)
     next.preview = input_from_wire(snapshot.desired_preview)
@@ -514,6 +516,17 @@ fn studio_apply_event(
     next.revision = revision
     let notices: Vec<str> = []
     match event.payload {
+        .InputLifecycleChanged { change, history } => {
+            if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
+                revision - model.revision != 1 || history != event.edit_history ||
+                (try freemix.protocol.validate_edit_history(history, revision)).is_err() ||
+                !install_catalogue(mut next, change) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid input update"] }
+            }
+            if change is .Added { refused, .. } {
+                for item in refused { notices.push("Input ${item.index + 1}: ${item.issue.replace("_", " ")}") }
+            }
+        }
         .PlaylistChanged { playlist, program, preview } => {
             if model.playlist_pending || model.engine != .Some(event.cursor.engine.clone()) ||
                 revision <= model.revision || revision - model.revision != 1 ||
@@ -563,7 +576,7 @@ fn studio_apply_event(
             let inputs: Vec<UiInputEntry> = Vec.with_capacity(next.inputs.len())
             for entry in next.inputs.clone() {
                 if entry.input == domain {
-                    inputs.push(UiInputEntry { input: domain, name: name.clone(), movie: entry.movie })
+                    inputs.push(UiInputEntry { name: name.clone(), ..entry.clone() })
                 } else {
                     inputs.push(entry.clone())
                 }
@@ -708,6 +721,10 @@ fn studio_apply_event(
     }
     let updated = next.clone()
     updated.edit_history = event.edit_history
+    if event.payload is .InputLifecycleChanged { .. } | .InputAdded { .. } | .InputRemoved { .. } |
+        .InputRenamed { .. } | .InputOrderChanged { .. } {
+        updated = studio_mixer_observe(updated)
+    }
     updated = studio_refresh_overlay_roster(updated.clone())
     updated = studio_preview_roster(updated.clone())
     let _ = now_ms;
@@ -969,6 +986,7 @@ pub enum StudioMsg {
     StreamStop(u64)
     ConfigureLiveLan(freemix.protocol.LiveLanSettings)
     Bank(freemix.protocol.BankCommand)
+    Inputs(freemix.protocol.InputCommand)
     Playlist(freemix.protocol.PlaylistOperation)
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
@@ -1129,6 +1147,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             UiStep { model: next, commands: [], notices: [], refused: false }
         }
         .SelectPreview(input) => {
+            if input_closed(model, input) { return studio_step_refused(model, ["Reopen this input before previewing it."]) }
             let gate = studio_gate(model.clone())
             let inputs = studio_input_ids(model.clone())
             match gate.resolve_switching(inputs, model.program, .SelectPreview(input)) {
@@ -1153,6 +1172,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             }
         }
         .Cut => {
+            if input_closed(model, studio_effective_preview(model)) { return studio_step_refused(model, ["The Preview input is closed."]) }
             let gate = studio_gate(model.clone())
             let inputs = studio_input_ids(model.clone())
             match gate.resolve_switching(inputs, model.program, .Cut) {
@@ -1170,6 +1190,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             }
         }
         .Fade(duration_frames) => {
+            if input_closed(model, studio_effective_preview(model)) { return studio_step_refused(model, ["The Preview input is closed."]) }
             let gate = studio_gate(model.clone())
             let inputs = studio_input_ids(model.clone())
             match gate.resolve_switching(inputs, model.program, .Fade { duration_frames }) {
@@ -1187,6 +1208,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             }
         }
         .Transition { kind, duration_frames } => {
+            if input_closed(model, studio_effective_preview(model)) { return studio_step_refused(model, ["The Preview input is closed."]) }
             let gate = studio_gate(model.clone())
             let inputs = studio_input_ids(model.clone())
             match gate.resolve_switching(inputs, model.program, .Transition { kind, duration_frames }) {
@@ -1868,6 +1890,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .StreamStart(target) => studio_queue_stream(model, target, true),
         .StreamStop(target) => studio_queue_stream(model, target, false),
         .Bank(operation) => queue_bank(model, operation),
+        .Inputs(operation) => queue_input_edit(model, operation),
         .Playlist(operation) => queue_playlist(model, operation),
         .ConfigureDisplayOutput { slot, config } => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {

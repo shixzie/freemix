@@ -1,0 +1,120 @@
+namespace freemix.control
+
+priv fn input_cmd(tag: str, op: freemix.protocol.InputCommand) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .Inputs { operation: op.clone() })
+}
+
+test "input catalogue: private settings survive recovery while replicas receive only public metadata in one revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "catalogue.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let editor = pc_caller(.Graphics)
+        let c = freemix.protocol.InputCategoryStatus { id: 0x100000001, name: "North" }
+        let id = pc_id(5)
+        let create = input_cmd("create", .Create { input: id, name: "Insert", source: .Media { uri: "asset://private/入場.mp4" } })
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), create, 3)?) == "forbidden"
+        }
+        let ops = [
+            create.clone(),
+            input_cmd("groups", .Categories { categories: [c.clone()] }),
+            input_cmd("assign", .Category { input: id, category: .Some(c.id) }),
+            input_cmd("color", .Color { input: id, color: .Some(.Teal) }),
+            input_cmd("pause", .Pause { input: id, paused: true }),
+            input_cmd("close", .Close { input: id, closed: true }),
+            pc_cmd("undo", "undo", .Undo { expected_edit: 6 }),
+            input_cmd("copy", .Duplicate { source: id, input: pc_id(6), name: .None }),
+            input_cmd("replace", .Replace { input: id, source: .Device { stable_key: "private-camera" } }),
+            pc_cmd("undo2", "undo2", .Undo { expected_edit: 8 }),
+            pc_cmd("redo2", "redo2", .Redo { expected_edit: 8 }),
+            input_cmd("rename", .Categories { categories: [freemix.protocol.InputCategoryStatus { id: c.id, name: "Nord" }] }),
+            input_cmd("multi", .Import { items: [
+                freemix.protocol.WireImportItem { input: pc_id(7), name: .Some("Clip"), uri: "asset://private/a.mov" },
+                freemix.protocol.WireImportItem { input: pc_id(8), uri: "asset://private/a.mov" },
+                freemix.protocol.WireImportItem { input: pc_id(8), uri: "/private/camera.mp4" },
+                freemix.protocol.WireImportItem { input: pc_id(8), uri: "asset://private/b.mov" },
+            ] }),
+            pc_cmd("undo3", "undo3", .Undo { expected_edit: 10 }),
+            pc_cmd("redo3", "redo3", .Redo { expected_edit: 10 }),
+            input_cmd("retire", .Remove { inputs: [pc_id(8), pc_id(7)] }),
+            input_cmd("label", .Rename { input: id, name: "Studio" }),
+            input_cmd("order", .Reorder { inputs: [pc_id(3), pc_id(4), pc_id(2), pc_id(1), id, pc_id(6)] }),
+        ]
+        for i in 0..ops.len() {
+            let cmd = ops[i].clone()
+            cmd.expected_revision = .Some(i)
+            let receipt = control_submit_at(mut core, editor, cmd, 10 + i)?
+            assert receipt is .Accepted { revision, .. } && revision == i + 1
+            assert control_submit_at(mut core, editor, cmd, 11 + i)? == receipt
+            let batch = core.events_page(i, 1).batches[0].clone()
+            let wire = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            assert !wire.contains("private") && !wire.contains("asset://")
+            if i == 12 { assert wire.contains("duplicate_source") && wire.contains("unavailable") }
+            replica.apply_durable_batch(batch)?
+            let .Some(view) = replica.snapshot else { assert false; return }
+            let current = core.snapshot()
+            assert current.inputs == view.inputs && current.input_categories == view.input_categories
+            assert view.input_video_delays == current.input_video_delays && view.edit_history == current.edit_history
+            assert replica.last_edit_history == .Some(current.edit_history)
+            if i == 6 { assert view.inputs[4].lifecycle.paused && !view.inputs[4].lifecycle.closed }
+            if i == 7 { assert view.inputs[5].movie && !view.inputs[5].lifecycle.paused }
+            if i == 8 { assert !view.inputs[4].movie }
+            if i == 9 { assert view.inputs[4].movie }
+        }
+        let stale = input_cmd("stale", .Close { input: id, closed: true })
+        stale.expected_revision = .Some(1)
+        assert control_submit_at(mut core, editor, stale, 100)? is .Rejected { .. }
+        let drop = input_cmd("drop", .Categories { categories: [] })
+        assert control_submit_at(mut core, editor, drop, 101)? is .Rejected { .. }
+        assert core.revision() == ops.len()
+        for mutation in freemix.persistence.scan_journal(root)?.records {
+            assert !mutation.payload.contains("private") && !mutation.payload.contains("asset://")
+        }
+        let restored = recover_control_core(cfg, root)?
+        let snapshot = restored.snapshot()
+        assert snapshot.inputs == core.snapshot().inputs && snapshot.inputs.len() == 6
+        assert snapshot.inputs[0].input == pc_id(3) && snapshot.inputs[4].name == "Studio"
+        assert snapshot.inputs[5].lifecycle.category == "Nord" && snapshot.inputs[5].lifecycle.color_label == "teal"
+        assert restored.project_template.inputs[4].kind is .Device { stable_key, .. } && stable_key == "private-camera"
+        assert restored.project_template.inputs[5].kind is .Media { asset_uri, .. } && asset_uri == "asset://private/入場.mp4"
+        assert pc_accepted_revision(control_submit_at(mut restored, editor, create, 102)?) == 1
+    }
+}
+
+test "input catalogue: in-memory project projection and all grant and capacity guards precede commit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = pc_new_project()?
+        p.inputs[2].kind = .SystemAudio { config: freemix.model.SystemAudioConfig { device: "original" } }
+        p.scope_monitor.point = .Input { input: p.inputs[3].id }
+        let core = ControlCore.from_project(ControlConfig.demo(), p)?
+        assert core.bind_native_inputs([3], [])
+        let editor = pc_caller(.Admin)
+        let copy = input_cmd("copy", .Duplicate { source: pc_id(3), input: pc_id(5), name: .None })
+        let protected = input_cmd("new", .Replace { input: pc_id(3), source: .SystemAudio { device: "other" } })
+        let same = input_cmd("same", .Replace { input: pc_id(3), source: .SystemAudio { device: "original" } })
+        let new = input_cmd("network", .Create { input: pc_id(5), name: "Remote", source: .Network { endpoint: "http://localhost/camera" } })
+        let remove = input_cmd("gone", .Remove { inputs: [pc_id(4)] })
+        for cmd in [copy, protected, same, new, remove] {
+            assert control_submit_at(mut core, editor, cmd, 1)? is .Rejected { .. }
+            assert core.revision() == 0 && core.project_template == p
+        }
+        let items: Vec<freemix.protocol.WireImportItem> = []
+        for i in 5..=65 { items.push(freemix.protocol.WireImportItem { input: pc_id(i), uri: "asset://in${i}.mkv" }) }
+        let huge = input_cmd("full", .Import { items })
+        assert refusal_of(control_submit_at(mut core, editor, huge, 2)?) == "resource_exhausted"
+        assert core.revision() == 0 && core.project_template == p
+        let close = input_cmd("closed", .Close { input: pc_id(3), closed: true })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, close, 3)?) == 1
+        assert core.project_template.input_lifecycle[2].lifecycle.closed
+        let undo = pc_cmd("back", "back", .Undo { expected_edit: 1 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 4)?) == 2
+        let image = pc_cmd("still", "still", .AddInput { input: pc_id(5), name: "Still", source: .Image { uri: "asset://private.png" } })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, image, 5)?) == 3
+        assert core.project_template.inputs[4].kind is .Image { .. } && !core.snapshot().inputs[4].movie
+    }
+}

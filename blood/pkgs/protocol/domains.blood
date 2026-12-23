@@ -2363,7 +2363,7 @@ pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
 
 @derive(Eq, Hash, Show, std.Json)
 pub struct InputCategoryStatus {
-    pub id: u32,
+    pub id: u64,
     pub name: str,
 }
 
@@ -2379,5 +2379,7 @@ pub enum WireInputSource {
     Media { uri: str }
     Device { stable_key: str }
     Network { endpoint: str }
+    SystemAudio { device: str }
+    Image { uri: str }
     Replay
 }

@@ -1,0 +1,54 @@
+namespace freemix_cli_main
+
+@derive(Eq, Show, std.Json)
+priv struct InputList {
+    revision: u64
+    inputs: Vec<freemix.protocol.InputStatus>
+    input_categories: Vec<freemix.protocol.InputCategoryStatus>
+}
+
+priv fn input_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
+    if json {
+        let list = InputList { revision: s.revision, inputs: s.inputs.clone(), input_categories: s.input_categories.clone() }
+        return "${std.json.encode(list)}\n"
+    }
+    "revision=${s.revision}\n${freemix.routing.catalogue_text(s.inputs, s.input_categories)}"
+}
+
+/// Keep project settings the offline engine cannot realize byte-for-byte.
+/// A roster change should not create a Main mix or realize output intents.
+priv fn catalogue_project(before: freemix.model.Project, show: freemix.engine.ShowState) -> freemix.model.Project {
+    let current = freemix.control.project_from_show(before, show)
+    let project = before.clone()
+    project.inputs = move current.inputs
+    project.input_audio_strips = move current.input_audio_strips
+    project.input_categories = move current.input_categories
+    project.input_lifecycle = move current.input_lifecycle
+    project.input_video_delays = move current.input_video_delays
+    project.locked_inputs = move current.locked_inputs
+    project.media_lists = move current.media_lists
+    move project
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ImportReport {
+    added: Vec<freemix.protocol.WireInputId>
+    refused: Vec<freemix.protocol.WireImportRefusal>
+}
+
+priv fn import_report(batch: freemix.protocol.DurableEventBatch) -> Option<ImportReport> {
+    for row in batch.events {
+        if row.event_type != "input_lifecycle_changed" { continue }
+        if (try std.json.decode<freemix.protocol.EventPayload>(row.payload)) is
+            .Ok(.InputLifecycleChanged { change: .Added { rows, refused }, .. }) {
+            return .Some(ImportReport { added: rows.map { update => update.row.input }, refused: refused.clone() })
+        }
+    }
+    .None
+}
+
+priv fn import_text(result: Option<ImportReport>) -> str {
+    let .Some(report) = result else { return "Original item results unavailable. Check input list before retrying.\n" }
+    let ids = report.added.map { id => "${id.value}" }
+    "added=${std.text.join(ids, ",")}\n${freemix.routing.import_refusals_text(report.refused)}"
+}

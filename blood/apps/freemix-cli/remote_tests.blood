@@ -219,6 +219,25 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
             assert remote_as(OPERATOR, port, "playlist stop")?.exit_code == 0
             assert remote_as(EDITOR, port, "playlist clear")?.exit_code == 0
             assert !freemix.ingress.Authority.snapshot()?.playlist_follows
+            let create = "input add 5 Intro media:asset://private/opening.mp4 --key opening"
+            assert remote_as(OPERATOR, port, create)?.stderr.contains("needs graphics access")
+            let first = remote_as(EDITOR, port, create)?
+            assert first.stdout.contains("changed=input_lifecycle_changed") && !first.stdout.contains("private")
+            let at = freemix.ingress.Authority.snapshot()?.revision
+            assert remote_as(EDITOR, port, create)?.stdout.contains("revision=${at}")
+            assert remote_as(EDITOR, port, "input replace 5 bars --key opening")?.stderr.contains("different change")
+            assert remote_as(EDITOR, port, "input color 5 teal --expect ${at}")?.exit_code == 0
+            assert remote_as(EDITOR, port, "input remove 5 --expect ${at}")?.exit_code == 1
+            let changes = remote_as(EDITOR, port, "input import 6~-~asset://private/opening.mp4 6~End~asset://private/end.mov")?
+            assert changes.stdout.contains("added=6") && changes.stdout.contains("item 1 refused: duplicate_source")
+            let roster = remote_as(VIEWER, port, "input list --json")?
+            assert !roster.stdout.contains("asset://") && !roster.stdout.contains("private")
+            let catalogue = std.json.decode<InputList>(roster.stdout)?
+            assert catalogue.inputs[4].lifecycle.color_label == "teal" && catalogue.inputs[5].movie
+            assert remote_as(EDITOR, port, "undo")?.exit_code == 0
+            assert !remote_as(VIEWER, port, "input-list")?.stdout.contains("End")
+            assert remote_as(EDITOR, port, "redo")?.exit_code == 0
+            assert remote_as(VIEWER, port, "inputs")?.stdout.contains("End")
         }
     }
 }

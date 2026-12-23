@@ -11,12 +11,50 @@ priv fn routing_help() -> str {
     out.push("    Sources: input:ID or mix:N. Targets: 1,2,...,16 (1 is Main). Live takes need operator access.\n")
     out.push("  ${freemix.routing.PLAYLIST_USAGE}\n")
     out.push("    ${freemix.routing.PLAYLIST_ENTRY_USAGE}\n")
+    out.push("  ${freemix.routing.INPUT_USAGE}\n")
+    out.push("  ${freemix.routing.INPUT_GROUP_USAGE}\n")
+    out.push("    ${freemix.routing.SOURCE_USAGE}\n")
+    out.push("    Put double quotes around any argument with spaces, including a complete import item.\n")
     out
+}
+
+// The console has no shell. Parse quoted fields as JSON strings so escapes
+// have one precise meaning and a malformed argument cannot leak into usage.
+priv fn input_words(line: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let i = 0u64
+    while i < line.len() {
+        while i < line.len() && line.byte(i) <= ' ' { i += 1 }
+        if i == line.len() { break }
+        let start = i
+        if line.byte(i) == '"' {
+            i += 1
+            while i < line.len() && line.byte(i) != '"' {
+                if line.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            if i >= line.len() { return .None }
+            i += 1
+            if i < line.len() && line.byte(i) > ' ' { return .None }
+            let value = std.json.decode<str>(line[start..i]) catch { _ => return .None }
+            words.push(move value)
+        } else {
+            while i < line.len() && line.byte(i) > ' ' { i += 1 }
+            words.push(line[start..i].clone())
+        }
+        if words.len() > freemix.protocol.MAX_LIST_ITEMS + 2 { return .None }
+    }
+    .Some(move words)
 }
 
 // A display specification is the rest of the line. Do not fold repeated
 // spaces inside a name or ID: these are exact device matches.
 priv fn parse_routing_line(line: str, words: Vec<str>) -> OutputCommand {
+    if words[0] == "input" {
+        let .Some(args) = input_words(line) else { return .Usage("Check the input command and quoted arguments.") }
+        let action = freemix.routing.parse(args) catch { e => return .Usage(e.message) }
+        return .Routing(action)
+    }
     // The mode and sources terminate a name containing spaces. Keep repeated
     // spaces inside the name, even when one of its words looks like a mode.
     if words.len() >= 6 && words[0] == "mix" && words[1] == "set" {
