@@ -436,9 +436,21 @@ pub fn snapshot_from_show(
     let fade = desired_fade_to_black_state(show)
     let media_count = show.media.len()
     let media_states: u16 = if media_count > 256 { 256u16 } else { media_count.to_u16() }
+    let elapsed = 0u32
+    let duration = 0u32
+    if show.switcher.mix(1) is .Some(main) {
+        if main.transition is .Some(run) {
+            elapsed = run.elapsed_frames
+            duration = run.duration_frames
+        }
+    }
     freemix.protocol.SnapshotMessage {
         engine: engine.clone()
         revision
+        frame: show.current_frame
+        transition_elapsed_frames: elapsed
+        transition_duration_frames: duration
+        overlays: overlay_statuses_from_show(show)
         show_name: show.name.clone()
         inputs
         outputs: snapshot_outputs(show)

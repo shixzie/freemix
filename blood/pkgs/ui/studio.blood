@@ -392,15 +392,7 @@ fn studio_apply_snapshot(
         next.manual_pending = false
         next.pending_manual_kind = .None
     }
-    // Re-align overlay pending flags against snapshot channels (snapshot
-    // carries no overlays; existing desired/realized remain authoritative).
-    let desired_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(next.overlay_panel.channels.len())
-    let realized_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(next.overlay_panel.channels.len())
-    for ch in next.overlay_panel.channels.clone() {
-        desired_overlays.push(ch.desired.clone())
-        realized_overlays.push(ch.realized.clone())
-    }
-    next.overlay_panel = next.overlay_panel.observe_snapshot(desired_overlays, realized_overlays)
+    next.overlay_panel = next.overlay_panel.observe_snapshot(snapshot.overlays, snapshot.overlays)
     let with_roster = studio_refresh_overlay_roster(next.clone())
     let with_mixer = studio_mixer_observe(with_roster)
     let _ = now_ms;

@@ -15,13 +15,22 @@ pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> Vmix
     }
     let recording = snapshot_any_recording(snapshot)
     let streaming = snapshot_any_streaming(snapshot)
+    let overlays = VmixCompatState.empty_channels()
+    let previous = VmixCompatState.empty_channels()
+    for overlay in snapshot.overlays {
+        let channel = overlay.channel.number.to_u64()
+        if channel >= 1 && channel <= overlays.len() {
+            previous[channel - 1] = overlay.source
+            if overlay.active { overlays[channel - 1] = overlay.source }
+        }
+    }
     VmixCompatState {
         version: VMIX_COMPAT_VERSION.clone(),
         inputs,
         active: snapshot.realized_program,
         preview: snapshot.realized_preview,
-        overlays: VmixCompatState.empty_channels(),
-        previous_overlays: VmixCompatState.empty_channels(),
+        overlays,
+        previous_overlays: previous,
         outputs: VmixCompatState.empty_outputs(),
         recording,
         streaming,

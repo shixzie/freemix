@@ -1,8 +1,20 @@
 namespace freemix.api
 
-priv fn api_next_command_id(seq: std.sync.Atomic<u64>) -> str {
-    let value = std.sync.Atomic.fetch_add<u64>(seq, 1u64, std.sync.Ordering.Relaxed)
-    "api-${value + 1u64}"
+/// A process-local counter collides with the first retained receipt after a
+/// restart. Use OS entropy for anonymous commands and scope client retries to
+/// their authenticated principal. Length framing separates multi-step suffixes
+/// (e.g. `key-1`) from an explicit key ending in the same characters.
+priv fn api_command_id(principal: u64, supplied: Option<str>) -> str needs { std.sys.Random } fails { ApiError } {
+    if supplied is .Some(key) {
+        if key.len() > 80 || (try freemix.protocol.validate_request_id(key)).is_err() {
+            fail ApiError.BadRequest { detail: "idempotency_key must be 1..=80 visible ASCII characters" }
+        }
+        return "retry-${principal}-${key.len()}-${key}"
+    }
+    let nonce = try { std.Uuid.v4()? } catch {
+        _ => fail ApiError.Unavailable { detail: "cannot allocate a unique command id" }
+    }
+    "api-${nonce.text()}"
 }
 
 /// Typed HTTP control API over the narrow authority contract.
@@ -76,9 +88,7 @@ pub service ControlApi {
     fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError }
 }
 
-pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator } {
-    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-
+pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } {
     fn status(auth: Option<str>) -> ApiStatusView fails { ApiError } {
         let caller = require_caller(auth)?
         let _ = caller
@@ -103,7 +113,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let input = require_input_id(body.input)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.SelectPreview { input },
@@ -114,7 +124,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
 
     fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.Cut,
@@ -154,7 +164,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
             .None => (),
         }
         payloads.push(payload)
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         let acks = submit_api_payloads(caller, payloads, cmd_id, .None)?
         if acks.len() == 0 {
             fail ApiError.Internal { detail: "no command was submitted" }
@@ -174,7 +184,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
             .Some(ms) => api_ms_to_frames(ms, snapshot.frame_rate)?,
             .None => 1u32,
         }
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.SetOverlay {
@@ -191,7 +201,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let recorder = require_recorder(body.recorder)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.RecordStart { recorder },
@@ -203,7 +213,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let recorder = require_recorder(body.recorder)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.RecordStop { recorder },
@@ -215,7 +225,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let target = require_stream_target(body.target)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.StreamStart { target },
@@ -227,7 +237,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
         let caller = require_caller(auth)?
         let target = require_stream_target(body.target)?
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(
             caller,
             freemix.protocol.CommandPayload.StreamStop { target },
@@ -237,12 +247,16 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
     }
 
     fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response {
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = try { api_command_id(0, .None)? } catch {
+            error => return http.Response.text(503, error.message())
+        }
         handle_vmix_http_route(auth, req, cmd_id)
     }
 
     fn vmix_compat(auth: Option<str>, req: http.Request) -> http.Response {
-        let cmd_id = api_next_command_id(seq)
+        let cmd_id = try { api_command_id(0, .None)? } catch {
+            error => return http.Response.text(503, error.message())
+        }
         handle_vmix_http_route(auth, req, cmd_id)
     }
 

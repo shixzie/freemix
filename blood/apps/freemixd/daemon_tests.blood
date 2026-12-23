@@ -29,7 +29,7 @@ priv fn daemon_client_body(error: http.ClientError) -> str {
 }
 
 test "daemon: loopback HTTP ControlApi mutates real authority and persists on maintenance checkpoint" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
         let ready = ensure_daemon_bundle("show.freemix")?
         let opts = daemon_options("show.freemix")?
         let config = control_config_for(opts.clone(), ready.project.clone())
@@ -83,7 +83,7 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
                         operator_header.clone(),
                     )?
                     assert preview_ack.accepted
-                    assert preview_ack.id == "api-1"
+                    assert preview_ack.id.starts_with("api-")
                     assert preview_ack.revision == 1u64
                     let snap1 = freemix.ingress.Authority.snapshot()?
                     assert snap1.revision == 1u64
@@ -95,7 +95,7 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
                         operator_header.clone(),
                     )?
                     assert cut_ack.accepted
-                    assert cut_ack.id == "api-2"
+                    assert cut_ack.id.starts_with("api-") && cut_ack.id != preview_ack.id
                     assert cut_ack.revision == 2u64
                     let snap2 = freemix.ingress.Authority.snapshot()?
                     assert snap2.revision == 2u64
@@ -172,6 +172,90 @@ test "daemon: loopback HTTP ControlApi mutates real authority and persists on ma
                     assert mix.desired_preview != mix.desired_program
                 },
                 .None => assert false,
+            }
+        }
+    }
+}
+
+test "daemon: restart separates anonymous HTTP commands and replays explicit retries" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let root = "retry.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let options = daemon_options(root)?
+        let config = control_config_for(options, ready.project)
+        let auth = Option<str>.Some("Bearer dev-token")
+        let client = freemix.api.ControlApi.Client { base: "http://local" }
+        let cut = freemix.api.ApiCutRequest { idempotency_key: .Some("take-a"), expected_revision: .Some(1) }
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            for generation in 0..2 {
+                let core = freemix.control.recover_control_core(config, root)?
+                provide {
+                    DaemonControlLayer(core),
+                    freemix.api.TokenAuthenticator.Memory(auth_bindings(options)),
+                    freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+                } {
+                    provide { http.Call.Loopback } {
+                        let selection = client.switch_preview(freemix.api.ApiPreviewRequest { input: 3 + generation }, auth)?
+                        assert selection.revision == 1 + 2 * generation
+                        let result = client.switch_cut(cut, auth)?
+                        assert result.revision == 2
+                        let status = client.status(auth)?
+                        assert status.revision == 2 + generation && status.desired_program == 3
+                        if generation == 1 { assert status.desired_preview == 4 }
+                        let invalid = freemix.api.ApiCutRequest { idempotency_key: .Some("key with spaces") }
+                        assert (try client.switch_cut(invalid, auth)).is_err()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "daemon: rational pacing bounds missed deadlines without cumulative drift" {
+    let timebase = timeline.Timebase.new(30_000, 1001)?
+    let cursor = DaemonCadence {}
+    assert cursor.advance(timebase, 33) == (0u64, 0u64)
+    assert cursor.advance(timebase, 34) == (1u64, 1u64)
+    assert cursor.advance(timebase, 34) == (0u64, 0u64)
+    assert cursor.advance(timebase, 30) == (0u64, 0u64)
+    assert cursor.advance(timebase, 1001) == (23u64, 30u64)
+    assert cursor.skipped == 21
+    assert cursor.advance(timebase, 1001 * 60 * 60) == (107_993u64, 108_000u64)
+}
+
+test "daemon: serving ticker settles a fade and publishes live overlay state without extra revisions" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let ready = ensure_daemon_bundle("ticker.freemix")?
+        let options = daemon_options(ready.root)?
+        let config = control_config_for(options, ready.project)
+        let timebase = timeline.Timebase.new(30, 1)?
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, ready.root)?
+            provide {
+                DaemonControlLayer(core), DaemonTicker(timebase, 5000, 300),
+                freemix.api.TokenAuthenticator.Memory(auth_bindings(options)),
+                freemix.api.ControlApiLive,
+            } {
+                let auth = Option<str>.Some("Bearer dev-token")
+                let fade = freemix.api.ApiTransitionRequest { duration_ms: .Some(100) }
+                let _ = freemix.api.ControlApi.switch_transition(fade, auth)?
+                assert http.Ticker.on_tick(5034) is .Continue
+                let partial = freemix.api.ControlApi.status(auth)?
+                assert partial.frame == 1 && partial.transition_elapsed_frames == 1
+                assert partial.transition_duration_frames == 3
+                assert http.Ticker.on_tick(5100) is .Continue
+                let done = freemix.api.ControlApi.status(auth)?
+                assert done.frame == 3 && done.transition_duration_frames == 0
+                assert done.desired_program == 2 && done.desired_preview == 1 && done.revision == 1
+                let overlay = freemix.api.ApiOverlaySetRequest { channel: 4, source: .Some(3) }
+                let _ = freemix.api.ControlApi.overlays_set(overlay, auth)?
+                assert http.Ticker.on_tick(5300) is .Stop
+                let channels = freemix.api.ControlApi.overlays(auth)?
+                assert channels.overlays[3].active && channels.overlays[3].source == Option<u64>.Some(3)
+                let snapshot = freemix.ingress.Authority.snapshot()?
+                assert snapshot.revision == 2 && snapshot.frame == 9
+                let compat = freemix.api.snapshot_compat_state(snapshot)
+                assert compat.overlays[3] == Option.Some(freemix.protocol.WireInputId { value: 3 })
             }
         }
     }

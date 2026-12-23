@@ -13,7 +13,7 @@ pub const DEFAULT_VIEWER_TOKEN: str = "dev-viewer-token"
 /// milliseconds so smoke/diagnostic runs terminate without a signal.
 pub const ONCE_SERVE_MS: u64 = 1_000
 /// Reactor tick cadence used by the HTTP server loop.
-pub const DEFAULT_TICK_MS: u64 = 50
+pub const DEFAULT_TICK_MS: u64 = 5
 /// Graceful drain window when the bounded stop condition triggers.
 pub const DEFAULT_DRAIN_MS: u64 = 200
 

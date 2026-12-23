@@ -280,7 +280,7 @@ test "TokenAuthenticator fixed and memory layers authenticate callers" {
 
 test "ControlApi typed Client round-trips status inputs overlays and whoami" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let status: ApiStatusView = client.status(Option<str>.Some("Bearer test-token"))?
@@ -305,7 +305,7 @@ test "ControlApi typed Client round-trips status inputs overlays and whoami" {
 
 test "ControlApi auth failures return 401" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let missing = try { let _ = client.status(Option<str>.None)?; false } catch { error => client_status(error) == 401u16 }
@@ -318,7 +318,7 @@ test "ControlApi auth failures return 401" {
 
 test "ControlApi switch preview and cut submit exact wire commands" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let ack: ApiCommandAck = client.switch_preview(
@@ -329,7 +329,8 @@ test "ControlApi switch preview and cut submit exact wire commands" {
             let commands = AuthorityProbe.commands()
             assert commands.len() == 1u64
             assert commands[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(2) }
-            assert commands[0].id == "api-1"
+            assert commands[0].id.starts_with("api-") && commands[0].id == ack.id
+            assert commands[0].idempotency_key == ack.id
             let callers = AuthorityProbe.callers()
             assert callers.len() == 1u64 && callers[0].principal_id == 42u64
             AuthorityProbe.clear()
@@ -342,14 +343,14 @@ test "ControlApi switch preview and cut submit exact wire commands" {
             assert cut_commands.len() == 1u64
             assert cut_commands[0].payload == freemix.protocol.CommandPayload.Cut
             assert cut_commands[0].expected_revision == Option<u64>.Some(9)
-            assert cut_commands[0].id == "api-2"
+            assert cut_commands[0].id == cut.id && cut.id != ack.id
         }
     }
 }
 
 test "ControlApi transition converts milliseconds using snapshot frame rate" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let _: ApiCommandAck = client.switch_transition(
@@ -397,7 +398,7 @@ test "ControlApi transition converts milliseconds using snapshot frame rate" {
 
 test "ControlApi transition rejects unknown kind zero and oversize durations" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let unknown = try {
@@ -432,7 +433,7 @@ test "ControlApi transition rejects unknown kind zero and oversize durations" {
 
 test "ControlApi overlay recorder and stream routes validate and submit" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let _: ApiCommandAck = client.overlays_set(
@@ -500,7 +501,7 @@ test "ControlApi overlay recorder and stream routes validate and submit" {
 
 test "ControlApi maps command rejections and authority outages to HTTP statuses" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             for (code, expected) in [
@@ -540,7 +541,7 @@ test "ControlApi maps command rejections and authority outages to HTTP statuses"
 
 test "ControlApi raw vMix HTTP route serves XML and executes translated commands" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         let xml_resp = http.call(http.Method.Get, "/api", "Authorization: Bearer test-token")
         assert xml_resp.status == 200u16
         assert xml_resp.content_type == "text/xml; charset=utf-8"
@@ -616,7 +617,7 @@ test "ControlApi raw vMix HTTP route serves XML and executes translated commands
 
 test "ControlApi raw vMix route reports authority outage honestly" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         AuthorityProbe.set_unavailable(true)
         let resp = http.call(http.Method.Get, "/api?Function=Cut", "Authorization: Bearer test-token")
         assert resp.status == 503u16
@@ -627,7 +628,7 @@ test "ControlApi raw vMix route reports authority outage honestly" {
 
 test "ControlApi rejects invalid input ids and malformed JSON bodies" {
     let caller = test_caller()
-    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
         provide { http.Call.Loopback } {
             let client = ControlApi.Client { base: "http://local" }
             let zero_input = try {

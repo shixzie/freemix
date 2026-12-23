@@ -108,11 +108,53 @@ pub fn auth_bindings(options: DaemonRuntimeOptions) -> Vec<freemix.api.TokenBind
 }
 
 /// HTTP server options for the daemon control listener.
-pub fn serve_options_for(options: DaemonRuntimeOptions) -> http.ServeOptions {
-    http.ServeOptions {
+pub fn serve_options_for(options: DaemonRuntimeOptions) -> http.ServerConfig {
+    http.ServerConfig {
         addr: options.bind_addr
+        port: options.port
         tick_ms: Option.Some(DEFAULT_TICK_MS)
         drain_ms: DEFAULT_DRAIN_MS
+    }
+}
+
+/// Limit the amount of work between socket dispatches. After a stall, retain
+/// the most recent due frames and skip the older deadlines. The next deadline
+/// is always derived from the original timebase, including for fractional fps.
+pub const MAX_CATCH_UP_FRAMES: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct DaemonCadence {
+    pub last_frame: u64 = 0
+    pub skipped: u64 = 0
+}
+
+pub fn DaemonCadence.advance(
+    mut cadence: DaemonCadence, timebase: timeline.Timebase, elapsed_ms: u64,
+) -> (u64, u64) {
+    let target = timebase.ns_to_frame(elapsed_ms.saturating_mul(1_000_000))
+    if target <= cadence.last_frame { return (0, 0) }
+    let late = (target - cadence.last_frame).saturating_sub(MAX_CATCH_UP_FRAMES)
+    let first = cadence.last_frame + late + 1
+    cadence.skipped = cadence.skipped.saturating_add(late)
+    cadence.last_frame = target
+    (first, target)
+}
+
+pub layer DaemonTicker(
+    timebase: timeline.Timebase, started_ms: u64, stop_after_ms: u64,
+): http.Ticker needs { DaemonMaintenance } {
+    let cadence: std.sync.Mutex<DaemonCadence> = std.sync.Mutex.new(DaemonCadence {})
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let elapsed = now_ms.saturating_sub(started_ms)
+        let (first, last) = cadence.with { mut cursor => cursor.advance(timebase, elapsed) }
+        if first != 0 {
+            for frame in first..=last {
+                let deadline = started_ms.saturating_add(timebase.frame_to_ns(frame) / 1_000_000)
+                let _ = DaemonMaintenance.tick(frame, deadline)
+            }
+        }
+        if tick_should_stop(elapsed, stop_after_ms) { .Stop } else { .Continue }
     }
 }
 

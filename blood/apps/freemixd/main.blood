@@ -38,7 +38,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     let bundle_result: Result<BundleReady, BootError> = try {
         Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
     } catch {
@@ -56,7 +56,16 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
         .LoadedExisting => "loaded existing",
     }
     std.sys.Stdio.eprintln("freemixd: ${bundle_status} bundle `${ready.root}` (schema ${ready.project.schema_version})")
-    let config = control_config_for(options, ready.project.clone())
+    let config = control_config_for(options, ready.project.clone()).with_now(std.sys.Clock.now() / 1_000_000)
+    // A process starts with an empty in-memory durable event ring. Force a
+    // fresh snapshot for clients holding a cursor from a previous process.
+    config.server.project_id = "${ready.project.id.value}"
+    config.server.log_id = try { std.Uuid.v4()?.text() } catch {
+        _ => {
+            std.sys.Stdio.eprintln("freemixd: cannot establish a fresh server identity")
+            return 1u8
+        }
+    }
     let core_result: Result<freemix.control.ControlCore, freemix.ingress.AuthorityError> = provide {
         freemix.persistence.ProjectPersistence.Disk,
         freemix.auth.AuthGate.Memory,
@@ -75,7 +84,13 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
         },
     }
     std.sys.Stdio.eprintln("freemixd: serving HTTP ControlApi + vMix compatibility on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
-    let stop_after = options.stop_after_ms
+    let rate = core.project_template.settings.frame_rate
+    let timebase = try { timeline.Timebase.new(rate.num, rate.den)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("freemixd: invalid project frame rate")
+            return 1u8
+        }
+    }
     let outcome: DaemonServeOutcome = provide {
         freemix.persistence.ProjectPersistence.Disk,
         freemix.auth.AuthGate.Memory,
@@ -87,25 +102,18 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sy
             freemix.api.ControlApi.App,
         } {
             let serve_options = serve_options_for(options.clone())
-            let first_tick = std.sync.Atomic.new<u64>(0u64)
-            let seen_first = std.sync.Atomic.new<bool>(false)
             let served: Result<(), str> = try {
-                http.serve_with(options.port, serve_options, |ms: u64| -> http.TickAction {
-                    if stop_after == 0u64 {
-                        return http.TickAction.Continue
-                    }
-                    if !std.sync.Atomic.load(seen_first, std.sync.Ordering.Acquire) {
-                        std.sync.Atomic.store(first_tick, ms, std.sync.Ordering.Release)
-                        std.sync.Atomic.store(seen_first, true, std.sync.Ordering.Release)
-                        return http.TickAction.Continue
-                    }
-                    let started = std.sync.Atomic.load(first_tick, std.sync.Ordering.Acquire)
-                    if tick_should_stop(ms.saturating_sub(started), stop_after) {
-                        http.TickAction.Stop
-                    } else {
-                        http.TickAction.Continue
-                    }
-                })?
+                let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+                defer { watcher.close() ?? () }
+                let (server, handle) = http.BoundServer.bind(move serve_options)?
+                defer { handle.release() }
+                let started_ms = std.sys.Clock.now() / 1_000_000
+                provide {
+                    http.Exchange.FromApp, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+                    DaemonTicker(timebase, started_ms, options.stop_after_ms),
+                } {
+                    server.run_on_signals(watcher)?
+                }
                 Result.Ok(())
             } catch {
                 std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),

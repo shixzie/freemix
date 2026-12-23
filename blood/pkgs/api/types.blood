@@ -112,6 +112,9 @@ pub struct ApiOverlayView {
 @derive(Eq, Show, std.Json)
 pub struct ApiStatusView {
     pub revision: u64
+    pub frame: u64 = 0
+    pub transition_elapsed_frames: u32 = 0
+    pub transition_duration_frames: u32 = 0
     pub show_name: str
     pub desired_program: u64
     pub desired_preview: u64
@@ -147,17 +150,20 @@ pub struct ApiOverlaysView {
 @derive(Eq, Show, std.Json)
 pub struct ApiPreviewRequest {
     pub input: u64
+    pub idempotency_key: Option<str> = .None
 }
 
 /// Request body for `/api/switch/cut`.
 @derive(Eq, Show, std.Json)
 pub struct ApiCutRequest {
     pub expected_revision: Option<u64> = .None
+    pub idempotency_key: Option<str> = .None
 }
 
 /// Request body for `/api/switch/transition`.
 @derive(Eq, Show, std.Json)
 pub struct ApiTransitionRequest {
+    pub idempotency_key: Option<str> = .None
     pub kind: str = "fade"
     pub duration_ms: Option<u32> = .None
     pub input: Option<u64> = .None
@@ -166,6 +172,7 @@ pub struct ApiTransitionRequest {
 /// Request body for setting an overlay channel.
 @derive(Eq, Show, std.Json)
 pub struct ApiOverlaySetRequest {
+    pub idempotency_key: Option<str> = .None
     pub channel: u8
     pub source: Option<u64> = .None
     pub active: bool = true
@@ -175,12 +182,14 @@ pub struct ApiOverlaySetRequest {
 /// Request body for recorder start/stop routes.
 @derive(Eq, Show, std.Json)
 pub struct ApiRecorderRequest {
+    pub idempotency_key: Option<str> = .None
     pub recorder: u8 = 1
 }
 
 /// Request body for stream start/stop routes.
 @derive(Eq, Show, std.Json)
 pub struct ApiStreamRequest {
+    pub idempotency_key: Option<str> = .None
     pub target: u8 = 1
 }
 
@@ -233,6 +242,17 @@ pub fn api_empty_overlay_views() -> Vec<ApiOverlayView> {
     out
 }
 
+priv fn snapshot_overlay_views(snapshot: freemix.protocol.SnapshotMessage) -> Vec<ApiOverlayView> {
+    let out = api_empty_overlay_views()
+    for overlay in snapshot.overlays {
+        let slot = overlay.channel.number.to_u64()
+        if slot >= 1 && slot <= out.len() {
+            out[slot - 1] = api_overlay_view(overlay)
+        }
+    }
+    out
+}
+
 pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusView {
     let inputs: Vec<ApiInputView> = []
     for status in snapshot.inputs {
@@ -252,6 +272,9 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
     }
     ApiStatusView {
         revision: snapshot.revision,
+        frame: snapshot.frame,
+        transition_elapsed_frames: snapshot.transition_elapsed_frames,
+        transition_duration_frames: snapshot.transition_duration_frames,
         show_name: snapshot.show_name.clone(),
         desired_program: snapshot.desired_program.value,
         desired_preview: snapshot.desired_preview.value,
@@ -266,7 +289,7 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         frame_rate_num: snapshot.frame_rate.num,
         frame_rate_den: snapshot.frame_rate.den,
         inputs,
-        overlays: api_empty_overlay_views(),
+        overlays: snapshot_overlay_views(snapshot),
     }
 }
 
@@ -276,10 +299,13 @@ pub fn api_ms_to_frames(ms: u32, rate: freemix.types.FrameRate) -> u32 fails { A
     if ms == 0u32 || ms > MAX_TRANSITION_MILLIS {
         fail ApiError.BadRequest { detail: "duration_ms must be 1..=86400000" }
     }
-    if rate.num == 0u64 || rate.den == 0u64 {
+    if rate.num == 0u64 || rate.den == 0u64 || rate.den > std.u64.MAX / 1000u64 {
         fail ApiError.BadRequest { detail: "snapshot frame rate is invalid" }
     }
     let denominator = rate.den * 1_000u64
+    if rate.num > (std.u64.MAX - denominator / 2u64) / ms.to_u64() {
+        fail ApiError.BadRequest { detail: "snapshot frame rate exceeds the duration conversion range" }
+    }
     let numerator = ms.to_u64() * rate.num
     let rounded = (numerator + denominator / 2u64) / denominator
     let frames = if rounded == 0u64 { 1u64 } else { rounded }
@@ -300,7 +326,7 @@ pub fn api_inputs_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiInputsV
 pub fn api_overlays_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiOverlaysView {
     ApiOverlaysView {
         revision: snapshot.revision,
-        overlays: api_empty_overlay_views(),
+        overlays: snapshot_overlay_views(snapshot),
     }
 }
 

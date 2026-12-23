@@ -660,6 +660,10 @@ pub fn validate_edit_history(
 pub struct SnapshotMessage {
     pub engine: EngineIdentity,
     pub revision: u64,
+    pub frame: u64 = 0,
+    pub transition_elapsed_frames: u32 = 0,
+    pub transition_duration_frames: u32 = 0,
+    pub overlays: Vec<OverlayStatus> = [],
     pub show_name: str,
     pub inputs: Vec<InputStatus>,
     pub outputs: Vec<OutputStatus>,
@@ -684,6 +688,21 @@ pub struct SnapshotMessage {
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
+    if msg.transition_elapsed_frames > msg.transition_duration_frames {
+        fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
+    }
+    if msg.overlays.len() > 8 {
+        fail WireError.TooManyItems { field: "overlays", count: msg.overlays.len(), maximum: 8 }
+    }
+    let previous = 0u8
+    for overlay in msg.overlays {
+        let slot = overlay.channel.number
+        if slot <= previous || slot > 8 || overlay.queued_sources.len() > MAX_LIST_ITEMS
+            || overlay.included_outputs.len() > MAX_LIST_ITEMS {
+            fail WireError.InvalidField { field: "overlays", value: "invalid channel order or list length" }
+        }
+        previous = slot
+    }
     if msg.inputs.len() > MAX_LIST_ITEMS {
         fail WireError.TooManyItems {
             field: "inputs",
