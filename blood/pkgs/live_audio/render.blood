@@ -25,10 +25,12 @@ pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, in
     let n = a.next_frames() * 2
     let .Some(i) = show.input_index(input) else { fail RenderError.Source { input } }
     if i >= a.channels.len() || a.channels[i].id != input ||
-        a.channels[i].generation != show.inputs[i].generation { fail RenderError.Topology }
-    if show.inputs[i].lifecycle.state() != .Active { return zeros(n) }
+        a.channels[i].generation != show.inputs[i].generation ||
+        !same_source(a.channels[i], show, i) { fail RenderError.Topology }
+    if !sounding(show, i) { return zeros(n) }
+    let heard = show.inputs[a.channels[i].source].id
     for block in sources {
-        if block.input == input {
+        if block.input == heard {
             if block.samples.len() != n { fail RenderError.Source { input } }
             return block.samples.clone()
         }
@@ -51,7 +53,8 @@ priv fn check_sources(a: LiveAudio, sources: [SourceBlock], n: u64) -> [u64; 64]
         let input = sources[i].input
         let k: u64 = 0
         while k < a.channels.len() && a.channels[k].id != input { k += 1 }
-        if k == a.channels.len() || indices[k] != 64 || sources[i].samples.len() != n {
+        // An alias has no provider; its block would be a second acquisition.
+        if k == a.channels.len() || a.channels[k].source != k || indices[k] != 64 || sources[i].samples.len() != n {
             fail RenderError.Source { input }
         }
         for v in sources[i].samples {
@@ -70,7 +73,7 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     project_gains(mut a.project, show.buses)?
     let solo = false
     for i in 0..a.channels.len() {
-        if show.inputs[i].lifecycle.state() == .Active {
+        if sounding(show, i) {
             solo = solo || show.inputs[i].strip.soloed || a.channels[i].group_solo
         }
     }
@@ -200,15 +203,16 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     for k in 0..a.channels.len() {
         // Hold the delay and DSP cursors as well as the decoder. Neither
         // delayed audio nor pre-fader monitor sends escape a paused strip.
-        if show.inputs[k].lifecycle.state() != .Active {
+        if !sounding(show, k) {
             a.channels[k].stereo = StereoPeaks {}
             a.channels[k].meter = a.channels[k].meter.observed(0.0, 0.0, 0.9, 15)
             continue
         }
-        if indices[k] == 64 {
+        let block = indices[a.channels[k].source]
+        if block == 64 {
             synth(mut a.block[0..n], a.channels[k].tone, a.position)
         } else {
-            for i in 0..n { a.block[i] = sources[indices[k]].samples[i] }
+            for i in 0..n { a.block[i] = sources[block].samples[i] }
         }
         let gate = Ramp {}
         if a.afv && show.inputs[k].strip.follow_video {

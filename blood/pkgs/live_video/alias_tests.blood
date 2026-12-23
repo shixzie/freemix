@@ -1,0 +1,254 @@
+namespace freemix.live_video
+
+priv fn vid(n: u64) -> freemix.types.InputId { freemix.types.InputId { value: n } }
+
+priv fn alias_kind(target: u64) -> freemix.model.InputKind {
+    .Alias { target: vid(target), crop: .None, effects: [], opacity: 255, mask: .None }
+}
+
+priv fn add_alias(mut show: freemix.engine.ShowState, id: u64, kind: freemix.model.InputKind) {
+    let row = freemix.engine.ShowInput.initial(vid(id), "Alias ${id}", .Bars)
+    row.saved_kind = .Some(kind.clone())
+    show.inputs.push(move row)
+}
+
+priv fn at(show: freemix.engine.ShowState, id: u64) -> u64 { show.input_index(vid(id)) ?? 9999 }
+
+/// Camera 20 on an 8x4 canvas, seen through aliases 21 and 22.
+priv fn camera_show() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs.push(freemix.engine.ShowInput.initial(vid(20), "Camera", .Device { stable_key: "cam" }))
+    add_alias(mut show, 21, alias_kind(20))
+    add_alias(mut show, 22, alias_kind(21))
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 8, height: 4 }
+    (show, project)
+}
+
+/// Every pixel records where it came from: red is 10x, green 10y.
+priv fn camera(id: u64, blue: u8, w: u64 = 8, h: u64 = 4) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            data.push((x * 10).to_u8())
+            data.push((y * 10).to_u8())
+            data.push(blue)
+            data.push(255)
+        }
+    }
+    freemix.render.SourceFrame.new(id, freemix.types.RawVideo {
+        data: move data, format: freemix.sim.sim_video_format(w, h, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1
+    })
+}
+
+priv fn look(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    frames: [freemix.render.SourceFrame], id: u64) -> Vec<u8> fails { VideoError } {
+    let f = render(mut cache, show, project, frames, .Input(vid(id)), 8, 4)?
+    move f.data
+}
+
+priv fn px(data: [u8], x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 8 + x) * 4
+    (data[i], data[i + 1], data[i + 2])
+}
+
+test "virtual alias: one camera frame feeds every alias, and only the requested crop applies" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 2, width: 4, height: 2 }), effects: [], opacity: 255, mask: .None })
+    let frames = [camera(20, 7)].to_vec()
+    let whole = look(mut cache, show, project, frames, 20)?
+    let cut = look(mut cache, show, project, frames, 21)?
+    assert px(cut, 0, 0) == (40u8, 20u8, 7u8) && px(cut, 7, 3) == (70u8, 30u8, 7u8)
+    // Nested alias 22 has no crop of its own.
+    assert look(mut cache, show, project, frames, 22)? == whole
+    // The crop is authored in project pixels but cut from the larger original.
+    let large = [camera(20, 7, 16, 8)].to_vec()
+    let sharp = look(mut cache, show, project, large, 21)?
+    assert px(sharp, 0, 0) == (80u8, 40u8, 7u8) && px(sharp, 1, 0) == (90u8, 40u8, 7u8)
+    assert acquired_input(show, vid(22)) == .Some(vid(20))
+    // Reordering rows and frames cannot change which provider is read.
+    show.inputs.reverse()
+    assert look(mut cache, show, project, frames, 21)? == cut
+    assert look(mut cache, show, project, frames, 22)? == whole
+}
+
+test "virtual alias: crops, masks and effects are checked and drawn before opacity and the alias grade" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let frames = [camera(20, 200)].to_vec()
+    let mask = freemix.model.RectMask { x: 0, y: 0, width: 2, height: 2 }
+    let flip = freemix.model.LayerEffect { name: "flip", parameters: [1, 0] }
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 2, width: 4, height: 2 }), effects: [flip], opacity: 128, mask: .Some(mask) })
+    let shown = look(mut cache, show, project, frames, 21)?
+    // Flipped, so the left edge is source column 7, at half strength.
+    assert px(shown, 0, 0) == (35u8, 10u8, 100u8)
+    // The mask is two of the crop's four pixels, so half the canvas.
+    assert px(shown, 3, 0) != (0u8, 0u8, 0u8) && px(shown, 4, 0) == (0u8, 0u8, 0u8)
+    show.grading.inputs.push(freemix.model.InputGradeAssignment { input: vid(20),
+        source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } } })
+    assert look(mut cache, show, project, frames, 21)? == shown
+    let grey = look(mut cache, show, project, frames, 20)?
+    assert px(grey, 0, 0) != (0u8, 0u8, 200u8)
+    show.grading.inputs[0].input = vid(21)
+    assert look(mut cache, show, project, frames, 21)? != shown
+    assert px(look(mut cache, show, project, frames, 20)?, 0, 0) == (0u8, 0u8, 200u8)
+    for bad in [freemix.model.CropRect { x: 5, y: 0, width: 4, height: 1 }, freemix.model.CropRect { x: 4294967295, y: 0, width: 2, height: 1 },
+        freemix.model.CropRect { x: 0, y: 0, width: 0, height: 1 }] {
+        show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20), crop: .Some(bad), effects: [], opacity: 255, mask: .None })
+        assert (try look(mut cache, show, project, frames, 21)) is .Err(.InvalidAlias(21))
+    }
+}
+
+test "virtual alias: a scene layer addresses the cropped picture and refuses to reach outside it" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let frames = [camera(20, 9)].to_vec()
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 0, width: 4, height: 4 }), effects: [], opacity: 255, mask: .None })
+    let layer = box(0, 0, 8, 4)
+    layer.source = .Input { id: vid(21) }
+    layer.crop = .Some(freemix.model.CropRect { x: 2, y: 0, width: 2, height: 4 })
+    show.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [layer] }]
+    let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+    let out = render(mut cache, show, project, frames, bus, 8, 4)?
+    // Columns 2 and 3 of the crop are 6 and 7 of the camera.
+    assert px(out.data, 0, 0) == (60u8, 0u8, 9u8) && px(out.data, 7, 0) == (70u8, 0u8, 9u8)
+    show.scenes[0].layers[0].effects.push(freemix.model.LayerEffect { name: "flip", parameters: [1, 0] })
+    let flipped = render(mut cache, show, project, frames, bus, 8, 4)?
+    assert px(flipped.data, 0, 0) == (70u8, 0u8, 9u8)
+    show.scenes[0].layers[0].crop = .Some(freemix.model.CropRect { x: 2, y: 0, width: 3, height: 4 })
+    assert (try render(mut cache, show, project, frames, bus, 8, 4)) is .Err(.InvalidLayer(_))
+}
+
+test "virtual alias: pause and freeze hold either side while the other keeps moving" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let a = at(show, 20)
+    let b = at(show, 21)
+    let frames = [camera(20, 1)].to_vec()
+    show.inputs[b].lifecycle.paused = true
+    cache.reconcile_holds(show, project, frames)
+    frames[0] = camera(20, 2)
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 1
+    assert px(look(mut cache, show, project, frames, 20)?, 0, 0).2 == 2
+    assert px(look(mut cache, show, project, frames, 22)?, 0, 0).2 == 2
+    // Now the target is paused and its aliases run on.
+    show.inputs[b].lifecycle.paused = false
+    show.inputs[a].lifecycle.paused = true
+    show.inputs[a].held_at = show.current_frame
+    cache.reconcile_holds(show, project, frames)
+    assert acquisition_needed(show, vid(20)) && !acquisition_needed(show, vid(21))
+    frames[0] = camera(20, 3)
+    cache.reconcile_holds(show, project, frames)
+    assert px(look(mut cache, show, project, frames, 20)?, 0, 0).2 == 2
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 3
+    show.inputs[a].lifecycle.paused = false
+    show.inputs[a].held_at = 0
+    // Freeze, pause, then unfreeze: the frozen picture stays until resume.
+    show.inputs[b].frozen = true
+    cache.reconcile_holds(show, project, frames)
+    frames[0] = camera(20, 4)
+    show.inputs[b].lifecycle.paused = true
+    show.inputs[b].held_at = 12
+    cache.reconcile_holds(show, project, frames)
+    show.inputs[b].frozen = false
+    cache.reconcile_holds(show, project, frames)
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 3
+    show.inputs[b].lifecycle.paused = false
+    cache.reconcile_holds(show, project, frames)
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 4
+    assert cache.paused.is_empty()
+}
+
+test "virtual alias: with every reader paused the provider may stop, and closing a link blanks what follows" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let frames = [camera(20, 5)].to_vec()
+    assert acquisition_shared(show, vid(20)) && !acquisition_shared(show, vid(1))
+    for id in [20u64, 21, 22] { show.inputs[at(show, id)].lifecycle.paused = true }
+    assert !acquisition_needed(show, vid(20))
+    for id in [20u64, 21, 22] { show.inputs[at(show, id)].lifecycle.paused = false }
+    show.inputs[at(show, 21)].lifecycle.closed = true
+    assert px(look(mut cache, show, project, frames, 20)?, 0, 0).2 == 5
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 0
+    assert px(look(mut cache, show, project, frames, 22)?, 0, 0).2 == 0
+    show.inputs[at(show, 21)].lifecycle.closed = false
+    show.inputs[at(show, 20)].lifecycle.closed = true
+    assert px(look(mut cache, show, project, frames, 22)?, 0, 0).2 == 0
+    assert !acquisition_needed(show, vid(20)) && !acquisition_shared(show, vid(20))
+}
+
+test "virtual alias: replacing the source retires a hold and waits for the first new picture" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    cache.bind_providers([vid(20)])
+    let b = at(show, 21)
+    let frames = [camera(20, 5)].to_vec()
+    show.inputs[b].lifecycle.paused = true
+    cache.reconcile_holds(show, project, frames)
+    show.inputs[at(show, 20)].generation += 1
+    cache.reconcile_holds(show, project, [])
+    assert cache.paused.is_empty()
+    assert px(look(mut cache, show, project, [], 21)?, 0, 0).2 == 0
+    frames[0] = camera(20, 6)
+    cache.reconcile_holds(show, project, frames)
+    frames[0] = camera(20, 8)
+    assert px(look(mut cache, show, project, frames, 21)?, 0, 0).2 == 6
+}
+
+test "virtual alias: cycles, missing targets and feedback through a scene end in an error" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let frames = [camera(20, 5)].to_vec()
+    show.inputs[at(show, 21)].saved_kind = .Some(alias_kind(22))
+    assert (try look(mut cache, show, project, frames, 21)) is .Err(.InvalidAlias(21))
+    assert acquired_input(show, vid(22)) is .None
+    show.inputs[at(show, 21)].lifecycle.paused = true
+    cache.reconcile_holds(show, project, frames)
+    assert cache.paused.is_empty() && (try look(mut cache, show, project, frames, 21)) is .Err(.InvalidAlias(21))
+    show.inputs[at(show, 21)].lifecycle.paused = false
+    show.inputs[at(show, 21)].saved_kind = .Some(alias_kind(99))
+    assert (try look(mut cache, show, project, frames, 22)) is .Err(.MissingInput(99))
+    let layer = box(0, 0, 8, 4)
+    layer.source = .Input { id: vid(22) }
+    show.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [layer] }]
+    show.inputs[at(show, 20)].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    show.inputs[at(show, 21)].saved_kind = .Some(alias_kind(20))
+    assert (try look(mut cache, show, project, [], 21)) is .Err(.GraphLimit)
+}
+
+test "virtual alias: a stinger clip is stored once and dressed by the alias" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    show.inputs[at(show, 20)].source = .Media { asset_uri: "asset://wipe.mov" }
+    show.inputs[at(show, 21)].saved_kind = .Some(.Alias { target: vid(20),
+        crop: .Some(freemix.model.CropRect { x: 4, y: 0, width: 4, height: 4 }), effects: [], opacity: 255, mask: .None })
+    let first = camera(20, 11)
+    let second = camera(20, 12)
+    assert cache.install_stinger(vid(20), [first.frame.clone(), second.frame.clone()])
+    let c = begin(mut cache, show, project, 8, 4)?
+    let live = [camera(20, 99)].to_vec()
+    provide { Raster.Cpu } {
+        let f = stinger_frame(mut cache, c, show, project, live, vid(21), 1, 2, 0)?
+        assert px(f.data, 0, 0) == (40u8, 0u8, 12u8)
+    }
+}
+
+test "virtual alias: tally reaches the shared source and a scene behind an alias" {
+    let (show, project) = camera_show()
+    let cache = Cache.new()
+    let c = begin(mut cache, show, project, 8, 4)?
+    let feeds: Vec<freemix.switcher.MixSource> = [.Input(vid(22))]
+    mark_scenes(c, show, mut feeds)
+    assert feeds.contains(.Input(vid(20))) && !feeds.contains(.Input(vid(21)))
+    let layer = box(0, 0, 8, 4)
+    layer.source = .Input { id: vid(1) }
+    show.scenes = [freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: [layer] }]
+    show.inputs[at(show, 20)].source = .Scene { scene: freemix.types.SceneId { value: 1 } }
+    feeds = [.Input(vid(22))]
+    mark_scenes(c, show, mut feeds)
+    assert feeds.contains(.Input(vid(1)))
+}

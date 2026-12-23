@@ -160,6 +160,10 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
     let scene_index = 0u64
     while input_index < feeds.len() || scene_index < scenes.len() {
         while input_index < feeds.len() {
+            // The source of a visible alias is on air too.
+            if feeds[input_index] is .Input(id) && acquired_input(show, id) is .Some(source) && source != id {
+                mark_feed(.Input(source), mut feeds)
+            }
             if feeds[input_index] is .Input(id) && show.input_index(id) is .Some(i) &&
                 show.inputs[i].source is .Scene { scene } && !scenes.contains(scene) {
                 scenes.push(scene)
@@ -175,7 +179,8 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
             if scene.animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
         for layer in scene.layers {
             if !layer.enabled { continue }
-            let .Ok(.Some(visible)) = (try posed_layer(c, scene, layer, at)) else { continue }
+            let .Ok(area) = (try layer_area(c, show, layer)) else { continue }
+            let .Ok(.Some(visible)) = (try posed_layer(area, scene, layer, at)) else { continue }
             match visible.source {
                 .Input { id: input } => mark_feed(.Input(input), mut feeds),
                 .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },

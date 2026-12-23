@@ -41,6 +41,9 @@ pub struct StereoPeaks {
 priv struct Channel {
     id: freemix.types.InputId
     generation: u64
+    /// Row and generation of the input it hears; its own unless an alias.
+    source: u64
+    source_generation: u64
     tone: u64
     group_gain: f32
     group_mute: bool
@@ -169,10 +172,13 @@ priv fn effective(saved: freemix.model.StripDsp, live: freemix.engine.EngineStri
     d
 }
 
-priv fn make_channel(p: freemix.model.Project, row: freemix.engine.ShowInput) -> Channel fails { RenderError } {
+priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, i: u64) -> Channel fails { RenderError } {
+    let row = show.inputs[i]
+    let .Some(tap) = sound_source(show, i) else { fail RenderError.Source { input: row.id } }
+    let heard = show.inputs[tap.row].id
     let tone: u64 = 0
     for input in p.inputs {
-        if input.id == row.id && input.kind is .Simulated { audio, .. } {
+        if input.id == heard && input.kind is .Simulated { audio, .. } {
             if (try audio.validate(RATE)).is_err() { fail RenderError.Controls }
             if audio is .Sine { frequency_hz } { tone = frequency_hz.to_u64() }
         }
@@ -203,7 +209,8 @@ priv fn make_channel(p: freemix.model.Project, row: freemix.engine.ShowInput) ->
     let controls = row.strip.dsp
     let processor = prepare(effective(dsp, controls), plugins)?
     Channel {
-        id: row.id, generation: row.generation, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
+        id: row.id, generation: row.generation, source: tap.row,
+        source_generation: show.inputs[tap.row].generation, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
         alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
     }
 }
@@ -283,9 +290,9 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     let project = project_graph(p.audio_buses)?
     project_gains(mut project, show.buses)?
     let channels: Vec<Channel> = Vec.with_capacity(show.inputs.len())
-    for row in show.inputs {
-        for ch in channels { if ch.id == row.id { fail RenderError.Topology } }
-        channels.push(make_channel(p, row)?)
+    for i in 0..show.inputs.len() {
+        for ch in channels { if ch.id == show.inputs[i].id { fail RenderError.Topology } }
+        channels.push(make_channel(p, show, i)?)
     }
     let graph = freemix.audio.BusReturnGraph.new()
     let .Some(order) = graph.topological_order() else { fail RenderError.Routing }
@@ -409,7 +416,8 @@ pub fn LiveAudio.next_frames(a: LiveAudio) -> u64 { (a.remainder + RATE * a.rate
 pub fn LiveAudio.matches_inputs(a: LiveAudio, show: freemix.engine.ShowState) -> bool {
     if show.frame_rate != a.rate || show.inputs.len() != a.channels.len() { return false }
     for i in 0..a.channels.len() {
-        if a.channels[i].id != show.inputs[i].id || a.channels[i].generation != show.inputs[i].generation {
+        if a.channels[i].id != show.inputs[i].id || a.channels[i].generation != show.inputs[i].generation ||
+            !same_source(a.channels[i], show, i) {
             return false
         }
     }
@@ -432,6 +440,9 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
         for ch in mut next.channels {
             for old in a.channels {
                 if ch.id != old.id || ch.generation != old.generation { continue }
+                // Queued samples belong to the take that was heard.
+                if show.inputs[ch.source].id != a.channels[old.source].id ||
+                    ch.source_generation != old.source_generation { continue }
                 if ch.alignment.delay_frames == old.alignment.delay_frames {
                     ch.alignment = old.alignment.clone()
                 }

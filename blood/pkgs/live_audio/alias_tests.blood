@@ -1,0 +1,140 @@
+namespace freemix.live_audio
+
+priv fn alias_of(target: u64) -> Option<freemix.model.InputKind> {
+    .Some(.Alias { target: iid(target), crop: .None, effects: [], opacity: 255, mask: .None })
+}
+
+/// Input 1 is acquired; 30 is its alias and 31 an alias of that. Every strip
+/// is fully left at unity, so a master sample is the plain sum of strips.
+priv fn alias_show() -> freemix.engine.ShowState {
+    let show = left_show()
+    for (id, target) in [(30u64, 1u64), (31u64, 30u64)] {
+        let row = freemix.engine.ShowInput.initial(iid(id), "Alias ${id}", .Bars)
+        row.saved_kind = alias_of(target)
+        row.strip.balance_bp = -10000
+        show.inputs.push(move row)
+    }
+    show
+}
+
+priv fn row_of(show: freemix.engine.ShowState, id: u64) -> u64 { show.input_index(iid(id)) ?? 9999 }
+
+priv fn peak_of(a: LiveAudio, id: u64) -> f32 {
+    if a.strip_peaks(iid(id)) is .Some(p) { p.left } else { -1.0 }
+}
+
+test "virtual alias: one block feeds independent faders, mutes and aux sends" {
+    let show = alias_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = a.render(show, [constant(1, 0.25)])?
+    assert near(a.master()[0], 0.75)
+    show.inputs[row_of(show, 1)].strip.muted = true
+    show.inputs[row_of(show, 30)].strip.gain_millidb = -6000
+    show.inputs[row_of(show, 31)].strip.master_send = false
+    show.inputs[row_of(show, 31)].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    let _ = a.render(show, [constant(1, 0.25)])?
+    let quiet = 0.25 * freemix.audio.db_to_linear(-6000)
+    assert near(a.master()[0], quiet) && peak_of(a, 1) == 0.0 && near(peak_of(a, 30), quiet)
+    assert a.aux(1) is .Some(aux) && near(aux[0], 0.25)
+    // An alias never brings a source of its own.
+    assert (try a.render(show, [constant(1, 0.1), constant(30, 0.1)])) is .Err(.Source { .. })
+}
+
+test "virtual alias: strip delays and holds are independent of the target" {
+    let show = alias_show()
+    show.inputs[row_of(show, 31)].lifecycle.closed = true
+    show.inputs[row_of(show, 30)].strip.delay_samples = 4
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert near(peak_of(a, 1), 0.5) && peak_of(a, 30) == 0.0
+    let _ = a.render(show, [constant(1, 0.25)])?
+    assert near(peak_of(a, 1), 0.25) && near(peak_of(a, 30), 0.5)
+    // A held alias also holds its delay line; the target plays on.
+    show.inputs[row_of(show, 30)].lifecycle.paused = true
+    let _ = a.render(show, [constant(1, 0.75)])?
+    assert near(peak_of(a, 1), 0.75) && peak_of(a, 30) == 0.0
+    // Then the target is held and the alias resumes where it stopped.
+    show.inputs[row_of(show, 30)].lifecycle.paused = false
+    show.inputs[row_of(show, 1)].lifecycle.paused = true
+    let _ = a.render(show, [constant(1, 0.1)])?
+    assert peak_of(a, 1) == 0.0 && near(peak_of(a, 30), 0.25)
+    assert peak_of(a, 31) == 0.0
+}
+
+test "virtual alias: follow-video opens only the strip whose input is on air" {
+    let show = alias_show()
+    for row in mut show.inputs { row.strip.follow_video = true }
+    show.switcher.mixes[0].program = .Input(iid(30))
+    let p = freemix.model.Project {}
+    p.automix.enabled = true
+    p.automix.master_afv = true
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert near(a.master()[0], 0.5) && near(peak_of(a, 30), 0.5)
+    assert peak_of(a, 1) == 0.0 && peak_of(a, 31) == 0.0
+}
+
+test "virtual alias: replay reads the shared samples and the exact generator phase" {
+    let show = alias_show()
+    let a = LiveAudio.new(tone_project(), show)?
+    let _ = a.render(show, [])?
+    let tone = a.source_samples(show, iid(1), [])?
+    assert tone[2] != 0.0 && a.source_samples(show, iid(31), [])? == tone
+    let block = [constant(1, 0.5)].to_vec()
+    show.inputs[row_of(show, 31)].strip.muted = true
+    assert a.source_samples(show, iid(31), block)? == block[0].samples
+    show.inputs[row_of(show, 1)].lifecycle.paused = true
+    assert a.source_samples(show, iid(1), block)? == zeros(8)
+    assert a.source_samples(show, iid(31), block)? == block[0].samples
+    show.inputs[row_of(show, 30)].lifecycle.closed = true
+    assert a.source_samples(show, iid(31), block)? == zeros(8)
+}
+
+test "virtual alias: reordering keeps the delay line and a new target take clears it" {
+    let show = alias_show()
+    let p = freemix.model.Project {}
+    show.inputs[row_of(show, 30)].strip.delay_samples = 4
+    show.inputs[row_of(show, 31)].strip.delay_samples = 4
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    show.inputs.reverse()
+    assert !a.matches_inputs(show)
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.25)])?
+    assert near(peak_of(a, 30), 0.5) && near(peak_of(a, 31), 0.5) && near(peak_of(a, 1), 0.25)
+    show.inputs[row_of(show, 1)].generation += 1
+    assert !a.matches_inputs(show)
+    assert (try a.source_samples(show, iid(31), [])) is .Err(.Topology)
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.75)])?
+    assert peak_of(a, 30) == 0.0 && peak_of(a, 31) == 0.0 && near(peak_of(a, 1), 0.75)
+}
+
+test "virtual alias: cycles and missing targets refuse without disturbing a running mixer" {
+    let show = alias_show()
+    let p = freemix.model.Project {}
+    let a = LiveAudio.new(p, show)?
+    for target in [31u64, 99, 30] {
+        let broken = show.clone()
+        broken.inputs[row_of(show, 30)].saved_kind = alias_of(target)
+        assert !a.matches_inputs(broken)
+        assert (try LiveAudio.new(p, broken)) is .Err(.Source { .. })
+        assert (try a.render(broken, [])) is .Err(.Topology)
+    }
+    assert a.render(show, [constant(1, 0.25)])?.first_sample == 0
+    assert near(a.master()[0], 0.75)
+}
+
+test "virtual alias: a stinger on an alias plays the target's clip from its start" {
+    let show = alias_show()
+    show.inputs[row_of(show, 1)].source = .Media { asset_uri: "asset://wipe.mov" }
+    for row in mut show.inputs { row.strip.muted = true }
+    show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: iid(30), cut_point_frames: 1, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .Cut })
+    let run = freemix.switcher.TransitionRun.for_mix(.Stinger { slot: 1 }, .Input(iid(1)), .Input(iid(2)), 3)
+    show.switcher.mixes[0].transition = .Some(run)
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let track = StingerSound { input: iid(1), samples: [0.5f32; 16].to_vec() }
+    let _ = a.render_with_stingers(show, [], [track])?
+    assert near(a.master()[0], 0.5)
+}

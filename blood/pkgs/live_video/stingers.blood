@@ -109,6 +109,9 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
     sources: [freemix.render.SourceFrame], input: freemix.types.InputId, ordinal: u32, duration: u32, depth: u64)
     -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let .Some(i) = show.input_index(input) else { fail VideoError.MissingInput(input.value) }
+    if is_alias(show.inputs[i]) {
+        return alias_stinger(mut cache, c, show, project, sources, i, ordinal, duration, depth)?
+    }
     if show.inputs[i].source is .Title {
         visit(mut cache, depth)?
         let .Some(t) = show.title_index(input) else { fail VideoError.ProviderRequired(input.value) }
@@ -127,6 +130,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
             playback.phase_elapsed_ms = playback.scene_time_ms - out
         }
         let frame = title_picture(mut cache, c, show.titles[t].runtime.scene, playback)?
+        if c.shared { return move frame }
         return grade_source(mut cache, show, input, move frame)?
     }
     if show.inputs[i].source is .Media { .. } {
@@ -140,6 +144,7 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
         }
         // Never substitute the ordinary (possibly paused or sought) reader.
         let .Some(frame) = move picture else { fail VideoError.ProviderRequired(input.value) }
+        if c.shared { return move frame }
         return grade_source(mut cache, show, input, move frame)?
     }
     let local = c

@@ -17,6 +17,8 @@ pub enum VideoError {
     UnsupportedOverlay(freemix.switcher.OverlayTransitionKind)
     UnsupportedLayer(u64)
     InvalidLayer(u64)
+    /// A cyclic alias, or a crop or effect that does not fit its picture.
+    InvalidAlias(u64)
     InvalidGrade
     GraphLimit
     Render(freemix.render.RenderError)
@@ -101,6 +103,8 @@ priv struct Canvas {
     rate: freemix.types.FrameRate
     frame: u64
     clip_local: bool = false
+    /// Read a source on behalf of an alias: not its hold, nor its grade.
+    shared: bool = false
 }
 
 priv fn valid_size(w: u64, h: u64) -> bool {
@@ -309,26 +313,22 @@ priv fn source_frame(
     let row = show.inputs[index]
     if row.lifecycle.closed { return solid(c, 0, 0, 0, 0) }
     let local = c
-    if row.lifecycle.paused && !c.clip_local {
-        local.frame = std.num.min(row.held_at, c.frame)
-        if row.source is .Scene { .. } | .Title {
-            let held = paused_picture(cache.paused, row, c)?
-            if held is .Some(frame) { return grade_source(mut cache, show, id, move frame)? }
-        }
+    // Scene children and key inputs keep their own holds and grades.
+    local.shared = false
+    let held: Option<freemix.types.RawVideo> = .None
+    if !c.clip_local && !c.shared {
+        if row.lifecycle.paused { local.frame = std.num.min(row.held_at, c.frame) }
+        held = paused_picture(cache.paused, show, row, c)?
     }
-    let provided: Option<u64> = .None
-    for i in 0..sources.len() {
-        if sources[i].input == id.value {
-            if provided is .Some(_) { fail VideoError.DuplicateFrame(id.value) }
-            provided = .Some(i)
-        }
+    if is_alias(row) {
+        let source = acquisition(show, index)?
+        if source.closed { return solid(c, 0, 0, 0, 0) }
+        let picture = if held.take() is .Some(frame) { move frame }
+            else { alias_picture(mut cache, local, show, project, sources, row, source.row, depth)? }
+        return grade_source(mut cache, show, id, alias_look(c, row, move picture)?)?
     }
-    let raw = if provided is .Some(i) {
-        let d = sources[i].frame.format.dims
-        if sources[i].frame.format.pixel != .Rgba8 || !valid_size(d.width, d.height) ||
-            sources[i].frame.data.len() != d.width * d.height * 4 {
-            fail VideoError.InvalidFrame(id.value)
-        }
+    if held.take() is .Some(frame) { return grade_source(mut cache, show, id, move frame)? }
+    let raw = if provided_index(sources, id)? is .Some(i) {
         scaled(c, sources[i].frame)?
     } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
         return solid(c, 0, 0, 0, 0)
@@ -344,6 +344,7 @@ priv fn source_frame(
             _ => fail VideoError.ProviderRequired(id.value)
         }
     }
+    if c.shared { return move raw }
     grade_source(mut cache, show, id, move raw)?
 }
 

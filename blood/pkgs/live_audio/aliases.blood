@@ -1,0 +1,39 @@
+namespace freemix.live_audio
+
+// An alias has its own strip but no source of its own: it reads the block (or
+// the generator phase) of the concrete input at the end of its chain, before
+// that input's delay, processing and fader. Holding either strip leaves the
+// other one running; closing any link silences everything after it.
+
+@derive(Copy)
+priv struct Tap {
+    /// Position of the concrete input, both in the show and in the mixer.
+    row: u64
+    closed: bool
+}
+
+/// None for a missing target or a cycle, which runs out of rows.
+priv fn sound_source(show: freemix.engine.ShowState, start: u64) -> Option<Tap> {
+    let at = start
+    let closed = false
+    for _ in 0..show.inputs.len() {
+        closed = closed || show.inputs[at].lifecycle.closed
+        let .Some(.Alias { target, .. }) = show.inputs[at].saved_kind else { return .Some(Tap { row: at, closed }) }
+        let .Some(next) = show.input_index(target) else { return .None }
+        at = next
+    }
+    .None
+}
+
+/// The strip is running and its source is still open.
+priv fn sounding(show: freemix.engine.ShowState, i: u64) -> bool {
+    if show.inputs[i].lifecycle.state() != .Active { return false }
+    sound_source(show, i) is .Some(tap) && !tap.closed
+}
+
+/// Whether strip `i` still reads the take it was prepared for. Replacing the
+/// target gives it a new generation but leaves the alias row untouched.
+priv fn same_source(ch: Channel, show: freemix.engine.ShowState, i: u64) -> bool {
+    sound_source(show, i) is .Some(tap) && tap.row == ch.source &&
+        show.inputs[tap.row].generation == ch.source_generation
+}

@@ -1,0 +1,169 @@
+namespace freemix.live_video
+
+// An alias borrows the picture its target acquired: provider frames and clips
+// are only ever keyed by the concrete input at the end of the chain. As in
+// freemix.model, a nested alias uses its own crop, never those in between.
+// Crop, effects, mask, opacity, grade, hold and freeze all belong to the alias.
+
+@derive(Copy)
+priv struct Acquisition {
+    /// Position of the concrete input in the show.
+    row: u64
+    /// Closing any link withdraws the source from everything after it.
+    closed: bool
+}
+
+priv fn is_alias(row: freemix.engine.ShowInput) -> bool { row.saved_kind is .Some(.Alias { .. }) }
+
+/// Follow a chain to its concrete input. A cycle runs out of rows.
+priv fn acquisition(show: freemix.engine.ShowState, start: u64) -> Acquisition fails { VideoError } {
+    let at = start
+    let closed = false
+    for _ in 0..show.inputs.len() {
+        closed = closed || show.inputs[at].lifecycle.closed
+        let .Some(.Alias { target, .. }) = show.inputs[at].saved_kind else { return Acquisition { row: at, closed } }
+        let .Some(next) = show.input_index(target) else { fail VideoError.MissingInput(target.value) }
+        at = next
+    }
+    fail VideoError.InvalidAlias(show.inputs[start].id.value)
+}
+
+/// The input whose single provider supplies `input`; itself unless it is an
+/// alias. None for an unknown input or a broken chain.
+pub fn acquired_input(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Option<freemix.types.InputId> {
+    let .Some(i) = show.input_index(input) else { return .None }
+    let .Ok(source) = (try acquisition(show, i)) else { return .None }
+    .Some(show.inputs[source.row].id)
+}
+
+priv fn has_alias(show: freemix.engine.ShowState, row: u64, running: bool) -> bool {
+    for i in 0..show.inputs.len() {
+        if !is_alias(show.inputs[i]) || (running && show.inputs[i].lifecycle.paused) { continue }
+        if (try acquisition(show, i)) is .Ok(source) && source.row == row && !source.closed { return true }
+    }
+    false
+}
+
+/// Whether the provider of `input` must keep delivering. A paused target still
+/// feeds its running aliases, while its own picture and strip stay held here.
+/// Aliases never own a provider, and closing the target releases it.
+pub fn acquisition_needed(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(i) = show.input_index(input) else { return false }
+    if is_alias(show.inputs[i]) || show.inputs[i].lifecycle.closed { return false }
+    !show.inputs[i].lifecycle.paused || has_alias(show, i, true)
+}
+
+/// Whether anything other than `input` itself can show its frames. Then a
+/// frozen or paused row must not stop delivery into the shared frame slot.
+pub fn acquisition_shared(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(i) = show.input_index(input) else { return false }
+    !is_alias(show.inputs[i]) && has_alias(show, i, false)
+}
+
+priv fn provided_index(sources: [freemix.render.SourceFrame], id: freemix.types.InputId) -> Option<u64> fails { VideoError } {
+    let found: Option<u64> = .None
+    for i in 0..sources.len() {
+        if sources[i].input != id.value { continue }
+        if found is .Some(_) { fail VideoError.DuplicateFrame(id.value) }
+        found = .Some(i)
+    }
+    if found is .Some(i) {
+        let d = sources[i].frame.format.dims
+        if sources[i].frame.format.pixel != .Rgba8 || !valid_size(d.width, d.height) ||
+            sources[i].frame.data.len() != d.width * d.height * 4 {
+            fail VideoError.InvalidFrame(id.value)
+        }
+    }
+    found
+}
+
+priv fn alias_crop(c: Canvas, row: freemix.engine.ShowInput) -> Option<freemix.model.CropRect> fails { VideoError } {
+    let .Some(.Alias { crop: .Some(r), .. }) = row.saved_kind else { return .None }
+    if r.width == 0 || r.height == 0 || r.x.to_u64() + r.width.to_u64() > c.design.width ||
+        r.y.to_u64() + r.height.to_u64() > c.design.height { fail VideoError.InvalidAlias(row.id.value) }
+    .Some(r)
+}
+
+// Cut project pixels out of a raster of any size, then fill the canvas. A
+// provider picture is cut at its own resolution, so a tight crop stays sharp.
+priv fn alias_cut(c: Canvas, crop: Option<freemix.model.CropRect>, f: freemix.types.RawVideo)
+    -> freemix.types.RawVideo fails { VideoError } {
+    let .Some(r) = crop else { return scaled(c, f)? }
+    let w = f.format.dims.width
+    let h = f.format.dims.height
+    scaled(c, cropped(f, .Some(freemix.compositor.CropRect.new(
+        r.x.to_u64() * w / c.design.width, r.y.to_u64() * h / c.design.height,
+        std.num.max(1u64, r.width.to_u64() * w / c.design.width),
+        std.num.max(1u64, r.height.to_u64() * h / c.design.height)))))?
+}
+
+/// The shared picture under this alias's crop, before anything else.
+priv fn alias_picture(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64, depth: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let crop = alias_crop(c, row)?
+    let id = show.inputs[source].id
+    if provided_index(sources, id)? is .Some(i) { return alias_cut(c, crop, sources[i].frame)? }
+    let direct = c
+    direct.shared = true
+    let whole = source_frame(mut cache, direct, show, project, sources, id, depth + 1)?
+    if crop is .None { return move whole }
+    alias_cut(c, crop, whole)?
+}
+
+priv fn alias_look(c: Canvas, row: freemix.engine.ShowInput, move f: freemix.types.RawVideo)
+    -> freemix.types.RawVideo fails { VideoError } {
+    let .Some(.Alias { effects, opacity: level, mask, .. }) = row.saved_kind else { return move f }
+    if effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail VideoError.InvalidAlias(row.id.value) }
+    // Radii and masks are authored in the pixels of the cropped picture.
+    let area = c
+    if alias_crop(c, row)? is .Some(r) {
+        area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
+    }
+    for effect in effects {
+        let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else {
+            fail VideoError.InvalidAlias(row.id.value)
+        }
+        if parsed is .Blur { radius: n } { parsed = .Blur { radius: std.num.min(radius(area, n), c.width) } }
+        f.data = freemix.compositor.apply_video_effect(f.data, c.width, c.height, parsed)
+    }
+    let shape = mask_area(area, mask)
+    if shape is .None && level == 255 { return move f }
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let i = (y * c.width + x) * 4 + 3
+            f.data[i] = freemix.video.multiply_u8(f.data[i],
+                freemix.video.multiply_u8(level, freemix.compositor.mask_factor(x, y, shape)))
+        }
+    }
+    move f
+}
+
+/// Layer crops and masks address the picture the layer draws. Over a cropped
+/// alias that is the crop itself, so a layer cannot reach outside it.
+priv fn layer_area(c: Canvas, show: freemix.engine.ShowState, layer: freemix.model.Layer) -> Canvas fails { VideoError } {
+    let .Input { id } = layer.source else { return c }
+    let .Some(i) = show.input_index(id) else { return c }
+    let area = c
+    if alias_crop(c, show.inputs[i])? is .Some(r) {
+        area.design = freemix.types.VideoDimensions { width: r.width.to_u64(), height: r.height.to_u64() }
+    }
+    area
+}
+
+/// The clip belongs to the concrete input; an alias only dresses it.
+priv fn alias_stinger(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], index: u64, ordinal: u32, duration: u32, depth: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    visit(mut cache, depth)?
+    let row = show.inputs[index]
+    let source = acquisition(show, index)?
+    if source.closed { return solid(c, 0, 0, 0, 0) }
+    let direct = c
+    direct.shared = true
+    let whole = stinger_frame(mut cache, direct, show, project, sources, show.inputs[source.row].id, ordinal, duration, depth + 1)?
+    let dressed = alias_look(c, row, alias_cut(c, alias_crop(c, row)?, whole)?)?
+    grade_source(mut cache, show, row.id, move dressed)?
+}

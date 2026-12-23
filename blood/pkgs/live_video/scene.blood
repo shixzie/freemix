@@ -55,7 +55,11 @@ priv fn crop_rect(c: Canvas, layer: freemix.model.Layer) -> Option<freemix.compo
 }
 
 priv fn mask_rect(c: Canvas, layer: freemix.model.Layer) -> Option<freemix.compositor.RectMask> {
-    let .Some(r) = layer.mask else { return .None }
+    mask_area(c, layer.mask)
+}
+
+priv fn mask_area(c: Canvas, mask: Option<freemix.model.RectMask>) -> Option<freemix.compositor.RectMask> {
+    let .Some(r) = mask else { return .None }
     let w = c.design.width
     let h = c.design.height
     .Some(freemix.compositor.RectMask {
@@ -111,11 +115,12 @@ priv fn prepared_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, source: freemix.types.RawVideo, depth: u64,
 ) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
-    let crop = crop_rect(c, layer)?
+    let area = layer_area(c, show, layer)?
+    let crop = crop_rect(area, layer)?
     let f = cropped(source, crop)
     let w = f.format.dims.width
     let h = f.format.dims.height
-    let mask = mask_rect(c, layer)
+    let mask = mask_rect(area, layer)
     if layer.key is .Some(key) {
         try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
         let r = key.refinement()
@@ -230,15 +235,16 @@ priv fn scene_frame(
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
     for n in draw_order(show.scenes[index].layers) {
         if !show.scenes[index].layers[n].enabled { continue }
-        let .Some(layer) = posed_layer(c, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let area = layer_area(c, show, show.scenes[index].layers[n])?
+        let .Some(layer) = posed_layer(area, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
         let f = match layer.source {
             .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
             .Scene { id: child } => scene_frame(mut cache, c, show, project, sources, child, depth + 1)?
         }
         let spec = layer_spec(c, frames.len(), layer)
         if layer.key is .None && layer.effects.is_empty() {
-            spec.crop = crop_rect(c, layer)?
-            spec.mask = mask_rect(c, layer)
+            spec.crop = crop_rect(area, layer)?
+            spec.mask = mask_rect(area, layer)
         } else {
             f = prepared_layer(mut cache, c, show, project, sources, layer, f, depth)?
         }

@@ -45,9 +45,12 @@ priv fn clip_cues(a: LiveAudio, show: freemix.engine.ShowState, tracks: [Stinger
         let first = (run.elapsed_frames.to_u64() * RATE * a.rate.den + a.rate.num - 1 - a.remainder) / a.rate.num
         let track: Option<u64> = .None
         let tone = 0u64
-        if show.inputs[k].source is .Media { .. } {
+        // The clip is loaded once, under the input that owns the file.
+        let .Some(tap) = sound_source(show, k) else { fail RenderError.Source { input } }
+        let owner = show.inputs[tap.row].id
+        if show.inputs[tap.row].source is .Media { .. } {
             for j in 0..tracks.len() {
-                if tracks[j].input != input { continue }
+                if tracks[j].input != owner { continue }
                 if track.is_some() || tracks[j].samples.len() % 2 != 0 { fail RenderError.Source { input } }
                 track = .Some(j)
                 let start = std.num.min(first * 2, tracks[j].samples.len())

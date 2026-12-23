@@ -3,22 +3,68 @@ namespace freemix.live_video
 // A scene can include a live child that continues to move on another bus.
 // Retain one straight-alpha raster, before input grading, for the paused
 // parent. Output caches share it at every monitor and encoder resolution.
+// An alias, or a target that still feeds one, shares its acquisition with rows
+// that keep moving, so it needs the same treatment for a pause or a freeze.
 priv struct PausedPicture {
     input: freemix.types.InputId
     generation: u64
     at: u64
+    /// The concrete input it was taken from; itself unless it is an alias.
+    source: freemix.types.InputId
+    source_generation: u64
+    /// Kept by a freeze, whether or not the row is also paused.
+    frozen: bool = false
     image: Result<freemix.types.RawVideo, VideoError>
 }
 
-priv fn same_pause(held: PausedPicture, row: freemix.engine.ShowInput) -> bool {
-    held.input == row.id && held.generation == row.generation && held.at == row.held_at &&
-        row.lifecycle.paused && !row.lifecycle.closed
+priv fn same_pause(held: PausedPicture, show: freemix.engine.ShowState, row: freemix.engine.ShowInput) -> bool {
+    if held.input != row.id || held.generation != row.generation || row.lifecycle.closed { return false }
+    if !(row.lifecycle.paused && held.at == row.held_at) && !(row.frozen && held.frozen) { return false }
+    if !is_alias(row) { return true }
+    let .Some(i) = show.input_index(row.id) else { return false }
+    let .Ok(source) = (try acquisition(show, i)) else { return false }
+    !source.closed && show.inputs[source.row].id == held.source &&
+        show.inputs[source.row].generation == held.source_generation
 }
 
-priv fn paused_picture(holds: [PausedPicture], row: freemix.engine.ShowInput, c: Canvas)
+// Freezing keeps its present meaning for rows that own their picture.
+priv fn holds_freeze(row: freemix.engine.ShowInput) -> bool {
+    row.frozen && (is_alias(row) || !(row.source is .Scene { .. } | .Title))
+}
+
+/// The concrete row to photograph for `row`, when it can be held right now. A
+/// source that has not produced its first picture is left to appear.
+priv fn hold_source(cache: Cache, show: freemix.engine.ShowState, sources: [freemix.render.SourceFrame], index: u64)
+    -> Option<u64> {
+    let row = show.inputs[index]
+    if row.lifecycle.closed || !(row.lifecycle.paused || row.frozen) { return .None }
+    let at = index
+    if is_alias(row) {
+        let .Ok(source) = (try acquisition(show, index)) else { return .None }
+        if source.closed { return .None }
+        at = source.row
+    }
+    let id = show.inputs[at].id
+    let ready = sources.any { f => f.input == id.value }
+    if is_alias(row) {
+        if ready { return .Some(at) }
+        return match show.inputs[at].source {
+            .Title => if show.title_index(id).is_some() { .Some(at) } else { .None },
+            .Scene { .. } | .Color { .. } | .Bars => if cache.providers.contains(id) { .None } else { .Some(at) },
+            _ => .None,
+        }
+    }
+    match row.source {
+        .Scene { .. } => if row.lifecycle.paused { .Some(at) } else { .None },
+        .Title => if row.lifecycle.paused && show.title_index(id).is_some() { .Some(at) } else { .None },
+        _ => if ready && has_alias(show, index, false) { .Some(at) } else { .None },
+    }
+}
+
+priv fn paused_picture(holds: [PausedPicture], show: freemix.engine.ShowState, row: freemix.engine.ShowInput, c: Canvas)
     -> Option<freemix.types.RawVideo> fails { VideoError } {
     for held in holds {
-        if !same_pause(held, row) { continue }
+        if !same_pause(held, show, row) { continue }
         match held.image {
             .Ok(frame) => return .Some(scaled(c, frame)?),
             .Err(error) => fail error.clone(),
@@ -28,11 +74,13 @@ priv fn paused_picture(holds: [PausedPicture], row: freemix.engine.ShowInput, c:
 }
 
 priv fn hold_picture(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput)
+    sources: [freemix.render.SourceFrame], row: freemix.engine.ShowInput, source: u64)
     -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let d = project.settings.video.dims
     let c = begin(mut cache, show, project, d.width, d.height)?
-    c.frame = std.num.min(row.held_at, c.frame)
+    if row.lifecycle.paused { c.frame = std.num.min(row.held_at, c.frame) }
+    if is_alias(row) { return alias_picture(mut cache, c, show, project, sources, row, source, 0)? }
+    if provided_index(sources, row.id)? is .Some(k) { return scaled(c, sources[k].frame)? }
     if row.source is .Scene { scene } { return scene_frame(mut cache, c, show, project, sources, scene, 0)? }
     let .Some(i) = show.title_index(row.id) else { fail VideoError.ProviderRequired(row.id.value) }
     title_picture(mut cache, c, show.titles[i].runtime.scene, show.titles[i].runtime.playback)?
@@ -45,23 +93,31 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
     let i = 0u64
     let left = 134_217_728u64
     while i < cache.paused.len() {
-        if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show.inputs[k]) {
+        if show.input_index(cache.paused[i].input) is .Some(k) && same_pause(cache.paused[i], show, show.inputs[k]) {
+            // A pause during a freeze, or the reverse, keeps the same picture
+            // when the first of the two is released.
+            if show.inputs[k].lifecycle.paused { cache.paused[i].at = show.inputs[k].held_at }
+            cache.paused[i].frozen = holds_freeze(show.inputs[k])
             if cache.paused[i].image is .Ok(f) { left = left.saturating_sub(f.data.len()) }
             i += 1
         } else { let _ = cache.paused.try_remove(i) }
     }
-    for row in show.inputs {
-        if !row.lifecycle.paused || row.lifecycle.closed || !(row.source is .Scene { .. } | .Title) { continue }
-        if row.source is .Title && show.title_index(row.id).is_none() { continue }
-        if (cache.paused.any { h => same_pause(h, row) }) { continue }
+    for n in 0..show.inputs.len() {
+        let row = show.inputs[n]
+        if !row.lifecycle.paused && !row.frozen { continue }
+        if (cache.paused.any { h => same_pause(h, show, row) }) { continue }
+        let .Some(source) = hold_source(cache, show, sources, n) else { continue }
         let d = project.settings.video.dims
         let size = d.width.saturating_mul(d.height).saturating_mul(4)
         let image: Result<freemix.types.RawVideo, VideoError> = if size > left {
             .Err(.GraphLimit)
         } else {
-            provide { Raster.Cpu } { try hold_picture(mut cache, show, project, sources, row) }
+            provide { Raster.Cpu } { try hold_picture(mut cache, show, project, sources, row, source) }
         }
+        if is_alias(row) && image is .Err(.ProviderRequired(_)) { continue }
         if image.is_ok() { left -= size }
-        cache.paused.push(PausedPicture { input: row.id, at: row.held_at, generation: row.generation, image: move image })
+        cache.paused.push(PausedPicture { input: row.id, at: row.held_at, generation: row.generation,
+            source: show.inputs[source].id, source_generation: show.inputs[source].generation,
+            frozen: holds_freeze(row), image: move image })
     }
 }
