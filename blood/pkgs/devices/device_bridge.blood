@@ -1,0 +1,124 @@
+namespace freemix.devices
+
+// Launch grants for the device bridge (IN-002, OR-008). The operator names an
+// adapter executable, then gives one connector of one device to one input or
+// to one of the four physical outputs:
+//
+//   NAME=/absolute/file
+//   TARGET=NAME/DEVICE/CONNECTOR,SETTINGS
+//
+// DEVICE is the identity the adapter reports, such as a serial number. There
+// is no default device and no "first" one. SETTINGS belong to the bridge
+// protocol and are passed on unread.
+//
+// Grants hold paths and serial numbers. They have no Show and must not be
+// saved, advertised or repeated in an error.
+
+pub const BRIDGE_OUTPUTS: u64 = 4
+pub const BRIDGE_INPUTS: u64 = 8
+pub const BRIDGE_ADAPTERS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum BridgeTarget { Input(u64), Output(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum BridgeGrantError {
+    Malformed
+    /// The adapter name or file was already given.
+    DuplicateAdapter
+    UnknownAdapter
+    /// An input or output takes one connector.
+    DuplicateTarget
+    /// A connector serves one target, in one direction.
+    ConnectorInUse
+    /// Physical outputs are numbered 1 to 4.
+    OutputRange
+    TooMany
+}
+
+@derive(Eq)
+pub struct BridgeAdapter { pub name: str, pub path: str }
+
+@derive(Eq)
+pub struct BridgeGrant {
+    pub target: BridgeTarget
+    pub adapter: str
+    pub device: str
+    pub connector: str
+    pub settings: str
+}
+
+/// The identity sent to the adapter, which must answer with the same.
+pub fn BridgeGrant.key(g: BridgeGrant) -> str { "${g.device}/${g.connector}" }
+
+@derive(Eq)
+pub struct BridgeGrants {
+    pub adapters: Vec<BridgeAdapter> = []
+    pub grants: Vec<BridgeGrant> = []
+}
+
+priv fn bridge_name(s: str, most: u64) -> bool {
+    if s.len() == 0 || s.len() > most { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b > 126 || b == '/' || b == ',' || b == '=' { return false }
+    }
+    for word in ["default", "any", "auto", "first", "*"] { if std.text.ascii_lower_str(s) == word { return false } }
+    true
+}
+
+pub fn BridgeGrants.add_adapter(mut g: BridgeGrants, value: str) fails { BridgeGrantError } {
+    let at = std.text.find(value, "=") ?? value.len()
+    if at + 1 >= value.len() { fail BridgeGrantError.Malformed }
+    let name = value[0..at].clone()
+    let path = value[at + 1..].clone()
+    if !bridge_name(name, 32) || !valid_text(path) || !path.starts_with("/") { fail BridgeGrantError.Malformed }
+    if g.adapters.len() >= BRIDGE_ADAPTERS { fail BridgeGrantError.TooMany }
+    // Two names for one file would hide that two grants share a connector.
+    for a in g.adapters { if a.name == name || a.path == path { fail BridgeGrantError.DuplicateAdapter } }
+    g.adapters.push(BridgeAdapter { name: move name, path: move path })
+}
+
+pub fn BridgeGrants.allow(mut g: BridgeGrants, output: bool, value: str) fails { BridgeGrantError } {
+    let equals = std.text.find(value, "=") ?? value.len()
+    let comma = std.text.find(value, ",") ?? value.len()
+    if equals >= comma || comma + 1 >= value.len() || value.len() > 1024 { fail BridgeGrantError.Malformed }
+    let number = value[0..equals].clone()
+    if !decimal(number) || number.byte(0) == '0' { fail BridgeGrantError.Malformed }
+    let id = std.num.parse_u64(number) catch { _ => fail BridgeGrantError.Malformed }
+    if output && id > BRIDGE_OUTPUTS { fail BridgeGrantError.OutputRange }
+    let names = value[equals + 1..comma].clone().split("/")
+    let settings = value[comma + 1..].clone()
+    if names.len() != 3 || !bridge_name(names[0], 32) || !bridge_name(names[1], 96) || !bridge_name(names[2], 64) ||
+        !valid_text(settings) { fail BridgeGrantError.Malformed }
+    let grant = BridgeGrant {
+        target: if output { .Output(id) } else { .Input(id) },
+        adapter: names[0].clone(), device: names[1].clone(), connector: names[2].clone(), settings: move settings,
+    }
+    let inputs = 0u64
+    for old in g.grants {
+        if old.target == grant.target { fail BridgeGrantError.DuplicateTarget }
+        if old.adapter == grant.adapter && old.device == grant.device && old.connector == grant.connector {
+            fail BridgeGrantError.ConnectorInUse
+        }
+        if old.target is .Input(_) { inputs += 1 }
+    }
+    if !output && inputs >= BRIDGE_INPUTS { fail BridgeGrantError.TooMany }
+    g.grants.push(move grant)
+}
+
+/// After the last option. An adapter without a grant is refused as well: it
+/// would never run, so the operator meant something else.
+pub fn BridgeGrants.check(g: BridgeGrants) fails { BridgeGrantError } {
+    for grant in g.grants { let _ = g.path(grant.adapter)? }
+    for a in g.adapters {
+        let used = false
+        for grant in g.grants { if grant.adapter == a.name { used = true } }
+        if !used { fail BridgeGrantError.UnknownAdapter }
+    }
+}
+
+pub fn BridgeGrants.path(g: BridgeGrants, adapter: str) -> str fails { BridgeGrantError } {
+    for a in g.adapters { if a.name == adapter { return a.path.clone() } }
+    fail BridgeGrantError.UnknownAdapter
+}

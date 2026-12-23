@@ -1,0 +1,601 @@
+namespace freemixd_main
+
+// Runs approved device adapters (IN-002, OR-008): vendor capture and up to
+// four physical outputs. See `freemix.io` device_bridge for the contract.
+//
+// Every grant is one lane with its own child, session, queue and retry clock.
+// A lane that stalls, lies or dies loses its own frames only. No device call
+// happens in this process: it moves bytes through nonblocking pipes.
+//
+//   each tick    offer_device_output / pull_device_input
+//   each wake    pump_device_bridge
+//   shutdown     stop_device_bridge
+//
+// Frame numbers on an output are the show's own ticks, so sound, picture, key
+// and timecode of one tick are one record. Nothing is scaled, deinterlaced or
+// rate-converted on the way out: a mismatch is refused.
+
+priv const BRIDGE_OPEN_MS: u64 = 10_000
+priv const BRIDGE_QUIET_MS: u64 = 3_000
+priv const BRIDGE_STOP_MS: u64 = 1_000
+priv const BRIDGE_STEADY_MS: u64 = 10_000
+priv const BRIDGE_PUMP_NS: u64 = 2_000_000
+/// Captured pictures waiting for their sound to be played.
+priv const BRIDGE_PICTURES: u64 = 8
+
+@derive(Copy, Eq, Show)
+priv enum LaneStage { Waiting, Starting, Running, Stopping, Off }
+
+@derive(Copy, Eq, Show)
+priv enum LaneFault {
+    Changed, Launch, Transport, Ended, Timeout, Stalled
+    Bridge(freemix.io.BridgeFault)
+}
+
+priv struct LanePicture { frame: u64, data: Vec<u8> }
+
+priv struct BridgeLane {
+    output: bool
+    id: u64
+    /// Local metadata: never in a status or an error.
+    key: str
+    program: HelperProgram
+    config: freemix.io.BridgeConfig
+    stage: LaneStage = .Waiting
+    child: Option<u64> = .None
+    host: Option<freemix.io.BridgeHost> = .None
+    opened_ms: u64 = 0
+    heard_ms: u64 = 0
+    /// Last time the device finished a frame or had none to finish.
+    progress_ms: u64 = 0
+    attempts: u64 = 0
+    retries: u64 = 0
+    retry_ms: u64 = 0
+    /// Ended for this launch.
+    revoked: bool = false
+    fault: Option<LaneFault> = .None
+    // Output: sound left over between the mixer's blocks and frame boundaries.
+    tick: Option<u64> = .None
+    carry: Vec<f32> = []
+    silent: u64 = 0
+    // Capture: one clock corrector per embedded channel.
+    pictures: Vec<LanePicture> = []
+    skipped: u64 = 0
+    sync: freemix.audio.SourceSyncConfig
+    sound: Vec<freemix.audio.SourceSyncState> = []
+    heard_to: u64 = 0
+}
+
+priv struct DeviceBridge {
+    lanes: Vec<BridgeLane> = []
+    retiring: Vec<u64> = []
+    session: u64 = 0
+    turn: u64 = 0
+}
+
+/// No device, connector, adapter or path. Safe to show remotely.
+@derive(Eq, Show, std.Json)
+pub struct DeviceBridgeStatus {
+    pub kind: str
+    pub id: u64
+    pub state: str
+    pub fault: Option<str> = .None
+    pub signal: bool = false
+    /// unknown, free_running, unlocked or locked, as the device measures it.
+    pub reference: str = "unknown"
+    pub presented: u64 = 0
+    /// Frames lost in the device, and on the way to or from it.
+    pub device_dropped: u64 = 0
+    pub lost: u64 = 0
+    pub in_flight: u64 = 0
+    pub silent: u64 = 0
+    pub retries: u64 = 0
+    pub correction_ppm: i64 = 0
+}
+
+priv fn bridge_error(output: bool, id: u64, why: str) -> MediaError {
+    let what = if output { "output" } else { "input" }
+    MediaError { message: "device ${what} ${id}: ${why}" }
+}
+
+/// Room for one block of the show and one of the device, trimmed two device
+/// blocks later. A single lost frame is bridged with silence.
+priv fn lane_sync(c: freemix.io.BridgeConfig, show: freemix.types.FrameRate) -> freemix.audio.SourceSyncConfig {
+    let ours = (48_000 * show.den + show.num - 1) / show.num
+    let theirs = (48_000 * c.mode.rate.den + c.mode.rate.num - 1) / c.mode.rate.num
+    let s = freemix.audio.source_sync_default_config(48_000, 48_000)
+    s.min_fill_frames = ours
+    s.target_fill_frames = ours + theirs
+    s.max_fill_frames = s.target_fill_frames + 2 * theirs
+    s.capacity_frames = s.max_fill_frames + 2 * theirs
+    s.max_gap_fill_frames = 2 * theirs
+    s
+}
+
+priv fn lane_sound(c: freemix.io.BridgeConfig, sync: freemix.audio.SourceSyncConfig) -> Vec<freemix.audio.SourceSyncState>
+    fails { freemix.audio.AudioMixError } {
+    let out: Vec<freemix.audio.SourceSyncState> = []
+    for n in 0..c.channels { out.push(freemix.audio.SourceSyncState.new(sync, n + 1)?) }
+    move out
+}
+
+/// Checks every grant, adapter file and setting. Starts nothing.
+priv fn open_device_bridge(grants: freemix.devices.BridgeGrants, show: freemix.types.FrameRate) -> DeviceBridge
+    needs { std.sys.Fs } fails { MediaError } {
+    grants.check() catch { _ => fail MediaError { message: "invalid device bridge grants" } }
+    if show.num == 0 || show.den == 0 || show.num < show.den || show.num > show.den * 240 {
+        fail MediaError { message: "unsupported show rate for device bridge" }
+    }
+    let b = DeviceBridge {}
+    for g in grants.grants {
+        let (output, id) = match g.target { .Input(n) => (false, n), .Output(n) => (true, n) }
+        let c = freemix.io.bridge_config(g.settings) catch { _ => fail bridge_error(output, id, "invalid settings") }
+        if c.mode.scan != .Progressive { fail bridge_error(output, id, "interlaced modes are not supported") }
+        if !(c.pixel is .Bgra8 | .Rgba8 | .Nv12) { fail bridge_error(output, id, "unsupported pixel format") }
+        if output && c.mode.rate != show { fail bridge_error(output, id, "the frame rate must be the show's") }
+        if output && c.channels == 1 { fail bridge_error(output, id, "embedded sound needs at least two channels") }
+        if !output && c.alpha == .Premultiplied { fail bridge_error(output, id, "captured alpha must be straight") }
+        let path = grants.path(g.adapter) catch { _ => fail bridge_error(output, id, "unknown adapter") }
+        let .Ok(program) = (try camera_program(path)) else {
+            fail bridge_error(output, id, "expected a trusted, executable, non-symlink adapter")
+        }
+        let sync = lane_sync(c, show)
+        if !output && c.channels > 0 && (try lane_sound(c, sync)).is_err() {
+            fail bridge_error(output, id, "the frame rate is too low for embedded sound")
+        }
+        b.lanes.push(BridgeLane { output, id, key: g.key(), program: move program, config: c, sync })
+    }
+    move b
+}
+
+priv fn lane_index(b: DeviceBridge, output: bool, id: u64) -> Option<u64> {
+    for i in 0..b.lanes.len() { if b.lanes[i].output == output && b.lanes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn lane_flush(mut l: BridgeLane) {
+    l.pictures.clear()
+    l.sound.clear()
+    l.heard_to = 0
+    l.carry.clear()
+    l.tick = .None
+}
+
+priv fn lane_close(mut l: BridgeLane, mut retiring: Vec<u64>) needs { freemix.process.Processes } {
+    if l.child.take() is .Some(child) { retire_camera(mut retiring, child) }
+    l.host = .None
+    lane_flush(mut l)
+}
+
+priv fn lane_fail(mut l: BridgeLane, mut retiring: Vec<u64>, fault: LaneFault, now: u64) needs { freemix.process.Processes } {
+    let stopping = l.stage == .Stopping
+    lane_close(mut l, mut retiring)
+    if stopping || l.revoked {
+        l.stage = .Off
+        return
+    }
+    l.fault = .Some(fault)
+    l.attempts += 1
+    l.retries += 1
+    let wait = 500u64
+    for _ in 1..std.num.min<u64>(l.attempts, 6) { wait *= 2 }
+    l.retry_ms = now.saturating_add(std.num.min<u64>(wait, 10_000))
+    l.stage = .Waiting
+    // Another file is another grant.
+    if fault is .Changed {
+        l.revoked = true
+        l.stage = .Off
+    }
+}
+
+priv fn lane_start(mut l: BridgeLane, session: u64, now: u64) needs { std.sys.Fs, freemix.process.Processes } fails { LaneFault } {
+    if (try std.sys.Fs.lstat(l.program.path)) != .Ok(l.program.stamp) { fail LaneFault.Changed }
+    let direction: freemix.io.BridgeDirection = if l.output { .Output } else { .Capture }
+    let host = freemix.io.BridgeHost.new(session, direction, l.key, l.config) catch { f => fail LaneFault.Bridge(f) }
+    // The device identity travels in the greeting, not in the process list.
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: l.program.path.clone(), args: ["freemix-device-bridge", "${freemix.io.BRIDGE_VERSION}"],
+        stdin: true, stdout: true, stderr_limit: 4096, env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+    }) catch { _ => fail LaneFault.Launch }
+    l.child = .Some(child)
+    l.host = .Some(move host)
+    l.stage = .Starting
+    l.opened_ms = now
+    l.heard_ms = now
+}
+
+priv fn lane_capture(mut l: BridgeLane, move m: freemix.io.BridgeMedia) fails { LaneFault } {
+    let (first, count) = freemix.io.bridge_samples(l.config.mode.rate, m.frame) catch { f => fail LaneFault.Bridge(f) }
+    let channels = l.config.channels
+    if channels > 0 {
+        if l.sound.is_empty() { l.sound = lane_sound(l.config, l.sync) catch { _ => fail LaneFault.Bridge(.Audio) } }
+        let one: Vec<f32> = Vec.with_capacity(count)
+        for ch in 0..channels {
+            one.clear()
+            for i in 0..count { one.push(m.sound[i * channels + ch]) }
+            let _ = l.sound[ch].push_stamped(one, first)
+        }
+        l.heard_to = first + count
+    }
+    if l.pictures.len() >= BRIDGE_PICTURES {
+        let _ = l.pictures.try_remove(0)
+        l.skipped += 1
+    }
+    l.pictures.push(LanePicture { frame: m.frame, data: move m.picture })
+}
+
+/// One read, then one write. True if anything moved.
+priv fn lane_step(mut l: BridgeLane, mut host: freemix.io.BridgeHost, child: u64, now: u64) -> bool
+    needs { freemix.process.Processes } fails { LaneFault } {
+    let moved = false
+    let read = freemix.process.Processes.read(child, .Stdout, mut host.reader.buffer[host.reader.filled..]) catch {
+        _ => fail LaneFault.Transport,
+    }
+    match read {
+        .Closed => fail LaneFault.Ended,
+        .Blocked => (),
+        .Moved { bytes } => {
+            moved = true
+            l.heard_ms = now
+            let record = host.reader.advance(bytes) catch { f => fail LaneFault.Bridge(f) }
+            if record is .Some(r) {
+                let before = host.status.completed
+                let event = host.receive(r.clone()) catch { f => fail LaneFault.Bridge(f) }
+                match event {
+                    .Opened => if l.stage == .Starting {
+                        l.stage = .Running
+                        l.fault = .None
+                        l.opened_ms = now
+                        l.progress_ms = now
+                    },
+                    .Media(m) => if l.stage == .Running { lane_capture(mut l, m.clone())? },
+                    .Status => {
+                        if host.status.completed != before { l.progress_ms = now }
+                        // Nothing from before the loss may be played after it.
+                        if !l.output && !host.status.signal { lane_flush(mut l) }
+                    },
+                    .Stopped | .Progress => (),
+                }
+            }
+        },
+    }
+    if host.phase == .Ended || host.outbox.is_empty() { return moved }
+    // A child that has gone still has its last words in the other pipe, so a
+    // closed input is not a fault by itself.
+    let wrote = freemix.process.Processes.write(child, .Stdin, host.outbox.next()) catch { _ => fail LaneFault.Transport }
+    if wrote is .Moved { bytes } {
+        host.outbox.sent(bytes)
+        moved = moved || bytes > 0
+    }
+    moved
+}
+
+priv fn lane_deadlines(l: BridgeLane, host: freemix.io.BridgeHost, now: u64) fails { LaneFault } {
+    match l.stage {
+        .Starting => if now.saturating_sub(l.opened_ms) >= BRIDGE_OPEN_MS { fail LaneFault.Timeout },
+        .Running => {
+            if now.saturating_sub(l.heard_ms) >= BRIDGE_QUIET_MS { fail LaneFault.Stalled }
+            // Still talking, but no longer showing what it was given.
+            if host.in_flight() > 0 && now.saturating_sub(l.progress_ms) >= BRIDGE_QUIET_MS { fail LaneFault.Stalled }
+        },
+        .Stopping => if now >= l.retry_ms { fail LaneFault.Timeout },
+        _ => (),
+    }
+}
+
+/// Whether this lane is in the middle of a record.
+priv fn lane_busy(l: BridgeLane) -> bool {
+    l.host is .Some(h) && (!h.outbox.is_empty() || h.reader.filled > 0 || h.reader.buffer.len() != freemix.io.BRIDGE_HEADER_BYTES)
+}
+
+/// Moves what the pipes accept for at most about 2 ms, starting with another
+/// lane each time. Lanes take turns, one pipe transfer each.
+priv fn pump_device_bridge(mut b: DeviceBridge, now: u64) needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes } {
+    reap_cameras(mut b.retiring)
+    let count = b.lanes.len()
+    if count == 0 { return }
+    for i in 0..count {
+        let l = b.lanes[i].stage
+        if l != .Waiting || now < b.lanes[i].retry_ms || b.retiring.len() >= count + 4 { continue }
+        b.session += 1
+        if (try lane_start(mut b.lanes[i], b.session, now)) is .Err(fault) {
+            lane_fail(mut b.lanes[i], mut b.retiring, fault, now)
+        }
+    }
+    let until = std.sys.Clock.now().saturating_add(BRIDGE_PUMP_NS)
+    b.turn = (b.turn + 1) % count
+    for _ in 0..8192 {
+        let moved = false
+        let waits: Option<u64> = .None
+        for j in 0..count {
+            let i = (b.turn + j) % count
+            let .Some(child) = b.lanes[i].child else { continue }
+            let .Some(host) = b.lanes[i].host.take() else { continue }
+            let step = try lane_step(mut b.lanes[i], mut host, child, now)
+            let done = host.phase == .Ended
+            b.lanes[i].host = .Some(move host)
+            match step {
+                .Ok(some) => moved = moved || some,
+                .Err(fault) => {
+                    lane_fail(mut b.lanes[i], mut b.retiring, fault, now)
+                    continue
+                },
+            }
+            if done {
+                lane_close(mut b.lanes[i], mut b.retiring)
+                b.lanes[i].stage = .Off
+            } else if waits.is_none() && lane_busy(b.lanes[i]) { waits = .Some(i) }
+        }
+        if std.sys.Clock.now() >= until { break }
+        if moved { continue }
+        let .Some(i) = waits else { break }
+        let .Some(child) = b.lanes[i].child else { break }
+        let writing = b.lanes[i].host is .Some(h) && !h.outbox.is_empty()
+        let .Ok(ready) = (try freemix.process.Processes.wait(child, writing, 1)) else { break }
+        if !ready.stdin && !ready.stdout { break }
+    }
+    for i in 0..count {
+        let late: Option<LaneFault> = .None
+        if b.lanes[i].host is .Some(host) && (try lane_deadlines(b.lanes[i], host, now)) is .Err(fault) { late = .Some(fault) }
+        if late is .Some(fault) { lane_fail(mut b.lanes[i], mut b.retiring, fault, now) }
+        if b.lanes[i].stage == .Running && now.saturating_sub(b.lanes[i].opened_ms) >= BRIDGE_STEADY_MS { b.lanes[i].attempts = 0 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeviceOffer {
+    Queued
+    /// The device is behind: picture, key and sound of this tick are gone.
+    Dropped
+    /// No such grant, or its device is not running now.
+    Closed
+    /// Not a picture this connector was granted for.
+    Refused
+}
+
+/// Size to render for this output, and how a key and fill must be made.
+priv fn device_output_config(b: DeviceBridge, id: u64) -> Option<freemix.io.BridgeConfig> {
+    let .Some(i) = lane_index(b, true, id) else { return .None }
+    if b.lanes[i].revoked { return .None }
+    .Some(b.lanes[i].config)
+}
+
+/// Puts the grey key into the fourth byte. `.None` if a premultiplied fill is
+/// brighter than its key, so it was made for another keyer.
+priv fn lane_pixels(c: freemix.io.BridgeConfig, fill: [u8], key: Option<view freemix.types.RawVideo>) -> Option<Vec<u8>> {
+    if c.pixel == .Nv12 {
+        return match (try freemix.video.rgba8_to_nv12(
+            fill, c.mode.width.to_u32(), c.mode.height.to_u32(), freemix.types.BT709_LIMITED)) {
+            .Ok(data) => .Some(move data), .Err(_) => .None,
+        }
+    }
+    let out = fill.to_vec()
+    if c.pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut out) }
+    let shaped = c.alpha == .Premultiplied
+    let i = 0u64
+    while i + 4 <= out.len() {
+        let a = 255u8
+        if key is .Some(k) {
+            a = k.data[i]
+            if shaped && (out[i] > a || out[i + 1] > a || out[i + 2] > a) { return .None }
+        }
+        out[i + 3] = a
+        i += 4
+    }
+    .Some(move out)
+}
+
+priv fn lane_fits(c: freemix.io.BridgeConfig, p: freemix.types.RawVideo) -> bool {
+    p.format.pixel == .Rgba8 && p.format.dims.width == c.mode.width && p.format.dims.height == c.mode.height &&
+        p.format.rate == c.mode.rate && p.data.len() == c.mode.width * c.mode.height * 4
+}
+
+/// The mixer counts samples from its own start, frames here from tick zero, so
+/// a block can be one sample longer or shorter. One silent sample at the start
+/// absorbs that for good; after a gap in the ticks it starts over.
+priv fn lane_mix(mut l: BridgeLane, tick: u64, count: u64, master: [f32]) -> Vec<f32> {
+    let follows = l.tick is .Some(old) && old + 1 == tick
+    if !follows || l.carry.is_empty() && l.tick.is_none() {
+        l.carry.clear()
+        l.carry.push(0.0)
+        l.carry.push(0.0)
+    }
+    l.tick = .Some(tick)
+    let n = master.len() / 2
+    let sane = master.len() % 2 == 0 && n + 1 >= count && n <= count + 1
+    for v in master { if !std.f32.is_finite(v) { sane = false } }
+    if sane { for v in master { l.carry.push(v) } } else {
+        if !master.is_empty() { l.silent += 1 }
+        for _ in 0..count * 2 { l.carry.push(0.0) }
+    }
+    while l.carry.len() < count * 2 { l.carry.push(0.0) }
+    let channels = l.config.channels
+    let out: Vec<f32> = Vec.filled(count * channels, 0.0f32)
+    if channels >= 2 {
+        for i in 0..count {
+            for ch in 0..2 {
+                let v = l.carry[i * 2 + ch]
+                out[i * channels + ch] = if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+            }
+        }
+    }
+    let rest = l.carry[count * 2..].to_vec()
+    l.carry = if rest.len() > 4 { rest[0..4].to_vec() } else { move rest }
+    move out
+}
+
+/// One tick for one physical output: the picture, its key when the grant asks
+/// for alpha, and the interleaved stereo mix, or no sound for silence. Never
+/// waits. Channels beyond the first two are silent.
+priv fn offer_device_output(
+    mut b: DeviceBridge, id: u64, tick: u64, fill: freemix.types.RawVideo, key: Option<view freemix.types.RawVideo>, master: [f32], now: u64,
+) -> DeviceOffer {
+    let .Some(i) = lane_index(b, true, id) else { return .Closed }
+    let c = b.lanes[i].config
+    if b.lanes[i].stage != .Running { return .Closed }
+    if !lane_fits(c, fill) || key.is_some() != (c.alpha != .Opaque) { return .Refused }
+    if key is .Some(k) && (!lane_fits(c, k) || k.pts_ns != fill.pts_ns) { return .Refused }
+    if b.lanes[i].tick is .Some(old) && tick <= old { return .Refused }
+    let .Ok(cadence) = (try freemix.io.bridge_samples(c.mode.rate, tick)) else { return .Refused }
+    let sound = lane_mix(mut b.lanes[i], tick, cadence.1, master)
+    let .Some(host) = b.lanes[i].host.take() else { return .Closed }
+    let result: DeviceOffer = .Dropped
+    if !host.has_room() {
+        if (try host.skip(tick)).is_err() { result = .Refused }
+    } else if lane_pixels(c, fill.data, key) is .Some(picture) {
+        let mark: Option<freemix.types.Timecode> = .None
+        if c.timecode && (try freemix.types.Timecode.from_frames(tick, c.mode.rate, c.mode.rate.is_drop_frame())) is .Ok(t) {
+            mark = .Some(t)
+        }
+        if host.in_flight() == 0 { b.lanes[i].progress_ms = now }
+        let media = freemix.io.BridgeMedia { frame: tick, picture: picture.clone(), sound: move sound, timecode: mark }
+        result = match (try host.offer(move media)) { .Ok(.Queued) => .Queued, .Ok(.Dropped) => .Dropped, .Err(_) => .Refused }
+    } else { result = .Refused }
+    b.lanes[i].host = .Some(move host)
+    result
+}
+
+priv struct DeviceInput {
+    /// False means loss of signal or no device: apply the input's loss policy.
+    live: bool = false
+    /// A new picture, or none while the last one is still right.
+    picture: Option<freemix.types.RawVideo> = .None
+    sound: Option<freemix.live_audio.SourceBlock> = .None
+}
+
+priv fn lane_picture(c: freemix.io.BridgeConfig, format: freemix.types.VideoFormat, move p: LanePicture)
+    -> Option<freemix.types.RawVideo> {
+    let f = format
+    f.dims = freemix.types.VideoDimensions { width: c.mode.width, height: c.mode.height }
+    f.pixel = .Rgba8
+    f.rate = c.mode.rate
+    let data: Vec<u8> = []
+    std.mem.swap(mut data, mut p.data)
+    if c.pixel == .Nv12 {
+        let .Ok(rgba) = (try freemix.video.nv12_to_rgba8(
+            data, c.mode.width.to_u32(), c.mode.height.to_u32(), freemix.types.BT709_LIMITED)) else { return .None }
+        data = move rgba
+    } else {
+        if c.pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut data) }
+        if c.alpha == .Opaque {
+            let i = 3u64
+            while i < data.len() { data[i] = 255; i += 4 }
+        }
+    }
+    .Some(freemix.types.RawVideo {
+        data: move data, format: f, pts_ns: c.mode.rate.pts_ns(p.frame), duration_ns: c.mode.rate.frame_ns(),
+    })
+}
+
+/// The next `samples` of a granted input and the picture that belongs to their
+/// first one. The device's clock is followed by resampling, never by letting
+/// sound and picture drift apart.
+priv fn pull_device_input(mut b: DeviceBridge, id: u64, format: freemix.types.VideoFormat, samples: u64) -> DeviceInput {
+    let .Some(i) = lane_index(b, false, id) else { return DeviceInput {} }
+    if b.lanes[i].stage != .Running { return DeviceInput {} }
+    if b.lanes[i].host is .Some(h) && !h.status.signal { return DeviceInput {} }
+    let c = b.lanes[i].config
+    let out = DeviceInput { live: true }
+    let take = b.lanes[i].pictures.len()
+    if c.channels > 0 {
+        if b.lanes[i].sound.is_empty() || samples == 0 || samples > freemix.live_audio.MAX_FRAMES { return move out }
+        let head = b.lanes[i].heard_to.saturating_sub(b.lanes[i].sound[0].fill_frames())
+        let mixed: Vec<f32> = Vec.filled(samples * c.channels, 0.0f32)
+        let one: Vec<f32> = Vec.filled(samples, 0.0f32)
+        let heard = 0u64
+        for ch in 0..c.channels {
+            heard = b.lanes[i].sound[ch].pull_block(mut one).rendered_frames
+            for n in 0..samples { mixed[n * c.channels + ch] = one[n] }
+        }
+        // Pictures wait with the sound until enough of it is buffered.
+        if heard == 0 { return move out }
+        out.sound = .Some(freemix.live_audio.SourceBlock {
+            input: freemix.types.InputId { value: id }, samples: move mixed, channels: c.channels,
+        })
+        take = 0
+        for p in b.lanes[i].pictures {
+            if (try freemix.io.bridge_samples(c.mode.rate, p.frame)) is .Ok(at) && at.0 <= head + at.1 / 2 { take += 1 }
+        }
+    }
+    if take == 0 { return move out }
+    for _ in 1..take { let _ = b.lanes[i].pictures.try_remove(0) }
+    b.lanes[i].skipped += take - 1
+    if b.lanes[i].pictures.try_remove(0) is .Some(p) { out.picture = lane_picture(c, format, move p) }
+    move out
+}
+
+/// Ends one grant for this launch. An output is asked to go dark first.
+priv fn revoke_device_lane(mut b: DeviceBridge, output: bool, id: u64, now: u64) needs { freemix.process.Processes } {
+    let .Some(i) = lane_index(b, output, id) else { return }
+    if b.lanes[i].revoked { return }
+    b.lanes[i].revoked = true
+    b.lanes[i].fault = .None
+    if b.lanes[i].stage == .Running && b.lanes[i].host.take() is .Some(host) {
+        host.stop()
+        b.lanes[i].host = .Some(move host)
+        b.lanes[i].stage = .Stopping
+        b.lanes[i].retry_ms = now.saturating_add(BRIDGE_STOP_MS)
+        return
+    }
+    lane_close(mut b.lanes[i], mut b.retiring)
+    b.lanes[i].stage = .Off
+}
+
+/// Shutdown only: this may wait for children to end. For a dark output, revoke
+/// the lanes and keep pumping until none is stopping, then call this.
+priv fn stop_device_bridge(mut b: DeviceBridge) -> bool needs { freemix.process.Processes } {
+    for l in mut b.lanes {
+        lane_close(mut l, mut b.retiring)
+        l.revoked = true
+        l.stage = .Off
+    }
+    let ok = true
+    for child in b.retiring { if (try freemix.process.Processes.abort(child)).is_err() { ok = false } }
+    b.retiring.clear()
+    ok
+}
+
+priv fn refusal_token(r: freemix.io.BridgeRefusal) -> str {
+    match r {
+        .Version => "unsupported_version", .Direction => "unsupported_direction", .Identity => "wrong_device",
+        .Mode => "unsupported_mode", .Pixel => "unsupported_pixel_format", .Channels => "unsupported_channels",
+        .Reference => "unsupported_reference", .Alpha => "unsupported_alpha", .Timecode => "unsupported_timecode",
+        .Queue => "unsupported_queue", .Busy => "busy", .Permission => "permission_denied", .Driver => "driver",
+        .Missing => "unplugged", .Signal => "signal_format", .Device => "device",
+    }
+}
+
+priv fn lane_token(f: LaneFault) -> str {
+    match f {
+        .Changed => "helper_changed", .Launch => "launch", .Transport => "transport", .Ended => "ended",
+        .Timeout => "timeout", .Stalled => "stalled",
+        .Bridge(.Refused(why)) => refusal_token(why), .Bridge(.Version) => "unsupported_version", .Bridge(_) => "protocol",
+    }
+}
+
+priv fn describe_device_bridge(b: DeviceBridge) -> Vec<DeviceBridgeStatus> {
+    let out: Vec<DeviceBridgeStatus> = []
+    for l in b.lanes {
+        let s = DeviceBridgeStatus {
+            kind: if l.output { "device_output" } else { "device_input" }, id: l.id, retries: l.retries, silent: l.silent,
+            state: match l.stage {
+                .Waiting => "waiting", .Starting => "starting", .Running => "running", .Stopping => "stopping", .Off => "off",
+            },
+        }
+        if l.fault is .Some(f) { s.fault = .Some(lane_token(f)) }
+        if l.host is .Some(h) && l.stage == .Running {
+            s.signal = h.status.signal
+            s.reference = match h.status.lock {
+                .Unknown => "unknown", .FreeRunning => "free_running", .Unlocked => "unlocked", .Locked => "locked",
+            }
+            if h.measured && l.config.reference == .External && h.status.lock != .Locked { s.fault = .Some("reference_unlocked") }
+            s.presented = h.status.presented
+            s.device_dropped = h.status.dropped
+            s.lost = h.lost + l.skipped
+            s.in_flight = h.in_flight()
+            if !l.sound.is_empty() { s.correction_ppm = l.sound[0].correction_ppm() }
+        }
+        out.push(move s)
+    }
+    out
+}

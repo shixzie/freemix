@@ -1,0 +1,34 @@
+namespace freemix.devices
+
+test "device bridge: grants name one connector for one target" {
+    let g = BridgeGrants {}
+    g.add_adapter("sdi=/opt/freemix/sdi")?
+    assert (try g.check()) is .Err(.UnknownAdapter)
+    for n in 1..5 { g.allow(true, "${n}=sdi/SN-77/out${n},1920x1080@50:bgra")? }
+    g.allow(false, "12=sdi/SN-77/in1,1920x1080@50:bgra:audio=2")?
+    g.check()?
+    assert g.grants.len() == 5 && g.grants[4].key() == "SN-77/in1" && g.grants[4].target == .Input(12)
+    assert g.grants[4].settings == "1920x1080@50:bgra:audio=2" && g.path("sdi")? == "/opt/freemix/sdi"
+    assert (try g.allow(true, "4=sdi/SN-77/out9,x")) is .Err(.DuplicateTarget)
+    assert (try g.allow(true, "5=sdi/SN-77/out5,x")) is .Err(.OutputRange)
+    assert (try g.allow(false, "13=sdi/SN-77/out1,x")) is .Err(.ConnectorInUse)
+    assert (try g.add_adapter("sdi=/opt/other")) is .Err(.DuplicateAdapter)
+    assert (try g.add_adapter("copy=/opt/freemix/sdi")) is .Err(.DuplicateAdapter)
+    // Input 1 and output 1 are different targets.
+    g.allow(false, "1=sdi/SN-78/in1,x")?
+    g.allow(false, "2=ghost/SN-78/in2,x")?
+    assert (try g.check()) is .Err(.UnknownAdapter)
+}
+
+test "device bridge: grants refuse defaults, relative files and loose text" {
+    let g = BridgeGrants {}
+    for bad in ["", "sdi", "sdi=", "=/a", "sdi=helper", "s/i=/a", "any=/a", "s i=/a"] {
+        assert (try g.add_adapter(bad)) is .Err(.Malformed)
+    }
+    g.add_adapter("a=/a")?
+    for bad in ["1=a/b/c", "1=a/b/c,", "a/b/c,x", "0=a/b/c,x", "01=a/b/c,x", "-1=a/b/c,x", "1=a/b,x", "1=a/b/c/d,x",
+        "1=a/default/c,x", "1=a//c,x", "1=a/b/Auto,x", "1=a/b c/d,x", "1=a/b/c, x"] {
+        assert (try g.allow(true, bad)) is .Err(.Malformed)
+    }
+    assert g.grants.is_empty()
+}

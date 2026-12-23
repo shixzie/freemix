@@ -1,0 +1,215 @@
+namespace freemix.io
+
+// FreeMix Device Bridge, version 1 (IN-002, OR-008): what a capture or output
+// adapter for professional video hardware may offer, and what is agreed before
+// any picture moves.
+//
+// An adapter is a separate executable that the operator approves. It owns the
+// vendor's SDK; FreeMix knows only this contract. One child serves exactly one
+// connector in one direction, so four outputs are four children that share
+// neither a pipe, a queue nor a clock.
+//
+// Nothing is substituted. A configuration the adapter does not list exactly is
+// refused, and the adapter must repeat the agreed one before it may run.
+// Pictures are tightly packed and Rec. 709: full range for RGB, limited range
+// for YCbCr. Sound is interleaved 32-bit float at 48 kHz.
+
+pub const BRIDGE_VERSION: u64 = 1
+pub const BRIDGE_RATE: u64 = 48_000
+pub const BRIDGE_MAX_CHANNELS: u64 = 16
+pub const BRIDGE_MAX_QUEUE: u64 = 8
+pub const BRIDGE_MAX_MODES: u64 = 128
+pub const BRIDGE_MAX_TEXT: u64 = 256
+
+/// Capture carries media from the device, output to it.
+@derive(Copy, Eq, Show)
+pub enum BridgeDirection { Capture, Output }
+
+/// Opaque receivers ignore a fourth byte. Otherwise alpha is the key signal of
+/// a key and fill pair of connectors, and says how the fill was made.
+@derive(Copy, Eq, Show)
+pub enum BridgeAlpha { Opaque, Straight, Premultiplied }
+
+/// What the device's own clock follows. External is a genlock input.
+@derive(Copy, Eq, Show)
+pub enum BridgeReference { Internal, External }
+
+/// Measured by the device, never inferred from the request.
+@derive(Copy, Eq, Show)
+pub enum BridgeLock { Unknown, FreeRunning, Unlocked, Locked }
+
+@derive(Copy, Eq, Show)
+pub struct BridgeMode {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    pub scan: freemix.types.ScanMode = .Progressive
+}
+
+@derive(Copy, Eq, Show)
+pub struct BridgeConfig {
+    pub mode: BridgeMode
+    pub pixel: freemix.types.PixelFormat
+    /// Embedded sound, or 0 for none.
+    pub channels: u64 = 0
+    pub reference: BridgeReference = .Internal
+    pub alpha: BridgeAlpha = .Opaque
+    /// Every output frame carries a timecode; a capture frame may lack one.
+    pub timecode: bool = false
+    /// Frames an output may hold before the device has finished them.
+    pub queue: u64 = 3
+}
+
+/// One connector as the adapter sees it now. Holds local device names, so it
+/// is not for remote status.
+@derive(Eq, Show)
+pub struct BridgeCaps {
+    pub direction: BridgeDirection
+    /// Must equal the granted identity.
+    pub key: str
+    /// The adapter with its own and its driver's version, for the local operator.
+    pub adapter: str
+    pub model: str
+    pub modes: Vec<BridgeMode>
+    pub pixels: Vec<freemix.types.PixelFormat>
+    /// Embedded channel counts. Silence (0) is always possible.
+    pub channels: Vec<u64> = []
+    pub references: Vec<BridgeReference>
+    pub alphas: Vec<BridgeAlpha>
+    pub timecode: bool = false
+    pub queue: u64 = 3
+}
+
+@derive(Copy, Eq, Show)
+pub enum BridgeRefusal {
+    Version, Direction, Identity, Mode, Pixel, Channels, Reference, Alpha, Timecode, Queue
+    Busy, Permission, Driver, Missing
+    /// The incoming signal no longer has the agreed format.
+    Signal
+    Device
+}
+
+@derive(Copy, Eq, Show)
+pub enum BridgeFault {
+    Header, Version, Session, Sequence, Kind, Size, Encoding, Text
+    /// Not allowed in this phase or direction.
+    Order
+    /// The adapter opened something other than what was agreed.
+    Echo
+    Frame, Audio, Timecode
+    Config
+    Refused(BridgeRefusal)
+}
+
+/// The first configured property the connector lacks.
+pub fn bridge_unsupported(caps: BridgeCaps, c: BridgeConfig) -> Option<BridgeRefusal> {
+    if !caps.modes.contains(c.mode) { return .Some(.Mode) }
+    if !caps.pixels.contains(c.pixel) { return .Some(.Pixel) }
+    if c.channels > 0 && !caps.channels.contains(c.channels) { return .Some(.Channels) }
+    if !caps.references.contains(c.reference) { return .Some(.Reference) }
+    if !caps.alphas.contains(c.alpha) { return .Some(.Alpha) }
+    if c.timecode && !caps.timecode { return .Some(.Timecode) }
+    if c.queue > caps.queue { return .Some(.Queue) }
+    .None
+}
+
+priv fn bridge_mode_ok(m: BridgeMode) -> bool {
+    let r = m.rate
+    m.width >= 2 && m.width <= 4096 && m.height >= 2 && m.height <= 4096 &&
+        r.den > 0 && r.den <= 10_000 && r.num >= r.den && r.num <= r.den * 240 && mac_gcd(r.num, r.den) == 1
+}
+
+/// Bounds that hold for every device. They are checked before a child starts
+/// and again by the peer, and they bound all media memory.
+pub fn bridge_check(c: BridgeConfig) fails { BridgeFault } {
+    if !bridge_mode_ok(c.mode) || c.channels > BRIDGE_MAX_CHANNELS || c.queue == 0 || c.queue > BRIDGE_MAX_QUEUE {
+        fail BridgeFault.Config
+    }
+    if bridge_pixel_code(c.pixel) is .None { fail BridgeFault.Config }
+    let planar = c.pixel is .Nv12 | .I420 | .P010
+    if planar && (c.mode.width % 2 != 0 || c.mode.height % 2 != 0 || c.alpha != .Opaque) { fail BridgeFault.Config }
+    if bridge_picture_bytes(c) > IO_MAX_MEDIA_BYTES { fail BridgeFault.Config }
+}
+
+pub fn bridge_picture_bytes(c: BridgeConfig) -> u64 {
+    c.pixel.frame_bytes(freemix.types.VideoDimensions { width: c.mode.width, height: c.mode.height })
+}
+
+/// First sample of a frame, and how many belong to it. Both ends derive the
+/// boundary from the frame number alone, so sound cannot slip against picture.
+pub fn bridge_samples(rate: freemix.types.FrameRate, frame: u64) -> (u64, u64) fails { BridgeFault } {
+    // Far beyond a year at 240 fps, and small enough not to overflow.
+    if frame >= 10_000_000_000 { fail BridgeFault.Frame }
+    let step = BRIDGE_RATE * rate.den
+    let first = frame * step / rate.num
+    (first, (frame + 1) * step / rate.num - first)
+}
+
+pub fn bridge_timecode_ok(t: freemix.types.Timecode, rate: freemix.types.FrameRate) -> bool {
+    if t.drop_frame && !rate.is_drop_frame() { return false }
+    (try t.to_frames(rate)).is_ok()
+}
+
+priv fn bridge_number(s: str, most: u64) -> u64 fails { BridgeFault } {
+    let .Some(n) = io_parse_u64(s) else { fail BridgeFault.Config }
+    if n > most { fail BridgeFault.Config }
+    n
+}
+
+priv fn bridge_mode(s: str) -> BridgeMode fails { BridgeFault } {
+    let at = s.split("@")
+    if at.len() != 2 { fail BridgeFault.Config }
+    let size = at[0].split("x")
+    let rate = at[1].split("/")
+    if size.len() != 2 || rate.len() == 0 || rate.len() > 2 { fail BridgeFault.Config }
+    BridgeMode {
+        width: bridge_number(size[0], 4096)?, height: bridge_number(size[1], 4096)?,
+        rate: freemix.types.FrameRate {
+            num: bridge_number(rate[0], 2_400_000)?,
+            den: if rate.len() == 2 { bridge_number(rate[1], 10_000)? } else { 1 },
+        },
+    }
+}
+
+/// The operator's exact request, for example
+/// `1920x1080@60000/1001:bgra:audio=2:ref=external:alpha=straight:timecode`.
+/// Also `scan=tff|bff` and `queue=N`. Everything has one spelling, once.
+pub fn bridge_config(text: str) -> BridgeConfig fails { BridgeFault } {
+    let parts = text.split(":")
+    if text.len() > BRIDGE_MAX_TEXT || parts.len() < 2 { fail BridgeFault.Config }
+    let c = BridgeConfig {
+        mode: bridge_mode(parts[0])?,
+        pixel: match parts[1] {
+            "bgra" => .Bgra8, "rgba" => .Rgba8, "nv12" => .Nv12, "i420" => .I420, "p010" => .P010,
+            _ => fail BridgeFault.Config,
+        },
+    }
+    let seen: Vec<str> = []
+    for i in 2..parts.len() {
+        let pair = parts[i].split("=")
+        if pair.len() > 2 || seen.contains(pair[0]) { fail BridgeFault.Config }
+        seen.push(pair[0].clone())
+        if pair.len() == 1 {
+            if pair[0] != "timecode" { fail BridgeFault.Config }
+            c.timecode = true
+            continue
+        }
+        let v = pair[1].clone()
+        match pair[0] {
+            "audio" => c.channels = bridge_number(v, BRIDGE_MAX_CHANNELS)?,
+            "queue" => c.queue = bridge_number(v, BRIDGE_MAX_QUEUE)?,
+            "ref" => c.reference = match v {
+                "internal" => .Internal, "external" => .External, _ => fail BridgeFault.Config,
+            },
+            "alpha" => c.alpha = match v {
+                "opaque" => .Opaque, "straight" => .Straight, "premultiplied" => .Premultiplied, _ => fail BridgeFault.Config,
+            },
+            "scan" => c.mode.scan = match v {
+                "progressive" => .Progressive, "tff" => .InterlacedTff, "bff" => .InterlacedBff, _ => fail BridgeFault.Config,
+            },
+            _ => fail BridgeFault.Config,
+        }
+    }
+    bridge_check(c)?
+    c
+}

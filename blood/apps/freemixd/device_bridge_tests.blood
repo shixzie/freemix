@@ -1,0 +1,378 @@
+namespace freemixd_main
+
+priv struct BridgeChild {
+    sim: freemix.io.BridgeSim
+    spec: freemix.process.ProcSpec
+    /// Bytes the pipe accepts per call; zero is a child that stopped reading.
+    room: u64 = 700
+    exited: bool = false
+    released: bool = false
+}
+
+priv service BridgeRig {
+    fn tick(id: u64)
+    fn room(id: u64, bytes: u64)
+    fn signal(id: u64, on: bool)
+    fn stuck(id: u64)
+    fn unlock(id: u64)
+    fn refuse(id: u64, why: freemix.io.BridgeRefusal)
+    fn drop_port(key: str)
+    fn exit(id: u64)
+    fn shown(id: u64) -> Vec<freemix.io.BridgeMedia>
+    fn spec(id: u64) -> freemix.process.ProcSpec
+    fn fault(id: u64) -> Option<freemix.io.BridgeFault>
+    fn count() -> u64
+    fn live() -> u64
+}
+
+/// Children are simulated adapters behind short, uneven pipe transfers. No
+/// process is started.
+priv layer BridgePipes(move ports: Vec<freemix.io.BridgeCaps>): freemix.process.Processes, BridgeRig {
+    let known: std.sync.Mutex<Vec<freemix.io.BridgeCaps>> = std.sync.Mutex.new(move ports)
+    let children: std.sync.Mutex<Vec<BridgeChild>> = std.sync.Mutex.new([])
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        let ports = known.with { list => list.clone() }
+        children.with { mut list =>
+            list.push(BridgeChild { sim: freemix.io.BridgeSim { ports: ports.clone() }, spec: spec.clone() })
+            list.len()
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let most = into.len()
+        let (bytes, gone) = children.with { mut list =>
+            let data = list[id - 1].sim.take(std.num.min<u64>(most, 333))
+            (data, list[id - 1].exited)
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if gone { .Closed } else { .Blocked }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let data = bytes.to_vec()
+        children.with { mut list =>
+            if list[id - 1].exited { return .Closed }
+            let n = std.num.min<u64>(data.len(), list[id - 1].room)
+            list[id - 1].sim.feed(data[0..n])
+            if n == 0 { .Blocked } else { .Moved { bytes: n } }
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let gone = children.with { list => list[id - 1].exited }
+        freemix.process.ProcStatus {
+            id, pid: 7, phase: if gone { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: true, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { children.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn abort(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn tick(id: u64) { children.with { mut list => let _ = try list[id - 1].sim.tick() } }
+    fn room(id: u64, bytes: u64) { children.with { mut list => list[id - 1].room = bytes } }
+    fn signal(id: u64, on: bool) { children.with { mut list => list[id - 1].sim.status.signal = on } }
+    fn stuck(id: u64) { children.with { mut list => list[id - 1].sim.stuck = true } }
+    fn unlock(id: u64) { children.with { mut list => list[id - 1].sim.status.lock = .Unlocked } }
+    fn refuse(id: u64, why: freemix.io.BridgeRefusal) {
+        children.with { mut list =>
+            list[id - 1].sim.peer.refuse(why)
+            list[id - 1].exited = true
+        }
+    }
+    fn drop_port(key: str) {
+        let gone = key.clone()
+        known.with { mut list =>
+            let keep: Vec<freemix.io.BridgeCaps> = []
+            for p in list { if p.key != gone { keep.push(p.clone()) } }
+            list = move keep
+        }
+    }
+    fn exit(id: u64) { children.with { mut list => list[id - 1].exited = true } }
+    fn shown(id: u64) -> Vec<freemix.io.BridgeMedia> { children.with { list => list[id - 1].sim.shown.clone() } }
+    fn spec(id: u64) -> freemix.process.ProcSpec { children.with { list => list[id - 1].spec.clone() } }
+    fn fault(id: u64) -> Option<freemix.io.BridgeFault> { children.with { list => list[id - 1].sim.fault } }
+    fn count() -> u64 { children.with { list => list.len() } }
+    fn live() -> u64 {
+        children.with { list =>
+            let n = 0u64
+            for c in list { if !c.released { n += 1 } }
+            n
+        }
+    }
+}
+
+priv fn rig_mode(rate: freemix.types.FrameRate) -> freemix.io.BridgeMode { freemix.io.BridgeMode { width: 16, height: 8, rate } }
+
+priv fn rig_ports(rate: freemix.types.FrameRate) -> Vec<freemix.io.BridgeCaps> {
+    let out: Vec<freemix.io.BridgeCaps> = []
+    for n in 1..5 { out.push(freemix.io.bridge_sim_port("SN-SECRET/out${n}", .Output, [rig_mode(rate)])) }
+    out.push(freemix.io.bridge_sim_port("SN-SECRET/in1", .Capture, [rig_mode(rate)]))
+    out
+}
+
+priv fn rig_open(outputs: Vec<str>, input: Option<str>, rate: freemix.types.FrameRate) -> DeviceBridge
+    needs { std.sys.Fs } fails { std.sys.IoError, freemix.devices.BridgeGrantError, MediaError } {
+    std.sys.Fs.write_atomic("/adapter", b"fixture")?
+    let g = freemix.devices.BridgeGrants {}
+    g.add_adapter("sim=/adapter")?
+    for i in 0..outputs.len() { g.allow(true, "${i + 1}=sim/SN-SECRET/out${i + 1},${outputs[i]}")? }
+    if input is .Some(settings) { g.allow(false, "42=sim/SN-SECRET/in1,${settings}")? }
+    // MemFs files carry no executable bit, so the trust check has its own test.
+    let checked = freemix.devices.BridgeGrants {}
+    let b = open_device_bridge(checked, rate)?
+    for grant in g.grants {
+        let (output, id) = match grant.target { .Input(n) => (false, n), .Output(n) => (true, n) }
+        let config = freemix.io.bridge_config(grant.settings) catch { _ => fail MediaError { message: "fixture" } }
+        b.lanes.push(BridgeLane {
+            output, id, key: grant.key(), config, sync: lane_sync(config, rate),
+            program: HelperProgram { path: "/adapter", stamp: std.sys.Fs.lstat("/adapter")? },
+        })
+    }
+    move b
+}
+
+priv fn rig_picture(rate: freemix.types.FrameRate, red: u8, tick: u64) -> freemix.types.RawVideo {
+    let f = freemix.model.default_video_format()
+    f.dims = freemix.types.VideoDimensions { width: 16, height: 8 }
+    f.pixel = .Rgba8
+    f.rate = rate
+    let data: Vec<u8> = []
+    for _ in 0..128 { data.push_bytes([red, 20u8, 10, 3]) }
+    freemix.types.RawVideo { data: move data, format: f, pts_ns: rate.pts_ns(tick), duration_ns: rate.frame_ns() }
+}
+
+priv fn rig_grey(rate: freemix.types.FrameRate, level: u8, tick: u64) -> freemix.types.RawVideo {
+    let p = rig_picture(rate, level, tick)
+    for i in 0..p.data.len() { p.data[i] = if i % 4 == 3 { 255 } else { level } }
+    move p
+}
+
+priv fn rig_status(b: DeviceBridge, i: u64) -> DeviceBridgeStatus { describe_device_bridge(b)[i].clone() }
+
+test "device bridge: four outputs run in isolation with exact picture, sound and reference" {
+    let rate = freemix.types.FPS_5994
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open([
+            "16x8@60000/1001:bgra:audio=2:timecode", "16x8@60000/1001:rgba:audio=8:ref=external",
+            "16x8@60000/1001:bgra", "16x8@60000/1001:nv12:audio=16",
+        ], .None, rate)?
+        pump_device_bridge(mut b, 0)
+        assert BridgeRig.count() == 4
+        for i in 0..4 { assert rig_status(b, i).state == "running" && rig_status(b, i).fault.is_none() }
+        // The serial number is not visible in the process list or a status.
+        assert BridgeRig.spec(1).args == ["freemix-device-bridge", "1"].to_vec()
+        assert BridgeRig.spec(1).env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
+        assert !std.json.encode(describe_device_bridge(b)).contains("SECRET")
+        // Nothing is claimed about the reference before the device measures it.
+        assert rig_status(b, 1).reference == "unknown"
+        for id in 1..5 { BridgeRig.tick(id) }
+        pump_device_bridge(mut b, 5)
+        assert rig_status(b, 0).reference == "free_running" && rig_status(b, 1).reference == "locked"
+
+        // The mixer's cadence starts anywhere; output three stops taking data.
+        BridgeRig.room(3, 0)
+        let mixer = 0u64
+        let sent = 0u64
+        for n in 0..20 {
+            let tick = 1003 + n
+            let now = 10 + n * 17
+            let from = mixer
+            mixer = (n + 1) * 48_000 * rate.den / rate.num
+            let master: Vec<f32> = []
+            for s in from..mixer { master.push((s + 1).to_f64().to_f32() / 32768.0); master.push(-0.5) }
+            sent += master.len() / 2
+            for id in 1..5 {
+                let got = offer_device_output(mut b, id, tick, rig_picture(rate, (id * 50).to_u8(), tick), .None, master, now)
+                if id == 3 && n > 0 { assert got == .Dropped } else { assert got == .Queued }
+            }
+            pump_device_bridge(mut b, now)
+            for id in 1..5 { BridgeRig.tick(id) }
+            pump_device_bridge(mut b, now)
+        }
+        for id in 1..5 { assert BridgeRig.fault(id).is_none() }
+        let one = BridgeRig.shown(1)
+        assert one.len() == 20 && BridgeRig.shown(2).len() == 20 && BridgeRig.shown(4).len() == 20
+        assert BridgeRig.shown(3).is_empty() && rig_status(b, 2).lost == 19
+        assert one[0].frame == 1003 && one[0].picture[0..4].to_vec() == [10u8, 20, 50, 255].to_vec()
+        assert BridgeRig.shown(2)[0].picture[0..4].to_vec() == [100u8, 20, 10, 255].to_vec()
+        assert BridgeRig.shown(4)[0].picture.len() == 192
+        assert one[0].timecode is .Some(t) && t.drop_frame && t.to_frames(rate)? == 1003
+        // Every sample once, in order, one sample late, on both layouts.
+        let at = 0u64
+        for m in one {
+            for i in 0..m.sound.len() / 2 {
+                assert m.sound[i * 2] == at.to_f64().to_f32() / 32768.0
+                at += 1
+            }
+        }
+        assert at <= sent + 1 && at + 2 >= sent
+        let wide = BridgeRig.shown(2)
+        assert wide[1].sound.len() == one[1].sound.len() * 4 && wide[1].sound[8] == one[1].sound[2]
+        assert wide[1].sound[1] == -0.5 && wide[1].sound[2] == 0.0
+        assert rig_status(b, 0).silent == 0 && rig_status(b, 0).in_flight == 0
+        BridgeRig.unlock(2)
+        BridgeRig.tick(2)
+        pump_device_bridge(mut b, 400)
+        assert rig_status(b, 1).fault == .Some("reference_unlocked") && rig_status(b, 1).state == "running"
+
+        // The silent lane alone is replaced; the others keep their children.
+        for id in [1u64, 2, 4] { BridgeRig.tick(id) }
+        pump_device_bridge(mut b, 3009)
+        for id in [1u64, 2, 4] { BridgeRig.tick(id) }
+        pump_device_bridge(mut b, 3011)
+        assert rig_status(b, 2).fault == .Some("stalled") && rig_status(b, 0).state == "running"
+        pump_device_bridge(mut b, 3510)
+        assert BridgeRig.count() == 4
+        pump_device_bridge(mut b, 3511)
+        assert BridgeRig.count() == 5 && rig_status(b, 2).state == "running" && rig_status(b, 0).retries == 0
+        assert stop_device_bridge(mut b) && BridgeRig.live() == 0
+    }
+}
+
+test "device bridge: key and fill travel as one frame and need matching planes" {
+    let rate = freemix.types.FPS_50
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open(["16x8@50:bgra:alpha=straight", "16x8@50:rgba:alpha=premultiplied", "16x8@50:bgra"], .None, rate)?
+        let fill = rig_picture(rate, 200, 5)
+        let key = rig_grey(rate, 90, 5)
+        assert offer_device_output(mut b, 1, 5, fill, .Some(key), [], 0) == .Closed
+        pump_device_bridge(mut b, 0)
+        assert offer_device_output(mut b, 1, 5, fill, .None, [], 0) == .Refused
+        assert offer_device_output(mut b, 3, 5, fill, .Some(key), [], 0) == .Refused
+        assert offer_device_output(mut b, 1, 5, fill, .Some(rig_grey(rate, 90, 6)), [], 0) == .Refused
+        assert offer_device_output(mut b, 9, 5, fill, .None, [], 0) == .Closed
+        assert offer_device_output(mut b, 1, 5, fill, .Some(key), [], 0) == .Queued
+        // A straight fill is brighter than its key, which a shaped one never is.
+        assert offer_device_output(mut b, 2, 5, fill, .Some(key), [], 0) == .Refused
+        assert offer_device_output(mut b, 2, 6, rig_picture(rate, 80, 6), .Some(rig_grey(rate, 90, 6)), [], 0) == .Queued
+        let small = rig_picture(rate, 200, 7)
+        small.format.dims.width = 8
+        assert offer_device_output(mut b, 3, 7, small, .None, [], 0) == .Refused
+        pump_device_bridge(mut b, 1)
+        BridgeRig.tick(1)
+        BridgeRig.tick(2)
+        assert BridgeRig.shown(1)[0].picture[0..4].to_vec() == [10u8, 20, 200, 90].to_vec()
+        assert BridgeRig.shown(2)[0].picture[0..4].to_vec() == [80u8, 20, 10, 90].to_vec()
+        assert device_output_config(b, 2) is .Some(c) && c.alpha == .Premultiplied
+
+        // Revoking asks the device to go dark and ends only that lane.
+        revoke_device_lane(mut b, true, 1, 2)
+        assert rig_status(b, 0).state == "stopping" && device_output_config(b, 1).is_none()
+        pump_device_bridge(mut b, 2)
+        assert rig_status(b, 0).state == "off" && rig_status(b, 1).state == "running"
+        pump_device_bridge(mut b, 60_000)
+        assert rig_status(b, 0).state == "off" && offer_device_output(mut b, 1, 8, fill, .Some(key), [], 3) == .Closed
+        let _ = stop_device_bridge(mut b)
+    }
+}
+
+test "device bridge: a frame the hardware never finishes, a refusal and a crash each restart with a delay" {
+    let rate = freemix.types.FPS_50
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open(["16x8@50:bgra"], .None, rate)?
+        pump_device_bridge(mut b, 0)
+        BridgeRig.stuck(1)
+        for n in 0..5 {
+            let got = offer_device_output(mut b, 1, n, rig_picture(rate, 9, n), .None, [], 1000)
+            assert got == (if n < 3 { DeviceOffer.Queued } else { DeviceOffer.Dropped })
+            pump_device_bridge(mut b, 1000)
+        }
+        // It still reports every tick, which must not hide the stall.
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 3999)
+        assert rig_status(b, 0).in_flight == 3
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 4000)
+        assert rig_status(b, 0).fault == .Some("stalled") && BridgeRig.live() == 0
+        pump_device_bridge(mut b, 4500)
+        assert rig_status(b, 0).state == "running"
+        BridgeRig.refuse(2, .Missing)
+        pump_device_bridge(mut b, 4600)
+        assert rig_status(b, 0).fault == .Some("unplugged") && rig_status(b, 0).retries == 2
+        BridgeRig.drop_port("SN-SECRET/out1")
+        pump_device_bridge(mut b, 5600)
+        assert BridgeRig.count() == 3 && rig_status(b, 0).state == "waiting" && rig_status(b, 0).fault == .Some("unplugged")
+        // Another file under the granted name is never started.
+        std.sys.Fs.write_atomic("/adapter", b"something else")?
+        pump_device_bridge(mut b, 60_000)
+        assert rig_status(b, 0).fault == .Some("helper_changed") && rig_status(b, 0).state == "off"
+        pump_device_bridge(mut b, 90_000)
+        assert BridgeRig.count() == 3
+    }
+}
+
+test "device bridge: capture delivers each picture with its own sound through loss and recovery" {
+    let rate = freemix.types.FPS_2997
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open([], .Some("16x8@30000/1001:bgra:audio=8:timecode"), rate)?
+        let format = freemix.model.default_video_format()
+        assert !pull_device_input(mut b, 42, format, 1601).live
+        // Connected, but nothing has ever been plugged in.
+        pump_device_bridge(mut b, 0)
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 0)
+        assert rig_status(b, 0).state == "running" && !pull_device_input(mut b, 42, format, 1601).live
+        BridgeRig.signal(1, true)
+        let blocks = 0u64
+        let last = 0u64
+        for n in 0..12 {
+            pump_device_bridge(mut b, n * 33)
+            BridgeRig.tick(1)
+            pump_device_bridge(mut b, n * 33)
+            let got = pull_device_input(mut b, 42, format, 1601 + n % 2)
+            assert got.live
+            if got.sound is .Some(s) {
+                assert s.channels == 8 && s.input.value == 42 && s.samples.len() == (1601 + n % 2) * 8
+                blocks += 1
+                // Steady after the fade-in, and no channel leaks into another.
+                if blocks > 1 { for ch in 0..8 { assert s.samples[800 + ch] == (ch + 1).to_f64().to_f32() / 32.0 } }
+            }
+            if got.picture is .Some(p) {
+                assert got.sound.is_some() && p.format.pixel == .Rgba8 && p.format.dims.width == 16
+                assert p.data[0] == 200 && p.data[1] == 40 && p.data[3] == 255
+                let frame = p.data[2].to_u64()
+                assert p.pts_ns == rate.pts_ns(frame)
+                if last > 0 { assert frame == last + 1 }
+                last = frame
+            }
+        }
+        assert blocks >= 10 && last >= 9
+        assert rig_status(b, 0).signal && rig_status(b, 0).lost == 0
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 400)
+        let gone = pull_device_input(mut b, 42, format, 1601)
+        assert !gone.live && gone.picture.is_none() && gone.sound.is_none() && rig_status(b, 0).state == "running"
+        BridgeRig.signal(1, true)
+        for n in 0..4 {
+            BridgeRig.tick(1)
+            pump_device_bridge(mut b, 440 + n * 33)
+            let got = pull_device_input(mut b, 42, format, 1601)
+            assert got.live
+            if n == 3 { assert got.sound.is_some() }
+        }
+        assert rig_status(b, 0).lost == 1
+        BridgeRig.exit(1)
+        pump_device_bridge(mut b, 600)
+        assert rig_status(b, 0).fault == .Some("ended") && !pull_device_input(mut b, 42, format, 1601).live
+        let _ = stop_device_bridge(mut b)
+    }
+}
+
+test "device bridge: grants are checked against the show and the adapter file before anything starts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/adapter", b"fixture")?
+        for row in [
+            ("16x8@60:bgra", "frame rate"), ("16x8@50:bgra:scan=tff", "interlaced"), ("16x8@50:p010", "pixel"),
+            ("16x8@50:bgra:audio=1", "two channels"), ("16x8@50", "settings"), ("16x8@50:bgra", "trusted"),
+        ] {
+            let g = freemix.devices.BridgeGrants {}
+            g.add_adapter("sim=/adapter")?
+            g.allow(true, "2=sim/SN-SECRET/out1,${row.0}")?
+            assert (try open_device_bridge(g, freemix.types.FPS_50)) is .Err(e) &&
+                e.message.contains(row.1) && e.message.contains("output 2") && !e.message.contains("SECRET")
+        }
+        assert open_device_bridge(freemix.devices.BridgeGrants {}, freemix.types.FPS_50)?.lanes.is_empty()
+    }
+}

@@ -1,0 +1,123 @@
+namespace freemix.io
+
+// A complete adapter with invented hardware: the reference for adapter authors
+// and the far end of every test. It touches no device, clock or pipe. The
+// caller feeds it bytes, takes bytes, and calls `tick` once per frame.
+
+pub struct BridgeSim {
+    pub peer: BridgePeer = BridgePeer {}
+    pub ports: Vec<BridgeCaps>
+    pub config: Option<BridgeConfig> = .None
+    /// What the connector showed, newest last, at most 64 frames.
+    pub shown: Vec<BridgeMedia> = []
+    pub status: BridgeStatus = BridgeStatus { signal: true, lock: .FreeRunning }
+    pub frame: u64 = 0
+    /// Output hardware that stops finishing frames.
+    pub stuck: bool = false
+    pub fault: Option<BridgeFault> = .None
+    queue: Vec<BridgeMedia> = []
+}
+
+/// A capable connector for simulation and tests.
+pub fn bridge_sim_port(key: str, direction: BridgeDirection, modes: Vec<BridgeMode>) -> BridgeCaps {
+    BridgeCaps {
+        direction, key: key.clone(), adapter: "FreeMix simulated adapter 1", model: "Simulated connector",
+        modes: modes.clone(), pixels: [.Bgra8, .Rgba8, .Nv12], channels: [2, 8, 16],
+        references: [.Internal, .External], alphas: [.Opaque, .Straight, .Premultiplied], timecode: true, queue: 4,
+    }
+}
+
+priv fn BridgeSim.act(mut s: BridgeSim, move r: BridgeRecord) fails { BridgeFault } {
+    match s.peer.receive(move r)? {
+        .Hello { direction, key } => {
+            let found: Option<BridgeCaps> = .None
+            for port in s.ports {
+                if port.key == key && port.direction == direction { found = .Some(port.clone()) }
+            }
+            if found is .Some(port) { s.peer.describe(port)? } else { s.peer.refuse(.Missing) }
+        },
+        .Open(config) => {
+            s.config = .Some(config)
+            if config.reference == .External { s.status.lock = .Locked }
+            s.peer.opened()?
+        },
+        .Media(m) => s.queue.push(move m),
+        .Stop => {
+            s.queue.clear()
+            s.peer.stopped()?
+        },
+    }
+}
+
+/// Bytes from the host, in any split.
+pub fn BridgeSim.feed(mut s: BridgeSim, bytes: [u8]) {
+    let at = 0u64
+    while at < bytes.len() && s.fault.is_none() {
+        let start = s.peer.reader.filled
+        let n = std.num.min<u64>(bytes.len() - at, s.peer.reader.buffer.len() - start)
+        for i in 0..n { s.peer.reader.buffer[start + i] = bytes[at + i] }
+        at += n
+        match (try s.peer.reader.advance(n)) {
+            .Ok(record) => if record is .Some(r) {
+                if (try s.act(r.clone())) is .Err(fault) { s.fault = .Some(fault) }
+            },
+            .Err(fault) => s.fault = .Some(fault),
+        }
+    }
+}
+
+/// Up to `most` bytes for the host.
+pub fn BridgeSim.take(mut s: BridgeSim, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < most && !s.peer.outbox.is_empty() {
+        let ready = s.peer.outbox.next()
+        let n = std.num.min<u64>(ready.len(), most - out.len())
+        out.push_bytes(ready[0..n])
+        s.peer.outbox.sent(n)
+    }
+    out
+}
+
+/// The frame every simulated capture connector sees: flat colour that counts
+/// frames, a steady level per channel, and the frame's own timecode.
+pub fn bridge_sim_frame(c: BridgeConfig, frame: u64) -> BridgeMedia fails { BridgeFault } {
+    let (_, count) = bridge_samples(c.mode.rate, frame)?
+    let sound: Vec<f32> = []
+    for _ in 0..count { for ch in 0..c.channels { sound.push((ch + 1).to_f64().to_f32() / 32.0) } }
+    let picture: Vec<u8> = Vec.filled(bridge_picture_bytes(c), 128u8)
+    if c.pixel is .Bgra8 | .Rgba8 {
+        for i in 0..picture.len() / 4 {
+            picture[i * 4] = (frame % 256).to_u8()
+            picture[i * 4 + 1] = 40
+            picture[i * 4 + 2] = 200
+            picture[i * 4 + 3] = if c.alpha == .Opaque { 0 } else { 77 }
+        }
+    }
+    let t: Option<freemix.types.Timecode> = .None
+    if c.timecode {
+        t = .Some(freemix.types.Timecode.from_frames(frame, c.mode.rate, c.mode.rate.is_drop_frame()) catch {
+            _ => fail BridgeFault.Timecode,
+        })
+    }
+    BridgeMedia { frame, picture: move picture, sound: move sound, timecode: t }
+}
+
+/// One frame of the simulated hardware clock. A capture sends a frame, or its
+/// status when it has no signal. An output finishes one frame and says so.
+pub fn BridgeSim.tick(mut s: BridgeSim) fails { BridgeFault } {
+    let .Some(config) = s.config else { return }
+    if s.peer.phase != .Running { return }
+    if s.peer.direction == .Capture {
+        if s.status.signal {
+            if s.peer.capture(bridge_sim_frame(config, s.frame)?)? == .Queued { s.status.presented += 1 }
+            else { s.status.dropped += 1 }
+        }
+        s.frame += 1
+    } else if !s.stuck && s.queue.try_remove(0) is .Some(m) {
+        s.status.completed = .Some(m.frame)
+        s.status.presented += 1
+        if s.shown.len() >= 64 { let _ = s.shown.try_remove(0) }
+        s.shown.push(move m)
+    }
+    s.peer.report(s.status)?
+}

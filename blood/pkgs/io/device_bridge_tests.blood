@@ -1,0 +1,205 @@
+namespace freemix.io
+
+priv fn bridge_test_config(text: str) -> BridgeConfig fails { BridgeFault } { bridge_config(text)? }
+
+priv fn bridge_pair(direction: BridgeDirection, config: BridgeConfig) -> (BridgeHost, BridgeSim) fails { BridgeFault } {
+    (BridgeHost.new(9, direction, "port", config)?, BridgeSim { ports: [bridge_sim_port("port", direction, [config.mode])] })
+}
+
+/// Moves everything both ways in uneven pieces.
+priv fn bridge_settle(mut h: BridgeHost, mut s: BridgeSim, step: u64) -> Vec<BridgeMedia> fails { BridgeFault } {
+    let got: Vec<BridgeMedia> = []
+    for _ in 0..100_000 {
+        let bytes: Vec<u8> = []
+        {
+            let ready = h.outbox.next()
+            bytes = ready[0..std.num.min<u64>(step, ready.len())].to_vec()
+        }
+        h.outbox.sent(bytes.len())
+        s.feed(bytes)
+        let back = s.take(std.num.min<u64>(step, h.reader.buffer.len() - h.reader.filled))
+        if back.is_empty() && bytes.is_empty() { return got }
+        let start = h.reader.filled
+        for i in 0..back.len() { h.reader.buffer[start + i] = back[i] }
+        if back.is_empty() { continue }
+        if h.reader.advance(back.len())? is .Some(r) {
+            match h.receive(r.clone())? { .Media(m) => got.push(m.clone()), _ => () }
+        }
+    }
+    got
+}
+
+priv fn bridge_refused(direction: BridgeDirection, caps: BridgeCaps, config: BridgeConfig) -> Option<BridgeFault>
+    fails { BridgeFault } {
+    let h = BridgeHost.new(9, direction, "port", config)?
+    let s = BridgeSim { ports: [caps.clone()] }
+    if (try bridge_settle(mut h, mut s, 1000)) is .Err(fault) { .Some(fault) } else { .None }
+}
+
+test "device bridge: settings are exact, unique and bounded" {
+    let c = bridge_config("1920x1080@60000/1001:bgra:audio=8:ref=external:alpha=straight:timecode:queue=2")?
+    assert c.mode.rate == freemix.types.FPS_5994 && c.channels == 8 && c.queue == 2 && c.timecode
+    assert c.reference == .External && c.alpha == .Straight && c.pixel == .Bgra8
+    assert bridge_config("1920x1080@25:nv12:scan=tff")?.mode.scan == .InterlacedTff
+    assert bridge_config("3840x2160@60:bgra:audio=16")?.channels == 16
+    for bad in ["", "1920x1080:bgra", "1920x1080@60", "1920x1080@0:bgra", "1920x1080@60/0:bgra", "1920x1080@60/2:bgra",
+        "1920x1080@60:v210", "1920x1080@60:bgra:audio=17", "1920x1080@60:bgra:audio=2:audio=2", "1920x1080@60:bgra:genlock",
+        "1920x1080@60:bgra:queue=0", "1920x1080@60:nv12:alpha=straight", "1921x1080@60:nv12", "4096x4096@60:p010:audio=2x",
+        "1920x1080@60:bgra:ref=house", "1920x1080@241:bgra", "-2x1080@60:bgra"] {
+        assert (try bridge_config(bad)).is_err()
+    }
+}
+
+test "device bridge: capture keeps each frame with its exact sound and timecode over any split" {
+    for step in [1u64, 7, 33, 4096] {
+        let c = bridge_test_config("16x8@30000/1001:bgra:audio=2:timecode")?
+        let (h, s) = bridge_pair(.Capture, c)?
+        assert bridge_settle(mut h, mut s, step)?.is_empty()
+        assert h.phase == .Running && s.fault.is_none()
+        assert h.caps is .Some(caps) && caps.model == "Simulated connector"
+        s.frame = 1799
+        let total = 0u64
+        for n in 0..5 {
+            s.tick()?
+            let got = bridge_settle(mut h, mut s, step)?
+            assert got.len() == 1 && got[0].frame == 1799 + n && got[0].picture.len() == 512
+            assert got[0].picture[0] == ((1799 + n) % 256).to_u8()
+            total += got[0].sound.len() / 2
+            assert got[0].sound[0] == 0.03125 && got[0].sound[1] == 0.0625
+            if n == 1 { assert got[0].timecode is .Some(t) && t.format() == "00:01:00;02" }
+        }
+        // Five NTSC frames are exactly 8008 samples, whatever the phase.
+        assert total == 8008 && h.status.presented == 5 && h.lost == 0
+        h.stop()
+        assert bridge_settle(mut h, mut s, step)?.is_empty() && h.phase == .Ended
+    }
+}
+
+test "device bridge: an output shows whole frames, holds its queue and drops picture with sound" {
+    let c = bridge_test_config("16x8@50:bgra:audio=2:ref=external:alpha=premultiplied:queue=2")?
+    let (h, s) = bridge_pair(.Output, c)?
+    assert (try h.offer(bridge_sim_frame(c, 1)?)) is .Err(.Order)
+    let _ = bridge_settle(mut h, mut s, 64)?
+    for n in 10..12 {
+        assert h.offer(bridge_sim_frame(c, n)?)? == .Queued
+        let _ = bridge_settle(mut h, mut s, 64)?
+    }
+    assert h.in_flight() == 2 && h.offer(bridge_sim_frame(c, 12)?)? == .Dropped && h.outbox.is_empty()
+    s.tick()?
+    let _ = bridge_settle(mut h, mut s, 64)?
+    assert h.in_flight() == 1 && h.status.completed == .Some(10) && h.status.lock == .Locked
+    assert h.offer(bridge_sim_frame(c, 13)?)? == .Queued
+    // Half a picture is in the pipe: the next is dropped whole, not appended.
+    assert h.offer(bridge_sim_frame(c, 14)?)? == .Dropped && h.lost == 2
+    assert (try h.offer(bridge_sim_frame(c, 14)?)) is .Err(.Frame)
+    let _ = bridge_settle(mut h, mut s, 64)?
+    s.tick()?
+    s.tick()?
+    let _ = bridge_settle(mut h, mut s, 64)?
+    assert s.shown.len() == 3 && s.shown[2] == bridge_sim_frame(c, 13)? && h.in_flight() == 0
+}
+
+test "device bridge: each feature the connector lacks is refused by name" {
+    let c = bridge_test_config("16x8@50:bgra:audio=8:ref=external:alpha=straight:timecode:queue=3")?
+    let full = bridge_sim_port("port", .Output, [c.mode])
+    assert bridge_refused(.Output, full, c)?.is_none()
+    let p = full.clone()
+    p.modes[0].rate = freemix.types.FPS_60
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Mode))
+    p = full.clone()
+    p.pixels = [.Nv12]
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Pixel))
+    p = full.clone()
+    p.channels = [2, 16]
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Channels))
+    p = full.clone()
+    p.references = [.Internal]
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Reference))
+    p = full.clone()
+    p.alphas = [.Opaque]
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Alpha))
+    p = full.clone()
+    p.timecode = false
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Timecode))
+    p = full.clone()
+    p.queue = 2
+    assert bridge_refused(.Output, p, c)? == .Some(.Refused(.Queue))
+    // The same connector name in the other direction is another connector.
+    assert bridge_refused(.Capture, full, c)? == .Some(.Refused(.Missing))
+}
+
+test "device bridge: the host rejects a foreign session, order, identity, echo and lengths" {
+    let c = bridge_test_config("16x8@50:bgra")?
+    let good = bridge_sim_port("port", .Capture, [c.mode])
+    let caps = bridge_encode_caps(good)?
+    let record = BridgeRecord {
+        header: BridgeHeader { kind: .Caps, version: 1, session: 9, sequence: 0, length: caps.len() }, payload: caps.clone(),
+    }
+    for i in 0..5 {
+        let h = BridgeHost.new(9, .Capture, "port", c)?
+        let r = record.clone()
+        let want: BridgeFault = match i {
+            0 => { r.header.session = 8; BridgeFault.Session },
+            1 => { r.header.sequence = 1; BridgeFault.Sequence },
+            2 => { r.header.version = 2; BridgeFault.Version },
+            3 => { r.header.kind = .Opened; BridgeFault.Order },
+            _ => {
+                let other = good.clone()
+                other.key = "neighbour"
+                r.payload = bridge_encode_caps(other)?
+                BridgeFault.Refused(.Identity)
+            },
+        }
+        assert (try h.receive(move r)) is .Err(fault) && fault == want
+    }
+    let h = BridgeHost.new(9, .Capture, "port", c)?
+    let _ = h.receive(record.clone())?
+    let other = c
+    other.queue = 1
+    let echo = bridge_encode_config(other)?
+    assert (try h.receive(BridgeRecord {
+        header: BridgeHeader { kind: .Opened, version: 1, session: 9, sequence: 1, length: echo.len() }, payload: echo.clone(),
+    })) is .Err(.Echo)
+    // No picture may be announced before Opened, nor an oversized control record.
+    for kind in [BridgeKind.Media, BridgeKind.Status] {
+        let r = BridgeReader {}
+        r.buffer = bridge_header(BridgeHeader { kind, version: 1, session: 9, sequence: 0, length: 70_000 })
+        assert (try r.advance(32)) is .Err(.Size)
+    }
+}
+
+test "device bridge: damaged media and control records fail without a trap" (seed: u64, mut t: std.Tape) {
+    let c = bridge_test_config("16x8@30000/1001:bgra:audio=2:timecode")?
+    let clean = bridge_encode_media(c, bridge_sim_frame(c, 1800)?)?
+    let caps = bridge_encode_caps(bridge_sim_port("port", .Output, [c.mode]))?
+    for _ in 0..48 {
+        let m = clean.clone()
+        m[m.len() - 1 - t.uint_span(0, 39)] ^= 0x80
+        let _ = try bridge_decode_media(c, move m)
+        let k = caps.clone()
+        k[t.uint_span(0, k.len() - 1)] = t.uint_span(0, 255).to_u8()
+        k.truncate(t.uint_span(0, k.len()))
+        let _ = try bridge_decode_caps(move k)
+    }
+    let tail = clean.len() - 40
+    let m = clean.clone()
+    m[tail] = 9
+    assert (try bridge_decode_media(c, move m)) is .Err(.Audio)
+    m = clean.clone()
+    m[tail + 25] = 0
+    assert (try bridge_decode_media(c, move m)) is .Err(.Timecode)
+    m = clean.clone()
+    m[512 + 3] = 0x7f
+    m[512 + 2] = 0xc0
+    assert (try bridge_decode_media(c, move m)) is .Err(.Audio)
+}
+
+test "device bridge: a host without a common version is told so" {
+    let s = BridgeSim { ports: [] }
+    let hello = bridge_encode_hello(BridgeHello { least: 2, most: 5, direction: .Output, key: "port" })?
+    s.feed(bridge_header(BridgeHeader { kind: .Hello, version: 5, session: 3, sequence: 0, length: hello.len() }))
+    s.feed(hello)
+    assert s.fault == .Some(.Version)
+    let back = s.take(100)
+    assert back.len() == 33 && back[6] == 5 && back[32] == 1
+}

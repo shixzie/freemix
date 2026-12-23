@@ -1,0 +1,303 @@
+namespace freemix.io
+
+// Both ends of one device bridge, without any I/O. The owner moves bytes
+// between `outbox`, a pipe and `reader`, and hands over complete records.
+//
+//   host                      adapter
+//   Hello(versions, key)  ->
+//                         <-  Caps(key, modes, ...) | Refused
+//   Open(config)          ->
+//                         <-  Opened(same config)   | Refused
+//   Media (output)        ->  <- Media (capture)
+//                         <-  Status, at least once a second
+//   Stop                  ->
+//                         <-  Stopped
+//
+// Any fault is final. The owner ends the child and may start a new session.
+
+@derive(Copy, Eq, Show)
+pub enum BridgePhase { Greeting, Opening, Running, Stopping, Ended }
+
+priv fn bridge_expect(h: BridgeHeader, session: u64, sequence: u64) fails { BridgeFault } {
+    if h.version != BRIDGE_VERSION && h.kind != .Refused && h.kind != .Hello { fail BridgeFault.Version }
+    if h.session != session { fail BridgeFault.Session }
+    if h.sequence != sequence { fail BridgeFault.Sequence }
+}
+
+pub enum BridgeHostEvent {
+    Opened
+    Media(BridgeMedia)
+    Status
+    Stopped
+    /// A step of the opening exchange.
+    Progress
+}
+
+@derive(Copy, Eq, Show)
+pub enum BridgeOffer {
+    Queued
+    /// The device or its pipe is behind. The frame is lost with its sound and key.
+    Dropped
+}
+
+pub struct BridgeHost {
+    pub phase: BridgePhase = .Greeting
+    pub reader: BridgeReader = BridgeReader {}
+    pub outbox: BridgeOutbox = BridgeOutbox {}
+    pub config: BridgeConfig
+    pub status: BridgeStatus = BridgeStatus { signal: false }
+    /// The device has reported at least once, so `status.lock` is its own word.
+    pub measured: bool = false
+    pub caps: Option<BridgeCaps> = .None
+    /// Frame numbers missing between captured frames, or frames never sent.
+    pub lost: u64 = 0
+    direction: BridgeDirection
+    key: str
+    session: u64
+    received: u64 = 0
+    last: Option<u64> = .None
+    waiting: Vec<u64> = []
+    newest: Option<u64> = .None
+}
+
+/// Queues the greeting. `session` must be nonzero and new for each child.
+pub fn BridgeHost.new(session: u64, direction: BridgeDirection, key: str, config: BridgeConfig) -> BridgeHost
+    fails { BridgeFault } {
+    bridge_check(config)?
+    if session == 0 { fail BridgeFault.Session }
+    let h = BridgeHost { config, direction, key: key.clone(), session }
+    let hello = bridge_encode_hello(BridgeHello { least: BRIDGE_VERSION, most: BRIDGE_VERSION, direction, key: key.clone() })?
+    bridge_put(mut h.outbox, session, .Hello, move hello)
+    move h
+}
+
+/// Output frames sent and not yet finished by the device.
+pub fn BridgeHost.in_flight(h: BridgeHost) -> u64 { h.waiting.len() }
+
+/// Whether `offer` would send. Only one record waits for the pipe, so a stuck
+/// child holds one picture here and `queue` on its side.
+pub fn BridgeHost.has_room(h: BridgeHost) -> bool {
+    h.phase == .Running && h.waiting.len() < h.config.queue && h.outbox.is_empty()
+}
+
+/// Counts a frame that will not be sent, without needing its picture.
+pub fn BridgeHost.skip(mut h: BridgeHost, frame: u64) fails { BridgeFault } {
+    if h.direction != .Output || h.phase != .Running { fail BridgeFault.Order }
+    if h.last is .Some(old) && frame <= old { fail BridgeFault.Frame }
+    h.last = .Some(frame)
+    h.lost += 1
+}
+
+pub fn BridgeHost.offer(mut h: BridgeHost, move m: BridgeMedia) -> BridgeOffer fails { BridgeFault } {
+    if h.direction != .Output || h.phase != .Running { fail BridgeFault.Order }
+    if h.last is .Some(old) && m.frame <= old { fail BridgeFault.Frame }
+    if h.config.timecode && m.timecode.is_none() { fail BridgeFault.Timecode }
+    let frame = m.frame
+    if !h.has_room() {
+        h.skip(frame)?
+        return .Dropped
+    }
+    let bytes = bridge_encode_media(h.config, move m)?
+    bridge_put(mut h.outbox, h.session, .Media, move bytes)
+    h.waiting.push(frame)
+    h.last = .Some(frame)
+    h.newest = .Some(frame)
+    .Queued
+}
+
+/// Asks the device to go dark. What the pipe already carries is still sent.
+pub fn BridgeHost.stop(mut h: BridgeHost) {
+    if h.phase is .Stopping | .Ended { return }
+    h.phase = .Stopping
+    bridge_put(mut h.outbox, h.session, .Stop, [])
+}
+
+pub fn BridgeHost.receive(mut h: BridgeHost, move r: BridgeRecord) -> BridgeHostEvent fails { BridgeFault } {
+    bridge_expect(r.header, h.session, h.received)?
+    h.received += 1
+    if h.phase == .Ended { fail BridgeFault.Order }
+    match r.header.kind {
+        .Refused => {
+            let why = bridge_decode_refusal(r.payload)?
+            h.phase = .Ended
+            fail BridgeFault.Refused(why)
+        },
+        .Caps => {
+            if h.phase == .Stopping { return .Progress }
+            if h.phase != .Greeting { fail BridgeFault.Order }
+            let caps = bridge_decode_caps(move r.payload)?
+            if caps.key != h.key { fail BridgeFault.Refused(.Identity) }
+            if caps.direction != h.direction { fail BridgeFault.Refused(.Direction) }
+            if bridge_unsupported(caps, h.config) is .Some(why) { fail BridgeFault.Refused(why) }
+            h.caps = .Some(move caps)
+            bridge_put(mut h.outbox, h.session, .Open, bridge_encode_config(h.config)?)
+            h.phase = .Opening
+            .Progress
+        },
+        .Opened => {
+            if h.phase == .Stopping { return .Progress }
+            if h.phase != .Opening { fail BridgeFault.Order }
+            if bridge_decode_config(move r.payload)? != h.config { fail BridgeFault.Echo }
+            if h.direction == .Capture { bridge_admit(mut h.reader, h.config) }
+            h.phase = .Running
+            .Opened
+        },
+        .Media => {
+            if h.direction != .Capture || !(h.phase is .Running | .Stopping) { fail BridgeFault.Order }
+            let m = bridge_decode_media(h.config, move r.payload)?
+            if h.last is .Some(old) {
+                if m.frame <= old { fail BridgeFault.Frame }
+                h.lost += m.frame - old - 1
+            }
+            h.last = .Some(m.frame)
+            // A picture is a signal, whenever the next status follows.
+            h.status.signal = true
+            .Media(move m)
+        },
+        .Status => {
+            if !(h.phase is .Running | .Stopping) { fail BridgeFault.Order }
+            let s = bridge_decode_status(move r.payload)?
+            if s.presented < h.status.presented || s.dropped < h.status.dropped { fail BridgeFault.Encoding }
+            if s.completed is .Some(done) {
+                // Only frames that were really sent can be finished.
+                if h.direction != .Output { fail BridgeFault.Order }
+                if h.newest is .Some(sent) { if done > sent { fail BridgeFault.Frame } } else { fail BridgeFault.Frame }
+                if h.status.completed is .Some(before) && done < before { fail BridgeFault.Frame }
+                while !h.waiting.is_empty() && h.waiting[0] <= done { let _ = h.waiting.try_remove(0) }
+            }
+            h.status = s
+            h.measured = true
+            .Status
+        },
+        .Stopped => {
+            if h.phase != .Stopping || !r.payload.is_empty() { fail BridgeFault.Order }
+            h.phase = .Ended
+            h.waiting.clear()
+            .Stopped
+        },
+        .Hello | .Open | .Stop => fail BridgeFault.Order,
+    }
+}
+
+// ---- The adapter's end ----
+
+/// What the adapter has to do next.
+pub enum BridgePeerEvent {
+    /// Look the connector up, then `describe` it or `refuse`.
+    Hello { direction: BridgeDirection, key: str }
+    /// Open the hardware with exactly this, then `opened` or `refuse`.
+    Open(BridgeConfig)
+    /// Schedule for output, then `report` its completion.
+    Media(BridgeMedia)
+    /// Stop driving the connector, then `stopped`.
+    Stop
+}
+
+/// For adapters written in Blood. An adapter in another language implements
+/// the same records.
+pub struct BridgePeer {
+    pub phase: BridgePhase = .Greeting
+    pub reader: BridgeReader = BridgeReader {}
+    pub outbox: BridgeOutbox = BridgeOutbox {}
+    caps: Option<BridgeCaps> = .None
+    config: Option<BridgeConfig> = .None
+    direction: BridgeDirection = .Capture
+    key: str = ""
+    session: u64 = 0
+    received: u64 = 0
+    last: Option<u64> = .None
+}
+
+pub fn BridgePeer.receive(mut p: BridgePeer, move r: BridgeRecord) -> BridgePeerEvent fails { BridgeFault } {
+    if p.received == 0 {
+        if r.header.kind != .Hello || r.header.session == 0 { fail BridgeFault.Order }
+        p.session = r.header.session
+    }
+    bridge_expect(r.header, p.session, p.received)?
+    p.received += 1
+    match r.header.kind {
+        .Hello => {
+            if p.phase != .Greeting || p.received != 1 { fail BridgeFault.Order }
+            let hello = bridge_decode_hello(move r.payload)?
+            if hello.least > BRIDGE_VERSION || hello.most < BRIDGE_VERSION {
+                p.refuse(.Version)
+                fail BridgeFault.Version
+            }
+            p.direction = hello.direction
+            p.key = hello.key.clone()
+            .Hello { direction: hello.direction, key: move hello.key }
+        },
+        .Open => {
+            if p.phase != .Opening || p.config.is_some() { fail BridgeFault.Order }
+            let config = bridge_decode_config(move r.payload)?
+            if p.caps is .Some(caps) && bridge_unsupported(caps, config) is .Some(why) {
+                p.refuse(why)
+                fail BridgeFault.Refused(why)
+            }
+            p.config = .Some(config)
+            .Open(config)
+        },
+        .Media => {
+            if p.phase != .Running || p.direction != .Output { fail BridgeFault.Order }
+            let .Some(config) = p.config else { fail BridgeFault.Order }
+            let m = bridge_decode_media(config, move r.payload)?
+            if p.last is .Some(old) && m.frame <= old { fail BridgeFault.Frame }
+            if config.timecode && m.timecode.is_none() { fail BridgeFault.Timecode }
+            p.last = .Some(m.frame)
+            .Media(move m)
+        },
+        .Stop => {
+            if p.phase is .Stopping | .Ended || !r.payload.is_empty() { fail BridgeFault.Order }
+            p.phase = .Stopping
+            .Stop
+        },
+        _ => fail BridgeFault.Order,
+    }
+}
+
+pub fn BridgePeer.describe(mut p: BridgePeer, caps: BridgeCaps) fails { BridgeFault } {
+    if p.phase != .Greeting || p.received != 1 { fail BridgeFault.Order }
+    if caps.key != p.key || caps.direction != p.direction { fail BridgeFault.Refused(.Identity) }
+    bridge_put(mut p.outbox, p.session, .Caps, bridge_encode_caps(caps)?)
+    p.caps = .Some(caps.clone())
+    p.phase = .Opening
+}
+
+/// Ends the session; the host learns why. Also for a device lost while running.
+pub fn BridgePeer.refuse(mut p: BridgePeer, why: BridgeRefusal) {
+    if p.phase == .Ended { return }
+    bridge_put(mut p.outbox, p.session, .Refused, [bridge_refusal_code(why)])
+    p.phase = .Ended
+}
+
+pub fn BridgePeer.opened(mut p: BridgePeer) fails { BridgeFault } {
+    let .Some(config) = p.config else { fail BridgeFault.Order }
+    if p.phase != .Opening { fail BridgeFault.Order }
+    bridge_put(mut p.outbox, p.session, .Opened, bridge_encode_config(config)?)
+    if p.direction == .Output { bridge_admit(mut p.reader, config) }
+    p.phase = .Running
+}
+
+/// Sends one captured frame. While an earlier one still waits for the pipe
+/// this frame is dropped; the host sees the gap in the numbers.
+pub fn BridgePeer.capture(mut p: BridgePeer, move m: BridgeMedia) -> BridgeOffer fails { BridgeFault } {
+    let .Some(config) = p.config else { fail BridgeFault.Order }
+    if p.phase != .Running || p.direction != .Capture { fail BridgeFault.Order }
+    if p.last is .Some(old) && m.frame <= old { fail BridgeFault.Frame }
+    if !p.outbox.is_empty() { return .Dropped }
+    p.last = .Some(m.frame)
+    let bytes = bridge_encode_media(config, move m)?
+    bridge_put(mut p.outbox, p.session, .Media, move bytes)
+    .Queued
+}
+
+pub fn BridgePeer.report(mut p: BridgePeer, status: BridgeStatus) fails { BridgeFault } {
+    if p.phase != .Running { fail BridgeFault.Order }
+    bridge_put(mut p.outbox, p.session, .Status, bridge_encode_status(status))
+}
+
+pub fn BridgePeer.stopped(mut p: BridgePeer) fails { BridgeFault } {
+    if p.phase != .Stopping { fail BridgeFault.Order }
+    bridge_put(mut p.outbox, p.session, .Stopped, [])
+    p.phase = .Ended
+}

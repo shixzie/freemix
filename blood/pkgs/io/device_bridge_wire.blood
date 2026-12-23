@@ -1,0 +1,499 @@
+namespace freemix.io
+
+// Records of the device bridge. All integers are little-endian.
+//
+//   0  "FMDB"       8  session u64, chosen by the host for one child
+//   4  version u16  16 sequence u64, per direction from 0 without gaps
+//   6  kind u8      24 payload length u32
+//   7  zero         28 zero u32
+//
+// Control payloads are at most 64 KiB. A media length is allowed only once a
+// configuration is agreed, and only the lengths it can have. The receiver
+// therefore checks every length before it reserves memory.
+//
+// Hello and Refused keep this layout in all versions, so that two ends with no
+// common version can still say so.
+
+pub const BRIDGE_HEADER_BYTES: u64 = 32
+pub const BRIDGE_CONTROL_BYTES: u64 = 65_536
+pub const BRIDGE_MEDIA_TAIL: u64 = 40
+
+@derive(Copy, Eq, Show)
+pub enum BridgeKind { Hello, Caps, Open, Opened, Refused, Media, Status, Stop, Stopped }
+
+priv fn bridge_kind_code(k: BridgeKind) -> u8 {
+    match k {
+        .Hello => 1, .Caps => 2, .Open => 3, .Opened => 4, .Refused => 5,
+        .Media => 6, .Status => 7, .Stop => 8, .Stopped => 9,
+    }
+}
+
+priv fn bridge_kind(code: u8) -> Option<BridgeKind> {
+    match code {
+        1 => .Some(.Hello), 2 => .Some(.Caps), 3 => .Some(.Open), 4 => .Some(.Opened), 5 => .Some(.Refused),
+        6 => .Some(.Media), 7 => .Some(.Status), 8 => .Some(.Stop), 9 => .Some(.Stopped), _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BridgeHeader {
+    pub kind: BridgeKind
+    pub version: u64
+    pub session: u64
+    pub sequence: u64
+    pub length: u64
+}
+
+@derive(Eq, Show)
+pub struct BridgeRecord {
+    pub header: BridgeHeader
+    pub payload: Vec<u8>
+}
+
+pub fn bridge_header(h: BridgeHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(BRIDGE_HEADER_BYTES)
+    out.push_bytes(b"FMDB")
+    out.push_u16_le(h.version.to_u16())
+    out.push(bridge_kind_code(h.kind))
+    out.push(0u8)
+    out.push_u64_le(h.session)
+    out.push_u64_le(h.sequence)
+    out.push_u32_le(h.length.to_u32())
+    out.push_u32_le(0u32)
+    out
+}
+
+pub fn bridge_parse_header(b: [u8]) -> BridgeHeader fails { BridgeFault } {
+    if b.len() != BRIDGE_HEADER_BYTES || b[0] != 'F' || b[1] != 'M' || b[2] != 'D' || b[3] != 'B' ||
+        b[7] != 0 || std.bytes.load_u32_le(b, 28) != 0 { fail BridgeFault.Header }
+    let .Some(kind) = bridge_kind(b[6]) else { fail BridgeFault.Kind }
+    BridgeHeader {
+        kind, version: b[4].to_u64() + b[5].to_u64() * 256, session: std.bytes.load_u64_le(b, 8),
+        sequence: std.bytes.load_u64_le(b, 16), length: std.bytes.load_u32_le(b, 24).to_u64(),
+    }
+}
+
+/// Reassembles records from arbitrary splits without reading past one. Read
+/// into `buffer[filled..]`, which is never empty, then report the count.
+pub struct BridgeReader {
+    pub buffer: Vec<u8> = Vec.zeroed_u8(32)
+    pub filled: u64 = 0
+    header: Option<BridgeHeader> = .None
+    least: u64 = 0
+    most: u64 = 0
+}
+
+/// Admits media records of exactly this configuration.
+priv fn bridge_admit(mut r: BridgeReader, c: BridgeConfig) {
+    let few = BRIDGE_RATE * c.mode.rate.den / c.mode.rate.num
+    r.least = bridge_picture_bytes(c) + BRIDGE_MEDIA_TAIL + few * c.channels * 4
+    r.most = r.least + c.channels * 4
+}
+
+pub fn BridgeReader.advance(mut r: BridgeReader, n: u64) -> Option<BridgeRecord> fails { BridgeFault } {
+    if n > r.buffer.len() - r.filled { fail BridgeFault.Size }
+    r.filled += n
+    if r.filled < r.buffer.len() { return .None }
+    if r.header is .None {
+        let h = bridge_parse_header(r.buffer)?
+        if h.kind == .Media {
+            if h.length < r.least || h.length > r.most || r.most == 0 { fail BridgeFault.Size }
+        } else if h.length > BRIDGE_CONTROL_BYTES { fail BridgeFault.Size }
+        r.header = .Some(h)
+        r.filled = 0
+        r.buffer = Vec.zeroed_u8(h.length)
+        if h.length > 0 { return .None }
+    }
+    let .Some(header) = r.header else { fail BridgeFault.Header }
+    let payload: Vec<u8> = Vec.zeroed_u8(BRIDGE_HEADER_BYTES)
+    std.mem.swap(mut payload, mut r.buffer)
+    r.header = .None
+    r.filled = 0
+    .Some(BridgeRecord { header, payload: move payload })
+}
+
+/// Bytes waiting for a pipe, in order. A picture is kept whole, not copied.
+pub struct BridgeOutbox {
+    chunks: Vec<Vec<u8>> = []
+    at: u64 = 0
+    sequence: u64 = 0
+}
+
+pub fn BridgeOutbox.is_empty(o: BridgeOutbox) -> bool { o.chunks.is_empty() }
+
+/// Offer this to the pipe, then report how much of it was taken.
+pub fn BridgeOutbox.next(o: BridgeOutbox) -> [u8] {
+    if o.chunks.is_empty() { return [] }
+    o.chunks[0][o.at..]
+}
+
+pub fn BridgeOutbox.sent(mut o: BridgeOutbox, n: u64) {
+    if o.chunks.is_empty() { return }
+    o.at = std.num.min<u64>(o.at + n, o.chunks[0].len())
+    if o.at == o.chunks[0].len() {
+        let _ = o.chunks.try_remove(0)
+        o.at = 0
+    }
+}
+
+priv fn bridge_put(mut o: BridgeOutbox, session: u64, kind: BridgeKind, move payload: Vec<u8>) {
+    let h = BridgeHeader { kind, version: BRIDGE_VERSION, session, sequence: o.sequence, length: payload.len() }
+    o.sequence += 1
+    o.chunks.push(bridge_header(h))
+    if !payload.is_empty() { o.chunks.push(move payload) }
+}
+
+// ---- Codes. A code is never reused for another meaning. ----
+
+priv fn bridge_pixel_code(p: freemix.types.PixelFormat) -> Option<u8> {
+    match p {
+        .Bgra8 => .Some(1), .Rgba8 => .Some(2), .Nv12 => .Some(3), .I420 => .Some(4), .P010 => .Some(5), _ => .None,
+    }
+}
+
+priv fn bridge_pixel(code: u64) -> freemix.types.PixelFormat fails { BridgeFault } {
+    match code {
+        1 => .Bgra8, 2 => .Rgba8, 3 => .Nv12, 4 => .I420, 5 => .P010, _ => fail BridgeFault.Encoding,
+    }
+}
+
+priv fn bridge_scan_code(s: freemix.types.ScanMode) -> u8 {
+    match s { .Progressive => 0, .InterlacedTff => 1, .InterlacedBff => 2 }
+}
+
+priv fn bridge_alpha_code(a: BridgeAlpha) -> u8 {
+    match a { .Opaque => 0, .Straight => 1, .Premultiplied => 2 }
+}
+
+priv fn bridge_alpha(code: u64) -> BridgeAlpha fails { BridgeFault } {
+    match code { 0 => .Opaque, 1 => .Straight, 2 => .Premultiplied, _ => fail BridgeFault.Encoding }
+}
+
+priv fn bridge_reference_code(r: BridgeReference) -> u8 {
+    match r { .Internal => 0, .External => 1 }
+}
+
+priv fn bridge_reference(code: u64) -> BridgeReference fails { BridgeFault } {
+    match code { 0 => .Internal, 1 => .External, _ => fail BridgeFault.Encoding }
+}
+
+priv fn bridge_direction_code(d: BridgeDirection) -> u8 {
+    match d { .Capture => 0, .Output => 1 }
+}
+
+priv fn bridge_direction(code: u64) -> BridgeDirection fails { BridgeFault } {
+    match code { 0 => .Capture, 1 => .Output, _ => fail BridgeFault.Encoding }
+}
+
+priv fn bridge_refusal_code(r: BridgeRefusal) -> u8 {
+    match r {
+        .Version => 1, .Direction => 2, .Identity => 3, .Mode => 4, .Pixel => 5, .Channels => 6, .Reference => 7,
+        .Alpha => 8, .Timecode => 9, .Queue => 10, .Busy => 11, .Permission => 12, .Driver => 13, .Missing => 14,
+        .Signal => 15, .Device => 16,
+    }
+}
+
+priv fn bridge_refusal(code: u64) -> BridgeRefusal fails { BridgeFault } {
+    match code {
+        1 => .Version, 2 => .Direction, 3 => .Identity, 4 => .Mode, 5 => .Pixel, 6 => .Channels, 7 => .Reference,
+        8 => .Alpha, 9 => .Timecode, 10 => .Queue, 11 => .Busy, 12 => .Permission, 13 => .Driver, 14 => .Missing,
+        15 => .Signal, 16 => .Device, _ => fail BridgeFault.Encoding,
+    }
+}
+
+/// Later versions may append fields here.
+priv fn bridge_decode_refusal(payload: [u8]) -> BridgeRefusal fails { BridgeFault } {
+    if payload.is_empty() { fail BridgeFault.Encoding }
+    bridge_refusal(payload[0].to_u64())?
+}
+
+// ---- Payload fields ----
+
+/// Reads fields in order; every read is checked, and `done` refuses extras.
+priv struct BridgeFields {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn BridgeFields.number(mut f: BridgeFields, width: u64) -> u64 fails { BridgeFault } {
+    if width > f.data.len() - f.at { fail BridgeFault.Encoding }
+    let value = 0u64
+    for i in 0..width { value = value | (f.data[f.at + i].to_u64() << (8 * i)) }
+    f.at += width
+    value
+}
+
+priv fn BridgeFields.flag(mut f: BridgeFields) -> bool fails { BridgeFault } {
+    let n = f.number(1)?
+    if n > 1 { fail BridgeFault.Encoding }
+    n == 1
+}
+
+priv fn BridgeFields.text(mut f: BridgeFields) -> str fails { BridgeFault } {
+    let n = f.number(2)?
+    if n > BRIDGE_MAX_TEXT || n > f.data.len() - f.at { fail BridgeFault.Text }
+    let s = std.text.from_utf8_slice(f.data[f.at..f.at + n]) catch { _ => fail BridgeFault.Text }
+    f.at += n
+    if !bridge_text_ok(s) { fail BridgeFault.Text }
+    s
+}
+
+priv fn BridgeFields.done(f: BridgeFields) fails { BridgeFault } {
+    if f.at != f.data.len() { fail BridgeFault.Encoding }
+}
+
+priv fn bridge_text_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > BRIDGE_MAX_TEXT { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn bridge_put_text(mut out: Vec<u8>, s: str) fails { BridgeFault } {
+    if !bridge_text_ok(s) { fail BridgeFault.Text }
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn bridge_put_mode(mut out: Vec<u8>, m: BridgeMode) {
+    out.push_u16_le(m.width.to_u16())
+    out.push_u16_le(m.height.to_u16())
+    out.push_u32_le(m.rate.num.to_u32())
+    out.push_u32_le(m.rate.den.to_u32())
+    out.push(bridge_scan_code(m.scan))
+}
+
+priv fn bridge_take_mode(mut f: BridgeFields) -> BridgeMode fails { BridgeFault } {
+    let m = BridgeMode {
+        width: f.number(2)?, height: f.number(2)?,
+        rate: freemix.types.FrameRate { num: f.number(4)?, den: f.number(4)? },
+        scan: match f.number(1)? {
+            0 => .Progressive, 1 => .InterlacedTff, 2 => .InterlacedBff, _ => fail BridgeFault.Encoding,
+        },
+    }
+    if !bridge_mode_ok(m) { fail BridgeFault.Encoding }
+    m
+}
+
+// ---- Payloads ----
+
+@derive(Eq, Show)
+pub struct BridgeHello {
+    /// The host speaks every version in this range.
+    pub least: u64 = 1
+    pub most: u64 = 1
+    pub direction: BridgeDirection
+    pub key: str
+}
+
+pub fn bridge_encode_hello(h: BridgeHello) -> Vec<u8> fails { BridgeFault } {
+    let out: Vec<u8> = []
+    out.push_u16_le(h.least.to_u16())
+    out.push_u16_le(h.most.to_u16())
+    out.push(bridge_direction_code(h.direction))
+    bridge_put_text(mut out, h.key)?
+    out
+}
+
+pub fn bridge_decode_hello(move payload: Vec<u8>) -> BridgeHello fails { BridgeFault } {
+    let f = BridgeFields { data: move payload }
+    let h = BridgeHello { least: f.number(2)?, most: f.number(2)?, direction: bridge_direction(f.number(1)?)?, key: f.text()? }
+    // Later versions may append fields here.
+    if h.least == 0 || h.least > h.most { fail BridgeFault.Encoding }
+    h
+}
+
+pub fn bridge_encode_caps(c: BridgeCaps) -> Vec<u8> fails { BridgeFault } {
+    if c.modes.is_empty() || c.modes.len() > BRIDGE_MAX_MODES || c.pixels.is_empty() || c.pixels.len() > 16 ||
+        c.channels.len() > BRIDGE_MAX_CHANNELS || c.references.is_empty() || c.references.len() > 2 ||
+        c.alphas.is_empty() || c.alphas.len() > 3 || c.queue == 0 || c.queue > BRIDGE_MAX_QUEUE { fail BridgeFault.Config }
+    let out: Vec<u8> = []
+    out.push(bridge_direction_code(c.direction))
+    bridge_put_text(mut out, c.key)?
+    bridge_put_text(mut out, c.adapter)?
+    bridge_put_text(mut out, c.model)?
+    out.push_u16_le(c.modes.len().to_u16())
+    for m in c.modes {
+        if !bridge_mode_ok(m) { fail BridgeFault.Config }
+        bridge_put_mode(mut out, m)
+    }
+    out.push(c.pixels.len().to_u8())
+    for p in c.pixels {
+        let .Some(code) = bridge_pixel_code(p) else { fail BridgeFault.Config }
+        out.push(code)
+    }
+    out.push(c.channels.len().to_u8())
+    for n in c.channels {
+        if n == 0 || n > BRIDGE_MAX_CHANNELS { fail BridgeFault.Config }
+        out.push(n.to_u8())
+    }
+    out.push(c.references.len().to_u8())
+    for r in c.references { out.push(bridge_reference_code(r)) }
+    out.push(c.alphas.len().to_u8())
+    for a in c.alphas { out.push(bridge_alpha_code(a)) }
+    out.push(if c.timecode { 1u8 } else { 0u8 })
+    out.push(c.queue.to_u8())
+    out
+}
+
+pub fn bridge_decode_caps(move payload: Vec<u8>) -> BridgeCaps fails { BridgeFault } {
+    let f = BridgeFields { data: move payload }
+    let direction = bridge_direction(f.number(1)?)?
+    let key = f.text()?
+    let adapter = f.text()?
+    let model = f.text()?
+    let n = f.number(2)?
+    if n == 0 || n > BRIDGE_MAX_MODES { fail BridgeFault.Encoding }
+    let modes: Vec<BridgeMode> = []
+    for _ in 0..n { modes.push(bridge_take_mode(mut f)?) }
+    let pixels: Vec<freemix.types.PixelFormat> = []
+    for _ in 0..f.number(1)? { pixels.push(bridge_pixel(f.number(1)?)?) }
+    let channels: Vec<u64> = []
+    for _ in 0..f.number(1)? {
+        let count = f.number(1)?
+        if count == 0 || count > BRIDGE_MAX_CHANNELS { fail BridgeFault.Encoding }
+        channels.push(count)
+    }
+    let references: Vec<BridgeReference> = []
+    for _ in 0..f.number(1)? { references.push(bridge_reference(f.number(1)?)?) }
+    let alphas: Vec<BridgeAlpha> = []
+    for _ in 0..f.number(1)? { alphas.push(bridge_alpha(f.number(1)?)?) }
+    let timecode = f.flag()?
+    let queue = f.number(1)?
+    f.done()?
+    if queue == 0 || queue > BRIDGE_MAX_QUEUE { fail BridgeFault.Encoding }
+    BridgeCaps {
+        direction, key: move key, adapter: move adapter, model: move model, modes: move modes, pixels: move pixels,
+        channels: move channels, references: move references, alphas: move alphas, timecode, queue,
+    }
+}
+
+/// Open and Opened share this encoding, so an echo can be compared exactly.
+pub fn bridge_encode_config(c: BridgeConfig) -> Vec<u8> fails { BridgeFault } {
+    bridge_check(c)?
+    let out: Vec<u8> = []
+    bridge_put_mode(mut out, c.mode)
+    out.push(bridge_pixel_code(c.pixel) ?? 0)
+    out.push(c.channels.to_u8())
+    out.push(bridge_reference_code(c.reference))
+    out.push(bridge_alpha_code(c.alpha))
+    out.push(if c.timecode { 1u8 } else { 0u8 })
+    out.push(c.queue.to_u8())
+    out
+}
+
+pub fn bridge_decode_config(move payload: Vec<u8>) -> BridgeConfig fails { BridgeFault } {
+    let f = BridgeFields { data: move payload }
+    let c = BridgeConfig {
+        mode: bridge_take_mode(mut f)?, pixel: bridge_pixel(f.number(1)?)?, channels: f.number(1)?,
+        reference: bridge_reference(f.number(1)?)?, alpha: bridge_alpha(f.number(1)?)?, timecode: f.flag()?,
+        queue: f.number(1)?,
+    }
+    f.done()?
+    bridge_check(c)?
+    c
+}
+
+@derive(Copy, Eq, Show)
+pub struct BridgeStatus {
+    /// Capture: a usable picture arrives. Output: the connector is driven.
+    pub signal: bool
+    pub lock: BridgeLock = .Unknown
+    /// Output: this frame and all before it have left the device's queue.
+    pub completed: Option<u64> = .None
+    /// Totals since Opened. Dropped counts frames the device never showed, or
+    /// received and could not deliver.
+    pub presented: u64 = 0
+    pub dropped: u64 = 0
+}
+
+pub fn bridge_encode_status(s: BridgeStatus) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(if s.signal { 1u8 } else { 0u8 })
+    out.push(match s.lock { .Unknown => 0u8, .FreeRunning => 1, .Unlocked => 2, .Locked => 3 })
+    out.push(if s.completed.is_some() { 1u8 } else { 0u8 })
+    out.push_u64_le(s.completed ?? 0)
+    out.push_u64_le(s.presented)
+    out.push_u64_le(s.dropped)
+    out
+}
+
+pub fn bridge_decode_status(move payload: Vec<u8>) -> BridgeStatus fails { BridgeFault } {
+    let f = BridgeFields { data: move payload }
+    let signal = f.flag()?
+    let lock: BridgeLock = match f.number(1)? {
+        0 => .Unknown, 1 => .FreeRunning, 2 => .Unlocked, 3 => .Locked, _ => fail BridgeFault.Encoding,
+    }
+    let known = f.flag()?
+    let completed = f.number(8)?
+    if !known && completed != 0 { fail BridgeFault.Encoding }
+    let s = BridgeStatus {
+        signal, lock, completed: if known { .Some(completed) } else { .None }, presented: f.number(8)?, dropped: f.number(8)?,
+    }
+    f.done()?
+    s
+}
+
+/// One frame with the sound that belongs to it, never one without the other.
+/// Frame numbers may skip but never repeat or go back.
+@derive(Eq, Show)
+pub struct BridgeMedia {
+    pub frame: u64
+    pub picture: Vec<u8>
+    /// Interleaved, exactly `bridge_samples` long. Empty when no channels are agreed.
+    pub sound: Vec<f32> = []
+    pub timecode: Option<freemix.types.Timecode> = .None
+}
+
+/// Picture, sound, then a fixed tail: the picture's storage is reused.
+pub fn bridge_encode_media(c: BridgeConfig, move m: BridgeMedia) -> Vec<u8> fails { BridgeFault } {
+    let (first, count) = bridge_samples(c.mode.rate, m.frame)?
+    if m.picture.len() != bridge_picture_bytes(c) { fail BridgeFault.Size }
+    if m.sound.len() != count * c.channels { fail BridgeFault.Audio }
+    if m.timecode is .Some(t) {
+        if !c.timecode || !bridge_timecode_ok(t, c.mode.rate) { fail BridgeFault.Timecode }
+    }
+    let out: Vec<u8> = []
+    std.mem.swap(mut out, mut m.picture)
+    for v in m.sound {
+        if !(v >= -1024.0 && v <= 1024.0) { fail BridgeFault.Audio }
+        out.push_u32_le(v.to_bits())
+    }
+    out.push_u64_le(m.frame)
+    out.push_u64_le(first)
+    out.push_u32_le(if c.channels == 0 { 0u32 } else { count.to_u32() })
+    out.push(c.channels.to_u8())
+    if m.timecode is .Some(t) {
+        out.push_bytes([1u8, t.hours, t.minutes, t.seconds, t.frames, if t.drop_frame { 1u8 } else { 0u8 }])
+    } else { out.push_bytes([0u8; 6]) }
+    out.push_bytes([0u8; 13])
+    out
+}
+
+pub fn bridge_decode_media(c: BridgeConfig, move payload: Vec<u8>) -> BridgeMedia fails { BridgeFault } {
+    let size = bridge_picture_bytes(c)
+    if payload.len() < size + BRIDGE_MEDIA_TAIL { fail BridgeFault.Size }
+    let body = payload.len() - BRIDGE_MEDIA_TAIL
+    let f = BridgeFields { data: payload[body..].to_vec() }
+    let frame = f.number(8)?
+    let (first, count) = bridge_samples(c.mode.rate, frame)?
+    let start = f.number(8)?
+    let stated = f.number(4)?
+    let channels = f.number(1)?
+    if start != first || channels != c.channels || stated != (if channels == 0 { 0 } else { count }) ||
+        body != size + stated * channels * 4 { fail BridgeFault.Audio }
+    let marked = f.flag()?
+    let t = freemix.types.Timecode {
+        hours: f.number(1)?.to_u8(), minutes: f.number(1)?.to_u8(), seconds: f.number(1)?.to_u8(),
+        frames: f.number(1)?.to_u8(), drop_frame: f.flag()?,
+    }
+    if marked && (!c.timecode || !bridge_timecode_ok(t, c.mode.rate)) { fail BridgeFault.Timecode }
+    for i in body + 27..payload.len() { if payload[i] != 0 { fail BridgeFault.Encoding } }
+    let sound: Vec<f32> = Vec.with_capacity(stated * channels)
+    for i in 0..stated * channels {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(payload, size + i * 4))
+        if !(v >= -1024.0 && v <= 1024.0) { fail BridgeFault.Audio }
+        sound.push(v)
+    }
+    payload.truncate(size)
+    BridgeMedia { frame, picture: move payload, sound: move sound, timecode: if marked { .Some(t) } else { .None } }
+}
