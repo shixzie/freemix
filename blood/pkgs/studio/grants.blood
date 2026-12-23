@@ -1,0 +1,125 @@
+namespace freemix.studio
+
+// Device, file and network access that an operator grants to a supervised
+// daemon. Nothing is implied: an option reaches the daemon only if it was
+// typed. Credentials travel in the child's environment, never in its arguments.
+
+@derive(Eq, Show)
+pub struct StudioGrantError { pub message: str }
+
+@derive(Eq, Show)
+pub struct StudioDaemonGrants {
+    /// Daemon arguments, in the order given.
+    pub args: Vec<str> = []
+    pub native_media: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum GrantKind { Switch, Path, Movie, Id, Listen, Loopback, Number(u64, u64) }
+
+priv fn grant_kind(option: str) -> Option<GrantKind> {
+    match option {
+        "--record-wav" | "--record-on-start" | "--videotoolbox" => .Some(.Switch),
+        "--record-program" | "--record-program-2" => .Some(.Movie),
+        "--record-fallback-dir" | "--web-state-dir" => .Some(.Path),
+        "--record-output" | "--record-output-2" | "--allow-stream" | "--allow-capture" | "--allow-network-input" => .Some(.Id),
+        "--live-lan-listen" => .Some(.Listen),
+        "--hls-listen" => .Some(.Loopback),
+        "--record-segment-seconds" | "--record-segment-seconds-2" => .Some(.Number(1, 86_400)),
+        "--record-bitrate-kbps" | "--record-bitrate-kbps-2" => .Some(.Number(1_000, 100_000)),
+        "--record-audio-bitrate-kbps" | "--record-audio-bitrate-kbps-2" => .Some(.Number(8, 1_024)),
+        _ => .None,
+    }
+}
+
+priv fn grant_repeats(option: str) -> bool { option.starts_with("--allow-") }
+
+pub fn StudioDaemonGrants.has(grants: StudioDaemonGrants, option: str) -> bool { grants.args.contains(option) }
+
+pub fn StudioDaemonGrants.is_empty(grants: StudioDaemonGrants) -> bool { grants.args.is_empty() && !grants.native_media }
+
+/// Takes the grant at `args[at]` and returns the index after it, or None if
+/// that argument is not a daemon grant.
+pub fn StudioDaemonGrants.take(mut grants: StudioDaemonGrants, args: Vec<str>, at: u64) -> Option<u64> fails { StudioGrantError } {
+    let option = args[at].clone()
+    if option == "--native-media" {
+        grants.native_media = true
+        return .Some(at + 1)
+    }
+    let .Some(kind) = grant_kind(option) else { return .None }
+    if grants.has(option) && !grant_repeats(option) {
+        fail StudioGrantError { message: "option ${option} was provided more than once" }
+    }
+    // Pairing storage is the only grant that a simulated daemon can use.
+    if option != "--web-state-dir" { grants.native_media = true }
+    if kind == .Switch {
+        grants.args.push(option)
+        return .Some(at + 1)
+    }
+    if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+        fail StudioGrantError { message: "missing value for ${option}" }
+    }
+    let value = args[at + 1].clone()
+    let number = std.num.parse_u64(value) ?? 0
+    let problem = match kind {
+        .Id => if number == 0 { "a positive ID" } else { "" },
+        .Number(low, high) => if number < low || number > high { "a number from ${low} to ${high}" } else { "" },
+        .Movie => if value.ends_with("/") { "a movie file path" } else { "" },
+        .Listen | .Loopback => {
+            let address = StudioSocketAddr.parse_or_none(value)
+            let ok = match address {
+                .Some(a) => a.has_nonzero_port() && (kind == .Listen || a.is_loopback()),
+                .None => false,
+            }
+            if ok { "" } else if kind == .Listen { "a numeric ADDRESS:PORT" } else { "127.0.0.1:PORT" }
+        }
+        _ => "",
+    }
+    if problem.len() > 0 { fail StudioGrantError { message: "${option} requires ${problem}" } }
+    grants.args.push(option)
+    grants.args.push(value)
+    .Some(at + 2)
+}
+
+pub fn StudioDaemonGrants.validate(grants: StudioDaemonGrants) fails { StudioGrantError } {
+    for slot in ["", "-2"] {
+        if grants.has("--record-program${slot}") { continue }
+        for option in ["--record-output", "--record-segment-seconds", "--record-bitrate-kbps", "--record-audio-bitrate-kbps"] {
+            if grants.has("${option}${slot}") {
+                fail StudioGrantError { message: "${option}${slot} requires --record-program${slot}" }
+            }
+        }
+    }
+    let records = grants.has("--record-program") || grants.has("--record-program-2")
+    for option in ["--record-wav", "--record-on-start", "--record-fallback-dir"] {
+        if grants.has(option) && !records { fail StudioGrantError { message: "${option} requires --record-program" } }
+    }
+}
+
+/// The supervised daemon's complete argument list. It holds no credential.
+pub fn studio_daemon_argv(project: str, http_port: u16, control_port: u16, grants: StudioDaemonGrants) -> Vec<str> {
+    // Pairing storage belongs to the web gateway, which --port does not start.
+    let web = grants.has("--web-state-dir")
+    let out = ["serve", project.clone(), "--headless", if web { "--web-listen" } else { "--port" },
+        if web { "127.0.0.1:${http_port}" } else { "${http_port}" }, "--control-listen", "127.0.0.1:${control_port}",
+        if grants.native_media { "--native-media" } else { "--sim" }].to_vec()
+    for arg in grants.args { out.push(arg.clone()) }
+    out
+}
+
+/// Fresh credentials for one supervised daemon. Not `Show`.
+pub struct StudioDaemonKeys {
+    pub operator: str
+    pub viewer: str
+    pub admin: str
+}
+
+/// `KEY=VALUE` entries for the child: the inherited ones with every Studio
+/// credential replaced by this launch's keys.
+pub fn studio_daemon_env(inherited: Vec<(str, str)>, keys: StudioDaemonKeys) -> Vec<str> {
+    let out = ["FREEMIX_OPERATOR_TOKEN=${keys.operator}", "FREEMIX_VIEWER_TOKEN=${keys.viewer}", "FREEMIX_ADMIN_TOKEN=${keys.admin}"].to_vec()
+    for entry in inherited {
+        if !(entry.0.starts_with("FREEMIX_") && entry.0.ends_with("_TOKEN")) { out.push("${entry.0}=${entry.1}") }
+    }
+    out
+}

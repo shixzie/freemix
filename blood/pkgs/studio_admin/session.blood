@@ -1,0 +1,444 @@
+namespace freemix.studio_admin
+
+// One long-lived control session for the outputs console and window. It feeds
+// the shared Studio reducer from the daemon's records and sends one command at
+// a time. It never repeats a command whose outcome is unknown.
+
+priv const ANSWER_MS: u64 = 5_000
+priv const SILENCE_MS: u64 = 16_000
+priv const RESYNC_GAP_MS: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub enum OutputTone { Quiet, Good, Warn, Bad }
+
+/// A command from the outputs surface. `base` is the LiveLAN configuration the
+/// operator started editing from: the edit is refused if it changed since.
+@derive(Eq, Show)
+pub enum OutputAction {
+    Record { slot: u8, on: bool }
+    Stream { target: u64, on: bool }
+    LiveLan { settings: freemix.protocol.LiveLanSettings, base: freemix.protocol.LiveLanEntry }
+    Undo
+    Redo
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Idle, Greeting, Live }
+
+@derive(Eq)
+priv struct Sent { id: str, label: str, at: u64 }
+
+pub struct OutputSession {
+    model: freemix.ui.StudioModel
+    phase: Phase = .Idle
+    role: str = ""
+    note: str = ""
+    tone: OutputTone = .Quiet
+    link: str = ""
+    denied: bool = false
+    nonce: str
+    // The TCP transport keeps every sent line for inspection. A live session
+    // drops them at once, because they include the credential and PINs.
+    scrub: bool = true
+    retry_at: u64 = 0
+    attempts: u64 = 0
+    heard_at: u64 = 0
+    began_at: u64 = 0
+    synced_at: u64 = 0
+    resync: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    sent: Option<Sent> = .None
+    accepted: u64 = 0
+}
+
+/// `nonce` must be unique per process: the daemon answers a repeated
+/// idempotency key with the earlier receipt and does not run the command.
+pub fn OutputSession.new(nonce: str) -> OutputSession {
+    OutputSession { model: freemix.ui.StudioModel.new(), nonce: nonce.clone() }
+}
+
+@derive(Eq, Show)
+pub struct RecorderRow {
+    pub slot: u8
+    pub desired: bool
+    pub sample: Option<freemix.protocol.RecorderStatusSample> = .None
+}
+
+@derive(Eq, Show)
+pub struct StreamRow {
+    pub target: u64
+    pub name: str
+    pub desired: bool
+    pub sample: Option<freemix.protocol.StreamStatusSample> = .None
+}
+
+@derive(Eq, Show)
+pub struct OutputChoice { pub id: u64, pub name: str }
+
+/// Everything an outputs surface shows. It carries no credential, PIN or
+/// stream endpoint. A `*_refusal` says why a group of controls is unavailable.
+@derive(Eq, Show)
+pub struct OutputView {
+    pub online: bool = false
+    pub link: str = "Connecting"
+    pub role: str = ""
+    pub show: str = ""
+    pub revision: u64 = 0
+    pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {}
+    pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None
+    pub outputs: Vec<OutputChoice> = []
+    pub recorders: Vec<RecorderRow> = []
+    pub streams: Vec<StreamRow> = []
+    pub run_refusal: Option<str> = .None
+    pub edit_refusal: Option<str> = .None
+    pub undo_refusal: Option<str> = .None
+    pub redo_refusal: Option<str> = .None
+    pub busy: bool = false
+    pub note: str = ""
+    pub tone: OutputTone = .Quiet
+}
+
+/// No command awaits an answer and the model includes every accepted one.
+pub fn OutputSession.settled(s: OutputSession) -> bool {
+    s.phase == .Live && s.sent is .None && !s.resync && s.model.revision >= s.accepted
+}
+
+/// The show this session is synchronized with, or None before the first snapshot.
+pub fn OutputSession.project(s: OutputSession) -> Option<u64> {
+    if s.phase != .Live { return .None }
+    match s.server { .Some(server) => .Some(std.num.parse_u64(server.project_id) ?? 1), .None => .None }
+}
+
+/// Whether the daemon refused this credential or Studio version.
+pub fn OutputSession.refused(s: OutputSession) -> bool { s.phase == .Idle && s.denied }
+
+pub fn OutputSession.view(s: OutputSession) -> OutputView {
+    let m = s.model
+    let online = m.connection == .Ready && m.has_view
+    let gate = freemix.ui.studio_gate(m)
+    let run: Option<str> = match gate.control_refusal(.Transition) {
+        .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
+        .None => .None,
+    }
+    let edit: Option<str> = match gate.control_refusal(.EditProject) {
+        .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
+        .None => if m.edit_locks_project { .Some(freemix.ui.PROJECT_LOCKED_REASON.clone()) } else { .None },
+    }
+    let history = freemix.ui.studio_edit_history_availability(m)
+    let recorders: Vec<RecorderRow> = []
+    for row in m.recordings { recorders.push(RecorderRow { slot: row.slot, desired: row.desired_active }) }
+    if m.recorder_status is .Some(status) {
+        for sample in status.samples {
+            let known = false
+            for row in mut recorders {
+                if row.slot == sample.recorder.value {
+                    row.sample = .Some(sample.clone())
+                    known = true
+                }
+            }
+            if !known { recorders.push(RecorderRow { slot: sample.recorder.value, desired: false, sample: .Some(sample.clone()) }) }
+        }
+    }
+    let streams: Vec<StreamRow> = []
+    for row in m.streams { streams.push(StreamRow { target: row.target, name: row.name.clone(), desired: row.desired_running }) }
+    if m.stream_status is .Some(status) {
+        for sample in status.samples {
+            for row in mut streams { if row.target == sample.target.value { row.sample = .Some(sample.clone()) } }
+        }
+    }
+    OutputView {
+        online, link: s.link.clone(), role: s.role.clone(), show: m.show_name.clone(), revision: m.revision,
+        live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
+        outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
+        recorders, streams, run_refusal: run, edit_refusal: edit,
+        undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
+        redo_refusal: if history.redo.expected_edit is .Some(_) { .None } else { .Some(history.redo.reason.clone()) },
+        busy: s.sent is .Some(_), note: s.note.clone(), tone: s.tone,
+    }
+}
+
+priv fn say(mut s: OutputSession, tone: OutputTone, text: str) {
+    s.tone = tone
+    s.note = text.clone()
+}
+
+priv fn deliver(mut s: OutputSession, line: str) -> bool needs { freemix.client.ClientTransport } {
+    let ok = (try freemix.client.ClientTransport.send_line(line)).is_ok()
+    while s.scrub && freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    ok
+}
+
+priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = false) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.close()
+    if s.sent is .Some(sent) {
+        let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
+        say(mut s, .Bad, text)
+    }
+    s.sent = .None
+    s.phase = .Idle
+    s.denied = slow
+    s.resync = false
+    s.accepted = 0
+    s.link = reason.clone()
+    s.role = ""
+    s.attempts += 1
+    s.retry_at = now_ms + if slow || s.attempts > 4 { 5_000 } else { 250 * (1u64 << s.attempts.to_u32()) }
+    s.model = freemix.ui.update(s.model, .ConnectionChanged { status: .Disconnected, reconnect: .None, error: .None }).model
+}
+
+priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.phase = .Greeting
+    s.began_at = now_ms
+    s.heard_at = now_ms
+    if (try freemix.client.ClientTransport.connect(target.addr.text())).is_err() {
+        offline(mut s, "the daemon's control port is unreachable", now_ms)
+        return
+    }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => return offline(mut s, "invalid handshake", now_ms, true) }
+    if !deliver(mut s, "Bearer ${target.token}\n") || !deliver(mut s, hello) {
+        offline(mut s, "the control connection was lost", now_ms)
+    }
+}
+
+// Advances the session without blocking. Call it every few milliseconds.
+pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase == .Idle {
+        if now_ms < s.retry_at { return }
+        greet(mut s, target, now_ms)
+    }
+    for _ in 0..256 {
+        if s.phase == .Idle { return }
+        let line = freemix.client.ClientTransport.poll() catch {
+            _ => return offline(mut s, "the control connection was lost", now_ms)
+        }
+        if line is .Some(text) {
+            s.heard_at = now_ms
+            accept(mut s, text, now_ms)
+            continue
+        }
+        if !freemix.client.ClientTransport.is_connected() {
+            // The daemon closes a session with a bad credential without a reply.
+            if s.phase == .Greeting && s.model.revision == 0 {
+                return offline(mut s, "the daemon refused the credential", now_ms, true)
+            }
+            return offline(mut s, "the daemon closed the control session", now_ms)
+        }
+        break
+    }
+    if s.sent is .Some(sent) && now_ms >= sent.at + ANSWER_MS {
+        return offline(mut s, "the daemon did not answer in time", now_ms)
+    }
+    if now_ms >= s.heard_at + SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + ANSWER_MS) {
+        return offline(mut s, "the daemon stopped responding", now_ms)
+    }
+    if s.resync && s.phase == .Live && s.sent is .None && now_ms >= s.synced_at + RESYNC_GAP_MS {
+        // Batches carry no edit history. A new handshake returns a snapshot.
+        freemix.client.ClientTransport.close()
+        greet(mut s, target, now_ms)
+    }
+}
+
+pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
+    freemix.client.ClientTransport.close()
+    s.phase = .Idle
+}
+
+priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let frame = freemix.client.decode_inbound_line(line) catch {
+        _ => {
+            s.resync = true
+            return
+        }
+    }
+    match move frame {
+        .CommandResult(result) => receipt(mut s, result),
+        .Server(message) => match move message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    return offline(mut s, "the daemon rejected this Studio version", now_ms, true)
+                }
+                s.server = .Some(response.server.clone())
+                s.role = response.granted_role.token()
+                let revision = s.model.revision
+                s.model = freemix.ui.apply_server_message(s.model, .HandshakeResponse(response), now_ms).model
+                s.model.revision = revision
+            }
+            .Snapshot(snapshot) => install(mut s, snapshot, now_ms),
+            .DurableEventBatch(batch) => commit(mut s, batch, now_ms),
+            .Heartbeat(beat) => {
+                let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
+                    freemix.protocol.HeartbeatAcknowledgementMessage {
+                        server: beat.server.clone(), heartbeat_sequence: beat.sequence, received_at_ms: now_ms,
+                    })) catch { _ => return }
+                if !deliver(mut s, answer) { offline(mut s, "the control connection was lost", now_ms) }
+            }
+            .Error(_) => if s.phase == .Greeting { offline(mut s, "the daemon refused the control session", now_ms, true) },
+            .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
+            .StreamStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .StreamStatus(status), now_ms).model,
+            .RecorderStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .RecorderStatus(status), now_ms).model,
+            _ => (),
+        },
+    }
+}
+
+priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+    let known = match s.server { .Some(server) => server.engine_identity() == snapshot.engine, .None => false }
+    if !known { return offline(mut s, "the daemon sent a snapshot of another show", now_ms, true) }
+    let old = s.model.clone()
+    let same = old.has_view && old.engine == .Some(snapshot.engine.clone())
+    let m = freemix.ui.apply_server_message(s.model, .Snapshot(snapshot.clone()), now_ms).model
+    m = freemix.ui.update(m, .ConnectionChanged { status: .Ready, reconnect: .None, error: .None }).model
+    // This surface does not switch, and batches do not report realized buses.
+    // Without this, one take would block the output controls until a resync.
+    m.realized_program = m.program
+    m.realized_preview = m.preview
+    m.desired_manual_transition = .Inactive
+    m.realized_manual_transition = .Inactive
+    if same {
+        // The same daemon: keep its last report until the next one, about a second later.
+        m.stream_status = old.stream_status.clone()
+        m.recorder_status = old.recorder_status.clone()
+        if m.live_lan == old.live_lan { m.live_lan_status = old.live_lan_status.clone() }
+    }
+    s.model = move m
+    s.phase = .Live
+    s.resync = false
+    s.synced_at = now_ms
+    s.attempts = 0
+    s.link = ""
+}
+
+// Changes only an operation in progress. Undo history is not affected.
+priv fn is_live_event(kind: str) -> bool {
+    match kind {
+        "switcher_event" | "desired_switcher" | "overlay_changed" | "input_audio_changed" | "strip_changed"
+            | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
+            | "replay_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "title_taken" | "title_off_air"
+            | "title_playback_changed" | "outcome" => true,
+        _ => false,
+    }
+}
+
+priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, now_ms: u64) {
+    if s.phase != .Live { return }
+    let revision = batch.cursor.revision
+    if s.server != .Some(batch.cursor.server.clone()) || (try batch.validate()).is_err()
+        || revision != s.model.revision + 1 {
+        s.resync = true
+        return
+    }
+    for event in batch.events {
+        if is_live_event(event.event_type) { continue }
+        if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
+            let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. }
+            if live || payload is .LiveLanChanged { .. } {
+                s.model = freemix.ui.apply_server_message(s.model, .Event(freemix.protocol.EventMessage {
+                    cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
+                    payload, edit_history: s.model.edit_history,
+                }), now_ms).model
+            }
+            if live { continue }
+        }
+        s.resync = true
+    }
+    let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(s.model.tracker, revision)
+    s.model.tracker = move tracker
+    s.model.revision = revision
+}
+
+priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
+    let .Some(sent) = s.sent else { return }
+    if freemix.client.command_result_id(result) != sent.id { return }
+    let local = sent.id[s.nonce.len() + 1..].clone()
+    let label = sent.label.clone()
+    s.sent = .None
+    match result {
+        .Accepted { revision, scheduled_frame, .. } => {
+            s.accepted = revision
+            s.model = freemix.ui.update(s.model, .CommandResult(.Accepted { id: local, revision, scheduled_frame })).model
+            say(mut s, .Good, "${label}: accepted at revision ${revision}")
+        }
+        .Rejected { code, message, fields, current_revision, retryable, reason, .. } => {
+            s.model = freemix.ui.update(s.model, .CommandResult(.Rejected {
+                id: local, code: code.clone(), message: message.clone(), fields: fields.clone(), current_revision, retryable, reason,
+            })).model
+            // The reducer showed the requested state. Restore the daemon's.
+            s.resync = true
+            let why = if code == "revision_conflict" { "the show changed; check it and try again" } else { message.clone() }
+            say(mut s, .Warn, "${label}: refused, ${why}")
+        }
+    }
+}
+
+priv fn label_of(action: OutputAction) -> str {
+    match action {
+        .Record { slot, on } => if on { "Start recorder ${slot}" } else { "Stop recorder ${slot}" },
+        .Stream { target, on } => if on { "Start stream ${target}" } else { "Stop stream ${target}" },
+        .LiveLan { .. } => "LiveLAN settings",
+        .Undo => "Undo",
+        .Redo => "Redo",
+    }
+}
+
+/// Validates `action` through the Studio reducer and sends it. Returns whether
+/// it was sent; the note says why not.
+pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    let label = label_of(action)
+    if s.sent is .Some(sent) {
+        let text = "${label}: not sent, still waiting for ${sent.label}"
+        say(mut s, .Warn, text)
+        return false
+    }
+    if s.model.connection == .Ready && s.phase != .Live || s.model.revision < s.accepted {
+        say(mut s, .Warn, "${label}: not sent, the show is refreshing; try again")
+        return false
+    }
+    if (action is .Undo || action is .Redo) && s.resync {
+        say(mut s, .Warn, "${label}: not sent, the edit history is refreshing; try again")
+        return false
+    }
+    let guarded = false
+    let msg: freemix.ui.StudioMsg = match action {
+        .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
+        .Stream { target, on } => if on { .StreamStart(target) } else { .StreamStop(target) },
+        .LiveLan { settings, base } => {
+            if s.model.has_view && s.model.live_lan != base {
+                say(mut s, .Warn, "${label}: not sent, another operator changed them; review and try again")
+                return false
+            }
+            guarded = true
+            .ConfigureLiveLan(settings.clone())
+        }
+        .Undo => .History(.Undo),
+        .Redo => .History(.Redo),
+    }
+    let step = freemix.ui.update(s.model, msg)
+    if step.refused || step.commands.len() != 1 {
+        let why = if step.notices.len() > 0 { step.notices[0].clone() } else { "it is unavailable" }
+        say(mut s, .Warn, "${label}: not sent, ${why}")
+        return false
+    }
+    let command = step.commands[0].clone()
+    let id = "${s.nonce}-${command.id}"
+    command.id = id.clone()
+    command.idempotency_key = id.clone()
+    // A LiveLAN edit replaces every setting, so it applies only to this revision.
+    if guarded { command.expected_revision = .Some(s.model.revision) }
+    let line = freemix.protocol.encode_client_line(.Command(command)) catch {
+        _ => {
+            say(mut s, .Warn, "${label}: not sent, the command is invalid")
+            return false
+        }
+    }
+    s.model = step.model.clone()
+    s.sent = .Some(Sent { id, label: label.clone(), at: now_ms })
+    say(mut s, .Quiet, "${label}: sending")
+    if !deliver(mut s, line) {
+        offline(mut s, "the control connection was lost", now_ms)
+        return false
+    }
+    true
+}

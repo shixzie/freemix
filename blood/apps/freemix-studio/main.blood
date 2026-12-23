@@ -32,29 +32,106 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         std.sys.Stdio.eprintln(outcome.stderr.clone())
                     }
                     outcome.exit_code
-                } else if opts.admin_control is .Some(endpoint) {
-                    let .Some(key) = std.sys.Env.var("FREEMIX_ADMIN_TOKEN") else {
-                        std.sys.Stdio.eprintln("error: --admin-control requires FREEMIX_ADMIN_TOKEN")
-                        return 2u8
-                    }
-                    let target = freemix.studio_admin.AdminTarget.open(endpoint, key) catch {
-                        error => {
-                            std.sys.Stdio.eprintln("error: ${error.message}")
-                            return 2u8
-                        }
-                    }
-                    provide { std.tasks.PoolTasks } {
-                        provide { freemix.studio_admin.AdminLink.Live(move target), freemix.desktop.AppKit } { run_live(opts) }
+                } else if opts.project is .Some(project) {
+                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } {
+                        provide { freemix.process.Processes.Posix } { run_supervised(opts, project) }
                     }
                 } else {
-                    provide { freemix.studio_admin.AdminLink.Off, freemix.desktop.AppKit, std.tasks.PoolTasks } { run_live(opts) }
+                    let control: Option<freemix.studio_admin.AdminTarget> = .None
+                    let endpoint: Option<str> = match opts.control { .Some(value) => .Some(value.clone()), .None => opts.admin_control.clone() }
+                    if endpoint is .Some(address) {
+                        let key = match opts.control {
+                            .Some(_) => control_key(),
+                            .None => std.sys.Env.var("FREEMIX_ADMIN_TOKEN"),
+                        }
+                        let .Some(secret) = key else {
+                            let names = if opts.control is .Some(_) { "--control requires FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or FREEMIX_VIEWER_TOKEN" }
+                                else { "--admin-control requires FREEMIX_ADMIN_TOKEN" }
+                            return refuse(names)
+                        }
+                        control = .Some(freemix.studio_admin.AdminTarget.session(address, secret) catch { error => return refuse(error.message) })
+                    }
+                    let admin: Option<freemix.studio_admin.AdminTarget> = .None
+                    if opts.admin_control is .Some(address) {
+                        let .Some(secret) = std.sys.Env.var("FREEMIX_ADMIN_TOKEN") else {
+                            return refuse("--admin-control requires FREEMIX_ADMIN_TOKEN")
+                        }
+                        admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
+                    }
+                    provide { std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } { run_modes(opts, control, admin) }
                 }
             },
         },
     }
 }
 
-priv fn run_live(opts: StudioCliOptions) -> u8 needs { std.sys.Host, freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${message}")
+    2u8
+}
+
+priv fn control_key() -> Option<str> needs { std.sys.Env } {
+    for name in ["FREEMIX_ADMIN_TOKEN", "FREEMIX_OPERATOR_TOKEN", "FREEMIX_VIEWER_TOKEN"] {
+        if std.sys.Env.var_non_empty(name) is .Some(key) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
+    needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    let plan = plan_launch(project, opts.daemon, opts.grants) catch { error => return refuse(error.message) }
+    let control = plan.target() catch { error => return refuse(error.message) }
+    let stop = std.sync.Channel.new<bool>(1)
+    let reports = std.sync.Channel.new<LaunchReport>(4)
+    let code = scope {
+        let child = fork {
+            supervise_daemon(plan, stop, reports)
+            // The window or prompt may be waiting for input. The daemon has stopped.
+            if !stop.is_closed() { std.sys.Process.exit(1) }
+        }
+        let first = reports.recv() catch { _ => LaunchReport.Failed("supervision ended") }
+        let result = 1u8
+        if first is .Ready {
+            let session = opts.clone()
+            session.url = "http://127.0.0.1:${plan.http_port}"
+            session.token = .Some(plan.operator_key())
+            result = run_modes(session, .Some(control.clone()), .Some(control))
+        }
+        stop.close()
+        child.join_ok()
+        result
+    }
+    std.sync.Channel.release(move stop)
+    std.sync.Channel.release(move reports)
+    code
+}
+
+priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
+    admin: Option<freemix.studio_admin.AdminTarget>) -> u8 needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    if opts.outputs || opts.outputs_snapshot is .Some(_) {
+        let .Some(target) = control else { return refuse("--outputs requires --control") }
+        return match (try run_outputs_window(target, opts.outputs_snapshot)) {
+            .Ok(()) => 0u8,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("freemix-studio: outputs window failed: ${error}")
+                1u8
+            }
+        }
+    }
+    provide { freemix.client.ClientTransport.Tcp } {
+        provide { SecretInput.Terminal } {
+            if admin is .Some(target) {
+                provide { freemix.studio_admin.AdminLink.Live(target.clone()) } { run_live(opts, control) }
+            } else {
+                provide { freemix.studio_admin.AdminLink.Off } { run_live(opts, control) }
+            }
+        }
+    }
+}
+
+priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>) -> u8
+    needs { freemix.client.ClientTransport, SecretInput, std.sys.Host,
+        freemix.studio_admin.AdminLink, freemix.desktop.AppKit, std.tasks.Tasks } {
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide {
         http.DnsLookup,
@@ -74,7 +151,7 @@ priv fn run_live(opts: StudioCliOptions) -> u8 needs { std.sys.Host, freemix.stu
                 },
             }
         } else {
-            run_console_session(opts.clone())
+            run_console_session(opts.clone(), control)
         }
     }
 }

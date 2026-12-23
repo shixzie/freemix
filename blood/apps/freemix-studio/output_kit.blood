@@ -1,0 +1,207 @@
+namespace freemix_studio_main
+
+@derive(Copy)
+@repr(transparent)
+priv struct Ref { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Extent { priv w: f64, priv h: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Box { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+
+// Standard AppKit controls, so keyboard focus, VoiceOver and secure text entry
+// behave as in every other Mac application. Main thread only.
+@target(os: "macos")
+pub extern service OutputKit {
+    priv fn main_thread() -> i32 = "pthread_main_np";
+    priv fn passphrase(@ptr prompt: [u8], @ptr mut buffer: [u8], size: u64, flags: i32) -> bool = "readpassphrase";
+    priv fn pool() -> Ref = "objc_autoreleasePoolPush";
+    priv fn drain(pool: Ref) = "objc_autoreleasePoolPop";
+    priv fn release(obj: Ref) = "objc_release";
+    priv fn selector(@ptr name: [u8]) -> Ref = "sel_registerName";
+    @objc_class("NSApplication")
+    priv fn app_class() -> Ref;
+    @objc_class("NSWindow")
+    priv fn window_class() -> Ref;
+    @objc_class("NSString")
+    priv fn string_class() -> Ref;
+    @objc_class("NSTextField")
+    priv fn field_class() -> Ref;
+    @objc_class("NSSecureTextField")
+    priv fn secure_class() -> Ref;
+    @objc_class("NSButton")
+    priv fn button_class() -> Ref;
+    @objc_class("NSPopUpButton")
+    priv fn popup_class() -> Ref;
+    @objc_class("NSMutableArray")
+    priv fn array_class() -> Ref;
+    @objc_class("NSMenu")
+    priv fn menu_class() -> Ref;
+    @objc_class("NSMenuItem")
+    priv fn item_class() -> Ref;
+    @objc_class("NSDate")
+    priv fn date_class() -> Ref;
+    @objc_class("NSFont")
+    priv fn font_class() -> Ref;
+    @objc_class("NSColor")
+    priv fn color_class() -> Ref;
+    @objc_class("NSDictionary")
+    priv fn dictionary_class() -> Ref;
+    @objc("alloc")
+    priv fn alloc(cls: Ref) -> Ref;
+    @objc("autorelease")
+    priv fn autorelease(obj: Ref) -> Ref;
+    @objc("initWithBytes:length:encoding:")
+    priv fn string(obj: Ref, @ptr data: [u8], length: u64, encoding: u64) -> Ref;
+    @objc("getCString:maxLength:encoding:")
+    priv fn copy_text(text: Ref, @ptr mut into: [u8], size: u64, encoding: u64) -> bool;
+    @objc("sharedApplication")
+    priv fn shared(cls: Ref) -> Ref;
+    @objc("setActivationPolicy:")
+    priv fn policy(app: Ref, policy: i64) -> bool;
+    @objc("finishLaunching")
+    priv fn launch(app: Ref);
+    @objc("activateIgnoringOtherApps:")
+    priv fn activate(app: Ref, force: bool);
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    priv fn window(obj: Ref, move rect: Box, mask: u64, backing: u64, later: bool) -> Option<Ref>;
+    @objc("setReleasedWhenClosed:")
+    priv fn release_on_close(win: Ref, flag: bool);
+    @objc("contentView")
+    priv fn content(win: Ref) -> Ref;
+    @objc("bounds")
+    priv fn bounds(view: Ref) -> Box;
+    @objc("center")
+    priv fn center(win: Ref);
+    @objc("makeKeyAndOrderFront:")
+    priv fn show(win: Ref, sender: Option<Ref>);
+    @objc("isVisible")
+    priv fn visible(win: Ref) -> bool;
+    @objc("isMiniaturized")
+    priv fn minimized(win: Ref) -> bool;
+    @objc("isHidden")
+    priv fn hidden(app: Ref) -> bool;
+    @objc("close")
+    priv fn close(win: Ref);
+    @objc("miniaturize:")
+    priv fn minimize(win: Ref, sender: Option<Ref>);
+    @objc("updateWindows")
+    priv fn update(app: Ref);
+    @objc("dateWithTimeIntervalSinceNow:")
+    priv fn until(cls: Ref, seconds: f64) -> Ref;
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    priv fn next_event(app: Ref, mask: u64, until: Ref, mode: Ref, dequeue: bool) -> Option<Ref>;
+    @objc("sendEvent:")
+    priv fn send(app: Ref, event: Ref);
+    @objc("addSubview:")
+    priv fn add(view: Ref, child: Ref);
+    @objc("setFrame:")
+    priv fn frame(view: Ref, move rect: Box);
+    @objc("initWithFrame:")
+    priv fn with_frame(obj: Ref, move rect: Box) -> Ref;
+    @objc("initWithFrame:pullsDown:")
+    priv fn popup(obj: Ref, move rect: Box, pulls: bool) -> Ref;
+    @objc("labelWithString:")
+    priv fn label(cls: Ref, text: Ref) -> Ref;
+    @objc("setStringValue:")
+    priv fn set_text(view: Ref, text: Ref);
+    @objc("stringValue")
+    priv fn text(view: Ref) -> Ref;
+    @objc("setSelectable:")
+    priv fn selectable(view: Ref, flag: bool);
+    @objc("setLineBreakMode:")
+    priv fn truncate(view: Ref, mode: u64);
+    @objc("setTextColor:")
+    priv fn ink(view: Ref, color: Ref);
+    @objc("setFont:")
+    priv fn set_font(view: Ref, font: Ref);
+    @objc("boldSystemFontOfSize:")
+    priv fn bold(cls: Ref, size: f64) -> Ref;
+    @objc("labelColor")
+    priv fn plain_color(cls: Ref) -> Ref;
+    @objc("windowBackgroundColor")
+    priv fn window_color(cls: Ref) -> Ref;
+    @objc("setDrawsBackground:")
+    priv fn fill(view: Ref, flag: bool);
+    @objc("setBackgroundColor:")
+    priv fn background(view: Ref, color: Ref);
+    @objc("setAccessibilityElement:")
+    priv fn spoken(view: Ref, flag: bool);
+    @objc("systemRedColor")
+    priv fn red(cls: Ref) -> Ref;
+    @objc("systemGreenColor")
+    priv fn green(cls: Ref) -> Ref;
+    @objc("systemOrangeColor")
+    priv fn orange(cls: Ref) -> Ref;
+    @objc("buttonWithTitle:target:action:")
+    priv fn button(cls: Ref, title: Ref, target: Ref, action: Ref) -> Ref;
+    @objc("checkboxWithTitle:target:action:")
+    priv fn checkbox(cls: Ref, title: Ref, target: Ref, action: Ref) -> Ref;
+    @objc("setTitle:")
+    priv fn title(obj: Ref, title: Ref);
+    @objc("setTarget:")
+    priv fn target(obj: Ref, target: Ref);
+    @objc("setAction:")
+    priv fn action(obj: Ref, action: Ref);
+    @objc("setTag:")
+    priv fn set_tag(obj: Ref, value: i64);
+    @objc("tag")
+    priv fn tag(obj: Ref) -> i64;
+    @objc("setEnabled:")
+    priv fn enable(obj: Ref, flag: bool);
+    @objc("isEnabled")
+    priv fn enabled(obj: Ref) -> bool;
+    @objc("setHidden:")
+    priv fn hide(view: Ref, flag: bool);
+    @objc("setState:")
+    priv fn set_state(obj: Ref, state: i64);
+    @objc("state")
+    priv fn state(obj: Ref) -> i64;
+    @objc("performClick:")
+    priv fn click(obj: Ref, sender: Option<Ref>);
+    @objc("addItemWithTitle:")
+    priv fn add_choice(popup: Ref, title: Ref);
+    @objc("removeAllItems")
+    priv fn clear_choices(popup: Ref);
+    @objc("selectItemAtIndex:")
+    priv fn choose(popup: Ref, index: i64);
+    @objc("indexOfSelectedItem")
+    priv fn chosen(popup: Ref) -> i64;
+    @objc("setAccessibilityLabel:")
+    priv fn speak(view: Ref, label: Ref);
+    @objc("array")
+    priv fn array(cls: Ref) -> Ref;
+    @objc("count")
+    priv fn count(list: Ref) -> u64;
+    @objc("objectAtIndex:")
+    priv fn object(list: Ref, index: u64) -> Ref;
+    @objc("removeAllObjects")
+    priv fn remove_all(list: Ref);
+    @objc("initWithTitle:")
+    priv fn menu(obj: Ref, title: Ref) -> Ref;
+    @objc("initWithTitle:action:keyEquivalent:")
+    priv fn menu_item(obj: Ref, title: Ref, action: Ref, key: Ref) -> Ref;
+    @objc("setKeyEquivalentModifierMask:")
+    priv fn key_mask(item: Ref, flags: u64);
+    @objc("addItem:")
+    priv fn add_item(menu: Ref, item: Ref);
+    @objc("separatorItem")
+    priv fn separator(cls: Ref) -> Ref;
+    @objc("setSubmenu:")
+    priv fn submenu(item: Ref, menu: Ref);
+    @objc("setMainMenu:")
+    priv fn main_menu(app: Ref, menu: Ref);
+    @objc("dictionary")
+    priv fn dictionary(cls: Ref) -> Ref;
+    @objc("bitmapImageRepForCachingDisplayInRect:")
+    priv fn bitmap(view: Ref, move rect: Box) -> Option<Ref>;
+    @objc("cacheDisplayInRect:toBitmapImageRep:")
+    priv fn cache(view: Ref, move rect: Box, rep: Ref);
+    @objc("representationUsingType:properties:")
+    priv fn encode(rep: Ref, kind: u64, properties: Ref) -> Option<Ref>;
+    @objc("writeToFile:atomically:")
+    priv fn save(data: Ref, path: Ref, atomic: bool) -> bool;
+}

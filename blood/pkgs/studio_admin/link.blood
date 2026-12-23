@@ -27,22 +27,34 @@ pub struct AdminTarget {
 /// Accepts only a numeric loopback address or `localhost`, with a port. The
 /// control protocol is plaintext, so the credential must not leave this Mac.
 pub fn AdminTarget.open(endpoint: str, token: str) -> AdminTarget fails { AdminError } {
+    if token.len() < MIN_ADMIN_TOKEN_BYTES || !visible(token) {
+        fail AdminError { message: "FREEMIX_ADMIN_TOKEN must be 32 to 256 visible ASCII bytes" }
+    }
+    loopback(endpoint, token)?
+}
+
+/// Any role's credential for an outputs session, under the same address rule.
+/// The daemon decides which role it grants.
+pub fn AdminTarget.session(endpoint: str, token: str) -> AdminTarget fails { AdminError } {
+    if !visible(token) { fail AdminError { message: "The control credential must be 1 to 256 visible ASCII bytes" } }
+    loopback(endpoint, token)?
+}
+
+priv fn visible(token: str) -> bool {
+    if token.is_empty() || token.len() > MAX_ADMIN_TOKEN_BYTES { return false }
+    for b in std.bytes.of_str(token) { if b < 33 || b > 126 { return false } }
+    true
+}
+
+priv fn loopback(endpoint: str, token: str) -> AdminTarget fails { AdminError } {
     let (host, port) = freemix.transport.parse_tcp_connect_endpoint(endpoint) catch {
         _ => fail AdminError { message: "control endpoint must be 127.0.0.1:PORT" }
     }
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-        fail AdminError { message: "device administration works only over loopback (127.0.0.1:PORT)" }
+        fail AdminError { message: "Studio control works only over loopback (127.0.0.1:PORT)" }
     }
     let addr = freemix.transport.tcp_socket_addr(host, port) catch {
         _ => fail AdminError { message: "control endpoint must be 127.0.0.1:PORT" }
-    }
-    if token.len() < MIN_ADMIN_TOKEN_BYTES || token.len() > MAX_ADMIN_TOKEN_BYTES {
-        fail AdminError { message: "FREEMIX_ADMIN_TOKEN must be 32 to 256 visible ASCII bytes" }
-    }
-    for b in std.bytes.of_str(token) {
-        if b < 33 || b > 126 {
-            fail AdminError { message: "FREEMIX_ADMIN_TOKEN must be 32 to 256 visible ASCII bytes" }
-        }
     }
     AdminTarget { addr, token: token.clone() }
 }

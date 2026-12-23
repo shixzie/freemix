@@ -1,0 +1,168 @@
+namespace freemix.studio_admin
+
+priv fn identity() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "7", state_epoch: 1, log_id: "log" }
+}
+
+priv fn target() -> AdminTarget fails { AdminError } { AdminTarget.session("127.0.0.1:9100", "local-secret")? }
+
+priv fn hello(role: freemix.protocol.Role, revision: u64) -> freemix.protocol.ServerMessage {
+    .HandshakeResponse(freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: role, permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary { digest: "test", total: 0, available: 0, degraded: 0, unavailable: 0 },
+        server: identity(), current_revision: revision, outcome: .Snapshot { reason: .NoCursor },
+    })
+}
+
+priv fn picture(revision: u64, live_lan: freemix.protocol.LiveLanEntry) -> freemix.protocol.ServerMessage {
+    let input = freemix.protocol.WireInputId { value: 1 }
+    let next = freemix.protocol.WireInputId { value: 2 }
+    let ftb = freemix.protocol.FadeToBlackState { target_active: false, position: freemix.protocol.FadeToBlackPosition.live() }
+    .Snapshot(freemix.protocol.SnapshotMessage {
+        engine: identity().engine_identity(), revision, show_name: "Evening", inputs: [],
+        outputs: [freemix.protocol.OutputStatus {
+            output: freemix.protocol.WireOutputId { value: 4 }, name: "Clean", aux_bus: .None, mix_minus: .None,
+        }],
+        // A take was in progress when the snapshot was made.
+        desired_program: input, desired_preview: next, realized_program: next, realized_preview: input,
+        desired_manual_transition: .Inactive, realized_manual_transition: .Inactive,
+        desired_fade_to_black: ftb, realized_fade_to_black: ftb, streams: [],
+        recordings: [freemix.protocol.RecordingStatus {
+            recorder: freemix.protocol.WireRecorderSlot { value: 1 }, desired_active: false,
+        }],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(), input_video_delays: [],
+        frame_rate: freemix.types.FPS_25, playlist_follows: false, media_states: 0, paged_states: 0,
+        frozen_inputs: [], live_lan: live_lan.clone(),
+    })
+}
+
+priv fn inject(message: freemix.protocol.ServerMessage) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    freemix.client.ClientTransport.inject_inbound(freemix.protocol.encode_server_line(message)?)?
+}
+
+priv fn answer(result: freemix.protocol.CommandResult) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    freemix.client.ClientTransport.inject_inbound(freemix.client.encode_command_result_line(result)?)?
+}
+
+priv fn batch(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.ServerMessage {
+    .DurableEventBatch(freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: identity(), revision },
+        events: [freemix.protocol.DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) }],
+    })
+}
+
+priv fn start(role: freemix.protocol.Role) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = OutputSession.new("run1")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(role, 5))?
+    inject(picture(5, freemix.protocol.LiveLanEntry {}))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+priv fn last_command() -> freemix.protocol.CommandMessage needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError } {
+    let .Some(line) = freemix.client.ClientTransport.outbound_take() else { fail AdminError { message: "nothing sent" } }
+    let message = freemix.protocol.decode_client_line(line)?
+    let .Command(command) = move message else { fail AdminError { message: "not a command" } }
+    command
+}
+
+priv fn settings(enabled: bool, pin: Option<str>) -> freemix.protocol.LiveLanSettings {
+    freemix.protocol.LiveLanSettings {
+        enabled, source: .Output(freemix.protocol.WireOutputId { value: 4 }), max_viewers: 3,
+        pin: match pin { .Some(digits) => .Some(freemix.protocol.WireLiveLanPin { digits: digits.clone() }), .None => .None },
+    }
+}
+
+test "a LiveLAN edit is guarded, unique per session and free of its PIN" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Admin)?
+        assert s.view().online && s.view().edit_refusal is .None && s.view().run_refusal is .None
+        let base = s.view().live_lan
+        assert s.act(.LiveLan { settings: settings(true, .Some("00987654")), base: base.clone() }, 3)
+        let command = last_command()?
+        assert command.expected_revision == .Some(5) && command.id.starts_with("run1-") && command.idempotency_key == command.id
+        assert command.payload is .LiveLanSet { .. }
+        assert !"${s.view()}".contains("00987654")
+        // One command at a time.
+        assert !s.act(.Record { slot: 1, on: true }, 3) && s.view().busy
+        answer(.Accepted { id: command.id.clone(), revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 4)
+        assert !s.settled()
+        let entry = freemix.protocol.LiveLanEntry { enabled: true, source: settings(true, .None).source, max_viewers: 3, has_pin: true }
+        inject(batch(6, .LiveLanChanged { config: entry.clone() }))?
+        s.step(target()?, 5)
+        assert s.view().live_lan == entry && s.view().tone == .Good
+        // A stale editor cannot overwrite the new settings.
+        assert !s.act(.LiveLan { settings: settings(false, .None), base }, 6)
+        assert s.view().note.contains("another operator")
+        // Undo waits for the history that only a snapshot carries.
+        assert !s.act(.Undo, 6)
+        s.step(target()?, 1_100)
+        inject(hello(.Admin, 6))?
+        inject(picture(6, entry))?
+        s.step(target()?, 1_101)
+        assert s.settled() && s.view().online
+    }
+}
+
+test "roles limit outputs and refusals restore the daemon's state" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        assert s.view().run_refusal is .Some(_) && s.view().edit_refusal is .Some(_)
+        assert !s.act(.Record { slot: 1, on: true }, 3)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        assert s.view().edit_refusal is .Some(_)
+        assert !s.act(.LiveLan { settings: settings(true, .None), base: s.view().live_lan }, 3)
+        assert s.act(.Record { slot: 1, on: true }, 3)
+        assert s.view().recorders[0].desired
+        answer(.Rejected { id: last_command()?.id, code: "unavailable", message: "no recorder", fields: [],
+            current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 4)
+        assert s.view().note.contains("no recorder")
+        s.step(target()?, 1_100)
+        inject(hello(.Operator, 5))?
+        inject(picture(5, freemix.protocol.LiveLanEntry {}))?
+        s.step(target()?, 1_101)
+        assert !s.view().recorders[0].desired
+    }
+}
+
+test "a missing answer is unconfirmed, never repeated, and telemetry follows its daemon" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        let sample = freemix.protocol.RecorderStatusSample {
+            recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 1500,
+            failure: .None, free_bytes: .Some(1_000_000), remaining_seconds: .Some(60),
+        }
+        inject(.RecorderStatus(freemix.protocol.RecorderStatusMessage { server: identity(), sequence: 1, samples: [sample.clone()] }))?
+        s.step(target()?, 3)
+        assert s.view().recorders[0].sample == .Some(sample)
+        assert s.act(.Record { slot: 1, on: false }, 4)
+        let _ = last_command()?
+        s.step(target()?, 5_004)
+        assert !s.view().online && s.view().note.contains("UNCONFIRMED") && s.view().recorders[0].sample is .None
+        let resent = false
+        s.step(target()?, 9_000)
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+            if line.contains("RecordStop") { resent = true }
+        }
+        assert !resent
+    }
+}
+
+test "session credentials stay on loopback" {
+    assert (try AdminTarget.session("127.0.0.1:9100", "dev-token")).is_ok()
+    for bad in ["", "two words", "line\n"] { assert (try AdminTarget.session("127.0.0.1:9100", bad)).is_err() }
+    assert (try AdminTarget.session("10.0.0.2:9100", "dev-token")).is_err()
+}

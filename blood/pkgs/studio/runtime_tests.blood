@@ -271,14 +271,14 @@ test "runtime: supervised worker spawns, probes readiness, connects, syncs, and 
         assert !closed_step.connected
         assert worker.session.state is .Closed
         // Grace elapses: worker_step escalates to a force kill.
-        let escalate = worker_step(mut worker, 5_500)
+        let escalate = worker_step(mut worker, 25_500)
         assert t_wa_has(escalate.actions, "stop")
         let force_flags = t_wa_stop_forces(escalate.actions)
         assert force_flags.len() == 1 && force_flags[0]
-        assert worker.supervisor is .Stopping { force_sent: true, escalated_ms: 5_500, .. }
+        assert worker.supervisor is .Stopping { force_sent: true, escalated_ms: 25_500, .. }
         assert !StudioChildHost.is_alive(1_000)
         // Cleanup timeout lapses: the supervisor reaches Stopped.
-        let finished = worker_step(mut worker, 7_500)
+        let finished = worker_step(mut worker, 27_500)
         assert t_wa_has(finished.actions, "stopped")
         assert worker.supervisor is .Stopped { next_generation: 2, .. }
         assert finished.lifecycle == StudioLifecycleState.Closed

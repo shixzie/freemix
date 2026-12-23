@@ -34,6 +34,15 @@ pub struct StudioCliOptions {
     /// comes only from FREEMIX_ADMIN_TOKEN.
     pub admin_control: Option<str> = .None,
     pub devices: bool = false,
+    /// Loopback control endpoint for output commands and the Outputs window.
+    /// Its credential comes only from the environment.
+    pub control: Option<str> = .None,
+    pub outputs: bool = false,
+    pub outputs_snapshot: Option<str> = .None,
+    /// Start and supervise a local daemon for this `.freemix` bundle.
+    pub project: Option<str> = .None,
+    pub daemon: Option<str> = .None,
+    pub grants: freemix.studio.StudioDaemonGrants = freemix.studio.StudioDaemonGrants {},
 }
 
 pub fn StudioCliOptions.default() -> StudioCliOptions {
@@ -163,6 +172,13 @@ priv fn parse_window_size(text: str) -> Option<(u64, u64)> {
     .Some((width, height))
 }
 
+/// Drops the slash that shell completion adds to a directory.
+pub fn bundle_path(path: str) -> str {
+    let end = path.len()
+    while end > 1 && std.text.byte(path, end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
 pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
     let url: str = DEFAULT_STUDIO_URL.clone()
     let token: Option<str> = .None
@@ -173,6 +189,13 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     let once: Option<str> = .None
     let admin_control: Option<str> = .None
     let devices = false
+    let control: Option<str> = .None
+    let outputs = false
+    let outputs_snapshot: Option<str> = .None
+    let project: Option<str> = .None
+    let daemon: Option<str> = .None
+    let grants = freemix.studio.StudioDaemonGrants {}
+    let remote = false
     let role: freemix.protocol.Role = .Operator
     let at: u64 = 0u64
     while at < args.len() {
@@ -189,7 +212,10 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             let raw: str = args[at + 1u64].clone()
             match validate_base_url(raw.clone()) {
-                .Ok(normalized) => { url = normalized },
+                .Ok(normalized) => {
+                    url = normalized
+                    remote = true
+                },
                 .Err(reason) => fail StudioUsageError { message: "invalid --url `${raw}`: ${reason}" },
             }
             at += 2u64
@@ -224,6 +250,21 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             admin_control = .Some(args[at + 1].clone())
             at += 2
+        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--project" || arg == "--daemon" {
+            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+                fail StudioUsageError { message: "missing value for ${arg}" }
+            }
+            let value = args[at + 1].clone()
+            match arg {
+                "--control" => control = .Some(value),
+                "--outputs-snapshot" => outputs_snapshot = .Some(value),
+                "--project" => project = .Some(value),
+                _ => daemon = .Some(value),
+            }
+            at += 2
+        } else if arg == "--outputs" {
+            outputs = true
+            at += 1
         } else if arg == "--devices" {
             devices = true
             at += 1
@@ -260,6 +301,8 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             once = .Some(line.clone())
             at = args.len()
+        } else if (grants.take(args, at) catch { e => fail StudioUsageError { message: e.message } }) is .Some(next) {
+            at = next
         } else {
             fail StudioUsageError { message: "unexpected argument `${arg}` (use --help for usage)" }
         }
@@ -277,17 +320,39 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if native && (demo || once is .Some(_)) {
         fail StudioUsageError { message: "--window requires a live interactive session" }
     }
-    if native && token is .None {
+    let console = outputs || outputs_snapshot is .Some(_)
+    if console && (native || demo || once is .Some(_) || (outputs && outputs_snapshot is .Some(_))) {
+        fail StudioUsageError { message: "--outputs and --outputs-snapshot open one window and cannot be combined with other modes" }
+    }
+    if project is .Some(path) {
+        if demo || remote || token is .Some(_) || control is .Some(_) || admin_control is .Some(_) {
+            fail StudioUsageError { message: "--project starts its own daemon and cannot be combined with --demo, --url, --token, --control or --admin-control" }
+        }
+        if !bundle_path(path).ends_with(".freemix") {
+            fail StudioUsageError { message: "--project requires a .freemix bundle" }
+        }
+        grants.validate() catch { e => fail StudioUsageError { message: e.message } }
+    } else {
+        if !grants.is_empty() || daemon is .Some(_) {
+            fail StudioUsageError { message: "daemon options such as --daemon, --native-media, --live-lan-listen and --record-program require --project" }
+        }
+        if console && control is .None && admin_control is .None {
+            fail StudioUsageError { message: "--outputs requires --control 127.0.0.1:PORT or --project" }
+        }
+    }
+    let supervised = project is .Some(_)
+    if native && token is .None && !supervised {
         fail StudioUsageError { message: "--window requires --token for the live daemon" }
     }
-    if devices && (!native || admin_control is .None) {
+    if devices && (!native || (admin_control is .None && !supervised)) {
         fail StudioUsageError { message: "--devices requires --admin-control with --window or --window-snapshot" }
     }
     if demo && admin_control is .Some(_) {
         fail StudioUsageError { message: "--demo/--sim cannot be combined with --admin-control" }
     }
     let (width, height) = size ?? (1180, 760)
-    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices })
+    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role, window, snapshot, width, height, admin_control, devices,
+        control, outputs, outputs_snapshot, project, daemon, grants })
 }
 
 pub fn version_text() -> str {
@@ -315,6 +380,29 @@ pub fn help_text() -> str {
     out.push("                     tablets. The administrator key is read only from the\n")
     out.push("                     FREEMIX_ADMIN_TOKEN environment variable\n")
     out.push("  --devices          Open the window or snapshot with the Devices panel\n\n")
+    out.push("Outputs (LiveLAN, recorders and streams):\n")
+    out.push("  --control <127.0.0.1:port>\n")
+    out.push("                     freemixd --control-listen address. The key is read only from\n")
+    out.push("                     FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or\n")
+    out.push("                     FREEMIX_VIEWER_TOKEN, in that order\n")
+    out.push("  --outputs          Open the macOS Outputs window\n")
+    out.push("  --outputs-snapshot <png>\n")
+    out.push("                     Write the live Outputs view as a PNG without opening a window\n\n")
+    out.push("Local daemon (stops when Studio exits; restarts after a crash):\n")
+    out.push("  --project <show.freemix>\n")
+    out.push("                     Start freemixd for this bundle with new random keys. Add\n")
+    out.push("                     --outputs, --window or --once, or use the prompt\n")
+    out.push("  --daemon <path>    freemixd program [default: next to freemix-studio]\n")
+    out.push("  Nothing below is allowed unless named. Any of them except --web-state-dir\n")
+    out.push("  starts native media. See freemixd --help for each option:\n")
+    out.push("    --native-media, --live-lan-listen <address:port>, --hls-listen <127.0.0.1:port>,\n")
+    out.push("    --record-program[-2] <movie>, --record-output[-2] <id>,\n")
+    out.push("    --record-segment-seconds[-2] <n>, --record-bitrate-kbps[-2] <n>,\n")
+    out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
+    out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
+    out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>\n")
+    out.push("  An existing movie is kept: the daemon records to <name>-2, then <name>-3\n")
+    out.push("  --web-state-dir also turns on device pairing for --devices\n\n")
     out.push("Session options:\n")
     out.push("  --window           Open the macOS switcher with Program and Preview monitors.\n")
     out.push("                     The daemon grants permissions based on the bearer token.\n")
@@ -348,6 +436,12 @@ pub fn help_text() -> str {
     out.push("                     or operator (pair cancel withdraws it)\n")
     out.push("  revoke <id> confirm\n")
     out.push("                     Unpair a device and end its sessions\n")
+    out.push("  outputs            Show LiveLAN, recorder and stream health (needs --control)\n")
+    out.push("  record <start|stop> [1|2], stream <start|stop> <target>\n")
+    out.push("  lan <on|off>, lan source <program|output>, lan viewers <1-32>,\n")
+    out.push("  lan pin <set|clear>\n")
+    out.push("                     Change LiveLAN; `pin set` asks for the PIN without echo\n")
+    out.push("  undo, redo         Undo or redo the last show edit\n")
     out.push("  help               Show operator command help\n")
     out.push("  quit, exit         Exit cleanly (EOF on stdin also exits 0)\n")
     out.push("\nHTTP routes used against freemixd:\n")
@@ -370,6 +464,11 @@ pub fn operator_help_text() -> str {
     out.push("  devices                            web gateway and paired devices (needs --admin-control)\n")
     out.push("  pair <role> | pair cancel          issue or withdraw a one-time pairing code\n")
     out.push("  revoke <id> [confirm]              unpair a device and end its sessions\n")
+    out.push("  outputs                            LiveLAN, recorder and stream health (needs --control)\n")
+    out.push("  record <start|stop> [1|2]          control a program recorder\n")
+    out.push("  stream <start|stop> <target>       control a stream target\n")
+    out.push("  lan <on|off> | lan source <program|output> | lan viewers <1-32> | lan pin <set|clear>\n")
+    out.push("  undo | redo                        undo or redo the last show edit\n")
     out.push("  help                               this help\n")
     out.push("  quit | exit                        leave the console\n")
     out

@@ -4,7 +4,8 @@ pub const STUDIO_READY_PREFIX: str = "FREEMIXD_READY"
 pub const STUDIO_READY_VERSION: u8 = 1
 pub const STUDIO_MAX_READINESS_RECORD_BYTES: u64 = 4_096
 pub const STUDIO_STARTUP_TIMEOUT_MS: u64 = 10_000
-pub const STUDIO_STOP_GRACE_MS: u64 = 5_000
+/// A native recorder finalizes its movie before the daemon exits.
+pub const STUDIO_STOP_GRACE_MS: u64 = 25_000
 pub const STUDIO_PROCESS_CLEANUP_TIMEOUT_MS: u64 = 2_000
 pub const STUDIO_RESTART_BASE_BACKOFF_MS: u64 = 250
 pub const STUDIO_RESTART_MAX_BACKOFF_MS: u64 = 30_000

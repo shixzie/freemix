@@ -1,0 +1,595 @@
+namespace freemix_studio_main
+
+// The Outputs window: LiveLAN settings, recorder and stream controls and their
+// live health. The main thread owns every AppKit object. A worker owns the
+// control session and exchanges plain values with it, because an open pop-up
+// menu blocks the event loop.
+
+priv const OUT_W: f64 = 680.0
+priv const OUT_H: f64 = 680.0
+priv const STREAM_ROWS: u64 = 6
+priv const TAG_APPLY: i64 = 1
+priv const TAG_REVERT: i64 = 2
+priv const TAG_UNDO: i64 = 3
+priv const TAG_REDO: i64 = 4
+priv const TAG_QUIT: i64 = 5
+priv const TAG_MINIMIZE: i64 = 6
+priv const TAG_RECORD: i64 = 10
+priv const TAG_STREAM: i64 = 20
+// A stop must be pressed again within this time.
+priv const CONFIRM_NS: u64 = 4_000_000_000
+
+@derive(Eq, Show)
+pub enum OutputsError { Unsupported, MainThreadRequired, WindowUnavailable, CheckFailed, NotLive(str), SnapshotFailed }
+
+priv struct TextLine { priv view: Ref, priv text: str }
+
+priv struct RunRow { priv name: TextLine, priv state: TextLine, priv button: Ref, priv title: str = "" }
+
+priv struct Board {
+    priv win: Ref
+    priv picks: Ref
+    priv header: TextLine
+    priv link: TextLine
+    priv lan: TextLine
+    priv address: TextLine
+    priv enable: Ref
+    priv source: Ref
+    priv viewers: Ref
+    priv pin: Ref
+    priv clear: Ref
+    priv hint: TextLine
+    priv apply: Ref
+    priv revert: Ref
+    priv recorders: Vec<RunRow>
+    priv streams: Vec<RunRow>
+    priv more: TextLine
+    priv undo: Ref
+    priv redo: Ref
+    priv note: TextLine
+    priv tone: freemix.studio_admin.OutputTone = .Quiet
+    // The settings the controls were loaded from, and what each source item means.
+    priv base: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {}
+    priv loaded: bool = false
+    priv applied: bool = false
+    priv sources: Vec<freemix.protocol.LiveLanSource> = []
+    priv titles: Vec<str> = []
+    priv armed: i64 = 0
+    priv armed_until: u64 = 0
+}
+
+priv fn words(value: str) -> Ref needs { OutputKit } {
+    let bytes = std.bytes.of_str(value)
+    OutputKit.autorelease(OutputKit.string(OutputKit.alloc(OutputKit.string_class()), bytes.view_of(), value.len(), 4))
+}
+
+priv fn select_name(name: str) -> Ref needs { OutputKit } {
+    let bytes = std.bytes.of_str(name)
+    bytes.push_byte(0)
+    OutputKit.selector(bytes.view_of())
+}
+
+// `top` is the distance from the top edge of the window.
+priv fn spot(x: f64, top: f64, w: f64, h: f64) -> Box { Box { x, y: OUT_H - top - h, w, h } }
+
+priv fn text_line(root: Ref, x: f64, top: f64, w: f64, bold: bool = false) -> TextLine needs { OutputKit } {
+    let view = OutputKit.label(OutputKit.field_class(), words(""))
+    OutputKit.frame(view, spot(x, top, w, 18.0))
+    OutputKit.truncate(view, 4)
+    if bold { OutputKit.set_font(view, OutputKit.bold(OutputKit.font_class(), 13.0)) }
+    OutputKit.add(root, view)
+    TextLine { view, text: "" }
+}
+
+// Rewriting unchanged text would interrupt VoiceOver.
+priv fn put(mut line: TextLine, text: str) needs { OutputKit } {
+    if line.text == text { return }
+    line.text = text.clone()
+    OutputKit.set_text(line.view, words(text))
+}
+
+priv fn heading(root: Ref, top: f64, text: str) needs { OutputKit } {
+    let line = text_line(root, 20.0, top, 300.0, true)
+    put(mut line, text)
+}
+
+priv fn caption(root: Ref, top: f64, text: str) needs { OutputKit } {
+    let line = text_line(root, 20.0, top, 120.0)
+    put(mut line, text)
+}
+
+priv fn push_button(root: Ref, picks: Ref, title: str, tag: i64, rect: Box) -> Ref needs { OutputKit } {
+    let view = OutputKit.button(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
+    OutputKit.set_tag(view, tag)
+    OutputKit.frame(view, rect)
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn check_box(root: Ref, picks: Ref, title: str, rect: Box) -> Ref needs { OutputKit } {
+    let view = OutputKit.checkbox(OutputKit.button_class(), words(title), picks, select_name("addObject:"))
+    OutputKit.frame(view, rect)
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn pop_up(root: Ref, spoken: str, rect: Box) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.popup(OutputKit.alloc(OutputKit.popup_class()), rect, false))
+    OutputKit.speak(view, words(spoken))
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn run_row(root: Ref, picks: Ref, tag: i64, top: f64) -> RunRow needs { OutputKit } {
+    RunRow {
+        name: text_line(root, 20.0, top + 4.0, 150.0), state: text_line(root, 175.0, top + 4.0, 360.0),
+        button: push_button(root, picks, "Start", tag, spot(545.0, top, 120.0, 26.0)),
+    }
+}
+
+// Views join the window in reading order, which is also the Tab order.
+priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
+    let area = Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H }
+    // Titled, closable and minimizable.
+    let .Some(win) = OutputKit.window(OutputKit.alloc(OutputKit.window_class()), area, 7, 2, false) else {
+        fail OutputsError.WindowUnavailable
+    }
+    OutputKit.release_on_close(win, false)
+    OutputKit.title(win, words("FreeMix Studio Outputs"))
+    let root = OutputKit.content(win)
+    let picks = OutputKit.array(OutputKit.array_class())
+    // Snapshots draw only the views, so the window color is a view too.
+    let backdrop = text_line(root, 0.0, 0.0, OUT_W)
+    OutputKit.frame(backdrop.view, OutputKit.bounds(root))
+    OutputKit.background(backdrop.view, OutputKit.window_color(OutputKit.color_class()))
+    OutputKit.fill(backdrop.view, true)
+    OutputKit.spoken(backdrop.view, false)
+    let header = text_line(root, 20.0, 16.0, 640.0, true)
+    let link = text_line(root, 20.0, 38.0, 640.0)
+    heading(root, 72.0, "LiveLAN")
+    let lan = text_line(root, 140.0, 72.0, 520.0)
+    caption(root, 98.0, "Address")
+    let address = text_line(root, 140.0, 98.0, 520.0)
+    OutputKit.selectable(address.view, true)
+    let enable = check_box(root, picks, "Let browsers on this network watch", spot(138.0, 122.0, 400.0, 22.0))
+    caption(root, 154.0, "Source")
+    let source = pop_up(root, "LiveLAN source", spot(138.0, 150.0, 300.0, 26.0))
+    caption(root, 186.0, "Viewer limit")
+    let viewers = pop_up(root, "LiveLAN viewer limit", spot(138.0, 182.0, 90.0, 26.0))
+    for i in 1..=32 { OutputKit.add_choice(viewers, words("${i}")) }
+    caption(root, 218.0, "New PIN")
+    let pin = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.secure_class()), spot(141.0, 216.0, 150.0, 22.0)))
+    OutputKit.speak(pin, words("New LiveLAN PIN, 4 to 12 digits"))
+    OutputKit.add(root, pin)
+    let clear = check_box(root, picks, "Remove the current PIN", spot(305.0, 216.0, 220.0, 22.0))
+    let hint = text_line(root, 140.0, 244.0, 520.0)
+    let apply = push_button(root, picks, "Apply", TAG_APPLY, spot(134.0, 268.0, 110.0, 28.0))
+    let revert = push_button(root, picks, "Revert", TAG_REVERT, spot(246.0, 268.0, 110.0, 28.0))
+    heading(root, 314.0, "Recorders")
+    let recorders: Vec<RunRow> = []
+    for i in 0..2 { recorders.push(run_row(root, picks, TAG_RECORD + i.to_i64(), 336.0 + 28.0 * i.to_f64())) }
+    heading(root, 404.0, "Streams")
+    let streams: Vec<RunRow> = []
+    for i in 0..STREAM_ROWS { streams.push(run_row(root, picks, TAG_STREAM + i.to_i64(), 426.0 + 28.0 * i.to_f64())) }
+    let more = text_line(root, 20.0, 598.0, 640.0)
+    let undo = push_button(root, picks, "Undo Show Edit", TAG_UNDO, spot(14.0, 620.0, 150.0, 28.0))
+    let redo = push_button(root, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
+    let note = text_line(root, 20.0, 654.0, 640.0)
+    Board { win, picks, header, link, lan, address, enable, source, viewers, pin, clear, hint, apply, revert,
+        recorders, streams, more, undo, redo, note }
+}
+
+priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: Option<Ref>, tag: i64) needs { OutputKit } {
+    let entry = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(title), select_name(action), words(key))
+    OutputKit.key_mask(entry, flags)
+    OutputKit.set_tag(entry, tag)
+    // Without a target, the focused text field answers.
+    if target is .Some(to) { OutputKit.target(entry, to) }
+    OutputKit.add_item(menu, entry)
+    OutputKit.release(entry)
+}
+
+priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
+    let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
+    let command = 0x100000u64
+    for name in ["FreeMix Studio", "Edit", "Outputs"] {
+        let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
+        let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
+        OutputKit.submenu(holder, menu)
+        OutputKit.add_item(bar, holder)
+        OutputKit.release(holder)
+        match name {
+            "FreeMix Studio" => {
+                item(menu, "Minimize", "addObject:", "m", command, .Some(picks), TAG_MINIMIZE)
+                item(menu, "Quit FreeMix Studio", "addObject:", "q", command, .Some(picks), TAG_QUIT)
+            }
+            "Edit" => {
+                item(menu, "Undo Show Edit", "addObject:", "z", command, .Some(picks), TAG_UNDO)
+                item(menu, "Redo Show Edit", "addObject:", "z", command | 0x20000, .Some(picks), TAG_REDO)
+                OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
+                item(menu, "Copy", "copy:", "c", command, .None, 0)
+                item(menu, "Paste", "paste:", "v", command, .None, 0)
+                item(menu, "Select All", "selectAll:", "a", command, .None, 0)
+            }
+            _ => {
+                item(menu, "Apply LiveLAN Settings", "addObject:", "s", command, .Some(picks), TAG_APPLY)
+                item(menu, "Revert LiveLAN Settings", "addObject:", "r", command, .Some(picks), TAG_REVERT)
+                for i in 0..2 {
+                    item(menu, "Start or Stop Recorder ${i + 1}", "addObject:", "${i + 1}", command, .Some(picks), TAG_RECORD + i.to_i64())
+                }
+            }
+        }
+    }
+    bar
+}
+
+priv fn field_text(view: Ref) -> str needs { OutputKit } {
+    let buffer: [u8; 64] = [0; 64]
+    // Longer text is not a PIN. Report it as invalid, not as empty.
+    if !OutputKit.copy_text(OutputKit.text(view), mut buffer, 64, 4) { return "invalid" }
+    let text = std.bytes.Bytes.new()
+    for b in buffer {
+        if b == 0 { break }
+        text.push_byte(b)
+    }
+    match (try text.to_str()) { .Ok(value) => value.clone(), .Err(_) => "invalid" }
+}
+
+priv fn read_draft(b: Board) -> LanDraft needs { OutputKit } {
+    let at = OutputKit.chosen(b.source)
+    let limit = OutputKit.chosen(b.viewers)
+    LanDraft {
+        enabled: OutputKit.state(b.enable) == 1
+        source: if at >= 0 && at.to_u64() < b.sources.len() { b.sources[at.to_u64()] } else { b.base.source }
+        viewers: if limit >= 0 { (limit + 1).to_u8() } else { b.base.max_viewers }
+        pin: field_text(b.pin)
+        clear: OutputKit.state(b.clear) == 1
+    }
+}
+
+priv fn choose_source(b: Board, source: freemix.protocol.LiveLanSource) needs { OutputKit } {
+    for i in 0..b.sources.len() { if b.sources[i] == source { OutputKit.choose(b.source, i.to_i64()) } }
+}
+
+priv fn load_draft(mut b: Board, entry: freemix.protocol.LiveLanEntry) needs { OutputKit } {
+    b.base = entry.clone()
+    b.loaded = true
+    b.applied = false
+    OutputKit.set_state(b.enable, if entry.enabled { 1 } else { 0 })
+    OutputKit.choose(b.viewers, entry.max_viewers.to_i64() - 1)
+    OutputKit.set_text(b.pin, words(""))
+    OutputKit.set_state(b.clear, 0)
+    choose_source(b, entry.source)
+}
+
+// Keeps the chosen source selected when outputs are added, renamed or removed.
+priv fn list_sources(mut b: Board, view: freemix.studio_admin.OutputView) needs { OutputKit } {
+    let sources: Vec<freemix.protocol.LiveLanSource> = [.Program]
+    for row in view.outputs { sources.push(.Output(freemix.protocol.WireOutputId { value: row.id })) }
+    let kept = read_draft(b).source
+    if !sources.contains(view.live_lan.source) { sources.push(view.live_lan.source) }
+    if !sources.contains(kept) { sources.push(kept) }
+    let titles = sources.map { source => lan_source_text(view, source) }
+    if titles == b.titles && sources == b.sources { return }
+    OutputKit.clear_choices(b.source)
+    // Pop-up items need unique titles, so a repeated output name keeps its number.
+    for title in titles { OutputKit.add_choice(b.source, words(title)) }
+    b.sources = move sources
+    b.titles = move titles
+    choose_source(b, kept)
+}
+
+priv fn paint_row(mut row: RunRow, shown: bool, name: str, state: str, running: bool, armed: bool, refused: bool) needs { OutputKit } {
+    OutputKit.hide(row.name.view, !shown)
+    OutputKit.hide(row.state.view, !shown)
+    OutputKit.hide(row.button, !shown)
+    if !shown { return }
+    put(mut row.name, name)
+    put(mut row.state, state)
+    let title = if !running { "Start" } else if armed { "Confirm Stop" } else { "Stop" }
+    let spoken = "${title} ${name}"
+    if row.title != spoken {
+        row.title = spoken.clone()
+        OutputKit.title(row.button, words(title))
+        OutputKit.speak(row.button, words(spoken))
+    }
+    OutputKit.enable(row.button, !refused)
+}
+
+priv fn first_reason(view: freemix.studio_admin.OutputView) -> str {
+    if !view.online { return if view.link.len() > 0 { "OFFLINE: ${view.link}" } else { "Connecting" } }
+    if view.run_refusal is .Some(run) { return "Role ${view.role}. Outputs are read-only: ${run}" }
+    if view.edit_refusal is .Some(edit) { return "Role ${view.role}. LiveLAN settings are read-only: ${edit}" }
+    "Role ${view.role}, revision ${view.revision}"
+}
+
+priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+    put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
+    put(mut b.link, first_reason(view))
+    if view.online {
+        list_sources(mut b, view)
+        let untouched = read_draft(b) == lan_draft(b.base)
+        if !b.loaded || (b.base != view.live_lan && (untouched || b.applied)) { load_draft(mut b, view.live_lan) }
+        if untouched && b.base == view.live_lan { b.applied = false }
+    }
+    let draft = read_draft(b)
+    let changed = draft != lan_draft(b.base)
+    let editable = view.online && view.edit_refusal is .None
+    put(mut b.lan, if view.online { lan_state_text(view) } else { "Unknown while offline" })
+    let url = match view.live_lan_status { .Some(status) if view.online && status.url.len() > 0 => status.url.clone(), _ => "None" }
+    put(mut b.address, url)
+    for control in [b.enable, b.source, b.viewers, b.pin] { OutputKit.enable(control, editable) }
+    OutputKit.enable(b.clear, editable && b.base.has_pin)
+    let problem = draft_problem(draft)
+    let hint = if view.online && b.base != view.live_lan && !b.applied {
+        "Another operator changed these settings. Revert to load them."
+    } else if problem.len() > 0 { problem }
+    else if draft.enabled && draft.pin.len() == 0 && (draft.clear || !b.base.has_pin) {
+        "No PIN: anyone on this network can watch. Video is not encrypted."
+    } else if b.base.has_pin { "A PIN is set. Leave this empty to keep it. Video is not encrypted." }
+    else { "Viewers connect without encryption." }
+    put(mut b.hint, hint)
+    OutputKit.enable(b.apply, editable && changed && problem.len() == 0)
+    OutputKit.enable(b.revert, changed || b.base != view.live_lan)
+    if b.armed != 0 && now >= b.armed_until { b.armed = 0 }
+    let blocked = !view.online || view.run_refusal is .Some(_)
+    for i in 0..2 {
+        let some = i < view.recorders.len()
+        let tag = TAG_RECORD + i.to_i64()
+        if some {
+            let row = view.recorders[i]
+            let state = if view.online { recorder_text(row) } else { "Unknown while offline" }
+            paint_row(mut b.recorders[i], true, "Recorder ${row.slot}", state, row.desired, b.armed == tag, blocked)
+        } else {
+            paint_row(mut b.recorders[i], false, "", "", false, false, true)
+        }
+    }
+    for i in 0..STREAM_ROWS {
+        let some = i < view.streams.len()
+        let tag = TAG_STREAM + i.to_i64()
+        if some {
+            let row = view.streams[i]
+            let name = if row.name.len() > 0 { row.name.clone() } else { "Stream ${row.target}" }
+            let state = if view.online { stream_text(row) } else { "Unknown while offline" }
+            paint_row(mut b.streams[i], true, name, state, row.desired, b.armed == tag, blocked)
+        } else {
+            paint_row(mut b.streams[i], false, "", "", false, false, true)
+        }
+    }
+    let extra = if view.streams.len() > STREAM_ROWS { "${view.streams.len() - STREAM_ROWS} more streams: use the console's outputs and stream commands" }
+        else if view.streams.is_empty() && view.recorders.is_empty() { "This show has no recorders or streams." }
+        else if view.streams.is_empty() { "This show has no streams." }
+        else if view.recorders.is_empty() { "This daemon has no recorders." } else { "" }
+    put(mut b.more, extra)
+    OutputKit.enable(b.undo, view.online && view.undo_refusal is .None)
+    OutputKit.enable(b.redo, view.online && view.redo_refusal is .None)
+    put(mut b.note, view.note)
+    if b.tone != view.tone {
+        b.tone = view.tone
+        let color = OutputKit.color_class()
+        OutputKit.ink(b.note.view, match view.tone {
+            .Quiet => OutputKit.plain_color(color), .Good => OutputKit.green(color),
+            .Warn => OutputKit.orange(color), .Bad => OutputKit.red(color),
+        })
+    }
+}
+
+// Pressing Stop only arms it. The second press in time sends it.
+priv fn toggled(mut b: Board, tag: i64, running: bool, now: u64) -> Option<bool> {
+    if running && (b.armed != tag || now >= b.armed_until) {
+        b.armed = tag
+        b.armed_until = now + CONFIRM_NS
+        return .None
+    }
+    b.armed = 0
+    .Some(!running)
+}
+
+priv struct BoardInput { priv actions: Vec<freemix.studio_admin.OutputAction> = [], priv quit: bool = false }
+
+priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) -> BoardInput needs { OutputKit } {
+    let out = BoardInput {}
+    let tags: Vec<i64> = []
+    for i in 0..OutputKit.count(b.picks) { tags.push(OutputKit.tag(OutputKit.object(b.picks, i))) }
+    if tags.len() > 0 { OutputKit.remove_all(b.picks) }
+    for tag in tags {
+        if tag == TAG_QUIT { out.quit = true }
+        if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
+        if tag == TAG_REVERT { load_draft(mut b, view.live_lan) }
+        if !view.online { continue }
+        if tag == TAG_APPLY && view.edit_refusal is .None {
+            let draft = read_draft(b)
+            if draft != lan_draft(b.base) && draft_problem(draft).len() == 0 {
+                out.actions.push(.LiveLan { settings: draft_settings(draft), base: b.base.clone() })
+                // The secret leaves the window once it is sent.
+                OutputKit.set_text(b.pin, words(""))
+                OutputKit.set_state(b.clear, 0)
+                b.applied = true
+            }
+        }
+        if tag == TAG_UNDO && view.undo_refusal is .None { out.actions.push(.Undo) }
+        if tag == TAG_REDO && view.redo_refusal is .None { out.actions.push(.Redo) }
+        if view.run_refusal is .Some(_) { continue }
+        if tag >= TAG_STREAM {
+            let at = (tag - TAG_STREAM).to_u64()
+            if at < view.streams.len() {
+                let row = view.streams[at]
+                if toggled(mut b, tag, row.desired, now) is .Some(on) { out.actions.push(.Stream { target: row.target, on }) }
+            }
+        } else if tag >= TAG_RECORD {
+            let at = (tag - TAG_RECORD).to_u64()
+            if at < view.recorders.len() {
+                let row = view.recorders[at]
+                if toggled(mut b, tag, row.desired, now) is .Some(on) { out.actions.push(.Record { slot: row.slot, on }) }
+            }
+        }
+    }
+    out
+}
+
+// Presses the real controls of an offscreen window that has no session.
+priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
+    let b = build_board()?
+    defer {
+        OutputKit.close(b.win)
+        OutputKit.release(b.win)
+    }
+    let entry = freemix.protocol.LiveLanEntry { enabled: false, source: .Program, max_viewers: 4, has_pin: false }
+    let view = freemix.studio_admin.OutputView {
+        online: true, show: "Check", role: "admin", live_lan: entry.clone(),
+        outputs: [freemix.studio_admin.OutputChoice { id: 7, name: "Clean" }],
+        recorders: [freemix.studio_admin.RecorderRow { slot: 1, desired: true }],
+        streams: [freemix.studio_admin.StreamRow { target: 9, name: "Church", desired: false }],
+        undo_refusal: .Some("nothing"), redo_refusal: .Some("nothing"),
+    }
+    paint_board(mut b, view, 1)
+    if OutputKit.enabled(b.apply) || OutputKit.enabled(b.undo) || OutputKit.visible(b.win) { return false }
+    OutputKit.click(b.enable, .None)
+    OutputKit.choose(b.source, 1)
+    OutputKit.choose(b.viewers, 8)
+    OutputKit.set_text(b.pin, words("12"))
+    paint_board(mut b, view, 2)
+    if OutputKit.enabled(b.apply) { return false }
+    OutputKit.set_text(b.pin, words("0246"))
+    paint_board(mut b, view, 3)
+    OutputKit.click(b.apply, .None)
+    // Starting is immediate. Stopping needs a second press.
+    OutputKit.click(b.streams[0].button, .None)
+    OutputKit.click(b.recorders[0].button, .None)
+    let first = take_input(mut b, view, 4)
+    if first.actions.len() != 2 || field_text(b.pin).len() != 0 { return false }
+    let .LiveLan { settings, base } = first.actions[0] else { return false }
+    let digits = match settings.pin { .Some(pin) => pin.digits.clone(), .None => "" }
+    let sent = settings.enabled && settings.max_viewers == 9 && digits == "0246" && base == entry
+        && settings.source == .Output(freemix.protocol.WireOutputId { value: 7 })
+    let start = freemix.studio_admin.OutputAction.Stream { target: 9, on: true }
+    if !sent || first.actions[1] != start { return false }
+    paint_board(mut b, view, 5)
+    if b.recorders[0].title != "Confirm Stop Recorder 1" { return false }
+    OutputKit.click(b.recorders[0].button, .None)
+    let second = take_input(mut b, view, 6)
+    let stop = freemix.studio_admin.OutputAction.Record { slot: 1, on: false }
+    if second.actions.len() != 1 || second.actions[0] != stop { return false }
+    let locked = view.clone()
+    locked.edit_refusal = .Some("read-only")
+    locked.run_refusal = .Some("read-only")
+    paint_board(mut b, locked, 7)
+    !OutputKit.enabled(b.enable) && !OutputKit.enabled(b.pin) && !OutputKit.enabled(b.recorders[0].button)
+}
+
+priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
+    jobs: std.sync.Channel<freemix.studio_admin.OutputAction>, views: std.sync.Channel<freemix.studio_admin.OutputView>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    provide { freemix.client.ClientTransport.Tcp } {
+        let s = freemix.studio_admin.OutputSession.new(nonce)
+        defer s.close()
+        let shown = freemix.studio_admin.OutputView {}
+        let tick = 0u64
+        loop {
+            let now = std.sys.Clock.now() / 1_000_000
+            s.step(target, now)
+            let acted = false
+            match jobs.try_recv() {
+                .Ok(action) => {
+                    let _ = s.act(action, now)
+                    acted = true
+                }
+                .Err(.Closed) => return,
+                .Err(.Empty) => (),
+            }
+            tick += 1
+            if acted || tick % 5 == 0 {
+                let view = s.view()
+                if view != shown && views.try_send(view.clone()) is .Ok(_) { shown = move view }
+            }
+            std.tasks.sleep(std.time.millis(4)) catch { _ => return }
+        }
+    }
+}
+
+priv fn capture_board(b: Board, path: str) -> bool needs { OutputKit } {
+    let root = OutputKit.content(b.win)
+    let area = OutputKit.bounds(root)
+    let .Some(rep) = OutputKit.bitmap(root, area) else { return false }
+    OutputKit.cache(root, OutputKit.bounds(root), rep)
+    let .Some(data) = OutputKit.encode(rep, 4, OutputKit.dictionary(OutputKit.dictionary_class())) else { return false }
+    OutputKit.save(data, words(path), true)
+}
+
+priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Channel<freemix.studio_admin.OutputAction>,
+    views: std.sync.Channel<freemix.studio_admin.OutputView>) -> freemix.studio_admin.OutputView needs { OutputKit, std.sys.Clock } {
+    let view = freemix.studio_admin.OutputView {}
+    let mode = words("kCFRunLoopDefaultMode")
+    let started = std.sys.Clock.now()
+    loop {
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        let wait = 0.05
+        for _ in 0..32 {
+            let until = OutputKit.until(OutputKit.date_class(), wait)
+            let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
+            wait = 0.0
+            OutputKit.send(app, event)
+        }
+        let now = std.sys.Clock.now()
+        let input = take_input(mut b, view, now)
+        for action in input.actions { let _ = jobs.try_send(action.clone()) }
+        if input.quit { break }
+        while views.try_recv() is .Ok(next) { view = move next }
+        paint_board(mut b, view, now)
+        OutputKit.update(app)
+        if offscreen {
+            let reported = view.online && (!view.live_lan.enabled || view.live_lan_status is .Some(_))
+                && view.recorders.all { row => row.sample is .Some(_) }
+            let waited = now - started
+            if (reported && waited > 300_000_000) || waited > 6_000_000_000 { break }
+        } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { break }
+    }
+    view
+}
+
+/// Shows the window until it closes. With `picture`, it stays offscreen, checks
+/// its own controls, writes the live view as a PNG and returns. Main thread only.
+pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
+    needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
+    if std.os.target() is .MacOs {
+        if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
+        let nonce = std.Uuid.v4() catch { _ => fail OutputsError.WindowUnavailable }
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        let app = OutputKit.shared(OutputKit.app_class())
+        let offscreen = picture is .Some(_)
+        if offscreen {
+            if !check_board()? { fail OutputsError.CheckFailed }
+        } else {
+            let _ = OutputKit.policy(app, 0)
+            OutputKit.launch(app)
+        }
+        let b = build_board()?
+        defer OutputKit.release(b.win)
+        if !offscreen {
+            OutputKit.main_menu(app, build_menus(b.picks))
+            OutputKit.center(b.win)
+            OutputKit.show(b.win, .None)
+            OutputKit.activate(app, true)
+        }
+        let jobs = std.sync.Channel.new<freemix.studio_admin.OutputAction>(4)
+        let views = std.sync.Channel.new<freemix.studio_admin.OutputView>(2)
+        let saved = true
+        let last = scope {
+            let work = fork { outputs_worker(target, nonce.text(), jobs, views) }
+            let view = drive_board(mut b, app, offscreen, jobs, views)
+            if picture is .Some(path) { saved = capture_board(b, path) }
+            OutputKit.close(b.win)
+            jobs.close()
+            work.join_ok()
+            view
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move views)
+        if !saved { fail OutputsError.SnapshotFailed }
+        if offscreen && !last.online { fail OutputsError.NotLive(last.link) }
+    } else {
+        fail OutputsError.Unsupported
+    }
+}

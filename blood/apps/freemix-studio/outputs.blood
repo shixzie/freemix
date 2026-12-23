@@ -1,0 +1,289 @@
+namespace freemix_studio_main
+
+// Output monitoring and control for the console. These commands use the
+// authenticated control session, not HTTP, so one snapshot covers LiveLAN,
+// recorders, streams and edit history.
+
+@derive(Copy, Eq, Show)
+pub enum LanEdit {
+    Enable(bool)
+    Source(freemix.protocol.LiveLanSource)
+    Viewers(u8)
+    SetPin
+    ClearPin
+}
+
+@derive(Eq, Show)
+pub enum OutputCommand {
+    List
+    Record { slot: u8, on: bool }
+    Stream { target: u64, on: bool }
+    Lan(LanEdit)
+    Undo
+    Redo
+    Usage(str)
+}
+
+priv const LAN_USAGE: str = "usage: lan <on|off|source program|source OUTPUT|viewers 1-32|pin set|pin clear>; `pin set` asks for the PIN"
+
+priv fn on_word(word: str) -> Option<bool> {
+    match word { "start" => .Some(true), "stop" => .Some(false), _ => .None }
+}
+
+/// `None` means the line is not an output command. Usage text never repeats the
+/// line, because an operator may have typed a PIN on it.
+pub fn parse_output_line(line: str) -> Option<OutputCommand> {
+    let words = std.text.split_whitespace(line.trim())
+    if words.is_empty() { return .None }
+    let count = words.len()
+    match words[0] {
+        "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
+        "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
+        "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
+        "record" => {
+            let slot = if count == 3 { std.num.parse_u64(words[2]) ?? 0 } else { 1 }
+            if count >= 2 && count <= 3 && slot >= 1 && slot <= 2 && on_word(words[1]) is .Some(on) {
+                return .Some(.Record { slot: slot.to_u8(), on })
+            }
+            .Some(.Usage("usage: record <start|stop> [1|2]"))
+        }
+        "stream" => {
+            let target = if count == 3 { std.num.parse_u64(words[2]) ?? 0 } else { 0 }
+            if target > 0 && on_word(words[1]) is .Some(on) { return .Some(.Stream { target, on }) }
+            .Some(.Usage("usage: stream <start|stop> <target>"))
+        }
+        "lan" => {
+            if count == 2 && words[1] == "on" { return .Some(.Lan(.Enable(true))) }
+            if count == 2 && words[1] == "off" { return .Some(.Lan(.Enable(false))) }
+            if count == 3 {
+                let number = std.num.parse_u64(words[2]) ?? 0
+                match words[1] {
+                    "source" => {
+                        if words[2] == "program" { return .Some(.Lan(.Source(.Program))) }
+                        if number > 0 { return .Some(.Lan(.Source(.Output(freemix.protocol.WireOutputId { value: number })))) }
+                    }
+                    "viewers" => if number >= 1 && number <= 32 { return .Some(.Lan(.Viewers(number.to_u8()))) },
+                    "pin" => {
+                        if words[2] == "set" { return .Some(.Lan(.SetPin)) }
+                        if words[2] == "clear" { return .Some(.Lan(.ClearPin)) }
+                    }
+                    _ => (),
+                }
+            }
+            .Some(.Usage(LAN_USAGE))
+        }
+        _ => .None,
+    }
+}
+
+/// Merges one change into the current settings. A PIN is kept unless replaced.
+priv fn lan_settings(base: freemix.protocol.LiveLanEntry, edit: LanEdit, pin: Option<str>) -> freemix.protocol.LiveLanSettings {
+    let next = freemix.protocol.LiveLanSettings { enabled: base.enabled, source: base.source, max_viewers: base.max_viewers }
+    match edit {
+        .Enable(on) => next.enabled = on,
+        .Source(source) => next.source = source,
+        .Viewers(limit) => next.max_viewers = limit,
+        .ClearPin => next.clear_pin = true,
+        .SetPin => if pin is .Some(digits) { next.pin = .Some(freemix.protocol.WireLiveLanPin { digits: digits.clone() }) },
+    }
+    next
+}
+
+priv fn bytes_text(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 { "${bytes / 1_000_000_000}.${bytes % 1_000_000_000 / 100_000_000} GB" } else { "${bytes / 1_000_000} MB" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn time_text(seconds: u64) -> str {
+    "${seconds / 3600}:${two(seconds / 60 % 60)}:${two(seconds % 60)}"
+}
+
+pub fn lan_state_text(view: freemix.studio_admin.OutputView) -> str {
+    let limit = view.live_lan.max_viewers
+    let .Some(status) = view.live_lan_status else {
+        return if view.live_lan.enabled { "On, waiting for the daemon's status" } else { "Off" }
+    }
+    match status.state {
+        .Off => if view.live_lan.enabled { "On, waiting for the daemon's status" } else { "Off" },
+        .Unavailable => "Unavailable: the daemon was started without --live-lan-listen",
+        .Starting => "Starting",
+        .Live => "LIVE, ${status.viewers} of ${limit} viewers, ${status.egress_kbps} kbps",
+        .Failed => "FAILED",
+    }
+}
+
+pub fn lan_source_text(view: freemix.studio_admin.OutputView, source: freemix.protocol.LiveLanSource) -> str {
+    match source {
+        .Program => "Program",
+        .Output(id) => {
+            for row in view.outputs { if row.id == id.value { return "${row.name} (output ${row.id})" } }
+            "Output ${id.value} (missing)"
+        }
+    }
+}
+
+pub fn recorder_text(row: freemix.studio_admin.RecorderRow) -> str {
+    let .Some(sample) = row.sample else {
+        return if row.desired { "Requested, no status yet" } else { "Off" }
+    }
+    let state = match sample.realized {
+        .Unavailable => "Unavailable",
+        .Off => if row.desired { "Starting" } else { "Off" },
+        .Starting => "Starting",
+        .Recording => "RECORDING ${time_text(sample.elapsed_ms / 1000)}",
+        .Failed => "FAILED",
+    }
+    if sample.failure is .Some(failure) { state.push(" (${failure.token()})") }
+    if sample.free_bytes is .Some(free) { state.push(", ${bytes_text(free)} free") }
+    if sample.remaining_seconds is .Some(left) { state.push(", about ${time_text(left)} left") }
+    state
+}
+
+pub fn stream_text(row: freemix.studio_admin.StreamRow) -> str {
+    let .Some(sample) = row.sample else {
+        return if row.desired { "Requested, no status yet" } else { "Off, or not allowed for this daemon" }
+    }
+    let state = match sample.realized {
+        .Stopped => if row.desired { "Starting" } else { "Off" },
+        .Starting => "Starting",
+        .Live => "LIVE ${time_text(sample.uptime_ms / 1000)}, ${sample.bitrate_kbps} kbps",
+        .WaitingToReconnect => "RECONNECTING",
+        .Congested => "CONGESTED, ${sample.bitrate_kbps} kbps",
+        .Failed => "FAILED",
+        .Unavailable => "Not allowed for this daemon",
+    }
+    if sample.failure is .Some(failure) { state.push(" (${failure.token()})") }
+    if sample.dropped_pairs > 0 { state.push(", ${sample.dropped_pairs} frames dropped") }
+    if sample.reconnects > 0 { state.push(", ${sample.reconnects} reconnects") }
+    if sample.local is .Some(local) { state.push(", ${bytes_text(local.free_bytes)} free") }
+    state
+}
+
+pub fn outputs_text(view: freemix.studio_admin.OutputView) -> str {
+    let out = "Outputs of \"${view.show}\", revision ${view.revision}, role ${view.role}\n"
+    out.push("LiveLAN: ${lan_state_text(view)}\n")
+    if view.live_lan_status is .Some(status) && status.url.len() > 0 { out.push("  address ${status.url} (unencrypted)\n") }
+    let pin = if view.live_lan.has_pin { "set" } else if view.live_lan.enabled { "none: anyone on this network can watch" } else { "none" }
+    out.push("  source ${lan_source_text(view, view.live_lan.source)}, at most ${view.live_lan.max_viewers} viewers, PIN ${pin}\n")
+    if view.recorders.is_empty() { out.push("Recorders: none configured\n") }
+    for row in view.recorders { out.push("Recorder ${row.slot}: ${recorder_text(row)}\n") }
+    if view.streams.is_empty() { out.push("Streams: none in this show\n") }
+    for row in view.streams { out.push("Stream ${row.target} \"${row.name}\": ${stream_text(row)}\n") }
+    out
+}
+
+/// Asks for a secret line. Production reads it without echo.
+pub service SecretInput {
+    fn read(prompt: str) -> Option<str>
+}
+
+pub layer SecretInput.Off: SecretInput {
+    fn read(prompt: str) -> Option<str> { let _ = prompt; .None }
+}
+
+/// A terminal shows nothing while the PIN is typed. A pipe supplies one line.
+pub layer SecretInput.Terminal: SecretInput needs { std.sys.Stdio, OutputKit } {
+    fn read(prompt: str) -> Option<str> {
+        if !std.sys.Stdio.is_tty(0) { return studio_read_stdin_line() }
+        if std.os.target() is .MacOs {
+            let buffer: [u8; 64] = [0; 64]
+            let label = std.bytes.of_str(prompt)
+            label.push_byte(0)
+            // 0x02 requires the controlling terminal; echo is off by default.
+            if !OutputKit.passphrase(label.view_of(), mut buffer, 64, 2) { return .None }
+            let text = std.bytes.Bytes.new()
+            for b in buffer {
+                if b == 0 { break }
+                text.push_byte(b)
+            }
+            return match (try text.to_str()) { .Ok(value) => .Some(value.clone()), .Err(_) => .None }
+        }
+        .None
+    }
+}
+
+priv fn failed(code: u8, message: str) -> StudioRunResult {
+    StudioRunResult { exit_code: code, stdout: "error: ${message}\n", stderr: "" }
+}
+
+priv fn run_until(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget, limit_ms: u64,
+    done: fn(freemix.studio_admin.OutputSession) -> bool) -> bool
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() / 1_000_000 + limit_ms
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        s.step(target, now)
+        if done(s) { return true }
+        if now >= until || s.refused() { return false }
+        std.tasks.sleep(std.time.millis(3)) catch { _ => return false }
+    }
+}
+
+/// Runs one command over its own control session. Exit codes match `--once`.
+pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio_admin.AdminTarget>) -> StudioRunResult
+    needs { freemix.client.ClientTransport, SecretInput, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if command is .Usage(text) { return failed(2, text) }
+    let .Some(target) = control else {
+        return failed(1, "output control needs --control 127.0.0.1:PORT and FREEMIX_ADMIN_TOKEN or FREEMIX_OPERATOR_TOKEN")
+    }
+    let pin: Option<str> = .None
+    if command is .Lan(.SetPin) {
+        pin = SecretInput.read("New LiveLAN PIN (4 to 12 digits): ")
+        let valid = match pin { .Some(digits) => freemix.protocol.live_lan_pin_is_valid(digits), .None => false }
+        if !valid { return failed(1, "the PIN must be 4 to 12 digits; nothing was changed") }
+    }
+    let nonce = std.Uuid.v4() catch { _ => return failed(1, "no random numbers available") }
+    let s = freemix.studio_admin.OutputSession.new(nonce.text())
+    defer s.close()
+    if !run_until(mut s, target, 5_000, |s| s.settled()) { return failed(1, s.view().link) }
+    if command == .List {
+        // Status follows the snapshot within about a second.
+        let _ = run_until(mut s, target, 1_600, |s| {
+            let v = s.view()
+            (!v.live_lan.enabled || v.live_lan_status is .Some(_)) && v.recorders.all { row => row.sample is .Some(_) }
+        })
+        return StudioRunResult { exit_code: 0, stdout: outputs_text(s.view()), stderr: "" }
+    }
+    let base = s.view().live_lan
+    let action: freemix.studio_admin.OutputAction = match command {
+        .Record { slot, on } => .Record { slot, on },
+        .Stream { target: id, on } => .Stream { target: id, on },
+        .Lan(edit) => .LiveLan { settings: lan_settings(base, edit, pin), base: base.clone() },
+        .Redo => .Redo,
+        _ => .Undo,
+    }
+    if s.act(action, std.sys.Clock.now() / 1_000_000) {
+        let _ = run_until(mut s, target, 7_000, |s| !s.view().busy)
+    }
+    let view = s.view()
+    StudioRunResult { exit_code: if view.tone == .Good { 0 } else { 1 }, stdout: "${view.note}\n", stderr: "" }
+}
+
+// The window's unsaved LiveLAN settings. Not `Show`: `pin` is a secret.
+@derive(Eq)
+priv struct LanDraft {
+    priv enabled: bool
+    priv source: freemix.protocol.LiveLanSource
+    priv viewers: u8
+    priv pin: str = ""
+    priv clear: bool = false
+}
+
+priv fn lan_draft(entry: freemix.protocol.LiveLanEntry) -> LanDraft {
+    LanDraft { enabled: entry.enabled, source: entry.source, viewers: entry.max_viewers }
+}
+
+priv fn draft_settings(d: LanDraft) -> freemix.protocol.LiveLanSettings {
+    freemix.protocol.LiveLanSettings {
+        enabled: d.enabled, source: d.source, max_viewers: d.viewers, clear_pin: d.clear,
+        pin: if d.pin.len() > 0 { .Some(freemix.protocol.WireLiveLanPin { digits: d.pin.clone() }) } else { .None },
+    }
+}
+
+/// Why these settings cannot be sent, or empty text.
+priv fn draft_problem(d: LanDraft) -> str {
+    if d.pin.len() > 0 && d.clear { return "Enter a new PIN or remove the current one, not both" }
+    if d.pin.len() > 0 && !freemix.protocol.live_lan_pin_is_valid(d.pin) { return "The PIN must be 4 to 12 digits" }
+    ""
+}

@@ -250,15 +250,15 @@ test "supervisor: graceful stop escalates to force kill then cleanup timeout" {
     let stop = supervise_step(running, .Stop, 1_000)
     assert stop.0 is .Stopping { pid: 100, generation: 1, stop_requested_ms: 1_000, force_sent: false, .. }
     assert t_sup_has_force_stop(stop.1, false)
-    let wait = supervise_step(stop.0, .Tick, 5_999)
+    let wait = supervise_step(stop.0, .Tick, 25_999)
     assert wait.0 == stop.0
     assert wait.1.len() == 0
-    let escalate = supervise_step(stop.0, .Tick, 6_000)
-    assert escalate.0 is .Stopping { force_sent: true, escalated_ms: 6_000, .. }
+    let escalate = supervise_step(stop.0, .Tick, 26_000)
+    assert escalate.0 is .Stopping { force_sent: true, escalated_ms: 26_000, .. }
     assert t_sup_has_force_stop(escalate.1, true)
-    let still_waiting = supervise_step(escalate.0, .Tick, 7_999)
+    let still_waiting = supervise_step(escalate.0, .Tick, 27_999)
     assert still_waiting.0 == escalate.0
-    let cleanup = supervise_step(escalate.0, .Tick, 8_000)
+    let cleanup = supervise_step(escalate.0, .Tick, 28_000)
     assert cleanup.0 is .Stopped { next_generation: 2, max_restarts: 3 }
     assert t_sup_has_action(cleanup.1, "stopped")
     // Cooperative exit during grace stops immediately.

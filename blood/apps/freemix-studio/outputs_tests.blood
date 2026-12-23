@@ -1,0 +1,108 @@
+namespace freemix_studio_main
+
+test "outputs: command lines parse strictly and never repeat a typed PIN" {
+    assert parse_output_line("cut") is .None && parse_output_line("") is .None
+    assert parse_output_line("record start") == .Some(.Record { slot: 1, on: true })
+    assert parse_output_line("record stop 2") == .Some(.Record { slot: 2, on: false })
+    assert parse_output_line("stream start 9") == .Some(.Stream { target: 9, on: true })
+    assert parse_output_line("lan source program") == .Some(.Lan(.Source(.Program)))
+    assert parse_output_line("lan viewers 32") == .Some(.Lan(.Viewers(32)))
+    assert parse_output_line("lan pin set") == .Some(.Lan(.SetPin))
+    for bad in ["outputs all", "record", "record start 3", "record 1 start", "stream start", "stream start 0",
+        "lan", "lan viewers 33", "lan source 0", "lan pin 8642", "lan pin set 8642", "undo 2"] {
+        let .Some(.Usage(text)) = parse_output_line(bad) else { assert false; return }
+        assert !text.contains("8642")
+    }
+}
+
+test "outputs: one LiveLAN change keeps every other setting and the PIN" {
+    let base = freemix.protocol.LiveLanEntry { enabled: true, source: .Program, max_viewers: 6, has_pin: true }
+    let next = lan_settings(base, .Viewers(9), .None)
+    assert next.enabled && next.max_viewers == 9 && next.pin is .None && !next.clear_pin
+    assert lan_settings(base, .ClearPin, .None).clear_pin
+    let set = lan_settings(base, .SetPin, .Some("1357"))
+    assert set.pin == .Some(freemix.protocol.WireLiveLanPin { digits: "1357" })
+    let draft = lan_draft(base)
+    assert draft_problem(draft) == ""
+    draft.pin = "12a4"
+    assert draft_problem(draft).len() > 0 && !draft_problem(draft).contains("12a4")
+    draft.pin = "1234"
+    draft.clear = true
+    assert draft_problem(draft).len() > 0
+}
+
+test "outputs: health text is explicit about missing, failed and offline state" {
+    let view = freemix.studio_admin.OutputView {
+        show: "Evening", role: "operator", online: true,
+        live_lan: freemix.protocol.LiveLanEntry { enabled: true, source: .Output(freemix.protocol.WireOutputId { value: 4 }), max_viewers: 2, has_pin: false },
+        recorders: [freemix.studio_admin.RecorderRow { slot: 1, desired: true, sample: .Some(freemix.protocol.RecorderStatusSample {
+            recorder: freemix.protocol.WireRecorderSlot { value: 1 }, realized: .Recording, elapsed_ms: 3_723_000,
+            failure: .None, free_bytes: .Some(2_500_000_000), remaining_seconds: .Some(600),
+        }) }],
+        streams: [freemix.studio_admin.StreamRow { target: 3, name: "Church", desired: false }],
+    }
+    let text = outputs_text(view)
+    for part in ["RECORDING 1:02:03, 2.5 GB free, about 0:10:00 left", "Output 4 (missing)", "anyone on this network can watch",
+        "Stream 3 \"Church\": Off, or not allowed"] { assert text.contains(part) }
+}
+
+test "outputs: commands without a control credential explain what is missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, freemix.client.ClientTransport.Memory, SecretInput.Off } {
+        let result = run_output_command(.List, .None)
+        assert result.exit_code == 1 && result.stdout.contains("--control")
+        assert run_output_command(.Usage("usage"), .None).exit_code == 2
+        let target = freemix.studio_admin.AdminTarget.session("127.0.0.1:9", "key")?
+        assert run_output_command(.Lan(.SetPin), .Some(target)).stdout.contains("nothing was changed")
+        assert freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+priv fn t_options(args: Vec<str>) -> StudioCliOptions fails { StudioUsageError } {
+    match parse_args(args)? { .Run(options) => options, _ => fail StudioUsageError { message: "not a run" } }
+}
+
+test "outputs: options keep supervised and remote sessions apart" {
+    let run = t_options(["--project", "show.freemix/", "--outputs", "--live-lan-listen", "0.0.0.0:8088", "--record-program", "a.mp4"].to_vec())?
+    assert run.outputs && run.project is .Some(_) && run.grants.native_media && run.grants.args.len() == 4
+    assert t_options(["--control", "127.0.0.1:9100", "--once", "record", "start"].to_vec())?.once == .Some("record start")
+    assert t_options(["--project", "a.freemix", "--window", "--devices"].to_vec())?.window
+    for bad in [
+        ["--outputs"].to_vec(), ["--project", "show"].to_vec(), ["--project", "a.freemix", "--token", "x"].to_vec(),
+        ["--project", "a.freemix", "--url", "http://127.0.0.1:1"].to_vec(), ["--live-lan-listen", "0.0.0.0:80"].to_vec(),
+        ["--project", "a.freemix", "--record-wav"].to_vec(), ["--outputs", "--window", "--control", "127.0.0.1:1", "--token", "x"].to_vec(),
+        ["--daemon", "freemixd"].to_vec(), ["--project", "a.freemix", "--hls-listen", "0.0.0.0:80"].to_vec(),
+    ] { assert (try parse_args(bad)).is_err() }
+}
+
+test "launch: a daemon that keeps exiting is reported once and leaves no child" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks } {
+        provide { freemix.process.Processes.Posix } {
+            let plan = LaunchPlan {
+                spec: freemix.process.ProcSpec { program: "/usr/bin/false" },
+                keys: freemix.studio.StudioDaemonKeys { operator: "o", viewer: "v", admin: "0123456789abcdef0123456789abcdef" },
+                http_port: 9, control_port: 9,
+            }
+            let stop = std.sync.Channel.new<bool>(1)
+            let reports = std.sync.Channel.new<LaunchReport>(4)
+            defer {
+                std.sync.Channel.release(move stop)
+                std.sync.Channel.release(move reports)
+            }
+            supervise_daemon(plan, stop, reports)
+            assert reports.try_recv() is .Ok(.Failed(_))
+            assert reports.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+test "launch: each start records to an unused movie name" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/freemix-studio-${std.Uuid.v4()?.text()}.d"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert fresh_movie("${dir}/show") == "${dir}/show"
+        std.sys.Fs.write("${dir}/show.mp4", [1u8].to_vec())?
+        std.sys.Fs.write("${dir}/show-2.wav", [1u8].to_vec())?
+        assert fresh_movie("${dir}/show.mp4") == "${dir}/show-3.mp4"
+    }
+}

@@ -1,0 +1,44 @@
+namespace freemix.studio
+
+priv fn t_grants(args: Vec<str>) -> StudioDaemonGrants fails { StudioGrantError } {
+    let grants = StudioDaemonGrants {}
+    let at = 0u64
+    while at < args.len() {
+        let .Some(next) = grants.take(args, at)? else { fail StudioGrantError { message: "not a grant" } }
+        at = next
+    }
+    grants.validate()?
+    grants
+}
+
+test "grants: only typed listeners and recorders reach the daemon" {
+    let plain = studio_daemon_argv("a.freemix", 9000, 9001, StudioDaemonGrants {})
+    assert plain == ["serve", "a.freemix", "--headless", "--port", "9000", "--control-listen", "127.0.0.1:9001", "--sim"].to_vec()
+    let args = ["--live-lan-listen", "0.0.0.0:8088", "--record-program", "/tmp/show.mp4", "--allow-stream", "3",
+        "--allow-stream", "4", "--record-wav", "--record-segment-seconds", "60"].to_vec()
+    let grants = t_grants(args)?
+    let full = studio_daemon_argv("a.freemix", 9000, 9001, grants)
+    assert full[7] == "--native-media" && full[8..].to_vec() == args
+    let paired = t_grants(["--web-state-dir", "state"].to_vec())?
+    assert !paired.native_media
+    assert studio_daemon_argv("a.freemix", 9000, 9001, paired)[3..5].to_vec() == ["--web-listen", "127.0.0.1:9000"].to_vec()
+}
+
+test "grants: unusable or incomplete grants are refused before launch" {
+    for bad in [
+        ["--live-lan-listen", "studio.local:80"].to_vec(), ["--live-lan-listen", "127.0.0.1:0"].to_vec(),
+        ["--hls-listen", "10.0.0.2:80"].to_vec(), ["--record-program"].to_vec(), ["--record-program", "--record-wav"].to_vec(),
+        ["--record-wav"].to_vec(), ["--record-output-2", "1", "--record-program", "a.mp4"].to_vec(),
+        ["--allow-stream", "0"].to_vec(), ["--record-program", "a.mp4", "--record-segment-seconds", "0"].to_vec(),
+        ["--record-program", "a.mp4", "--record-program", "b.mp4"].to_vec(), ["--admin-token", "x"].to_vec(),
+    ] { assert (try t_grants(bad)).is_err() }
+}
+
+test "grants: launch keys replace inherited credentials and stay out of arguments" {
+    let keys = StudioDaemonKeys { operator: "op-key", viewer: "view-key", admin: "admin-key" }
+    let env = studio_daemon_env([("PATH", "/bin"), ("FREEMIX_ADMIN_TOKEN", "old"), ("FREEMIX_VIEWER_TOKEN", "old"),
+        ("FREEMIXD_HLS_TOKEN", "hls")].to_vec(), keys)
+    assert env.len() == 5 && env.contains("PATH=/bin") && env.contains("FREEMIXD_HLS_TOKEN=hls")
+    assert env.contains("FREEMIX_ADMIN_TOKEN=admin-key")
+    for arg in studio_daemon_argv("a.freemix", 1, 2, StudioDaemonGrants {}) { assert !arg.contains("-key") }
+}
