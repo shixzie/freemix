@@ -1,0 +1,140 @@
+namespace freemix.live_video
+
+// Persisted scene tracks carry whole frames but no rate, so they use the
+// product's default scene timebase, 30/1, on the show clock (frame zero is
+// key zero). Position is exact at any show rate, including 30000/1001.
+//
+// A track replaces the layer field it names: x, y, width, height, tilt,
+// opacity, crop_*. `rotation` replaces the quarter turn with any clockwise
+// angle in millidegrees. `scale` has no static field: it is a factor in
+// basis points about the layer's anchor. Values between keys are linear and
+// hold before the first key and after the last.
+
+priv fn timeline_position(c: Canvas) -> freemix.animation.ClipPosition {
+    freemix.animation.Timebase.new(freemix.types.FPS_30).position_at(c.frame, c.rate)
+}
+
+priv fn track_value(
+    scene: freemix.model.Scene, layer: freemix.types.LayerId, property: str,
+    at: freemix.animation.ClipPosition,
+) -> Option<i64> fails { VideoError } {
+    let found: Option<i64> = .None
+    for track in scene.animation.tracks {
+        if track.layer != layer || track.property != property || track.keyframes.is_empty() { continue }
+        // Two tracks for one field have no defined winner.
+        if found is .Some(_) { fail VideoError.InvalidLayer(layer.value) }
+        let keys: Vec<freemix.animation.Keyframe<i64>> = Vec.with_capacity(track.keyframes.len())
+        for k in track.keyframes {
+            if k.frame > 4_294_967_295 { fail VideoError.InvalidLayer(layer.value) }
+            if keys.len() > 0 && keys[keys.len() - 1].frame.to_u64() >= k.frame {
+                fail VideoError.InvalidLayer(layer.value)
+            }
+            keys.push(freemix.animation.Keyframe.new<i64>(k.frame.to_u32(), k.value.to_i64(), .Linear))
+        }
+        found = freemix.animation.sample<i64>(keys, at)
+    }
+    found
+}
+
+priv fn clamped(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+// Move from the anchor's stored position to its scaled and turned position,
+// in whole pixels, rounded once. Q30 trig on 1/10000 pixel offsets fits i64.
+priv fn anchor_shift(
+    g: freemix.model.LayerGeometry, width: i64, height: i64, scaled_w: i64, scaled_h: i64, turn: i64,
+) -> (i64, i64) {
+    let ox = g.anchor.x.to_i64() - 5000
+    let oy = g.anchor.y.to_i64() - 5000
+    if ox == 0 && oy == 0 { return (0i64, 0i64) }
+    let quarter = g.rotation.quarter_turns().to_i64() * 90_000
+    let (qs, qc) = freemix.animation.sin_cos_q30(quarter)
+    let (ts, tc) = freemix.animation.sin_cos_q30(quarter + turn)
+    let vx = width * ox
+    let vy = height * oy
+    let sx = scaled_w * ox
+    let sy = scaled_h * oy
+    let unit = freemix.animation.TRIG_ONE * 10_000
+    (freemix.animation.round_half_up((qc * vx - qs * vy) - (tc * sx - ts * sy), unit),
+        freemix.animation.round_half_up((qs * vx + qc * vy) - (ts * sx + tc * sy), unit))
+}
+
+/// `layer` as drawn now: tracks sampled, scale and turn resolved about the
+/// anchor, the anchor back at the centre. `None` when nothing is visible.
+priv fn posed_layer(
+    c: Canvas, scene: freemix.model.Scene, source: freemix.model.Layer,
+    at: Option<freemix.animation.ClipPosition>,
+) -> Option<freemix.model.Layer> fails { VideoError } {
+    let layer = source.clone()
+    let g = layer.geometry
+    let id = layer.id
+    if !g.anchor.is_valid() || g.width > 16_384 || g.height > 16_384 { fail VideoError.InvalidLayer(id.value) }
+    let x = g.translation_x.to_i64()
+    let y = g.translation_y.to_i64()
+    let width = g.width.to_i64()
+    let height = g.height.to_i64()
+    let scale: i64 = 10_000
+    let static_quarter = g.rotation.quarter_turns().to_i64() * 90_000
+    // Turn beyond the stored quarter turn.
+    let turn = g.tilt_millidegrees.to_i64()
+    if at is .Some(now) {
+        x = track_value(scene, id, "x", now)? ?? x
+        y = track_value(scene, id, "y", now)? ?? y
+        width = clamped(track_value(scene, id, "width", now)? ?? width, 0, 16_384)
+        height = clamped(track_value(scene, id, "height", now)? ?? height, 0, 16_384)
+        scale = clamped(track_value(scene, id, "scale", now)? ?? scale, 0, 100_000)
+        let tilt = track_value(scene, id, "tilt", now)? ?? turn
+        turn = (track_value(scene, id, "rotation", now)? ?? static_quarter) - static_quarter + tilt
+        layer.opacity = clamped(track_value(scene, id, "opacity", now)? ?? layer.opacity.to_i64(), 0, 255).to_u8()
+        let cx = track_value(scene, id, "crop_x", now)?
+        let cy = track_value(scene, id, "crop_y", now)?
+        let cw = track_value(scene, id, "crop_width", now)?
+        let ch = track_value(scene, id, "crop_height", now)?
+        if cx is .Some(_) || cy is .Some(_) || cw is .Some(_) || ch is .Some(_) {
+            let dw = c.design.width.to_i64()
+            let dh = c.design.height.to_i64()
+            let r = layer.crop ?? freemix.model.CropRect { x: 0, y: 0, width: dw.to_u32(), height: dh.to_u32() }
+            let left = clamped(cx ?? r.x.to_i64(), 0, dw)
+            let top = clamped(cy ?? r.y.to_i64(), 0, dh)
+            let w = clamped(cw ?? r.width.to_i64(), 0, dw - left)
+            let h = clamped(ch ?? r.height.to_i64(), 0, dh - top)
+            if w == 0 || h == 0 { return .None }
+            layer.crop = .Some(freemix.model.CropRect { x: left.to_u32(), y: top.to_u32(), width: w.to_u32(), height: h.to_u32() })
+            // Masks are relative to the crop; keep the part still inside it.
+            if layer.mask is .Some(m) {
+                if m.x.to_i64() >= w || m.y.to_i64() >= h {
+                    if !m.invert { return .None }
+                    layer.mask = .None
+                } else {
+                    m.width = std.num.min(m.width.to_i64(), w - m.x.to_i64()).to_u32()
+                    m.height = std.num.min(m.height.to_i64(), h - m.y.to_i64()).to_u32()
+                    layer.mask = .Some(m)
+                }
+            }
+        }
+    }
+    let sw = freemix.animation.round_half_up(width * scale, 10_000)
+    let sh = freemix.animation.round_half_up(height * scale, 10_000)
+    if sw == 0 || sh == 0 || layer.opacity == 0 { return .None }
+    // The nearest quarter turn stays pixel exact; the rest is a tilt.
+    let turns = freemix.animation.round_half_up(turn, 90_000)
+    let tilt = turn - turns * 90_000
+    let quarter = std.i64.rem_floor(g.rotation.quarter_turns().to_i64() + turns, 4)
+    let rotation: freemix.model.Rotation = match quarter {
+        0 => .Deg0
+        1 => .Deg90
+        2 => .Deg180
+        _ => .Deg270
+    }
+    let was_side = g.rotation.quarter_turns() % 2 == 1
+    let now_side = quarter % 2 == 1
+    let (shift_x, shift_y) = anchor_shift(g, width, height, sw, sh, turn)
+    let left = std.i64.div_floor(2 * x + (if was_side { height } else { width }) - (if now_side { sh } else { sw }), 2)
+    let top = std.i64.div_floor(2 * y + (if was_side { width } else { height }) - (if now_side { sw } else { sh }), 2)
+    layer.geometry = freemix.model.LayerGeometry {
+        // Farther than any layer can reach back from; keeps Q30 math bounded.
+        translation_x: clamped(left + shift_x, -1_000_000, 1_000_000).to_i32(),
+        translation_y: clamped(top + shift_y, -1_000_000, 1_000_000).to_i32(),
+        width: sw.to_u32(), height: sh.to_u32(), rotation, tilt_millidegrees: tilt.to_i32()
+    }
+    .Some(layer)
+}

@@ -1,0 +1,246 @@
+namespace freemix.live_video
+
+// A 64x32 project, so authored pixels are rendered pixels. Input 1 is
+// black, input 2 (200,40,40), input 3 the color each test sets.
+priv const W: u64 = 64
+priv const H: u64 = 32
+
+priv fn rig(layers: Vec<freemix.model.Layer>) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: layers.clone() })
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: W, height: H }
+    (show, project)
+}
+
+priv fn box(x: i32, y: i32, width: u32, height: u32) -> freemix.model.Layer {
+    freemix.model.Layer {
+        source: .Input { id: freemix.switcher.input(2) },
+        geometry: freemix.model.LayerGeometry { translation_x: x, translation_y: y, width, height }
+    }
+}
+
+priv fn track(property: str, keys: [(u64, i32)]) -> freemix.model.LayerAnimationTrack {
+    let out: Vec<freemix.model.AnimationKeyframe> = []
+    for k in keys { out.push(freemix.model.AnimationKeyframe { frame: k.0, value: k.1 }) }
+    freemix.model.LayerAnimationTrack { property: property.clone(), keyframes: move out }
+}
+
+priv fn draw(show: freemix.engine.ShowState, project: freemix.model.Project) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    render(mut cache, show, project, [], .Scene(freemix.types.SceneId { value: 1 }), W, H)?
+}
+
+priv fn red(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * W + x) * 4] }
+
+priv fn invalid(show: freemix.engine.ShowState, project: freemix.model.Project) -> bool {
+    try { let _ = draw(show, project)?; false } catch { VideoError.InvalidLayer(1) => true, _ => false }
+}
+
+test "scene keys sample the 30/1 timebase exactly at 29.97, 60 and 25 fps" {
+    let (show, project) = rig([box(0, 0, 8, 32)].to_vec())
+    // One clip frame of travel: any rounding of the position moves pixels.
+    show.scenes[0].animation.tracks.push(track("x", [(1000, 0), (1001, 32)]))
+    show.current_frame = 1000
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    // 1000 * 1.001 is clip frame 1001 exactly, 999 * 1.001 is 999.999.
+    let late = draw(show, project)?
+    assert red(late, 31, 0) == 0 && red(late, 32, 0) == 200 && red(late, 40, 0) == 0
+    show.current_frame = 999
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.frame_rate = freemix.types.FPS_60
+    show.current_frame = 2001
+    let half = draw(show, project)?
+    assert red(half, 15, 0) == 0 && red(half, 16, 0) == 200 && red(half, 24, 0) == 0
+    // Frame 5 at 25 fps is clip frame 6 exactly; frame 4 is 4.8.
+    show.scenes[0].animation.tracks[0] = track("x", [(5, 0), (6, 32)])
+    show.frame_rate = freemix.types.FPS_25
+    show.current_frame = 4
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.current_frame = 5
+    let pal = draw(show, project)?
+    assert red(pal, 31, 0) == 0 && red(pal, 32, 0) == 200
+    show.current_frame = 500
+    assert red(draw(show, project)?, 32, 0) == 200
+}
+
+test "scale about the anchor, size, opacity and crop tracks reach the pixels" {
+    let (show, project) = rig([box(16, 8, 32, 16)].to_vec())
+    show.scenes[0].animation.tracks.push(track("scale", [(0, 5000)]))
+    let center = draw(show, project)?
+    assert red(center, 23, 16) == 0 && red(center, 24, 12) == 200 && red(center, 39, 19) == 200 && red(center, 40, 16) == 0
+    show.scenes[0].layers[0].geometry.anchor = freemix.model.LayerAnchor { x: 0, y: 0 }
+    let corner = draw(show, project)?
+    assert red(corner, 16, 8) == 200 && red(corner, 31, 15) == 200 && red(corner, 32, 8) == 0 && red(corner, 16, 16) == 0
+    show.scenes[0].animation.tracks = [track("width", [(0, 0), (10, 20)]), track("opacity", [(0, 0), (10, 255)])].to_vec()
+    assert red(draw(show, project)?, 16, 8) == 0
+    show.current_frame = 5
+    let grown = draw(show, project)?
+    // 128/255 of 200, ten pixels wide.
+    assert red(grown, 25, 8) == 100 && red(grown, 26, 8) == 0
+    // The crop picks the right half of a nested picture.
+    show.inputs[2].source = .Scene { scene: freemix.types.SceneId { value: 2 } }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 2 }, layers: [box(32, 0, 32, 32)].to_vec() })
+    show.scenes[0].layers[0] = freemix.model.Layer { source: .Input { id: freemix.switcher.input(3) },
+        geometry: freemix.model.LayerGeometry { width: 64, height: 32 } }
+    show.scenes[0].animation.tracks = [track("crop_x", [(0, 0), (10, 64)]), track("crop_width", [(0, 32)])].to_vec()
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.current_frame = 0
+    assert red(draw(show, project)?, 0, 0) == 0
+    show.current_frame = 10
+    assert red(draw(show, project)?, 0, 0) == 0
+}
+
+test "rotation tracks keep quarter turns exact and pivot on the anchor" {
+    let (show, project) = rig([box(16, 8, 32, 16)].to_vec())
+    show.scenes[0].animation.tracks.push(track("rotation", [(0, 0), (30, 90_000)]))
+    show.current_frame = 30
+    let turned = draw(show, project)?
+    assert red(turned, 24, 0) == 200 && red(turned, 39, 31) == 200 && red(turned, 23, 16) == 0 && red(turned, 40, 16) == 0
+    show.current_frame = 15
+    let tilted = draw(show, project)?
+    // At 45 degrees the lower right corner region fills, upper right empties.
+    assert red(tilted, 32, 16) == 200 && red(tilted, 40, 24) == 200 && red(tilted, 40, 8) == 0
+    // A quarter turn about the top left corner swings the box left of it.
+    show.scenes[0].layers[0].geometry = freemix.model.LayerGeometry {
+        translation_x: 32, translation_y: 0, width: 24, height: 8, anchor: freemix.model.LayerAnchor { x: 0, y: 0 } }
+    show.current_frame = 30
+    let swung = draw(show, project)?
+    assert red(swung, 24, 0) == 200 && red(swung, 31, 23) == 200 && red(swung, 32, 0) == 0 && red(swung, 24, 24) == 0
+    // A static tilt resolves its anchor too, and matches the same tilt track.
+    show.scenes[0].animation.tracks = []
+    show.scenes[0].layers[0].geometry.tilt_millidegrees = 30_000
+    let still = draw(show, project)?
+    show.scenes[0].layers[0].geometry.tilt_millidegrees = 0
+    show.scenes[0].animation.tracks = [track("tilt", [(0, 30_000)])].to_vec()
+    assert draw(show, project)?.data == still.data
+    assert red(still, 34, 6) == 200 && red(still, 50, 1) == 0
+}
+
+test "ordered effects run after the crop and before the layer grade" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    let levels = freemix.model.LayerEffect { name: "levels", parameters: [0, 200] }
+    let darker = freemix.model.LayerEffect { name: "brightness_contrast", parameters: [-100, 0] }
+    show.scenes[0].layers[0].effects = [levels.clone(), darker.clone()].to_vec()
+    assert red(draw(show, project)?, 5, 5) == 155
+    show.scenes[0].layers[0].effects = [move darker, move levels].to_vec()
+    assert red(draw(show, project)?, 5, 5) == 128
+    show.grading.layers.push(freemix.model.LayerGradeAssignment {
+        target: freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } },
+        source: .Inline { values: freemix.model.GradeValues { saturation_milli: 0 } } })
+    let gray = draw(show, project)?
+    assert gray.data[0] == gray.data[1] && gray.data[0] > 0
+    show.scenes[0].layers[0].effects = [freemix.model.LayerEffect { name: "glow", parameters: [] }].to_vec()
+    assert invalid(show, project)
+}
+
+test "refined keys choke, key/fill reads its key input and refuses without a frame" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    // Source: red box on green. The key removes green; choke eats two pixels.
+    let inner = box(16, 8, 32, 16)
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 2 },
+        background: freemix.model.Rgba8 { red: 0, green: 255, blue: 0, alpha: 255 }, layers: [inner].to_vec() })
+    show.scenes[0].layers[0].source = .Scene { id: freemix.types.SceneId { value: 2 } }
+    show.scenes[0].layers[0].key = .Some(.Chroma(freemix.model.ChromaLayerKey {}))
+    assert red(draw(show, project)?, 16, 8) == 200
+    show.scenes[0].layers[0].key = .Some(.Chroma(freemix.model.ChromaLayerKey {
+        refinement: freemix.model.KeyRefinement { choke: 2 } }))
+    let choked = draw(show, project)?
+    assert red(choked, 17, 16) == 0 && red(choked, 18, 16) == 200 && choked.data[1] == 0
+    // Fill: red picture, gray key at luma 128.
+    show.scenes[0].layers[0].source = .Input { id: freemix.switcher.input(2) }
+    show.scenes[0].layers[0].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.switcher.input(3) }))
+    show.inputs[2].source = .Color { r: 128, g: 128, b: 128, a: 64 }
+    assert red(draw(show, project)?, 3, 3) == 100
+    show.scenes[0].layers[0].key = .Some(.Fill(freemix.model.FillLayerKey {
+        key_input: freemix.switcher.input(3), channel: .Alpha }))
+    assert red(draw(show, project)?, 3, 3) == 50
+    show.inputs[2].source = .Device { stable_key: "key" }
+    let refused = try { let _ = draw(show, project)?; false } catch { VideoError.ProviderRequired(3) => true, _ => false }
+    assert refused
+}
+
+test "light wrap lends the composed background to edges and keeps later layers above" {
+    let (show, project) = rig([box(0, 0, 64, 32), box(16, 8, 32, 16), box(0, 0, 4, 4)].to_vec())
+    show.inputs[2].source = .Color { r: 0, g: 0, b: 250, a: 255 }
+    show.scenes[0].layers[0].source = .Input { id: freemix.switcher.input(3) }
+    show.scenes[0].layers[1].id = freemix.types.LayerId { value: 2 }
+    show.scenes[0].layers[2].id = freemix.types.LayerId { value: 3 }
+    // Keep everything: the wrap alone changes the picture.
+    show.scenes[0].layers[1].key = .Some(.Luma(freemix.model.LumaLayerKey { low: 0, high: 255, softness: 0,
+        refinement: freemix.model.KeyRefinement { light_wrap: 255, light_wrap_width: 2 } }))
+    let f = draw(show, project)?
+    let edge = (16 * W + 16) * 4
+    let core = (16 * W + 32) * 4
+    // Two of five tap columns fall outside: 102/255 toward the blue below.
+    assert f.data[edge] == 120 && f.data[edge + 2] == 124
+    assert f.data[core] == 200 && f.data[core + 2] == 40
+    assert red(f, 0, 0) == 200 && red(f, 4, 4) == 0 && f.data[(4 * W + 4) * 4 + 2] == 250
+}
+
+test "perspective and flying transitions draw both buses opaque with exact ends" {
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 240, a: 255 }
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(1))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    let kinds: [freemix.switcher.TransitionKind; 5] = [.Fly, .FlyRotate, .Cube, .CubeZoom, .CrossZoom]
+    for kind in kinds {
+        let run = freemix.switcher.TransitionRun.for_mix(kind, a, b, 4)
+        for step in 0..4 {
+            run.elapsed_frames = step.to_u32()
+            show.switcher.mixes[0].transition = .Some(run)
+            let f = render(mut cache, show, project, [], .Program, W, H)?
+            for i in 0..W * H { assert f.data[i * 4 + 3] == 255 }
+            let left = (16 * W + 8) * 4
+            let right = (16 * W + 56) * 4
+            if step == 0 { assert f.data[left + 2] == 240 && f.data[right + 2] == 240 }
+            if step == 2 && kind != .CrossZoom {
+                assert f.data[left + 2] == 240 && f.data[left] == 0
+                assert f.data[right] == 200 && f.data[right + 2] == 40
+            }
+            if step == 2 && kind == .CrossZoom { assert f.data[left] == 100 && f.data[left + 2] == 140 }
+        }
+    }
+    // The turned cube leaves its corners uncovered: black, not transparent.
+    let run = freemix.switcher.TransitionRun.for_mix(.CubeZoom, a, b, 4)
+    run.elapsed_frames = 2
+    show.switcher.mixes[0].transition = .Some(run)
+    let f = render(mut cache, show, project, [], .Program, W, H)?
+    assert f.data[0] == 0 && f.data[2] == 0
+}
+
+test "flying and merging overlays move the placed layer over transparency" {
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    show.switcher.overlays[0].transition = .Fly
+    show.switcher.overlays[0].duration_frames = 2
+    show.switcher.overlays[0].request_take(freemix.switcher.input(2))
+    let _ = show.switcher.overlays[0].advance()
+    // Halfway: three quarter size, half a canvas to the right.
+    let f = render(mut cache, show, project, [], .Program, W, H)?
+    assert red(f, 20, 16) == 0 && red(f, 50, 16) == 200 && red(f, 50, 1) == 0
+    let _ = show.switcher.overlays[0].advance()
+    assert red(render(mut cache, show, project, [], .Program, W, H)?, 0, 0) == 200
+    let (other, _) = rig([])
+    other.switcher.overlays[0].transition = .Merge
+    other.switcher.overlays[0].duration_frames = 2
+    other.switcher.overlays[0].request_take(freemix.switcher.input(2))
+    let _ = other.switcher.overlays[0].advance()
+    let m = render(mut cache, other, project, [], .Program, W, H)?
+    assert red(m, 0, 0) == 200 && red(m, 32, 16) == 0 && red(m, 63, 31) == 200
+}
+
+test "ambiguous or malformed tracks refuse and orphaned tracks are ignored" {
+    let (show, project) = rig([box(0, 0, 8, 8)].to_vec())
+    let orphan = track("x", [(0, 40)])
+    orphan.layer = freemix.types.LayerId { value: 9 }
+    show.scenes[0].animation.tracks.push(orphan)
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.scenes[0].animation.tracks = [track("x", [(0, 1)]), track("x", [(0, 2)])].to_vec()
+    assert invalid(show, project)
+    show.scenes[0].animation.tracks = [track("x", [(5, 1), (5, 2)])].to_vec()
+    assert invalid(show, project)
+}

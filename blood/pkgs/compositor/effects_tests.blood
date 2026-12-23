@@ -1,0 +1,64 @@
+namespace freemix.compositor
+
+priv fn grays(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        for _ in 0..3 { out.push(x) }
+        out.push(255)
+    }
+    out
+}
+
+test "effects match the reference integer formulas" {
+    let row = grays([0, 90, 0])
+    assert apply_video_effect(row, 3, 1, .Blur { radius: 1 }) == grays([30, 30, 30])
+    // Center blur is (360 + 180) / 8 = 67, so 90 + (90 - 67).
+    assert apply_video_effect(row, 3, 1, .Sharpen { amount: 1000 }) == grays([0, 113, 0])
+    assert apply_video_effect(grays([1, 2, 3, 4]), 2, 2, .Flip { horizontal: true, vertical: true }) == grays([4, 3, 2, 1])
+    assert apply_video_effect(grays([10, 60, 110]), 3, 1, .Levels { black: 10, white: 110 }) == grays([0, 128, 255])
+    let p = apply_video_effect([200, 40, 40, 7], 1, 1, .Saturation { amount: -100 })
+    assert p[0] == p[1] && p[1] == p[2] && p[3] == 7
+    let column = grays([0, 200, 0, 200, 50])
+    assert apply_video_effect(column, 1, 5, .Deinterlace { mode: 0 }) == grays([100, 100, 100, 100, 50])
+    assert apply_video_effect(column, 1, 5, .Deinterlace { mode: 1 }) == grays([0, 0, 0, 0, 50])
+    assert apply_video_effect(column, 1, 5, .Deinterlace { mode: 2 }) == grays([200, 200, 200, 200, 50])
+}
+
+test "running blur equals the direct window mean" (seed: u64, mut t: std.Tape) {
+    let w = t.uint_span(1, 9)
+    let r = t.uint_span(1, 16)
+    let v: Vec<u8> = []
+    for _ in 0..w { v.push(t.uint_span(0, 255).to_u8()) }
+    let got = apply_video_effect(grays(v), w, 1, .Blur { radius: r })
+    for x in 0..w {
+        let sum: u64 = 0
+        for k in 0..2 * r + 1 {
+            let at = if x + k < r { 0u64 } else { std.num.min(w - 1, x + k - r) }
+            sum += v[at].to_u64()
+        }
+        assert got[x * 4].to_u64() == (sum + r) / (2 * r + 1)
+    }
+}
+
+test "descriptor bounds refuse bad effects" {
+    assert VideoEffect.parse("levels", [10, 10]) is .None
+    assert VideoEffect.parse("blur", [17]) is .None
+    assert VideoEffect.parse("flip", [1]) is .None
+    assert VideoEffect.parse("glow", []) is .None
+    assert VideoEffect.parse("sharpen", [1000]) is .Some(_)
+}
+
+priv fn refined(alpha: Vec<u8>, m: MatteRefinement) -> Vec<u8> {
+    let data = grays([0, 0, 0, 0, 0])
+    apply_refined_matte(mut data, 5, 1, alpha.clone(), .None, m, .None)
+    [data[3], data[7], data[11], data[15], data[19]].to_vec()
+}
+
+test "matte clip, choke, spread, softness and despill" {
+    let line = [0u8, 255u8, 255u8, 255u8, 0u8].to_vec()
+    assert refined(line, MatteRefinement { choke: 1 }) == [0u8, 0u8, 255u8, 0u8, 0u8].to_vec()
+    assert refined(line, MatteRefinement { choke: -1 }) == [255u8, 255u8, 255u8, 255u8, 255u8].to_vec()
+    assert refined(line, MatteRefinement { edge_softness: 1 }) == [128u8, 170u8, 255u8, 170u8, 128u8].to_vec()
+    assert MatteRefinement { clip_black: 50, clip_white: 150 }.clip(100) == 128
+    assert Despill.Green(255).apply(Rgba8.new(10, 200, 30, 9)) == Rgba8.new(10, 20, 30, 9)
+}

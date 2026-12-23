@@ -1,0 +1,178 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Matte refinement, key/fill and light wrap (port of keying.rs). Raw key
+// alpha is clipped, choked, softened, then multiplied with the mask.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Despill { Off, Green(u8), Blue(u8) }
+
+@derive(Copy, Eq, Show)
+pub struct MatteRefinement {
+    pub clip_black: u8 = 0
+    pub clip_white: u8 = 255
+    /// Positive erodes, negative spreads, in pixels.
+    pub choke: i64 = 0
+    pub edge_softness: u64 = 0
+    pub despill: Despill = .Off
+}
+
+fn despill_channel(dominant: u8, first: u8, second: u8, strength: u8) -> u8 {
+    let limit = (first.to_u64() + second.to_u64() + 1) / 2
+    let v = dominant.to_u64()
+    if v <= limit { return dominant }
+    (v - ((v - limit) * strength.to_u64() + 127) / 255).to_u8()
+}
+
+pub fn Despill.apply(d: Despill, p: Rgba8) -> Rgba8 {
+    match d {
+        .Off => p
+        .Green(strength) => Rgba8.new(p.r, despill_channel(p.g, p.r, p.b, strength), p.b, p.a)
+        .Blue(strength) => Rgba8.new(p.r, p.g, despill_channel(p.b, p.r, p.g, strength), p.a)
+    }
+}
+
+pub fn MatteRefinement.clip(m: MatteRefinement, alpha: u8) -> u8 {
+    if alpha <= m.clip_black { return 0u8 }
+    if alpha >= m.clip_white { return 255u8 }
+    let range = (m.clip_white - m.clip_black).to_u64()
+    (((alpha - m.clip_black).to_u64() * 255 + range / 2) / range).to_u8()
+}
+
+fn choke_axis(src: [u8], lines: u64, count: u64, line_step: u64, step: u64, radius: u64, erode: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(src.len(), 0u8)
+    for line in 0..lines {
+        for i in 0..count {
+            let lo = if i > radius { i - radius } else { 0u64 }
+            let hi = if i + radius + 1 < count { i + radius + 1 } else { count }
+            let best = src[line * line_step + lo * step]
+            for j in lo..hi {
+                let v = src[line * line_step + j * step]
+                if (erode && v < best) || (!erode && v > best) { best = v }
+            }
+            out[line * line_step + i * step] = best
+        }
+    }
+    out
+}
+
+fn soften_matte(src: [u8], width: u64, height: u64, radius: u64) -> Vec<u8> {
+    let sums: Vec<u64> = Vec.filled(src.len(), 0u64)
+    let out: Vec<u8> = Vec.filled(src.len(), 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            let lo = if x > radius { x - radius } else { 0u64 }
+            let hi = if x + radius + 1 < width { x + radius + 1 } else { width }
+            let sum: u64 = 0
+            for j in lo..hi { sum += src[y * width + j].to_u64() }
+            sums[y * width + x] = sum
+        }
+    }
+    for y in 0..height {
+        let top = if y > radius { y - radius } else { 0u64 }
+        let bottom = if y + radius + 1 < height { y + radius + 1 } else { height }
+        for x in 0..width {
+            let lo = if x > radius { x - radius } else { 0u64 }
+            let hi = if x + radius + 1 < width { x + radius + 1 } else { width }
+            let count = (hi - lo) * (bottom - top)
+            let sum: u64 = 0
+            for j in top..bottom { sum += sums[j * width + x] }
+            out[y * width + x] = ((sum + count / 2) / count).to_u8()
+        }
+    }
+    out
+}
+
+/// Raw key alpha for every pixel of a packed straight RGBA8 picture. For a
+/// key/fill pair pass the key source and its luma band; `from_alpha` reads
+/// that picture's alpha instead of its luma.
+pub fn key_matte(data: [u8], key: KeySpec, from_alpha: bool) -> Vec<u8> {
+    let count = data.len() / 4
+    let out: Vec<u8> = Vec.filled(count, 0u8)
+    for i in 0..count {
+        let p = pixel_at(data, i * 4)
+        if from_alpha { p = Rgba8.new(p.a, p.a, p.a, 255) }
+        out[i] = key_factor(p, .Some(key))
+    }
+    out
+}
+
+/// Refines `matte` and multiplies it, with `mask`, into the alpha of the
+/// packed straight RGBA8 `data`. `key` drives spill suppression; pass `None`
+/// for key/fill pairs.
+pub fn apply_refined_matte(
+    mut data: [u8], width: u64, height: u64, move matte: Vec<u8>, key: Option<KeySpec>,
+    refinement: MatteRefinement, mask: Option<RectMask>,
+) {
+    let alpha = move matte
+    for i in 0..alpha.len() { alpha[i] = refinement.clip(alpha[i]) }
+    if refinement.choke != 0 {
+        let erode = refinement.choke > 0
+        let radius = (if erode { refinement.choke } else { 0i64 - refinement.choke }).to_u64()
+        let across = choke_axis(alpha, height, width, width, 1, radius, erode)
+        alpha = choke_axis(across, width, height, 1, width, radius, erode)
+    }
+    if refinement.edge_softness > 0 { alpha = soften_matte(alpha, width, height, refinement.edge_softness) }
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x
+            let p = refinement.despill.apply(apply_spill(pixel_at(data, i * 4), key, alpha[i]))
+            p.a = multiply_u8(p.a, multiply_u8(alpha[i], mask_factor(x, y, mask)))
+            set_pixel_at(mut data, i * 4, p)
+        }
+    }
+}
+
+fn wrap_tap(at: u64, offset: i64, size: u64) -> u64 {
+    let v = at.to_i64() + offset
+    if v < 0 { 0u64 } else if v >= size.to_i64() { size - 1 } else { v.to_u64() }
+}
+
+fn wrap_light(sum: u64, cover: u64) -> u8 {
+    if cover == 0 { return 0u8 }
+    let v = (sum * 255 + cover / 2) / cover
+    if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+/// Bleeds `background` into the edges of `placed`. Both are packed
+/// premultiplied RGBA8 on the output grid; `placed` precedes its opacity.
+/// Each pixel reads 25 taps at offsets -w, -w/2, 0, w/2 and w per axis.
+pub fn apply_light_wrap(
+    placed: [u8], background: [u8], width: u64, height: u64, amount: u8, reach: u64,
+) -> Vec<u8> {
+    let out = placed.to_vec()
+    let w = reach.to_i64()
+    let offsets: [i64; 5] = [0i64 - w, 0i64 - w / 2, 0i64, w / 2, w]
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4
+            let p = pixel_at(placed, i)
+            if p.a == 0 { continue }
+            let alpha: u64 = 0
+            let cover: u64 = 0
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            for row in 0..5 {
+                let ty = wrap_tap(y, offsets[row], height)
+                for col in 0..5 {
+                    let at = (ty * width + wrap_tap(x, offsets[col], width)) * 4
+                    alpha += placed[at + 3].to_u64()
+                    let q = pixel_at(background, at)
+                    r += q.r.to_u64()
+                    g += q.g.to_u64()
+                    b += q.b.to_u64()
+                    cover += q.a.to_u64()
+                }
+            }
+            let mean = ((alpha + 12) / 25).to_u8()
+            let weight = multiply_u8(multiply_u8(255u8 - mean, amount), ((cover + 12) / 25).to_u8())
+            set_pixel_at(mut out, i, Rgba8.new(
+                lerp_u8(p.r, multiply_u8(wrap_light(r, cover), p.a), weight),
+                lerp_u8(p.g, multiply_u8(wrap_light(g, cover), p.a), weight),
+                lerp_u8(p.b, multiply_u8(wrap_light(b, cover), p.a), weight), p.a))
+        }
+    }
+    out
+}

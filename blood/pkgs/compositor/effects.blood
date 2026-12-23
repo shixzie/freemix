@@ -1,0 +1,191 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Exact-integer layer effects (port of effects.rs). Frames are tightly packed
+// straight RGBA8. Colour effects never touch alpha.
+// ---------------------------------------------------------------------------
+
+/// Smallest channel difference from the same-field average that marks motion.
+pub const DEINTERLACE_MOTION_THRESHOLD: u8 = 32
+pub const MAX_BLUR_RADIUS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum VideoEffect {
+    Levels { black: u8, white: u8 }
+    BrightnessContrast { brightness: i64, contrast: i64 }
+    Saturation { amount: i64 }
+    /// Unsharp mask in per-mille over the four direct neighbours.
+    Sharpen { amount: i64 }
+    Flip { horizontal: bool, vertical: bool }
+    /// 0 blends line pairs, 1 keeps the top field, 2 the bottom field,
+    /// 3 is motion-adaptive.
+    Deinterlace { mode: u64 }
+    /// Two-pass box blur with edge-clamped neighbours, alpha included.
+    Blur { radius: u64 }
+}
+
+/// Parses a persisted effect descriptor; `None` for an unknown name, a wrong
+/// parameter count or a parameter outside its documented range.
+pub fn VideoEffect.parse(name: str, parameters: [i32]) -> Option<VideoEffect> {
+    let a: i64 = if parameters.len() > 0 { parameters[0].to_i64() } else { 0 }
+    let b: i64 = if parameters.len() > 1 { parameters[1].to_i64() } else { 0 }
+    let count: u64 = match name {
+        "levels" | "brightness_contrast" | "flip" => 2
+        "saturation" | "sharpen" | "deinterlace" | "blur" => 1
+        _ => return .None
+    }
+    if parameters.len() != count { return .None }
+    match name {
+        "levels" => {
+            if a < 0 || b > 255 || a >= b { return .None }
+            .Some(.Levels { black: a.to_u8(), white: b.to_u8() })
+        }
+        "brightness_contrast" => {
+            if a < -100 || a > 100 || b < -100 || b > 100 { return .None }
+            .Some(.BrightnessContrast { brightness: a, contrast: b })
+        }
+        "flip" => {
+            if a < 0 || a > 1 || b < 0 || b > 1 { return .None }
+            .Some(.Flip { horizontal: a == 1, vertical: b == 1 })
+        }
+        "saturation" => {
+            if a < -100 || a > 100 { return .None }
+            .Some(.Saturation { amount: a })
+        }
+        "sharpen" => {
+            if a < 0 || a > 1000 { return .None }
+            .Some(.Sharpen { amount: a })
+        }
+        "deinterlace" => {
+            if a < 0 || a > 3 { return .None }
+            .Some(.Deinterlace { mode: a.to_u64() })
+        }
+        _ => {
+            if a < 0 || a > MAX_BLUR_RADIUS.to_i64() { return .None }
+            .Some(.Blur { radius: a.to_u64() })
+        }
+    }
+}
+
+/// Rounds to nearest, halves away from zero.
+fn effect_round_div(value: i64, divisor: i64) -> i64 {
+    let q = value / divisor
+    let r = value % divisor
+    if 2 * r >= divisor { q + 1 } else if 2 * r <= 0i64 - divisor { q - 1 } else { q }
+}
+
+fn mean_u8(a: u8, b: u8) -> u8 { ((a.to_u16() + b.to_u16() + 1u16) / 2u16).to_u8() }
+
+fn mean_pixel(a: Rgba8, b: Rgba8) -> Rgba8 {
+    Rgba8.new(mean_u8(a.r, b.r), mean_u8(a.g, b.g), mean_u8(a.b, b.b), mean_u8(a.a, b.a))
+}
+
+fn effect_diff(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+fn levels_u8(v: u8, black: u8, white: u8) -> u8 {
+    let span = white.to_i64() - black.to_i64()
+    if span <= 0 { return v }
+    clamp_u8_i64(((v.to_i64() - black.to_i64()) * 255 + span / 2) / span)
+}
+
+fn contrast_u8(v: u8, brightness: i64, contrast: i64) -> u8 {
+    clamp_u8_i64(effect_round_div((v.to_i64() - 128) * (100 + contrast), 100) + 128 + brightness)
+}
+
+fn saturation_u8(v: u8, luma: i64, scale: i64) -> u8 {
+    clamp_u8_i64(luma + effect_round_div((v.to_i64() - luma) * scale, 100))
+}
+
+fn sharpen_u8(c: u8, up: u8, down: u8, left: u8, right: u8, amount: i64) -> u8 {
+    let v = c.to_i64()
+    let blur = (4 * v + up.to_i64() + down.to_i64() + left.to_i64() + right.to_i64()) / 8
+    clamp_u8_i64(v + effect_round_div(amount * (v - blur), 1000))
+}
+
+fn effect_pixel(data: [u8], width: u64, height: u64, x: u64, y: u64, effect: VideoEffect) -> Rgba8 {
+    let p = pixel_at(data, (y * width + x) * 4)
+    match effect {
+        .Levels { black, white } =>
+            Rgba8.new(levels_u8(p.r, black, white), levels_u8(p.g, black, white), levels_u8(p.b, black, white), p.a)
+        .BrightnessContrast { brightness, contrast } =>
+            Rgba8.new(contrast_u8(p.r, brightness, contrast), contrast_u8(p.g, brightness, contrast),
+                contrast_u8(p.b, brightness, contrast), p.a)
+        .Saturation { amount } => {
+            let luma = (77 * p.r.to_i64() + 150 * p.g.to_i64() + 29 * p.b.to_i64() + 128) / 256
+            let scale = 100 + amount
+            Rgba8.new(saturation_u8(p.r, luma, scale), saturation_u8(p.g, luma, scale), saturation_u8(p.b, luma, scale), p.a)
+        }
+        .Sharpen { amount } => {
+            let up = pixel_at(data, ((if y > 0 { y - 1 } else { 0u64 }) * width + x) * 4)
+            let down = pixel_at(data, ((if y + 1 < height { y + 1 } else { y }) * width + x) * 4)
+            let left = pixel_at(data, (y * width + (if x > 0 { x - 1 } else { 0u64 })) * 4)
+            let right = pixel_at(data, (y * width + (if x + 1 < width { x + 1 } else { x })) * 4)
+            Rgba8.new(
+                sharpen_u8(p.r, up.r, down.r, left.r, right.r, amount),
+                sharpen_u8(p.g, up.g, down.g, left.g, right.g, amount),
+                sharpen_u8(p.b, up.b, down.b, left.b, right.b, amount), p.a)
+        }
+        .Flip { horizontal, vertical } => {
+            let sx = if horizontal { width - 1 - x } else { x }
+            let sy = if vertical { height - 1 - y } else { y }
+            pixel_at(data, (sy * width + sx) * 4)
+        }
+        .Deinterlace { mode } => {
+            let last = height - 1
+            let even = y - y % 2
+            let odd = if even + 1 < last { even + 1 } else { last }
+            if mode == 1 { return pixel_at(data, (even * width + x) * 4) }
+            if mode == 2 { return pixel_at(data, (odd * width + x) * 4) }
+            let other = pixel_at(data, ((if y == even { odd } else { even }) * width + x) * 4)
+            if mode == 3 {
+                let up = pixel_at(data, ((if y >= 2 { y - 2 } else { 0u64 }) * width + x) * 4)
+                let down = pixel_at(data, ((if y + 2 < last { y + 2 } else { last }) * width + x) * 4)
+                let field = mean_pixel(up, down)
+                let t = DEINTERLACE_MOTION_THRESHOLD
+                if effect_diff(p.r, field.r) >= t || effect_diff(p.g, field.g) >= t ||
+                    effect_diff(p.b, field.b) >= t || effect_diff(p.a, field.a) >= t { return field }
+            }
+            mean_pixel(p, other)
+        }
+        .Blur { .. } => p
+    }
+}
+
+// Running-window sums keep the cost independent of the radius.
+fn blur_axis(data: [u8], lines: u64, count: u64, line_step: u64, step: u64, radius: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+    let span = 2 * radius + 1
+    let last = count - 1
+    for line in 0..lines {
+        for channel in 0..4 {
+            let base = line * line_step + channel
+            let sum = data[base].to_u64() * (radius + 1)
+            for i in 1..=radius { sum += data[base + (if i < last { i } else { last }) * step].to_u64() }
+            for i in 0..count {
+                out[base + i * step] = ((sum + span / 2) / span).to_u8()
+                let add = if i + radius + 1 < last { i + radius + 1 } else { last }
+                let drop = if i > radius { i - radius } else { 0u64 }
+                sum += data[base + add * step].to_u64()
+                sum -= data[base + drop * step].to_u64()
+            }
+        }
+    }
+    out
+}
+
+/// Applies one effect to a packed straight RGBA8 picture of nonzero size.
+/// `data` must hold exactly `width * height * 4` bytes.
+pub fn apply_video_effect(data: [u8], width: u64, height: u64, effect: VideoEffect) -> Vec<u8> {
+    if effect is .Blur { radius } {
+        if radius == 0 { return data.to_vec() }
+        let across = blur_axis(data, height, width, width * 4, 4, radius)
+        return blur_axis(across, width, height, 4, width * 4, radius)
+    }
+    let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            set_pixel_at(mut out, (y * width + x) * 4, effect_pixel(data, width, height, x, y, effect))
+        }
+    }
+    out
+}

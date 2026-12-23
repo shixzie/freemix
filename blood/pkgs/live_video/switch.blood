@@ -61,6 +61,55 @@ priv fn transition(kind: freemix.switcher.TransitionKind) -> freemix.compositor.
     }
 }
 
+// Shapes sampled in perspective or at a scale, shared by buses and overlays.
+priv fn geometric(kind: freemix.switcher.TransitionKind) -> Option<freemix.video.TransitionShape> {
+    match kind {
+        .Fly => .Some(.Fly)
+        .FlyRotate => .Some(.FlyRotate)
+        .Cube => .Some(.Cube)
+        .CubeZoom => .Some(.CubeZoom)
+        .CrossZoom => .Some(.CrossZoom)
+        _ => .None
+    }
+}
+
+priv fn overlay_geometric(kind: freemix.switcher.OverlayTransitionKind) -> Option<freemix.video.TransitionShape> {
+    match kind {
+        .Fly => .Some(.Fly)
+        .FlyRotate => .Some(.FlyRotate)
+        .Cube => .Some(.Cube)
+        .CubeZoom => .Some(.CubeZoom)
+        .CrossZoom => .Some(.CrossZoom)
+        .Merge => .Some(.Merge)
+        _ => .None
+    }
+}
+
+// Both pictures are packed premultiplied canvases; so is the result.
+priv fn geometric_frame(
+    c: Canvas, shape: freemix.video.TransitionShape, move from: Vec<u8>, move to: Vec<u8>, num: u32, den: u32,
+) -> Vec<u8> fails { VideoError } {
+    let out = try {
+        let a = freemix.video.FrameBuffer.from_packed(c.width.to_u32(), c.height.to_u32(), move from)?
+        let b = freemix.video.FrameBuffer.from_packed(c.width.to_u32(), c.height.to_u32(), move to)?
+        freemix.video.render_transition(shape, a, b, num, den)?
+    } catch { e => fail VideoError.Render(freemix.render.RenderError.Video(e)) }
+    move out.pixels
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blend_premultiplied(mut dst: [u8], src: [u8], alpha: u8) {
+    let i: u64 = 0
+    while i + 4 <= dst.len() {
+        if src[i+3] != 0 {
+            let fg = freemix.compositor.with_opacity_premultiplied(freemix.compositor.pixel_at(src, i), alpha)
+            let bg = freemix.compositor.pixel_at(dst, i)
+            freemix.compositor.set_pixel_at(mut dst, i, freemix.compositor.source_over(fg, bg))
+        }
+        i += 4
+    }
+}
+
 priv fn switched(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
@@ -92,6 +141,18 @@ priv fn switched(
             catch { e => fail VideoError.Stinger(e) }
     }
     if num == 0 { return bus_source(mut cache, c, show, project, sources, from, depth + 1)? }
+    if geometric(kind) is .Some(shape) {
+        let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
+        let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
+        left.data = geometric_frame(c, shape, left.data.clone(), move right.data, num, den)?
+        // Premultiplied over black: only coverage changes.
+        let i: u64 = 3
+        while i < left.data.len() {
+            left.data[i] = 255
+            i += 4
+        }
+        return move left
+    }
     let effect = transition(kind)?
     let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
@@ -194,6 +255,21 @@ priv fn overlays(
             inset_border_width: freemix.render.overlay_border_px(border, w, h)
         }
         if ch.motion() is .Some(m) {
+            if overlay_geometric(m.kind) is .Some(shape) {
+                if m.denominator == 0 || m.numerator > m.denominator { fail VideoError.InvalidTime }
+                // The placed, bordered layer moves alone over transparency.
+                let frame = source_frame(mut cache, c, show, project, sources, id, 0)?
+                let placed: Vec<u8> = Vec.filled(c.width * c.height * 4, 0u8)
+                paint_overlay(mut placed, frame.data, c, layer, 255)
+                let empty: Vec<u8> = Vec.filled(c.width * c.height * 4, 0u8)
+                let moved = if m.entering {
+                    geometric_frame(c, shape, move empty, move placed, m.numerator, m.denominator)?
+                } else {
+                    geometric_frame(c, shape, move placed, move empty, m.numerator, m.denominator)?
+                }
+                blend_premultiplied(mut base.data, moved, ch.opacity)
+                continue
+            }
             layer = overlay_motion(c, layer, m)?
             if layer.scale_width == 0 || layer.scale_height == 0 { continue }
             if layer.mask is .Some(mask) {

@@ -16,6 +16,7 @@ pub enum VideoError {
     UnsupportedTransition(freemix.switcher.TransitionKind)
     UnsupportedOverlay(freemix.switcher.OverlayTransitionKind)
     UnsupportedLayer(u64)
+    InvalidLayer(u64)
     InvalidGrade
     GraphLimit
     Render(freemix.render.RenderError)

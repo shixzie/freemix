@@ -8,6 +8,7 @@ Package {
         Dep { name: "freemix.sim" }
         Dep { name: "freemix.render" }
         Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.animation" }
         Dep { name: "freemix.video" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.titles" }
