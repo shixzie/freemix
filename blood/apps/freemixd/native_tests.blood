@@ -82,12 +82,14 @@ test "native: output routes, stream grant isolation, backoff and secret-free sta
     let p = default_demo_project()?
     assert (try picture_route(p, .Some(1))).is_err()
     p.outputs.push(freemix.model.Output {})
-    assert picture_route(p, .Some(1))?.bus == .Scene(freemix.types.SceneId { value: 1 })
+    assert picture_route(p, .Some(1))? == .Output(p.outputs[0].id)
     p.logical_outputs.push(freemix.model.LogicalOutputConfig {
         slot: freemix.model.LogicalOutputSlot(1), overlays: .Channels { channels: [1, 8] },
     })
     let route = picture_route(p, .Some(1))?
-    assert route.bus == .Program && route.overlays == 129
+    assert route == .Output(p.outputs[0].id)
+    p.logical_outputs[0].source = .MultiView { cells: [.Preview, .Program] }
+    assert picture_route(p, .Some(1))? == route
     let t = freemix.model.StreamTarget {
         protocol: .Rtmps, endpoint: "rtmps://primary.test/live", key: .Some("sensitive"),
         backup_endpoint: .Some("rtmps://backup.test/live"),

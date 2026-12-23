@@ -103,3 +103,41 @@ test "display: malformed, oversized and ambiguous diagnostic fields are refused"
         assert (try parse_screen(line)) is .Err(.InventoryFailed)
     }
 }
+
+test "routes: a missing input blanks its own output without starving the other display" {
+    provide { NativeTestHost, std.sys.SystemStdio } {
+        let tmp = std.test.TempDir.with_prefix("freemix-routes")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/inventory"
+        std.sys.Fs.write_atomic(path, b"id=a\tmode=96x54\nid=b\tmode=96x54\n")?
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+            let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
+                "--diagnostic-display-inventory", path.clone(), "--display-output", "display=id:a,source=output:1",
+                "--display-output", "display=id:b,source=output:2"])?
+            let p = default_demo_project()?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 54 }
+            p.outputs = [freemix.model.Output {}, freemix.model.Output { id: freemix.switcher.output(2) }]
+            p.logical_outputs = [
+                freemix.model.LogicalOutputConfig { slot: 1, source: .MultiView { cells: [.Input { input: p.inputs[0].id }] } },
+                freemix.model.LogicalOutputConfig { slot: 2, output: p.outputs[1].id, source: .Preview },
+            ]
+            let show = freemix.engine.ShowState.demo()
+            show.inputs[0].source = .Color { r: 0, g: 0, b: 255, a: 255 }
+            let live = new_media()
+            live.presenting = start_displays(options, p)?
+            let _ = freemix.presenter.Presenter.poll(0)
+            output_tick(mut live, show, p, 0)
+            assert live.output_caches.len() == 2 && live.displays[0].sample is .Some(s) && s.center_rgb == 255
+            show.inputs[0].source = .Device { stable_key: "absent" }
+            output_tick(mut live, show, p, 34)
+            assert live.displays[0].state == "waiting_for_source" && live.displays[0].sample.is_none()
+            assert live.displays[1].sample is .Some(s) && s.center_rgb == 0xc82828
+            p.logical_outputs[0].source = .MultiView { cells: [.Output { slot: 2 }] }
+            output_tick(mut live, show, p, 67)
+            assert live.displays[0].sample is .Some(s) && s.center_rgb == 0xc82828
+            assert live.displays[1].frames == 3 && live.output_caches.len() == 2
+            freemix.presenter.Presenter.shutdown()
+        }
+    }
+}

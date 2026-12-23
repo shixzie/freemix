@@ -35,6 +35,7 @@ priv enum Feed {
 priv struct Lane {
     feed: Feed
     minus: Option<freemix.types.InputId>
+    skip_fade: bool = false
     gains: Vec<Ramp>
     samples: Vec<f32>
 }
@@ -172,7 +173,7 @@ priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowSt
             let .Some(row) = freemix.switcher.mix_index(show.switcher, number) else { return }
             resolve_mix(mut bank, show, row)
             if row >= BANK || bank.state[row] != 2 { return }
-            let fade = fade_ramp(show.switcher.mixes[row].fade_to_black)
+            let fade = if lane.skip_fade { Ramp {} } else { fade_ramp(show.switcher.mixes[row].fade_to_black) }
             for k in 0..show.inputs.len() { lane.gains[k] = bank.rows[row * STRIPS + k].times(fade) }
         }
     }
@@ -255,18 +256,7 @@ priv fn accumulate_ramp(block: [f32], r: Ramp, mut dest: [f32]) {
 /// transition and Fade to Black. Mix 1 is the master bus; secondary mixes
 /// carry the post-fader strips they show. None for a mix not in the show.
 pub fn LiveAudio.mix_peaks(a: LiveAudio, number: u8) -> Option<StereoPeaks> {
-    if number == 1 {
-        if is_unity(a.fade) { return .Some(stereo_peaks(a.master())) }
-        let peaks = StereoPeaks {}
-        let master = a.master()
-        let frames = master.len() / 2
-        for f in 0..frames {
-            let g = a.fade.from + (a.fade.to - a.fade.from) * (f + 1).to_f32() / frames.to_f32()
-            peaks.left = std.f32.max(peaks.left, std.f32.abs(master[2*f] * g))
-            peaks.right = std.f32.max(peaks.right, std.f32.abs(master[2*f+1] * g))
-        }
-        return .Some(peaks)
-    }
+    if number == 1 { return .Some(stereo_peaks(a.program())) }
     for i in a.output_lanes..a.lanes.len() {
         if a.lanes[i].feed == .Mix(number) { return .Some(stereo_peaks(a.lanes[i].samples[0..a.length])) }
     }

@@ -240,11 +240,14 @@ priv fn encode_picture(
             finish_segment(mut d, now_ms)
             output_failed(mut d, "output has no audio mix", now_ms)
         }
-    } else { push_pair(mut d, rgba, mixer.master(), now_ms) }
+    } else { push_pair(mut d, rgba, mixer.program(), now_ms) }
 }
 
 /// Scene and transition rendering for the native output routes.
 pub service PictureRenderer {
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError }
     fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
         frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError }
@@ -255,6 +258,11 @@ pub service PictureRenderer {
 }
 
 pub layer PictureRenderer.Local: PictureRenderer needs { freemix.metal.MetalCompositor } {
+    fn output(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+        frames: [freemix.render.SourceFrame], id: freemix.types.OutputId, width: u64, height: u64)
+        -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
+        freemix.live_video.render_output_local(mut cache, show, project, frames, id, width, height)?
+    }
     fn draw(mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
         frames: [freemix.render.SourceFrame], bus: freemix.live_video.Bus, width: u64, height: u64)
         -> freemix.types.RawVideo fails { freemix.live_video.VideoError } {
@@ -270,23 +278,32 @@ pub layer PictureRenderer.Local: PictureRenderer needs { freemix.metal.MetalComp
     }
 }
 
+priv struct OutputCache {
+    id: freemix.types.OutputId
+    rasters: freemix.live_video.Cache
+}
+
+priv fn output_cache(mut caches: Vec<OutputCache>, id: freemix.types.OutputId) -> u64 {
+    for i in 0..caches.len() { if caches[i].id == id { return i } }
+    caches.push(OutputCache { id, rasters: freemix.live_video.Cache.new() })
+    caches.len() - 1
+}
+
 priv fn render_route(
-    mut cache: freemix.live_video.Cache, show: freemix.engine.ShowState, p: freemix.model.Project,
-    frames: [freemix.render.SourceFrame], route: PictureRoute,
+    mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project, route: PictureRoute,
 ) -> freemix.types.RawVideo needs { PictureRenderer } fails { freemix.live_video.VideoError } {
     let dims = p.settings.video.dims
-    if route.bus == .Program && (route.overlays != 255 || route.routed_to is .Some(_)) {
-        let clean = show.clone()
-        for i in 0..clean.switcher.overlays.len() {
-            let include = match route.routed_to {
-                .Some(output) => clean.switcher.overlays[i].is_included_in(output),
-                .None => (route.overlays & (1u64 << i)) != 0,
-            }
-            if !include { clean.switcher.overlays[i].source = .None }
+    match route {
+        .Bus(bus) => PictureRenderer.draw(mut live.video, show, p, live.frames, bus, dims.width, dims.height)?,
+        .Wall(_) => fail freemix.live_video.VideoError.MissingBus,
+        .Output(id) => {
+            let i = output_cache(mut live.output_caches, id)
+            live.video.swap_rasters(mut live.output_caches[i].rasters)
+            let result = try PictureRenderer.output(mut live.video, show, p, live.frames, id, dims.width, dims.height)
+            live.video.swap_rasters(mut live.output_caches[i].rasters)
+            match result { .Ok(frame) => move frame, .Err(error) => fail error }
         }
-        return PictureRenderer.draw(mut cache, clean, p, frames, route.bus, dims.width, dims.height)?
     }
-    PictureRenderer.draw(mut cache, show, p, frames, route.bus, dims.width, dims.height)?
 }
 
 /// Render each distinct route once, then borrow the same pixels for every
@@ -312,17 +329,24 @@ priv fn output_tick(
         if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
         if !routes.contains(slot.route) { routes.push(slot.route) }
     }
+    let i = live.output_caches.len()
+    while i > 0 {
+        i -= 1
+        if !routes.contains(.Output(live.output_caches[i].id)) { let _ = live.output_caches.try_remove(i) }
+    }
+    let unavailable: Vec<PictureRoute> = []
     for route in routes {
-        if route.wall is .Some(wall) {
+        if route is .Wall(wall) {
             display_wall(mut live, show, p, wall, windows.view_of())
             continue
         }
-        let result = try render_route(mut live.video, show, p, live.frames.view_of(), route)
-        if result is .Ok(frame) {
-            for (window, selected) in windows {
-                if selected == route {
-                    let _ = try freemix.presenter.Presenter.present(window.output, window.source, frame)
-                }
+        let result = try render_route(mut live, show, p, route)
+        if result.is_err() { unavailable.push(route) }
+        for (window, selected) in windows {
+            if selected != route { continue }
+            match result {
+                .Ok(frame) => { let _ = try freemix.presenter.Presenter.present(window.output, window.source, frame) },
+                .Err(_) => freemix.presenter.Presenter.blank(window.output, window.source),
             }
         }
         for slot in mut live.destinations {
@@ -349,12 +373,15 @@ priv fn output_tick(
         let statuses: Vec<ScreenStatus> = []
         for row in freemix.presenter.Presenter.status().outputs {
             let status = report_display(row)
-            if (try screen_route(p, row.source)) is .Ok(route) && route.wall is .Some(wall) {
+            if (try screen_route(p, row.source)) is .Ok(route) && route is .Wall(wall) {
                 for entry in live.walls {
                     if entry.wall != wall || entry.remote { continue }
                     status.missing_cells = entry.missing_cells
                     if status.state == "active" && !entry.available { status.state = "waiting_for_multiview" }
                 }
+            }
+            if (try screen_route(p, row.source)) is .Ok(route) && unavailable.contains(route) && status.state == "active" {
+                status.state = "waiting_for_source"
             }
             statuses.push(move status)
         }

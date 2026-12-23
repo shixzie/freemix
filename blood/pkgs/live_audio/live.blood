@@ -67,6 +67,25 @@ priv struct Destination {
     lane: Option<u64>
     /// A logical Master or Bus map fades with Program. Empty for other routes.
     faded: Vec<f32>
+    using_fade: bool = false
+}
+
+/// Audio routes can change without resetting the sample clock, delay lines,
+/// bus processors or meter history. Mix-minus graphs depend on the excluded
+/// strip, so a change to those assignments is a topology edit.
+priv struct OutputLayout {
+    routes: Vec<freemix.model.LogicalOutputConfig>
+    outputs: Vec<freemix.model.Output>
+    aux: Vec<freemix.model.OutputAuxAssignment>
+    minus: Vec<freemix.model.OutputMixMinus>
+    excluded: Vec<freemix.types.OutputId>
+}
+
+priv fn layout(p: freemix.model.Project) -> OutputLayout {
+    OutputLayout {
+        routes: p.logical_outputs.clone(), outputs: p.outputs.clone(), aux: p.output_aux_buses.clone(),
+        minus: p.output_mix_minus.clone(), excluded: p.fade_to_black_excluded_outputs.clone(),
+    }
 }
 
 /// Prepare once per project/topology. Reuse for successive show updates.
@@ -79,12 +98,14 @@ pub struct LiveAudio {
     channels: Vec<Channel>
     mixes: Vec<Mix>
     destinations: Vec<Destination>
+    layout: OutputLayout
     /// FollowVideo outputs first, then one lane per secondary mix.
     lanes: Vec<Lane>
     output_lanes: u64
     bank: Bank
     /// Program's Fade to Black over the last block.
     fade: Ramp
+    program: Vec<f32>
     order: Vec<freemix.audio.MixBus>
     routes: Vec<freemix.audio.BusReturnRoute>
     gains: [f32; 8]
@@ -285,6 +306,34 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     let .Some(order) = graph.topological_order() else { fail RenderError.Routing }
     let mixes: Vec<Mix> = []
     mixes.push(make_mix(p, n, .None)?)
+    // Keep one history per excluded input, including during a temporary
+    // FollowVideo edit. Reverting to Master must not restart these filters.
+    for a in p.output_mix_minus {
+        if !(channels.any { ch => ch.id == a.input }) { fail RenderError.Routing }
+        if !(mixes.any { m => m.minus == .Some(a.input) }) {
+            mixes.push(make_mix(p, n, .Some(a.input))?)
+        }
+    }
+    let (destinations, lanes) = output_plan(p, mixes, n)?
+    let output_lanes = lanes.len()
+    sync_lanes(mut lanes, output_lanes, show, n)
+    let gains = [1.0f32; 8]
+    for i in 0..7 {
+        gains[i+1] = if p.aux_buses.buses[i].muted { 0.0 } else { linear(p.aux_buses.buses[i].gain) }
+    }
+    let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
+    LiveAudio {
+        rate, remainder: 0, position: 0, length: 0, channels, mixes, destinations, lanes, output_lanes,
+        layout: layout(p), bank: make_bank(), fade: Ramp {}, program: zeros(n), order,
+        routes: graph.routes(), gains, meters: [freemix.audio.MeterState.new(); 8], loudness,
+        solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
+        monitor_gain: if p.audio_monitor_output.muted { 0.0 } else { linear(p.audio_monitor_output.gain) },
+        monitor: zeros(n), block: zeros(n), scratch: zeros(n)
+    }
+}
+
+priv fn output_plan(p: freemix.model.Project, mixes: [Mix], n: u64)
+    -> (Vec<Destination>, Vec<Lane>) fails { RenderError } {
     let destinations: Vec<Destination> = []
     let lanes: Vec<Lane> = []
     for output in p.outputs {
@@ -321,38 +370,38 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
                 minus = .Some(a.input)
             }
         }
+        let excluded = p.fade_to_black_excluded_outputs.contains(output.id)
         if feed is .Some(f) {
             destinations.push(Destination { id: output.id, bus: 0, mix: 0, lane: .Some(lanes.len()), faded: [] })
-            lanes.push(make_lane(f, minus, n))
+            let lane = make_lane(f, minus, n)
+            lane.skip_fade = excluded
+            lanes.push(move lane)
             continue
         }
         let mix: u64 = 0
         while mix < mixes.len() && mixes[mix].minus != minus { mix += 1 }
-        if mix == mixes.len() {
-            let found = false
-            for ch in channels { if minus == .Some(ch.id) { found = true } }
-            if !found { fail RenderError.Routing }
-            mixes.push(make_mix(p, n, minus)?)
-        }
+        if mix == mixes.len() { fail RenderError.Routing }
         destinations.push(Destination {
-            id: output.id, bus, mix, lane: .None, faded: if logical { zeros(n) } else { [] }
+            id: output.id, bus, mix, lane: .None, faded: if logical && !excluded { zeros(n) } else { [] }
         })
     }
-    let output_lanes = lanes.len()
-    sync_lanes(mut lanes, output_lanes, show, n)
-    let gains = [1.0f32; 8]
-    for i in 0..7 {
-        gains[i+1] = if p.aux_buses.buses[i].muted { 0.0 } else { linear(p.aux_buses.buses[i].gain) }
-    }
-    let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
-    LiveAudio {
-        rate, remainder: 0, position: 0, length: 0, channels, mixes, destinations, lanes, output_lanes,
-        bank: make_bank(), fade: Ramp {}, order,
-        routes: graph.routes(), gains, meters: [freemix.audio.MeterState.new(); 8], loudness,
-        solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
-        monitor_gain: if p.audio_monitor_output.muted { 0.0 } else { linear(p.audio_monitor_output.gain) },
-        monitor: zeros(n), block: zeros(n), scratch: zeros(n)
-    }
+    (move destinations, move lanes)
+}
+
+/// Call just before `render`. No allocation for an unchanged project.
+/// A failed plan leaves the previous usable routes intact.
+pub fn LiveAudio.reconcile_outputs(mut a: LiveAudio, p: freemix.model.Project) fails { RenderError } {
+    if a.layout.minus != p.output_mix_minus { fail RenderError.Topology }
+    if a.layout.routes == p.logical_outputs && a.layout.outputs == p.outputs
+        && a.layout.aux == p.output_aux_buses && a.layout.excluded == p.fade_to_black_excluded_outputs { return }
+    if p.outputs.len() > 32 || p.logical_outputs.len() > 4 || p.output_aux_buses.len() > 32 { fail RenderError.Capacity }
+    validate_routes(p)?
+    let (destinations, lanes) = output_plan(p, a.mixes, a.block.len())?
+    a.destinations = move destinations
+    a.output_lanes = lanes.len()
+    a.lanes = move lanes
+    a.layout = layout(p)
+    a.length = 0
 }
 
 pub fn LiveAudio.next_frames(a: LiveAudio) -> u64 { (a.remainder + RATE * a.rate.den) / a.rate.num }
@@ -372,6 +421,13 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
 
 pub fn LiveAudio.master(a: LiveAudio) -> [f32] { a.mixes[0].samples[0..a.length] }
 
+/// Program follows the switcher's fade; Master and the operator monitor
+/// remain available for cueing while an unbound recorder goes to black.
+pub fn LiveAudio.program(a: LiveAudio) -> [f32] {
+    if is_unity(a.fade) { return a.master() }
+    a.program[0..a.length]
+}
+
 pub fn LiveAudio.monitor(a: LiveAudio) -> [f32] { a.monitor[0..a.length] }
 
 /// One-based aux number 1..7.
@@ -384,7 +440,7 @@ pub fn LiveAudio.output(a: LiveAudio, id: freemix.types.OutputId) -> Option<[f32
     for d in a.destinations {
         if d.id != id { continue }
         if d.lane is .Some(i) { return .Some(a.lanes[i].samples[0..a.length]) }
-        if !d.faded.is_empty() && !is_unity(a.fade) { return .Some(d.faded[0..a.length]) }
+        if d.using_fade { return .Some(d.faded[0..a.length]) }
         return .Some(a.mixes[d.mix].samples[d.bus * a.length..(d.bus + 1) * a.length])
     }
     .None

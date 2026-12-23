@@ -148,6 +148,70 @@ test "routes: Fade to Black ramps Program maps and leaves inputs and legacy outp
     assert near(a.master()[0], 1.0)
 }
 
+test "routes: output overrides and exclusions do not mute the operator's Master" {
+    let show = left_show()
+    let p = routed([(.Program, .Master), (.Program, .FollowVideo), (.Program, .Master)])
+    p.fade_to_black_excluded_outputs = [oid(3)]
+    show.outputs = [freemix.engine.ShowOutput { id: oid(2), fade_duration: .Some(4) }]
+    show = freemix.engine.step(show, .SetFadeToBlack { active: true, duration_frames: 2 }).show
+    let a = LiveAudio.new(p, show)?
+    for n in 1..=2 { show = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), n, n * 33).show }
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert a.program()[0] == 0.0 && near(a.master()[0], 1.0) && near(a.monitor()[0], 1.0)
+    assert all_near(left(a, 1), [0.0f32; 4]) && all_near(left(a, 3), [1.0f32; 4])
+    assert all_near(left(a, 2), [0.4375, 0.375, 0.3125, 0.25])
+    p.fade_to_black_excluded_outputs = [oid(1)]
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 3), [0.0f32; 4]) && all_near(left(a, 1), [1.0f32; 4])
+}
+
+test "routes: editing and undoing a feed preserves delay history and refuses a bad plan atomically" {
+    let show = left_show()
+    show.inputs[0].strip.delay_samples = 4
+    let p = routed([(.Program, .Master)])
+    let a = LiveAudio.new(p, show)?
+    let orig = p.logical_outputs.clone()
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert all_near(left(a, 1), [0.0f32; 4])
+    p.logical_outputs[0].audio = .FollowVideo
+    p.logical_outputs[0].source = .Input { input: iid(1) }
+    a.reconcile_outputs(p)?
+    assert left(a, 1).is_empty()
+    assert a.render(show, [constant(1, 0.25), constant(2, 1.0)])?.first_sample == 4
+    assert all_near(left(a, 1), [0.5f32; 4])
+    p.logical_outputs[0].output = oid(8)
+    assert (try a.reconcile_outputs(p)) is .Err(.Routing)
+    assert all_near(left(a, 1), [0.5f32; 4])
+    p.logical_outputs = move orig
+    a.reconcile_outputs(p)?
+    assert a.render(show, [constant(2, 1.0)])?.first_sample == 8
+    assert all_near(left(a, 1), [1.25f32; 4])
+    p.output_aux_buses.push(freemix.model.OutputAuxAssignment { bus: freemix.model.AuxBusNumber(2) })
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert all_near(left(a, 1), [0.0f32; 4])
+}
+
+test "routes: fractional block clock survives changing audio maps and mix-minus" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FrameRate { num: 30_000, den: 1001 }
+    let p = routed([(.Preview, .Master)])
+    let a = LiveAudio.new(p, show)?
+    for i in 0..11 {
+        if i == 3 { p.output_mix_minus = [freemix.model.OutputMixMinus { input: iid(1) }] }
+        p.logical_outputs[0].audio = if i % 2 == 1 { .Master } else { .FollowVideo }
+        if i == 3 {
+            assert (try a.reconcile_outputs(p)) is .Err(.Topology)
+            a = a.rebuild(p, show)?
+        } else { a.reconcile_outputs(p)? }
+        let report = a.render(show, [])?
+        assert report.first_sample == i * 48000 * 1001 / 30000
+        assert report.first_sample + report.frames == (i + 1) * 48000 * 1001 / 30000
+        assert a.output(oid(1)) is .Some(block) && block.len() == 2 * report.frames
+    }
+}
+
 test "routes: nested mixes multiply crossfades and fades, and survive a malformed cycle" {
     let show = left_show()
     show.switcher.mixes.push(secondary(3, .Mix(2)))

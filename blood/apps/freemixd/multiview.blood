@@ -43,25 +43,6 @@ priv fn wall_level(peaks: freemix.live_audio.StereoPeaks) -> freemix.live_video.
     freemix.live_video.MultiviewLevel.from_peaks([wall_peak(peaks.left), wall_peak(peaks.right)])
 }
 
-priv fn mix_level(show: freemix.engine.ShowState, audio: freemix.live_video.MultiviewAudio,
-    source: freemix.switcher.MixSource) -> freemix.live_video.MultiviewLevel {
-    let current = source
-    for _ in 0..=show.switcher.mixes.len() {
-        match current {
-            .Input(id) => {
-                for item in audio.inputs { if item.input == id { return item.level } }
-                break
-            },
-            .Mix(1) => return audio.master,
-            .Mix(number) => {
-                let .Some(mix) = show.switcher.mix(number) else { break }
-                current = mix.program
-            },
-        }
-    }
-    freemix.live_video.MultiviewLevel {}
-}
-
 priv fn wall_view(view: freemix.protocol.WireMultiviewView) -> freemix.model.MultiviewView {
     match view { .Multiview => .Multiview, .Confidence => .Confidence }
 }
@@ -77,7 +58,7 @@ priv fn display_wall(
     live.walls[i].available = rendered.is_ok()
     live.walls[i].missing_cells = if rendered is .Ok(pic) { pic.failures.len() } else { 0 }
     for (window, route) in windows {
-        if route.wall != .Some(wall) { continue }
+        if route != .Wall(wall) { continue }
         match rendered {
             .Ok(picture) => { let _ = try freemix.presenter.Presenter.present(window.output, window.source, picture.frame) },
             .Err(_) => freemix.presenter.Presenter.blank(window.output, window.source),

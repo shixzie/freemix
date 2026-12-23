@@ -18,7 +18,7 @@ priv fn local_test_recorder(id: u64, folder: str, wav: bool) -> Destination fail
     let spec = sink_spec(freemix.model.Project {}, config, target, 4000, 160)
     Destination {
         status: DestinationStatus { kind: "recorder", id, output: .None },
-        recorder: true, spec, route: PictureRoute { bus: .Program },
+        recorder: true, spec, route: .Bus(.Program),
     }
 }
 

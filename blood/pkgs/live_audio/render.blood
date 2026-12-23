@@ -201,12 +201,19 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
     }
     a.fade = program_fade(show)
     if !is_unity(a.fade) {
-        for d in mut a.destinations {
-            if d.faded.is_empty() { continue }
-            let base = d.bus * n
-            for i in 0..n { d.faded[i] = a.mixes[d.mix].samples[base+i] }
-            apply_ramp(mut d.faded[0..n], a.fade)
-        }
+        for i in 0..n { a.program[i] = a.mixes[0].samples[i] }
+        apply_ramp(mut a.program[0..n], a.fade)
+    }
+    for d in mut a.destinations {
+        if d.faded.is_empty() { continue }
+        let ramp = if main is .Some(row) {
+            fade_ramp(show.output_fade(d.id, show.switcher.mixes[row].fade_to_black))
+        } else { a.fade }
+        d.using_fade = !is_unity(ramp)
+        if !d.using_fade { continue }
+        let base = d.bus * n
+        for i in 0..n { d.faded[i] = a.mixes[d.mix].samples[base+i] }
+        apply_ramp(mut d.faded[0..n], ramp)
     }
     mark_bars(mut a.bank, show)
     for k in 0..8 {

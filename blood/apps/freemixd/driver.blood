@@ -19,11 +19,13 @@ pub struct MediaStatus {
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
+    let diagnostics = live.video.title_diagnostics().len()
+    for output in live.output_caches { diagnostics += output.rasters.title_diagnostics().len() }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
         inputs: live.feeds.map { feed => feed.status.clone() },
         destinations: live.destinations.map { slot => slot.status.clone() },
-        title_diagnostics: live.video.title_diagnostics().len(),
+        title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
         displays: live.displays.clone(),

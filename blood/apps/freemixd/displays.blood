@@ -55,8 +55,8 @@ priv fn from_saved_display(d: freemix.model.DisplayOutputConfig) -> freemix.io.D
 priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputSource) -> PictureRoute
     fails { MediaError } {
     match source {
-        .Program => PictureRoute { bus: .Program },
-        .Preview => PictureRoute { bus: .Preview },
+        .Program => .Bus(.Program),
+        .Preview => .Bus(.Preview),
         .Output { id } => picture_route(p, .Some(id))?,
         .Multiview { slot } | .Confidence { slot } => {
             if slot < 1 || slot > 2 { fail MediaError { message: "invalid multiview slot" } }
@@ -64,7 +64,7 @@ priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputS
                 slot: slot.to_u8(),
                 view: if source is .Confidence { .. } { .Confidence } else { .Multiview },
             }
-            PictureRoute { bus: .Program, wall: .Some(wall) }
+            .Wall(wall)
         },
     }
 }

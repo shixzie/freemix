@@ -36,6 +36,7 @@ pub struct AudioStatus {
 
 pub struct MediaState {
     video: freemix.live_video.Cache
+    output_caches: Vec<OutputCache> = []
     walls: Vec<WallCache> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
@@ -107,6 +108,7 @@ priv fn render_audio(
     // Preserve delay lines, meters and filters across ordinary commands.
     // Only a structural edit requires rebuilding the strip graph.
     let report = try {
+        mixer.reconcile_outputs(project)?
         mixer.render(show, sources)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
@@ -126,7 +128,7 @@ priv fn render_audio(
     status.true_peak_dbtp = report.loudness.true_peak_dbtp
     status.error = .None
     status.inputs.clear()
-    live.levels.master = wall_level(freemix.live_audio.stereo_peaks(mixer.master()))
+    live.levels.master = wall_level(freemix.live_audio.stereo_peaks(mixer.program()))
     live.levels.inputs.clear()
     live.levels.mixes.clear()
     for row in show.inputs {
@@ -140,9 +142,8 @@ priv fn render_audio(
         }
     }
     for mix in show.switcher.mixes {
-        if mix.number != 1 {
-            let level = mix_level(show, live.levels, mix.program)
-            live.levels.mixes.push((mix.number, level))
+        if mix.number != 1 && mixer.mix_peaks(mix.number) is .Some(peaks) {
+            live.levels.mixes.push((mix.number, wall_level(peaks)))
         }
     }
     live.meters = move status

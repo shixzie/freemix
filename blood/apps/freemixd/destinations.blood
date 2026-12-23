@@ -32,11 +32,10 @@ pub struct DestinationStatus {
 }
 
 @derive(Copy, Eq, Show)
-priv struct PictureRoute {
-    bus: freemix.live_video.Bus
-    wall: Option<Wall> = .None
-    overlays: u64 = 255
-    routed_to: Option<freemix.types.OutputId> = .None
+priv enum PictureRoute {
+    Bus(freemix.live_video.Bus)
+    Output(freemix.types.OutputId)
+    Wall(Wall)
 }
 
 priv struct Destination {
@@ -87,35 +86,11 @@ priv fn sink_error(error: freemix.live_sink.SinkError) -> str {
 /// An unbound recorder takes the main switcher's final Program. Explicit
 /// output IDs always resolve to the corresponding project's picture and mix.
 priv fn picture_route(p: freemix.model.Project, number: Option<u64>) -> PictureRoute fails { MediaError } {
-    let .Some(id) = number else { return PictureRoute { bus: .Program } }
+    let .Some(id) = number else { return .Bus(.Program) }
+    // Bind the destination to the project ID. Resolve its current route on
+    // the frame boundary, so edits and undo never require a new encoder.
     for output in p.outputs {
-        if output.id.value != id { continue }
-        for cfg in p.logical_outputs {
-            if cfg.output != output.id { continue }
-            let bus: freemix.live_video.Bus = match cfg.source {
-                .Program => .Program,
-                .Preview => .Preview,
-                .Input { input } => .Input(input),
-                .Mix { number: mix } if mix == 1 => .Program,
-                .Mix { number: mix } => .Mix(mix.to_u8()),
-                _ => fail destination_error(id, "unsupported logical output source"),
-            }
-            let mask: u64 = match cfg.overlays {
-                .All => 255,
-                .Clean => 0,
-                .Channels { channels } => {
-                    let bits = 0u64
-                    for ch in channels {
-                        if ch == 0 || ch > 8 { fail destination_error(id, "invalid overlay channel") }
-                        bits = bits | (1u64 << (ch - 1))
-                    }
-                    bits
-                },
-                .Routed => return PictureRoute { bus, routed_to: .Some(output.id) },
-            }
-            return PictureRoute { bus, overlays: mask }
-        }
-        return PictureRoute { bus: .Scene(output.video_source) }
+        if output.id.value == id { return .Output(output.id) }
     }
     fail destination_error(id, "unknown project output")
 }
@@ -270,7 +245,7 @@ priv fn prepare_destinations(
         spec.keyframe_s = 1
         live.destinations.push(Destination {
             status: DestinationStatus { kind: "live_lan", id: 0, output: .None },
-            spec, route: PictureRoute { bus: .Program }, recorder: false,
+            spec, route: .Bus(.Program), recorder: false,
         })
     }
     if live.destinations.is_empty() { return }
