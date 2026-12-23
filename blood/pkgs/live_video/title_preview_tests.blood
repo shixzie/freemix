@@ -1,0 +1,275 @@
+namespace freemix.live_video
+
+priv const TP_PRIVATE: str = "file:///Users/secret/logo.png"
+
+priv fn tp_field(id: u64) -> freemix.titles.FieldId { freemix.titles.FieldId.new(id) }
+
+priv fn tp_set(id: u64, value: freemix.titles.FieldValue) -> freemix.titles.FieldUpdate {
+    freemix.titles.FieldUpdate.new(tp_field(id), value)
+}
+
+/// A 64x32 title on input 3, on overlay 1: a red-by-default box over the left
+/// half (field 1), a hidden image (field 2), and a caption (field 3).
+priv fn tp_template() -> freemix.titles.TitleTemplate {
+    let shape = freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)
+    let box = freemix.titles.Element.new_shape(freemix.titles.ElementId.new(1), "Box",
+        freemix.titles.Bounds.new(0, 0, 32, 32), shape)
+    box.color_field = .Some(tp_field(1))
+    let hidden = freemix.titles.FieldDefinition.new(tp_field(2), "Logo", .Image("asset://logo"))
+    hidden.exposed = false
+    let color = freemix.titles.FieldDefinition.new(tp_field(1), "Color", .Color(freemix.titles.COLOR_RED))
+    color.exposed = true
+    freemix.titles.TitleTemplate {
+        id: freemix.titles.TemplateId.new(7), name: "draft", width: 64, height: 32,
+        background: freemix.titles.COLOR_TRANSPARENT,
+        fields: [color, hidden, freemix.titles.FieldDefinition.new(tp_field(3), "Caption", .Text("A"))],
+        elements: [box, freemix.titles.Element.new_image(freemix.titles.ElementId.new(2), "Logo",
+            freemix.titles.Bounds.new(48, 0, 16, 16), tp_field(2), freemix.titles.COLOR_GREEN)],
+        animation: freemix.titles.TitleAnimation.empty(),
+    }
+}
+
+priv fn tp_show(template: freemix.titles.TitleTemplate) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 0, a: 255 }
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(9))?
+    runtime.take_air()
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Title
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 7, on_air_channel: .Some(1) })
+    show.switcher.overlays[0].take(id)
+    show
+}
+
+priv fn tp_preview(cache: Cache, show: freemix.engine.ShowState, base: u64, updates: [freemix.titles.FieldUpdate],
+    width: u64, height: u64) -> TitlePreview fails { TitlePreviewError } {
+    let job = prepare_title_preview(show, freemix.switcher.input(3), base, updates, width, height)?
+    cache.draw_title_preview(job)?.finish()?
+}
+
+priv fn tp_refusal(show: freemix.engine.ShowState, input: u64, base: u64, updates: [freemix.titles.FieldUpdate],
+    width: u64, height: u64) -> Option<TitlePreviewError> {
+    match (try prepare_title_preview(show, freemix.switcher.input(input), base, updates, width, height)) {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why),
+    }
+}
+
+priv fn tp_pixel(picture: image.Image, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * picture.w.to_u64() + x) * 4
+    [picture.pixels[at], picture.pixels[at + 1], picture.pixels[at + 2], picture.pixels[at + 3]]
+}
+
+test "title preview: a draft is drawn and letterboxed while the show and its caches stay as they were" {
+    let cache = Cache.new()
+    let show = tp_show(tp_template())?
+    let project = freemix.model.Project {}
+    let before = render(mut cache, show, project, [], .Program, 64, 32)?
+    let saved = show.clone()
+    let hits = cache.titles.hits
+    let renders = cache.titles.renders
+    let entries = cache.titles.entries.len()
+    let assets = cache.asset_revision
+    let diagnostics = cache.diagnostics.len()
+
+    let made = tp_preview(cache, show, 0, [tp_set(1, .Color(freemix.titles.COLOR_GREEN))], 64, 64)?
+    assert made.width == 64 && made.height == 64 && made.live_revision == 0
+    let picture = image.decode(made.png, image.Caps {})?
+    assert picture.w == 64 && picture.h == 64
+    // Black bars, the draft's green, then the checkerboard behind nothing.
+    assert tp_pixel(picture, 10, 15) == [0u8, 0, 0, 255]
+    assert tp_pixel(picture, 10, 48) == [0u8, 0, 0, 255]
+    assert tp_pixel(picture, 10, 16) == [0u8, 255, 0, 255]
+    assert tp_pixel(picture, 10, 47) == [0u8, 255, 0, 255]
+    assert tp_pixel(picture, 34, 40) == [72u8, 72, 72, 255]
+    assert tp_pixel(picture, 42, 40) == [48u8, 48, 48, 255]
+
+    assert show == saved
+    assert cache.titles.hits == hits && cache.titles.renders == renders && cache.titles.entries.len() == entries
+    assert cache.asset_revision == assets && cache.diagnostics.len() == diagnostics
+    let after = render(mut cache, show, project, [], .Program, 64, 32)?
+    assert after.data == before.data && before.data[0] == 255 && before.data[1] == 0
+    assert cache.titles.hits == hits + 1
+}
+
+test "title preview: loaded images are drawn and a missing one is reported without its reference" {
+    let cache = Cache.new()
+    let show = tp_show(tp_template())?
+    let assets = freemix.titles.TitleAssets.empty()
+    assets.add_image("asset://logo", freemix.titles.TitleImage.new(1, 1, [9u8, 17, 233, 255])?)?
+    cache.replace_assets(move assets)
+    let good = tp_preview(cache, show, 0, [], 64, 32)?
+    assert good.warnings.is_empty() && !good.warnings_truncated
+    assert tp_pixel(image.decode(good.png, image.Caps {})?, 56, 8) == [9u8, 17, 233, 255]
+
+    let missing = tp_preview(cache, show, 0, [tp_set(2, .Image(TP_PRIVATE))], 64, 32)?
+    assert missing.warnings.len() == 1
+    assert missing.warnings[0] == TitlePreviewWarning.MissingImage { element: 2, field: .None }
+    assert !"${missing.warnings[0]}".contains("secret")
+    show.titles[0].runtime.scene.fields.definitions[1].exposed = true
+    let shown = tp_preview(cache, show, 0, [tp_set(2, .Image(TP_PRIVATE))], 64, 32)?
+    assert shown.warnings[0] == TitlePreviewWarning.MissingImage { element: 2, field: .Some(2) }
+}
+
+test "title preview: revisions and values follow the rules of a commit" {
+    let show = tp_show(tp_template())?
+    let _ = show.titles[0].runtime.update_field(0, tp_field(3), .Text("B"))?
+    // Field 1 is unchanged since revision 0; field 3 is not.
+    let made = tp_preview(Cache.new(), show, 0, [tp_set(1, .Color(freemix.titles.COLOR_BLUE))], 32, 16)?
+    assert made.live_revision == 1
+    assert tp_refusal(show, 3, 0, [tp_set(3, .Text("C"))], 64, 36) is .Some(.Update(.StaleField { .. }))
+    assert tp_refusal(show, 3, 2, [], 64, 36) is .Some(.Update(.RevisionConflict { .. }))
+    assert tp_refusal(show, 3, 1, [tp_set(1, .Number(4))], 64, 36) is .Some(.Update(.TypeMismatch { .. }))
+    assert tp_refusal(show, 3, 1, [tp_set(8, .Number(4))], 64, 36) is .Some(.Update(.UnknownField(_)))
+    assert tp_refusal(show, 3, 1, [tp_set(2, .Image(" "))], 64, 36) is .Some(.Update(.EmptyImageAsset(_)))
+    assert tp_refusal(show, 3, 1, [tp_set(3, .Text("C")), tp_set(3, .Text("D"))], 64, 36)
+        is .Some(.Update(.DuplicateField(_)))
+    let many: Vec<freemix.titles.FieldUpdate> = []
+    for i in 0..129 { many.push(tp_set(i, .Number(1))) }
+    assert tp_refusal(show, 3, 1, many, 64, 36) == .Some(.TooManyFields)
+}
+
+test "title preview: titles that are not ready and sizes out of range are refused" {
+    let show = tp_show(tp_template())?
+    assert tp_refusal(show, 1, 0, [], 64, 36) == .Some(.UnknownTitle(1))
+    assert tp_refusal(show, 99, 0, [], 64, 36) == .Some(.UnknownTitle(99))
+    assert tp_refusal(show, 3, 0, [], 640, 360).is_none()
+    assert tp_refusal(show, 3, 0, [], 641, 360) == .Some(.InvalidSize)
+    assert tp_refusal(show, 3, 0, [], 640, 361) == .Some(.InvalidSize)
+    assert tp_refusal(show, 3, 0, [], 15, 36) == .Some(.InvalidSize)
+    show.titles.clear()
+    assert tp_refusal(show, 3, 0, [], 64, 36) == .Some(.NotReady(3))
+}
+
+test "title preview: large canvases and costly designs are refused before drawing" {
+    let show = tp_show(tp_template())?
+    show.titles[0].runtime.scene.width = 8192
+    show.titles[0].runtime.scene.height = 8192
+    assert tp_refusal(show, 3, 0, [], 64, 36) == .Some(.CanvasTooLarge)
+    show.titles[0].runtime.scene.width = 1920
+    show.titles[0].runtime.scene.height = 1080
+    assert tp_refusal(show, 3, 0, [], 64, 36).is_none()
+    let layer = show.titles[0].runtime.scene.elements[0].clone()
+    layer.bounds = freemix.titles.Bounds.new(0, 0, 1920, 1080)
+    for i in 0..20 {
+        layer.id = freemix.titles.ElementId.new(10 + i)
+        show.titles[0].runtime.scene.elements.push(layer.clone())
+    }
+    assert tp_refusal(show, 3, 0, [], 64, 36) == .Some(.TooComplex)
+    for element in mut show.titles[0].runtime.scene.elements { element.visible = false }
+    assert tp_refusal(show, 3, 0, [], 64, 36).is_none()
+}
+
+test "title preview: the picture fits its box whatever the title's shape" {
+    assert title_preview_fit(1920, 1080, 640, 360) == (640, 360)
+    assert title_preview_fit(1080, 1920, 640, 360) == (203, 360)
+    assert title_preview_fit(8192, 1, 640, 360) == (640, 1)
+    assert title_preview_fit(1, 8192, 640, 360) == (1, 360)
+    for w in 1..40 {
+        for h in 1..40 {
+            let (a, b) = title_preview_fit(w * 7, h * 5, 160, 90)
+            assert a >= 1 && b >= 1 && a <= 160 && b <= 90 && (a == 160 || b == 90)
+        }
+    }
+}
+
+test "title preview: the largest thumbnail of a busy picture stays within the byte limit" {
+    let cache = Cache.new()
+    let template = tp_template()
+    template.width = 640
+    template.height = 360
+    template.elements[1].bounds = freemix.titles.Bounds.new(0, 0, 640, 360)
+    let show = tp_show(template)?
+    let noise: Vec<u8> = Vec.with_capacity(640 * 360 * 4)
+    let state: u64 = 12345
+    for i in 0u64..921_600u64 {
+        state = (state * 1103515245 + 12345) % 2147483648
+        noise.push(if i % 4 == 3 { 255 } else { (state / 65536 % 256).to_u8() })
+    }
+    let assets = freemix.titles.TitleAssets.empty()
+    assets.add_image("asset://logo", freemix.titles.TitleImage.new(640, 360, move noise)?)?
+    cache.replace_assets(move assets)
+    let made = tp_preview(cache, show, 0, [], 640, 360)?
+    assert made.png.len() > 600_000 && made.png.len() <= MAX_TITLE_PREVIEW_PNG_BYTES
+}
+
+priv fn tp_needs_no_owner<T: std.Portable>(_value: T) {}
+
+test "title preview: a snapshot still draws after its title and assets are retired" {
+    let cache = Cache.new()
+    let show = tp_show(tp_template())?
+    let input = freemix.switcher.input(3)
+    let assets = freemix.titles.TitleAssets.empty()
+    let logo = freemix.titles.TitleImage.new(4, 1, [1u8, 1, 1, 255, 9, 17, 233, 255, 9, 17, 233, 255, 1, 1, 1, 255])?
+    logo.set_crop(freemix.titles.ImageCrop { x: 1, y: 0, width: 2, height: 1 })?
+    assets.add_image("asset://logo", move logo)?
+    assets.add_image("asset://unrelated", freemix.titles.TitleImage.new(64, 64, Vec.filled(16_384, 7u8))?)?
+    cache.replace_assets(move assets)
+    let updates = [tp_set(1, .Color(freemix.titles.COLOR_GREEN))]
+    let expected = tp_preview(cache, show, 0, updates, 64, 32)?
+
+    let revision = cache.asset_revision
+    let kept = cache.snapshot_title_preview(prepare_title_preview(show, input, 0, updates, 64, 32)?)?
+    assert kept.asset_bytes() == 8 && cache.asset_revision == revision
+    tp_needs_no_owner(kept)
+    // The title goes, then another takes the same names with other pixels.
+    cache.retain_title_assets([], [])
+    show.titles.clear()
+    let other = freemix.titles.TitleAssets.empty()
+    other.add_image("asset://logo", freemix.titles.TitleImage.new(1, 1, [200u8, 0, 0, 255])?)?
+    cache.replace_assets(move other)
+
+    let made = kept.draw()?.finish()?
+    assert made.png == expected.png && made.warnings.is_empty() && made.live_revision == 0
+    assert tp_pixel(image.decode(made.png, image.Caps {})?, 56, 8) == [9u8, 17, 233, 255]
+}
+
+test "title preview: assets retired before the snapshot are reported as missing" {
+    let cache = Cache.new()
+    let show = tp_show(tp_template())?
+    let job = prepare_title_preview(show, freemix.switcher.input(3), 0, [], 64, 32)?
+    let kept = cache.snapshot_title_preview(move job)?
+    assert kept.asset_bytes() == 0
+    assert kept.draw()?.warnings == [TitlePreviewWarning.MissingImage { element: 2, field: .None }].to_vec()
+}
+
+test "title preview: an audience without permission is refused any title with an unexposed field" {
+    let show = tp_show(tp_template())?
+    let input = freemix.switcher.input(3)
+    for definition in mut show.titles[0].runtime.scene.fields.definitions { definition.exposed = true }
+    assert (try prepare_title_preview_for(show, .ExposedOnly, input, 0, [], 64, 32)).is_ok()
+    show.titles[0].runtime.scene.fields.definitions[1].exposed = false
+    // The same answer whatever the draft says and whether the field is drawn.
+    let drafts = [tp_set(1, .Number(1)), tp_set(2, .Image("asset://guess")), tp_set(99, .Number(1))]
+    for draft in drafts {
+        for base in [0u64, 9] {
+            assert (try prepare_title_preview_for(show, .ExposedOnly, input, base, [draft.clone()], 64, 32)) is .Err(.HiddenFields)
+        }
+    }
+    show.titles[0].runtime.scene.elements[1].visible = false
+    assert (try prepare_title_preview_for(show, .ExposedOnly, input, 0, [], 64, 32)) is .Err(.HiddenFields)
+    assert (try prepare_title_preview_for(show, .Operator, input, 0, [], 64, 32)).is_ok()
+    assert (try prepare_title_preview(show, input, 0, [], 64, 32)).is_ok()
+}
+
+test "title preview: oversized assets are refused uncopied and heavy sources before drawing" {
+    let cache = Cache.new()
+    let template = tp_template()
+    let show = tp_show(template)?
+    let input = freemix.switcher.input(3)
+    let assets = freemix.titles.TitleAssets.empty()
+    assets.add_image("asset://logo", freemix.titles.TitleImage.new(2560, 2560, Vec.filled(26_214_400, 255u8))?)?
+    assets.add_image("asset://half", freemix.titles.TitleImage.new(2048, 2048, Vec.filled(16_777_216, 255u8))?)?
+    cache.replace_assets(move assets)
+    assert (try cache.snapshot_title_preview(prepare_title_preview(show, input, 0, [], 64, 32)?)) is .Err(.AssetsTooLarge)
+    // One picture shown nine times is copied once but read nine times.
+    let shown = show.titles[0].runtime.scene.elements[1].clone()
+    for i in 0..8 {
+        shown.id = freemix.titles.ElementId.new(20 + i)
+        show.titles[0].runtime.scene.elements.push(shown.clone())
+    }
+    let half = [tp_set(2, .Image("asset://half"))]
+    let kept = cache.snapshot_title_preview(prepare_title_preview(show, input, 0, half, 64, 32)?)?
+    assert kept.asset_bytes() == 16_777_216
+    assert (try kept.draw()) is .Err(.TooComplex)
+}

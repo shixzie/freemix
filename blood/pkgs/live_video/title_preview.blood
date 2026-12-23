@@ -1,0 +1,344 @@
+namespace freemix.live_video
+
+// A still of what a title would look like with a draft's fields. It works on
+// a copy of the scene and reads the loaded images and fonts, so it can touch
+// neither the show nor any raster cache.
+//
+// A live host holds each lock only as long as it must:
+//   prepare_title_preview_for      authority lock: checks and copies the scene
+//   Cache.snapshot_title_preview   media lock: copies the few assets it draws
+//   TitlePreviewSnapshot.draw      no lock: draws the full canvas
+//   DrawnTitlePreview.finish       no lock: scales, letterboxes and encodes
+//
+// A desktop with its own cache may use prepare_title_preview and
+// Cache.draw_title_preview, which copy no assets but borrow the cache throughout.
+
+/// Largest thumbnail, the same as a monitor picture.
+pub const MAX_TITLE_PREVIEW_WIDTH: u64 = 640
+pub const MAX_TITLE_PREVIEW_HEIGHT: u64 = 360
+pub const MIN_TITLE_PREVIEW_SIDE: u64 = 16
+/// Largest title canvas a preview draws: 35 MB of pixels.
+pub const MAX_TITLE_PREVIEW_CANVAS_PIXELS: u64 = 4096 * 2160
+/// Estimated pixel steps one preview may cost, about sixteen HD layers.
+pub const MAX_TITLE_PREVIEW_WORK: u64 = 33_554_432
+/// Image elements one title may show. Their sizes are not known until drawing.
+pub const MAX_TITLE_PREVIEW_IMAGES: u64 = 32
+/// Pixels and font files one snapshot may copy: a full HD picture and a large
+/// CJK face. This is the longest the media lock is held for copying.
+pub const MAX_TITLE_PREVIEW_ASSET_BYTES: u64 = 25_165_824
+/// Text bytes and glyph lookups spent choosing faces under the media lock.
+pub const MAX_TITLE_PREVIEW_LOOKUPS: u64 = 65_536
+pub const MAX_TITLE_PREVIEW_WARNINGS: u64 = 32
+pub const MAX_TITLE_PREVIEW_PNG_BYTES: u64 = 1_048_576
+
+/// Who will see the picture.
+@derive(Copy, Eq, Show)
+pub enum TitlePreviewAudience {
+    /// May see every field, such as an operator at the desktop.
+    Operator
+    /// May see only exposed fields. A picture cannot be redacted, so a title
+    /// with any unexposed field is refused, whether or not it is drawn.
+    ExposedOnly
+}
+
+/// No variant holds a field value, an asset reference or a font name.
+@derive(Eq, Show)
+pub enum TitlePreviewError {
+    InvalidSize
+    UnknownTitle(u64)
+    /// The input is a title, but its template is not loaded.
+    NotReady(u64)
+    /// The title has fields this audience may not see. Not which, or how many.
+    HiddenFields
+    TooManyFields
+    /// The engine's own refusal: a stale revision or an invalid value.
+    Update(freemix.titles.UpdateError)
+    CanvasTooLarge
+    TooComplex
+    /// The images and fonts it draws are larger than a snapshot may be.
+    AssetsTooLarge
+    Render
+    Encode
+}
+
+/// What the picture does not show as authored. `field` is absent for a field
+/// that browsers may not see.
+@derive(Copy, Eq, Show)
+pub enum TitlePreviewWarning {
+    MissingImage { element: u64, field: Option<u64> }
+    FontFallback { element: u64 }
+    MissingGlyph { element: u64 }
+}
+
+/// A checked draft, detached from the show.
+pub struct TitlePreviewJob {
+    priv scene: freemix.titles.TitleScene
+    priv time_ms: u64
+    priv input: freemix.types.InputId
+    priv live_revision: u64
+    priv width: u64
+    priv height: u64
+}
+
+/// A draft with its own copy of everything it draws. It borrows nothing, so it
+/// can go to a worker and outlive the title, its assets and the show.
+pub struct TitlePreviewSnapshot {
+    priv job: TitlePreviewJob
+    priv assets: freemix.titles.TitleAssets
+}
+
+/// The draft at the title's own canvas size.
+pub struct DrawnTitlePreview {
+    priv picture: freemix.types.RawVideo
+    priv warnings: Vec<TitlePreviewWarning>
+    priv warnings_truncated: bool
+    priv input: freemix.types.InputId
+    priv live_revision: u64
+    priv width: u64
+    priv height: u64
+}
+
+pub struct TitlePreview {
+    /// An opaque PNG of exactly the requested size.
+    pub png: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub input: freemix.types.InputId
+    /// The live title's field revision the draft was laid over. Nothing was
+    /// committed, so this is not a new revision.
+    pub live_revision: u64
+    pub warnings: Vec<TitlePreviewWarning>
+    pub warnings_truncated: bool
+}
+
+/// `prepare_title_preview_for` an operator who may see every field. Never use
+/// it for a browser.
+pub fn prepare_title_preview(
+    show: freemix.engine.ShowState, input: freemix.types.InputId, base_revision: u64,
+    updates: [freemix.titles.FieldUpdate], width: u64, height: u64,
+) -> TitlePreviewJob fails { TitlePreviewError } {
+    prepare_title_preview_for(show, .Operator, input, base_revision, updates, width, height)?
+}
+
+/// Checks a draft against the live title by the rules a commit would follow.
+/// The caller has already authorized the session to edit titles.
+/// An empty `updates` previews the title as it is. The preview shows the
+/// settled design, after its intro, with clocks at the title's current time.
+pub fn prepare_title_preview_for(
+    show: freemix.engine.ShowState, audience: TitlePreviewAudience, input: freemix.types.InputId, base_revision: u64,
+    updates: [freemix.titles.FieldUpdate], width: u64, height: u64,
+) -> TitlePreviewJob fails { TitlePreviewError } {
+    if width < MIN_TITLE_PREVIEW_SIDE || height < MIN_TITLE_PREVIEW_SIDE
+        || width > MAX_TITLE_PREVIEW_WIDTH || height > MAX_TITLE_PREVIEW_HEIGHT {
+        fail TitlePreviewError.InvalidSize
+    }
+    let .Some(index) = show.title_index(input) else {
+        for row in show.inputs {
+            if row.id == input && row.source is .Title { fail TitlePreviewError.NotReady(input.value) }
+        }
+        fail TitlePreviewError.UnknownTitle(input.value)
+    }
+    // First, so that no later refusal says anything about a hidden value.
+    if audience == .ExposedOnly {
+        for definition in show.titles[index].runtime.scene.fields.definitions {
+            if !definition.exposed { fail TitlePreviewError.HiddenFields }
+        }
+    }
+    if updates.len() > freemix.titles.MAX_TITLE_FIELDS { fail TitlePreviewError.TooManyFields }
+    let live_revision = show.titles[index].runtime.scene.fields.revision
+    let time_ms = show.titles[index].runtime.playback.scene_time_ms
+    let scene = show.titles[index].runtime.scene.clone()
+    let checked = try scene.fields.update(base_revision, updates)
+    if checked is .Err(why) { fail TitlePreviewError.Update(why) }
+    let canvas_w = scene.width.to_u64()
+    let canvas_h = scene.height.to_u64()
+    if canvas_w == 0 || canvas_h == 0 || canvas_w > freemix.titles.MAX_CANVAS_DIMENSION
+        || canvas_h > freemix.titles.MAX_CANVAS_DIMENSION
+        || canvas_w * canvas_h > MAX_TITLE_PREVIEW_CANVAS_PIXELS {
+        fail TitlePreviewError.CanvasTooLarge
+    }
+    if title_preview_work(scene, time_ms) > MAX_TITLE_PREVIEW_WORK { fail TitlePreviewError.TooComplex }
+    TitlePreviewJob { scene: move scene, time_ms, input, live_revision, width, height }
+}
+
+/// Copies the images and faces the draft draws, and nothing else. The cache is
+/// only read. An image the show has not loaded is reported once drawn.
+pub fn Cache.snapshot_title_preview(c: Cache, move job: TitlePreviewJob) -> TitlePreviewSnapshot fails { TitlePreviewError } {
+    let assets = c.assets.snapshot_for(job.scene, freemix.titles.RenderOptions.hold(job.time_ms),
+        MAX_TITLE_PREVIEW_ASSET_BYTES, MAX_TITLE_PREVIEW_LOOKUPS) catch {
+        freemix.titles.TitleSnapshotError.TooManyBytes => fail TitlePreviewError.AssetsTooLarge,
+        freemix.titles.TitleSnapshotError.TooMuchText => fail TitlePreviewError.TooComplex,
+    }
+    TitlePreviewSnapshot { job: move job, assets: move assets }
+}
+
+/// Bytes of images and fonts the snapshot holds, for a host's own accounting.
+pub fn TitlePreviewSnapshot.asset_bytes(s: TitlePreviewSnapshot) -> u64 { s.assets.byte_size() }
+
+/// Draws the draft, with no lock held. Costly images and glyph outlines are
+/// refused first, now that their sizes are known.
+pub fn TitlePreviewSnapshot.draw(move s: TitlePreviewSnapshot) -> DrawnTitlePreview fails { TitlePreviewError } {
+    let options = freemix.titles.RenderOptions.hold(s.job.time_ms)
+    let work = s.assets.draw_work(s.job.scene, options, MAX_TITLE_PREVIEW_WORK) catch { _ => fail TitlePreviewError.TooComplex }
+    if work > MAX_TITLE_PREVIEW_WORK { fail TitlePreviewError.TooComplex }
+    draw_title_preview_with(s.job, s.assets)?
+}
+
+/// Draws straight from the cache's images and fonts, borrowing it throughout.
+/// The cache is only read: no raster is stored, reused or dropped. A host that
+/// renders live video under a lock uses `snapshot_title_preview` instead.
+pub fn Cache.draw_title_preview(c: Cache, job: TitlePreviewJob) -> DrawnTitlePreview fails { TitlePreviewError } {
+    draw_title_preview_with(job, c.assets)?
+}
+
+priv fn draw_title_preview_with(job: TitlePreviewJob, assets: freemix.titles.TitleAssets)
+    -> DrawnTitlePreview fails { TitlePreviewError } {
+    let frame = try {
+        freemix.titles.render_scene_with(job.scene, assets, freemix.titles.RenderOptions.hold(job.time_ms))?
+    } catch { _ => fail TitlePreviewError.Render }
+    let warnings: Vec<TitlePreviewWarning> = []
+    let truncated = false
+    for item in frame.diagnostics {
+        let warning: TitlePreviewWarning = match item {
+            .MissingImage { element, field, .. } => .MissingImage {
+                element: element.value, field: title_preview_public_field(job.scene.fields, field),
+            },
+            .FontFallback { element, .. } => .FontFallback { element: element.value },
+            .MissingGlyph { element, .. } => .MissingGlyph { element: element.value },
+        }
+        if warnings.contains(warning) { continue }
+        if warnings.len() >= MAX_TITLE_PREVIEW_WARNINGS {
+            truncated = true
+            break
+        }
+        warnings.push(warning)
+    }
+    DrawnTitlePreview {
+        picture: move frame.video, warnings: move warnings, warnings_truncated: truncated,
+        input: job.input, live_revision: job.live_revision, width: job.width, height: job.height,
+    }
+}
+
+/// Fits the picture into the thumbnail without changing its shape. Bars are
+/// black; a checkerboard shows where the title itself is transparent.
+pub fn DrawnTitlePreview.finish(move d: DrawnTitlePreview) -> TitlePreview fails { TitlePreviewError } {
+    let dims = d.picture.format.dims
+    let (w, h) = title_preview_fit(dims.width, dims.height, d.width, d.height)
+    let source = image.Image { w: dims.width.to_u32(), h: dims.height.to_u32(), pixels: move d.picture.data }
+    let small = image.resize(source, w.to_u32(), h.to_u32()) catch { _ => fail TitlePreviewError.Encode }
+    let left = (d.width - w) / 2
+    let top = (d.height - h) / 2
+    let pixels: Vec<u8> = Vec.filled(d.width * d.height * 4, 0u8)
+    for y in 0..d.height {
+        for x in 0..d.width {
+            let at = (y * d.width + x) * 4
+            pixels[at + 3] = 255
+            if x < left || y < top || x >= left + w || y >= top + h { continue }
+            let from = ((y - top) * w + x - left) * 4
+            let alpha = small.pixels[from + 3].to_u64()
+            let back = title_preview_backdrop(x - left, y - top) * (255 - alpha)
+            for i in 0..3 {
+                pixels[at + i] = ((small.pixels[from + i].to_u64() * alpha + back + 127) / 255).to_u8()
+            }
+        }
+    }
+    let flat = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move pixels }
+    let png = image.png_encode(flat) catch { _ => fail TitlePreviewError.Encode }
+    if png.len() > MAX_TITLE_PREVIEW_PNG_BYTES { fail TitlePreviewError.Encode }
+    TitlePreview {
+        png: move png, width: d.width, height: d.height, input: d.input, live_revision: d.live_revision,
+        warnings: move d.warnings, warnings_truncated: d.warnings_truncated,
+    }
+}
+
+priv fn title_preview_public_field(fields: freemix.titles.TitleFieldSet, field: freemix.titles.FieldId) -> Option<u64> {
+    for definition in fields.definitions {
+        if definition.id == field { return if definition.exposed { .Some(field.value) } else { .None } }
+    }
+    .None
+}
+
+priv fn title_preview_backdrop(x: u64, y: u64) -> u64 {
+    if (x / 8 + y / 8) % 2 == 0 { 48 } else { 72 }
+}
+
+/// The largest size of the same shape that fits the box.
+priv fn title_preview_fit(width: u64, height: u64, box_w: u64, box_h: u64) -> (u64, u64) {
+    if width * box_h >= height * box_w {
+        (box_w, std.num.max((height * box_w + width / 2) / width, 1u64))
+    } else {
+        (std.num.max((width * box_h + height / 2) / height, 1u64), box_h)
+    }
+}
+
+/// An upper estimate of the drawing, made without the images or fonts.
+priv fn title_preview_work(scene: freemix.titles.TitleScene, time_ms: u64) -> u64 {
+    let canvas_w = scene.width.to_u64()
+    let canvas_h = scene.height.to_u64()
+    let work = canvas_w * canvas_h
+    let images: u64 = 0
+    for i in 0..scene.elements.len() {
+        let element = scene.elements[i]
+        if !element.visible { continue }
+        let pose = freemix.titles.sample_pose(scene.animation, element.id, i, time_ms, .Hold)
+        let scale = std.f64.clamp(pose.scale, 0.0, 1_000_000.0)
+        if scale <= 0.0 { continue }
+        let full_w = (element.bounds.width.to_f64() * scale + 0.5).to_u64()
+        let full_h = (element.bounds.height.to_f64() * scale + 0.5).to_u64()
+        let area = std.num.min(full_w, canvas_w) * std.num.min(full_h, canvas_h)
+        if pose.rotation_deg != 0.0 {
+            // An upright layer first, then four samples for each turned pixel.
+            let reach = canvas_w + canvas_h
+            area = std.num.min(full_w, reach) * std.num.min(full_h, reach)
+            work = work.saturating_add(std.num.min(area, canvas_w * canvas_h).saturating_mul(4))
+        }
+        match element.kind {
+            .Shape { .. } => work = work.saturating_add(area.saturating_mul(2)),
+            .Image { .. } => {
+                images += 1
+                if images > MAX_TITLE_PREVIEW_IMAGES { return 0xffff_ffff_ffff_ffffu64 }
+                work = work.saturating_add(area.saturating_mul(4))
+            },
+            .Text { field, runs } => {
+                work = work.saturating_add(area)
+                let text: Option<str> = if field is .Some(id) { scene.value_text(id) } else { .None }
+                if text is .Some(value) {
+                    let chars = freemix.titles.char_count(value)
+                    work = work.saturating_add(title_preview_text_work(element.style, element.style.size_px, chars, scale))
+                } else {
+                    for run in runs {
+                        let chars = freemix.titles.char_count(run.text)
+                        work = work.saturating_add(title_preview_text_work(element.style, run.size_px, chars, scale))
+                    }
+                }
+            },
+            .Clock { .. } | .ProductionClock { .. } => {
+                work = work.saturating_add(area)
+                work = work.saturating_add(title_preview_text_work(element.style, element.style.size_px, 16, scale))
+            },
+            .Ticker { spec } => {
+                work = work.saturating_add(area)
+                let chars = if scene.value_text(spec.field) is .Some(value) { freemix.titles.char_count(value) } else { 0 }
+                work = work.saturating_add(title_preview_text_work(element.style, element.style.size_px, chars, scale))
+            },
+        }
+        if work > MAX_TITLE_PREVIEW_WORK { return work }
+    }
+    work
+}
+
+/// Every glyph as a full square, once for each pass over it. Widening an
+/// outline visits its whole disc for each inked pixel, about a quarter of
+/// the square. Automatic sizing lays the text out again at every step.
+priv fn title_preview_text_work(style: freemix.titles.TextStyle, size_px: u32, chars: u64, scale: f64) -> u64 {
+    let size = std.f64.clamp(size_px.to_f64() * scale + 0.5, 1.0, freemix.titles.MAX_FONT_SIZE_PX.to_f64()).to_u64()
+    let passes: u64 = 2
+    if style.shadow is .Some(_) { passes += 1 }
+    if style.outline is .Some(outline) {
+        let across = std.f64.clamp(outline.width_px.to_f64() * scale + 0.5, 1.0, 64.0).to_u64() * 2 + 1
+        passes += 1 + across * across / 4
+    }
+    let work = chars.saturating_mul(size * size * passes)
+    if style.auto_fit_min_px > 0 { work = work.saturating_add(chars.saturating_mul(size * 16)) }
+    work
+}

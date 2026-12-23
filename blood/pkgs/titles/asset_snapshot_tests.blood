@@ -1,0 +1,98 @@
+namespace freemix.titles
+
+priv const SNAPSHOT_ROOM: u64 = 1_000_000
+priv const SNAPSHOT_STEPS: u64 = 65_536
+
+priv fn snapshot_faces() -> TitleAssets fails { TitleAssetError } {
+    let assets = TitleAssets.empty()
+    let wide = block(1000, 0, 900, 700)
+    let narrow = block(600, 0, 500, 500)
+    // Listed so that the styled face is neither first nor alone in its family.
+    assets.add_font("Unused", .Regular, block_font([wide], map_of([0x3A9]), []))?
+    assets.add_font("Greek", .Bold, block_font([wide], map_of([0x3A9]), []))?
+    assets.add_font("Main", .Black, block_font([narrow], map_of([65]), []))?
+    assets.add_font("Main", .Regular, block_font([block(200, 0, 100, 100), narrow], map_of([46, 65]), []))?
+    assets.add_font("Cyrillic", .Regular, block_font([wide, narrow], map_of([0x416, 0x644]), []))?
+    assets.add_font("Marks", .Regular, block_font([block(0, 0, 100, 900)], map_of([0x301]), []))?
+    assets.add_font("Arabic", .Regular, block_font([wide, narrow, wide], map_of([0x627, 0x644, 0xFEFB]), []))?
+    assets
+}
+
+test "title preview: a snapshot draws exactly what the whole asset set draws" {
+    let assets = snapshot_faces()?
+    let whole = assets.fonts.len()
+    let texts: [str; 9] = ["", "A", "AЖA", "Ω A", "Ж́A", "لا", "ААAAAA AAAAA", "é東\u{301}", "(Ω) ا"]
+    for text in texts {
+        for weight in [FontWeight.Regular, FontWeight.Bold, FontWeight.Black] {
+            let style = TextStyle { weight, max_lines: 1, ..TextStyle.new("Main", 20, COLOR_WHITE) }
+            let scene = text_scene(text, style, Bounds.new(0, 0, 60, 30))?
+            let options = RenderOptions.hold(0)
+            let copy = assets.snapshot_for(scene, options, SNAPSHOT_ROOM, SNAPSHOT_STEPS)?
+            assert copy.fonts.len() < whole
+            let full = render_scene_with(scene, assets, options)?
+            let small = render_scene_with(scene, copy, options)?
+            assert full.video.data == small.video.data && full.diagnostics == small.diagnostics
+        }
+    }
+    let plain = assets.snapshot_for(text_scene("A", TextStyle.new("Main", 20, COLOR_WHITE), Bounds.new(0, 0, 60, 30))?,
+        RenderOptions.hold(0), SNAPSHOT_ROOM, SNAPSHOT_STEPS)?
+    // The face draws its ellipsis from full stops, so no other face is copied.
+    assert plain.fonts.len() == 1 && plain.fonts[0].family == "Main" && plain.fonts[0].weight == .Regular
+}
+
+test "title preview: a snapshot keeps only the cropped pixels of the images it draws" {
+    let assets = TitleAssets.empty()
+    let shown = picture(4, 2, [COLOR_RED, COLOR_BLUE, COLOR_GREEN, COLOR_WHITE,
+        COLOR_WHITE, COLOR_GREEN, COLOR_RED, COLOR_BLUE].to_vec())?
+    shown.set_crop(ImageCrop { x: 1, y: 0, width: 2, height: 2 })?
+    assets.add_image("logo", move shown)?
+    assets.add_image("other", picture(1, 1, [COLOR_RED].to_vec())?)?
+    let options = RenderOptions.hold(0)
+    for fit in [ImageFit.Stretch, ImageFit.Contain, ImageFit.Cover, ImageFit.None] {
+        let scene = image_scene(Bounds.new(1, 1, 13, 9), fit, rotation(0))?
+        let copy = assets.snapshot_for(scene, options, 16, SNAPSHOT_STEPS)?
+        assert copy.images.len() == 1 && copy.byte_size() == 16
+        assert render_scene_with(scene, copy, options)?.video.data == render_scene_with(scene, assets, options)?.video.data
+        assert (try assets.snapshot_for(scene, options, 15, SNAPSHOT_STEPS)) is .Err(.TooManyBytes)
+    }
+    let scene = image_scene(Bounds.new(0, 0, 16, 16), .Stretch, TitleAnimation.empty())?
+    let copy = assets.snapshot_for(scene, options, 16, SNAPSHOT_STEPS)?
+    // Retiring the originals leaves the copy as it was.
+    assets.retain_used([], [])
+    assert assets.byte_size() == 0
+    assert rgba_at(render_scene_with(scene, copy, options)?.video, 0, 0) == COLOR_BLUE
+}
+
+test "title preview: font bytes, lookups and stacked marks are limited before anything is copied" {
+    let assets = snapshot_faces()?
+    let options = RenderOptions.hold(0)
+    let style = TextStyle.new("Main", 20, COLOR_WHITE)
+    let scene = text_scene("A", style, Bounds.new(0, 0, 60, 30))?
+    let size = assets.fonts[3].face.byte_size()
+    assert assets.snapshot_for(scene, options, size, SNAPSHOT_STEPS)?.byte_size() == size
+    assert (try assets.snapshot_for(scene, options, size - 1, SNAPSHOT_STEPS)) is .Err(.TooManyBytes)
+    assert (try assets.snapshot_for(scene, options, SNAPSHOT_ROOM, 3)) is .Err(.TooMuchText)
+    let long = std.bytes.Bytes.new()
+    for _ in 0..500 { long.push_str("東") }
+    let lost = text_scene(long.to_str()?, style, Bounds.new(0, 0, 60, 30))?
+    assert (try assets.snapshot_for(lost, options, SNAPSHOT_ROOM, 2_000)) is .Err(.TooMuchText)
+    let stacked = std.bytes.Bytes.new()
+    stacked.push_str("A")
+    for _ in 0..33 { stacked.push_str("\u{301}") }
+    let tall = text_scene(stacked.to_str()?, style, Bounds.new(0, 0, 60, 30))?
+    assert (try assets.snapshot_for(tall, options, SNAPSHOT_ROOM, SNAPSHOT_STEPS)) is .Err(.TooMuchText)
+}
+
+test "title preview: drawing work counts source pixels and glyph outlines and stops at its limit" {
+    let options = RenderOptions.hold(0)
+    let assets = TitleAssets.empty()
+    assets.add_image("logo", TitleImage.new(100, 50, Vec.filled(20_000, 255u8))?)?
+    let picture = image_scene(Bounds.new(0, 0, 4, 4), .Stretch, TitleAnimation.empty())?
+    assert assets.draw_work(picture, options, 1_000_000)? == 5_000
+    let faces = snapshot_faces()?
+    let one = faces.draw_work(text_scene("A", TextStyle.new("Main", 20, COLOR_WHITE), Bounds.new(0, 0, 60, 30))?, options, 1_000_000)?
+    let large = faces.draw_work(text_scene("A", TextStyle.new("Main", 200, COLOR_WHITE), Bounds.new(0, 0, 60, 30))?, options, 10_000_000)?
+    assert one > 256 && large > one * 10
+    let stopped = faces.draw_work(text_scene("AAAAAAAA", TextStyle.new("Main", 200, COLOR_WHITE), Bounds.new(0, 0, 60, 30))?, options, 100)?
+    assert stopped > 100 && stopped < large
+}

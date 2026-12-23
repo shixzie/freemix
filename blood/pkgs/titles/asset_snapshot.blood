@@ -1,0 +1,325 @@
+namespace freemix.titles
+
+// A private copy of just the pixels and faces one still of a scene draws, so
+// it can be drawn after the originals are gone and without holding whatever
+// lock guards them. Copying never shares: `TitleAssets` stays plain data.
+
+/// Why a scene's assets were not copied or drawn. Nothing was copied.
+@derive(Copy, Eq, Show)
+pub enum TitleSnapshotError {
+    /// The images and faces together are larger than the caller allows.
+    TooManyBytes
+    /// Choosing the faces for the text takes more lookups than allowed.
+    TooMuchText
+}
+
+/// Combining marks in a row that a snapshot accepts. Ordering a cluster's
+/// marks takes quadratic time.
+const MAX_SNAPSHOT_MARKS: u64 = 32
+
+/// One block of text as the renderer will shape it.
+struct SceneText {
+    style: TextStyle
+    text: str
+}
+
+/// Counts down the lookups that remain.
+struct FaceScan {
+    wanted: Vec<u64>
+    left: u64
+}
+
+fn FaceScan.spend(mut s: FaceScan, steps: u64) fails { TitleSnapshotError } {
+    if steps > s.left { fail TitleSnapshotError.TooMuchText }
+    s.left -= steps
+}
+
+fn FaceScan.want(mut s: FaceScan, face: u64) {
+    if face != BUILTIN_FACE && !s.wanted.contains(face) { s.wanted.push(face) }
+}
+
+/// Wants the first face with a glyph for `ch`, as `find_glyph` chooses it.
+fn FaceScan.glyph(mut s: FaceScan, assets: TitleAssets, faces: [u64], ch: u32) -> bool fails { TitleSnapshotError } {
+    s.spend(faces.len())?
+    if find_glyph(assets, faces, ch) is .Some(found) {
+        s.want(found.0)
+        return true
+    }
+    false
+}
+
+/// Wants the faces `Shaper.push_cluster` would draw this cluster from. Any
+/// further face is harmless: the order of the faces never changes.
+fn FaceScan.cluster(mut s: FaceScan, assets: TitleAssets, faces: [u64], cluster: TextCluster) fails { TitleSnapshotError } {
+    let ch = cluster.base
+    if ch == 0x2026 && face_glyph(assets, faces[0], ch) == 0 && face_glyph(assets, faces[0], 46) != 0 { return }
+    for face in faces {
+        s.spend(1 + cluster.marks.len())?
+        if resolve_cluster(assets, face, cluster).is_some() {
+            s.want(face)
+            return
+        }
+    }
+    let root = ch
+    let peeled: Vec<u32> = []
+    let found = s.glyph(assets, faces, ch)?
+    while !found {
+        let .Some(step) = canonical_step(root) else { break }
+        root = step.0
+        if step.1 != 0 { peeled.push(step.1) }
+        found = s.glyph(assets, faces, root)?
+    }
+    for mark in peeled { let _ = s.glyph(assets, faces, mark)? }
+    for mark in cluster.marks { let _ = s.glyph(assets, faces, mark)? }
+}
+
+fn FaceScan.text(mut s: FaceScan, assets: TitleAssets, faces: [u64], text: str) fails { TitleSnapshotError } {
+    s.spend(text.len() + 1)?
+    let run: u64 = 0
+    for ch: u32 in text.chars() {
+        run = if mark_class(ch).is_some() { run + 1 } else { 0 }
+        if run > MAX_SNAPSHOT_MARKS { fail TitleSnapshotError.TooMuchText }
+    }
+    let (clusters, _) = read_clusters(text)
+    // The first face with either glyph decides whether lam and alef merge.
+    for i in 1..std.num.max(clusters.len(), 1) {
+        if clusters[i - 1].base != 0x644 { continue }
+        let joined = lam_alef(clusters[i].base)
+        if joined == 0 { continue }
+        for form in [joined, joined + 1] {
+            s.spend(faces.len() * 2)?
+            for face in faces {
+                if face_glyph(assets, face, 0x644) == 0 && face_glyph(assets, face, form) == 0 { continue }
+                s.want(face)
+                break
+            }
+        }
+    }
+    join_arabic(mut clusters, assets, faces)
+    set_levels(mut clusters)
+    for cluster in clusters {
+        if cluster.kind != .Ink { continue }
+        if is_fixed_space(cluster.base) && face_glyph(assets, faces[0], cluster.base) == 0 { continue }
+        if cluster.level % 2 == 1 {
+            s.cluster(assets, faces, TextCluster { base: mirrored(cluster.base), ..cluster.clone() })?
+        } else {
+            s.cluster(assets, faces, cluster)?
+        }
+    }
+}
+
+/// Everything `render_scene_with` would draw at `options`, or slightly more:
+/// the text blocks, in paint-independent order, and the image elements.
+struct SceneNeeds {
+    texts: Vec<SceneText>
+    images: Vec<str>
+}
+
+fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> SceneNeeds fails { TitleSnapshotError } {
+    let texts: Vec<SceneText> = []
+    let images: Vec<str> = []
+    let bytes: u64 = 0
+    for i in 0..scene.elements.len() {
+        let element = scene.elements[i]
+        if !element.visible || element.opacity == 0 { continue }
+        let pose = sample_pose(scene.animation, element.id, i, options.time_ms, options.phase)
+        if pose.opacity <= 0.0 || pose.scale <= 0.0 { continue }
+        let text = ""
+        match element.kind {
+            .Shape { .. } => continue,
+            .Image { field, .. } => {
+                images.push(scene.fields.image_asset(field) ?? "")
+                continue
+            },
+            .Text { field, runs } => {
+                let value: Option<str> = if field is .Some(id) { scene.value_text(id) } else { .None }
+                if value is .None {
+                    for run in runs {
+                        bytes += run.text.len() + 1
+                        if bytes > max_text { fail TitleSnapshotError.TooMuchText }
+                        texts.push(SceneText { text: run.text.clone(), style: scaled_style(TextStyle {
+                            font_family: run.font_family.clone(), weight: run.weight, size_px: run.size_px,
+                            letter_spacing_px: run.letter_spacing_px, line_height_px: run.line_height_px,
+                            ..element.style.clone()
+                        }, pose.scale) })
+                    }
+                    continue
+                }
+                text = value ?? ""
+            },
+            .Clock { spec } => text = evaluate_clock(spec, options.time_ms),
+            .ProductionClock { spec } => text = evaluate_production_clock(spec, options.time_ms),
+            .Ticker { spec } => text = scene.value_text(spec.field) ?? "",
+        }
+        bytes += text.len() + 1
+        if bytes > max_text { fail TitleSnapshotError.TooMuchText }
+        texts.push(SceneText { text: move text, style: scaled_style(element.style.clone(), pose.scale) })
+    }
+    SceneNeeds { texts: move texts, images: move images }
+}
+
+/// The parsed face's own memory: its file and the table lists.
+fn TitleFont.byte_size(font: TitleFont) -> u64 {
+    let lists = font.kern_pairs.len() + font.pair_subtables.len() + font.mark_base_subtables.len() + font.mark_mark_subtables.len()
+    let dicts = if font.cff is .Some(cff) { cff.privates.len() } else { 0 }
+    font.data.len() + lists * 16 + dicts * 128
+}
+
+/// Bytes of pixels and faces held.
+pub fn TitleAssets.byte_size(assets: TitleAssets) -> u64 {
+    let bytes: u64 = 0
+    for slot in assets.images { bytes += slot.picture.rgba.len() }
+    for slot in assets.fonts { bytes += slot.face.byte_size() }
+    bytes
+}
+
+fn TitleImage.cropped(picture: TitleImage) -> TitleImage {
+    let width = picture.crop.width.to_u64()
+    let height = picture.crop.height.to_u64()
+    let stride = picture.width.to_u64() * 4
+    let left = picture.crop.x.to_u64() * 4
+    let top = picture.crop.y.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(width * height * 4)
+    if width * 4 == stride {
+        rgba.push_bytes(picture.rgba.view_of()[top * stride..(top + height) * stride])
+    } else {
+        for y in top..top + height {
+            rgba.push_bytes(picture.rgba.view_of()[y * stride + left..y * stride + left + width * 4])
+        }
+    }
+    TitleImage {
+        width: picture.crop.width, height: picture.crop.height, rgba: move rgba,
+        crop: ImageCrop { x: 0, y: 0, width: picture.crop.width, height: picture.crop.height },
+    }
+}
+
+/// Copies what `scene` draws at `options`: the cropped pixels of its images
+/// and only the faces its text uses, fallbacks included. Drawing with the copy
+/// gives the same frame and diagnostics as drawing with the whole set. Both
+/// limits are checked before a byte is copied; `max_steps` bounds the text
+/// examined and the glyph lookups made. Images that are not loaded are left out.
+pub fn TitleAssets.snapshot_for(
+    assets: TitleAssets, scene: TitleScene, options: RenderOptions, max_bytes: u64, max_steps: u64,
+) -> TitleAssets fails { TitleSnapshotError } {
+    let needs = scene_needs(scene, options, max_steps)?
+    let scan = FaceScan { wanted: [], left: max_steps }
+    for item in needs.texts {
+        let font = assets.font_index(item.style.font_family, item.style.weight)
+        // The styled face also sets the line height of text it cannot draw.
+        if font is .Some(at) { scan.want(at) }
+        let faces = assets.face_order(font, item.style)
+        scan.text(assets, faces, item.text)?
+        scan.text(assets, faces, item.style.ellipsis)?
+    }
+    let pictures: Vec<u64> = []
+    let bytes: u64 = 0
+    for asset in needs.images {
+        let .Some(at) = assets.image_index(asset) else { continue }
+        if pictures.contains(at) { continue }
+        pictures.push(at)
+        let crop = assets.images[at].picture.crop
+        bytes += crop.width.to_u64() * crop.height.to_u64() * 4
+    }
+    for at in scan.wanted { bytes += assets.fonts[at].face.byte_size() }
+    if bytes > max_bytes { fail TitleSnapshotError.TooManyBytes }
+    let out = TitleAssets.empty()
+    for at in pictures {
+        out.images.push(TitleImageSlot {
+            asset: assets.images[at].asset.clone(), picture: assets.images[at].picture.cropped(),
+        })
+    }
+    // Equal weights are tried in the order the faces were added.
+    for at in 0..assets.fonts.len() {
+        if scan.wanted.contains(at) { out.fonts.push(assets.fonts[at].clone()) }
+    }
+    out
+}
+
+/// Pixels and edge crossings to turn one glyph into coverage: `(once, each)`,
+/// where `each` is its ink box, paid again wherever the glyph is drawn.
+fn TitleFont.raster_work(font: TitleFont, glyph: u64, metrics: TextMetrics) -> (u64, u64) {
+    let scale = font.scale(metrics.font_size_px)
+    let m = GlyphMatrix {
+        xx: scale * metrics.char_width_factor_permille.to_f64() / 1000.0,
+        xy: 0.0, yx: 0.0, yy: 0.0 - scale, dx: 0.0, dy: 0.0,
+    }
+    let outline = GlyphOutline { edges: [], points: 0, components: 0 }
+    let once: u64 = 256
+    if font.cff is .Some(cff) {
+        // A charstring may run long without drawing anything.
+        once = 4_096
+        let .Some(edges) = cff.outline(font.data, glyph, m) else { return (once, 0) }
+        outline.edges = edges
+    } else {
+        font.collect(glyph, m, 0, mut outline)
+    }
+    if outline.edges.is_empty() { return (once, 0) }
+    let x0 = outline.edges[0].x0
+    let y0 = outline.edges[0].y0
+    let x1 = x0
+    let y1 = y0
+    let crossed: f64 = 0.0
+    for edge in outline.edges {
+        x0 = std.f64.min(x0, std.f64.min(edge.x0, edge.x1))
+        y0 = std.f64.min(y0, std.f64.min(edge.y0, edge.y1))
+        x1 = std.f64.max(x1, std.f64.max(edge.x0, edge.x1))
+        y1 = std.f64.max(y1, std.f64.max(edge.y0, edge.y1))
+        crossed += 2.0 + std.f64.abs(edge.x1 - edge.x0) + std.f64.abs(edge.y1 - edge.y0)
+    }
+    once += outline.edges.len()
+    // The renderer refuses such a glyph after reading its outline.
+    if !(x1 - x0 <= MAX_GLYPH_EXTENT && y1 - y0 <= MAX_GLYPH_EXTENT) { return (once, 0) }
+    let box = (x1 - x0 + 2.0).to_u64() * (y1 - y0 + 2.0).to_u64()
+    (once + std.f64.min(crossed, 1_000_000_000_000.0).to_u64() + box, box)
+}
+
+/// An estimate of the work that depends on the assets: source pixels, kerning
+/// and glyph outlines. It stops soon after `limit`, so asking is bounded too.
+/// Add the canvas area an element covers, which the scene alone gives.
+pub fn TitleAssets.draw_work(
+    assets: TitleAssets, scene: TitleScene, options: RenderOptions, limit: u64,
+) -> u64 fails { TitleSnapshotError } {
+    let needs = scene_needs(scene, options, limit)?
+    let work: u64 = 0
+    for asset in needs.images {
+        let .Some(at) = assets.image_index(asset) else { continue }
+        let crop = assets.images[at].picture.crop
+        work = work.saturating_add(crop.width.to_u64() * crop.height.to_u64())
+        if work > limit { return work }
+    }
+    let tables: u64 = 1
+    for slot in assets.fonts {
+        tables = std.num.max(tables, slot.face.pair_subtables.len() + slot.face.kern_pairs.len()
+            + slot.face.mark_base_subtables.len() + slot.face.mark_mark_subtables.len())
+    }
+    for item in needs.texts {
+        let style = item.style
+        work = work.saturating_add((item.text.len() + style.ellipsis.len()).saturating_mul(tables * 4))
+        if work > limit { return work }
+        let font = assets.font_index(style.font_family, style.weight)
+        let metrics = face_metrics(assets, font, style, style.size_px)
+        let shaped = shape_text(assets, assets.face_order(font, style), item.text, style.ellipsis)
+        let passes: u64 = 2
+        if style.outline is .Some(outline) {
+            let across = outline.width_px.to_u64() * 2 + 1
+            passes += across * across / 4
+        }
+        let boxes: Map<u64, u64> = Map.new()
+        for g in shaped.glyphs {
+            if g.kind != .Ink || g.face == BUILTIN_FACE { continue }
+            let key = g.face * 0x200000 + g.glyph
+            let each: u64 = 0
+            if boxes.lookup(key) is .Some(known) {
+                each = known
+            } else {
+                let (once, area) = assets.fonts[g.face].face.raster_work(g.glyph, metrics)
+                boxes.insert(key, area)
+                each = area
+                work = work.saturating_add(once)
+            }
+            work = work.saturating_add(each.saturating_mul(passes))
+            if work > limit { return work }
+        }
+    }
+    work
+}
