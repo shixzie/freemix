@@ -1,0 +1,478 @@
+namespace freemix.persistence
+
+pub const IMPORTS_DIRECTORY: str = "imports"
+/// Also the interval between cancellation checks.
+pub const IMPORT_CHUNK_BYTES: u64 = 1024 * 1024
+pub const MAX_IMPORT_PATH_BYTES: u64 = 1024
+
+/// Deliberately carries no path, file name or host error text, so any value
+/// can be logged or sent to a client.
+@derive(Copy, Eq, Show)
+pub enum ImportFault {
+    /// Not a normalized absolute path to a regular file. A final link counts.
+    InvalidSource
+    UnsupportedType
+    Empty
+    TooLarge { bytes: u64, maximum: u64 }
+    SourceUnavailable
+    /// Replaced, resized or modified since the grant. Needs a new grant.
+    SourceChanged
+    InsufficientSpace { needed: u64, available: u64 }
+    /// The bundle, assets or imports is missing, linked or not a directory.
+    UnsafeBundle
+    /// Different content already owns the generated name. It is untouched.
+    Collision
+    /// Another staged import still owns the generated name. Retry later.
+    Busy
+    Cancelled
+    Storage
+    /// The volume could not publish without risking an overwrite.
+    PublishFailed
+    /// The staged file was replaced or changed before it was accepted.
+    DestinationChanged
+}
+
+/// A refused copy or keep. `clean` is false when a file we created may still
+/// be in the bundle because removing it could not be proven safe.
+@derive(Copy, Eq, Show)
+pub struct ImportFailure {
+    pub fault: ImportFault
+    pub clean: bool
+}
+
+/// An operator's permission to copy one exact file, issued at startup.
+/// No Show or Json: the source path must not reach a log or a client.
+pub struct ImportGrant {
+    priv path: str
+    priv stat: std.sys.Stat
+    priv key: str
+}
+
+/// `available` is the caller's fresh measurement of the bundle volume.
+/// `reserve` must still be free after the copy.
+@derive(Copy, Eq, Show)
+pub struct ImportBudget {
+    pub available: u64
+    pub reserve: u64
+}
+
+pub fn ImportBudget.allows(budget: ImportBudget, bytes: u64) -> bool {
+    budget.available >= budget.reserve && budget.available - budget.reserve >= bytes
+}
+
+/// A complete file at its final URI, awaiting a decision. Linear, so the
+/// compiler refuses any path that neither keeps nor discards it. The open,
+/// locked descriptor pins the identity: its inode cannot be recycled, and a
+/// second import of the same grant cannot adopt a file we may yet delete.
+pub linear struct StagedImport {
+    priv root: str
+    priv dirs: Vec<std.sys.FileId>
+    priv key: str
+    priv stat: std.sys.Stat
+    priv created: bool
+    priv fd: std.os.Fd
+}
+
+pub fn ImportGrant.uri(grant: ImportGrant) -> str { asset_uri(grant.key) }
+pub fn ImportGrant.bytes(grant: ImportGrant) -> u64 { grant.stat.len }
+pub fn StagedImport.uri(staged: StagedImport) -> str { asset_uri(staged.key) }
+pub fn StagedImport.bytes(staged: StagedImport) -> u64 { staged.stat.len }
+/// Identical content was already in place, so discarding leaves it alone.
+pub fn StagedImport.reused(staged: StagedImport) -> bool { !staged.created }
+
+/// Opens the file to prove it is readable, but reads none of its content.
+/// Links above the file are resolved once, here; a final link is refused.
+pub fn grant_import(path: str, maximum: u64) -> ImportGrant needs { std.sys.Fs } fails { ImportFault } {
+    if !is_import_path(path) { fail ImportFault.InvalidSource }
+    let folder = std.sys.Fs.resolve(path_parent(path)) catch { _ => fail ImportFault.SourceUnavailable }
+    let leaf = path_leaf(path)
+    let resolved = join_path(folder, leaf)
+    let first = std.sys.Fs.lstat(resolved) catch { _ => fail ImportFault.SourceUnavailable }
+    if first.kind != .File || first.file_id().is_none() { fail ImportFault.InvalidSource }
+    if !freemix.model.is_media_file_name(leaf) { fail ImportFault.UnsupportedType }
+    if first.len == 0 { fail ImportFault.Empty }
+    if first.len > maximum { fail ImportFault.TooLarge { bytes: first.len, maximum } }
+    let extension = freemix.model.ascii_lowercase(freemix.model.extension_of(leaf))
+    let grant = ImportGrant { path: move resolved, key: import_key(first, extension), stat: move first }
+    let fd = open_granted(grant)?
+    std.sys.Fs.close_quiet(move fd)
+    move grant
+}
+
+/// Absolute POSIX spelling only: no control bytes, backslashes, trailing
+/// slash, or empty, `.` and `..` components.
+priv fn is_import_path(path: str) -> bool {
+    if path.len() > MAX_IMPORT_PATH_BYTES || !path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f || b == '\\' { return false }
+    }
+    let relative: str = path[1..path.len()].clone()
+    for part in relative.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// The name depends on the file's identity and timestamps, never its path.
+/// An unmodified source gets the same URI after a restart; an edited one
+/// gets a new URI instead of colliding with its earlier import.
+priv fn import_key(st: std.sys.Stat, extension: str) -> str {
+    let identity = "freemix.import.1:${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+    "${IMPORTS_DIRECTORY}/${sha256_text(identity)}.${extension}"
+}
+
+/// Both the descriptor and the name must still be the granted file.
+priv fn is_granted(grant: ImportGrant, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let .Ok(held) = (try std.sys.Fs.stat_fd(fd)) else { return false }
+    let .Ok(named) = (try std.sys.Fs.lstat(grant.path)) else { return false }
+    held == grant.stat && named == grant.stat
+}
+
+priv fn open_granted(grant: ImportGrant) -> std.os.Fd needs { std.sys.Fs } fails { ImportFault } {
+    let named = std.sys.Fs.lstat(grant.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail ImportFault.SourceChanged,
+        _ => fail ImportFault.SourceUnavailable,
+    }
+    if named != grant.stat { fail ImportFault.SourceChanged }
+    let fd = std.sys.Fs.open(grant.path, .ReadNonBlockNoFollow) catch { _ => fail ImportFault.SourceUnavailable }
+    if is_granted(grant, fd) { return move fd }
+    std.sys.Fs.close_quiet(move fd)
+    fail ImportFault.SourceChanged
+}
+
+/// Identities of the bundle, assets and imports, none of them a link.
+priv fn import_dirs(root: str, create: bool) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { ImportFault } {
+    if !is_bundle_root(root) { fail ImportFault.UnsafeBundle }
+    let assets = assets_root(root)
+    let ids: Vec<std.sys.FileId> = []
+    for path in [root.clone(), assets.clone(), join_path(assets, IMPORTS_DIRECTORY)] {
+        if create && ids.len() > 0 && (try std.sys.Fs.lstat(path)) is .Err(e) && e.kind == .NotFound {
+            std.sys.Fs.create_dir_mode(path, 0o700) catch {
+                std.sys.IoError { kind: .Exists, .. } => (),
+                _ => fail ImportFault.Storage,
+            }
+        }
+        let st = std.sys.Fs.lstat(path) catch { _ => fail ImportFault.UnsafeBundle }
+        if st.kind != .Dir { fail ImportFault.UnsafeBundle }
+        let .Some(id) = st.file_id() else { fail ImportFault.UnsafeBundle }
+        ids.push(id)
+    }
+    move ids
+}
+
+priv fn same_dirs(root: str, dirs: [std.sys.FileId]) -> bool needs { std.sys.Fs } {
+    let .Ok(now) = (try import_dirs(root, false)) else { return false }
+    now.view_of() == dirs
+}
+
+/// Removes `path` only while it still names our file. True when nothing of
+/// ours remains there; a replacement is left alone and reported as false.
+priv fn remove_ours(root: str, dirs: [std.sys.FileId], path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if !same_dirs(root, dirs) { return false }
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(e) => e.kind == .NotFound,
+        .Ok(st) => id.is_some() && st.file_id() == id && (try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))).is_ok(),
+    }
+}
+
+/// Whether `path` is known not to name our file.
+priv fn is_absent(root: str, dirs: [std.sys.FileId], path: str, id: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if !same_dirs(root, dirs) { return false }
+    match (try std.sys.Fs.lstat(path)) {
+        .Err(e) => e.kind == .NotFound,
+        .Ok(st) => st.file_id() != id,
+    }
+}
+
+/// Copies the granted file to its URI, or adopts identical bytes left there
+/// by an earlier import. `proceed` receives the bytes handled so far, before
+/// each chunk and once more before publishing; false cancels. Every failure
+/// removes what this call created.
+pub fn copy_import(root: str, grant: ImportGrant, budget: ImportBudget, proceed: |u64| -> bool from { proceed })
+    -> StagedImport needs { std.sys.Fs } fails { ImportFailure } {
+    let clean = true
+    stage_import(root, grant, budget, mut clean, proceed) catch { fault => fail ImportFailure { fault, clean } }
+}
+
+priv fn stage_import(root: str, grant: ImportGrant, budget: ImportBudget, mut clean: bool,
+    proceed: |u64| -> bool from { proceed }) -> StagedImport needs { std.sys.Fs } fails { ImportFault } {
+    let source = open_granted(grant)?
+    defer std.sys.Fs.close_quiet(move source)
+    let path = safe_bundle_path(root, "${ASSETS_DIRECTORY}/${grant.key}") catch { _ => fail ImportFault.UnsafeBundle }
+    if (try import_dirs(root, false)) is .Ok(dirs) {
+        match (try std.sys.Fs.lstat(path)) {
+            .Ok(_) => return reuse_import(root, dirs, path, grant, source, proceed)?,
+            .Err(e) => if e.kind != .NotFound { fail ImportFault.Storage },
+        }
+    }
+    if !budget.allows(grant.stat.len) {
+        fail ImportFault.InsufficientSpace { needed: grant.stat.len, available: budget.available.saturating_sub(budget.reserve) }
+    }
+    let dirs = import_dirs(root, true)?
+    let part = create_part(root, mut clean)?
+    let result = try {
+        std.sys.Fs.lock(part.fd, .ExclusiveNonBlocking) catch { _ => fail ImportFault.Storage }
+        copy_chunks(grant, source, part.fd, proceed)?
+        std.sys.Fs.sync(part.fd, .Stable) catch { _ => fail ImportFault.Storage }
+        publish_part(root, dirs, part, path, grant, source)?
+    }
+    let PartFile { path: temporary, id, fd } = move part
+    match result {
+        .Ok(stat) => StagedImport { root: root.clone(), dirs, key: grant.key.clone(), stat, created: true, fd: move fd },
+        .Err(fault) => {
+            let part_gone = remove_ours(root, dirs, temporary, id)
+            let _ = remove_ours(root, dirs, path, id)
+            // Someone else's file at the final name is not our leftover.
+            clean = part_gone && is_absent(root, dirs, path, id)
+            std.sys.Fs.close_quiet(move fd)
+            fail fault
+        },
+    }
+}
+
+priv linear struct PartFile {
+    path: str
+    id: Option<std.sys.FileId>
+    fd: std.os.Fd
+}
+
+/// The partial file never uses the final name, so a crash cannot leave a
+/// truncated movie where a retry or the decoder would find it.
+priv fn create_part(root: str, mut clean: bool) -> PartFile needs { std.sys.Fs } fails { ImportFault } {
+    let folder = join_path(assets_root(root), IMPORTS_DIRECTORY)
+    let (pid, nonce) = std.sys.Fs.temp_seed("import")
+    for attempt in 0..64 {
+        let path = join_path(folder, ".import-${pid}-${nonce}-${attempt}.part")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => fail ImportFault.Storage,
+        }
+        if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) && st.file_id().is_some() {
+            return PartFile { path, id: st.file_id(), fd: move fd }
+        }
+        // Without an identity we cannot prove the name is still our file.
+        clean = false
+        std.sys.Fs.close_quiet(move fd)
+        fail ImportFault.Storage
+    }
+    fail ImportFault.Storage
+}
+
+priv fn read_chunk(grant: ImportGrant, source: std.os.Fd, at: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { ImportFault } {
+    let left = grant.stat.len - at
+    let want = if left < IMPORT_CHUNK_BYTES { left } else { IMPORT_CHUNK_BYTES }
+    into.clear()
+    let count = std.sys.Fs.read_at(source, at, want, mut into) catch { _ => fail ImportFault.SourceUnavailable }
+    if count != want || into.len() != want { fail ImportFault.SourceChanged }
+}
+
+priv fn copy_chunks(grant: ImportGrant, source: std.os.Fd, target: std.os.Fd, proceed: |u64| -> bool from { proceed })
+    needs { std.sys.Fs } fails { ImportFault } {
+    let buffer = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < grant.stat.len {
+        if !proceed(at) { fail ImportFault.Cancelled }
+        read_chunk(grant, source, at, mut buffer)?
+        let count = std.sys.Fs.write_at(target, at, buffer.view_of()) catch { _ => fail ImportFault.Storage }
+        if count != buffer.len() { fail ImportFault.Storage }
+        at += count
+    }
+    if !proceed(at) { fail ImportFault.Cancelled }
+}
+
+/// A hard link fails when the name exists, which a rename would replace.
+priv fn publish_part(root: str, dirs: [std.sys.FileId], part: PartFile, path: str, grant: ImportGrant,
+    source: std.os.Fd)
+    -> std.sys.Stat needs { std.sys.Fs } fails { ImportFault } {
+    let written = std.sys.Fs.stat_fd(part.fd) catch { _ => fail ImportFault.Storage }
+    if written.len != grant.stat.len { fail ImportFault.Storage }
+    // The source must have stayed the granted file for the whole copy.
+    if !is_granted(grant, source) { fail ImportFault.SourceChanged }
+    if !same_dirs(root, dirs) { fail ImportFault.UnsafeBundle }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(part.path), std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail ImportFault.Collision,
+        _ => fail ImportFault.PublishFailed,
+    }
+    let named = std.sys.Fs.lstat(path) catch { _ => fail ImportFault.DestinationChanged }
+    if named.kind != .File || named.file_id() != part.id { fail ImportFault.DestinationChanged }
+    if !remove_ours(root, dirs, part.path, part.id) { fail ImportFault.Storage }
+    sync_imports(root)?
+    std.sys.Fs.stat_fd(part.fd) catch { _ => fail ImportFault.Storage }
+}
+
+priv fn sync_imports(root: str) needs { std.sys.Fs } fails { ImportFault } {
+    let assets = assets_root(root)
+    // The two parents matter only when their children were just created.
+    for path in [join_path(assets, IMPORTS_DIRECTORY), assets.clone(), root.clone()] {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) catch { _ => fail ImportFault.Storage }
+    }
+}
+
+priv fn reuse_import(root: str, dirs: [std.sys.FileId], path: str, grant: ImportGrant, source: std.os.Fd,
+    proceed: |u64| -> bool from { proceed }) -> StagedImport needs { std.sys.Fs } fails { ImportFault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail ImportFault.Busy,
+        _ => fail ImportFault.Collision,
+    }
+    let result = try { match_existing(path, grant, source, fd, proceed)? }
+    match result {
+        .Ok(stat) => StagedImport {
+            root: root.clone(), dirs: dirs.to_vec(), key: grant.key.clone(), stat, created: false, fd: move fd,
+        },
+        .Err(fault) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail fault
+        },
+    }
+}
+
+/// Every byte is compared. A matching name or length proves nothing.
+priv fn match_existing(path: str, grant: ImportGrant, source: std.os.Fd, fd: std.os.Fd,
+    proceed: |u64| -> bool from { proceed }) -> std.sys.Stat needs { std.sys.Fs } fails { ImportFault } {
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail ImportFault.Busy,
+        _ => fail ImportFault.Storage,
+    }
+    let before = std.sys.Fs.stat_fd(fd) catch { _ => fail ImportFault.Storage }
+    // A hard link to the source would let later edits reach the bundle.
+    if before.kind != .File || before.len != grant.stat.len || before.file_id() == grant.stat.file_id() {
+        fail ImportFault.Collision
+    }
+    let wanted = std.bytes.Bytes.new()
+    let found = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < before.len {
+        if !proceed(at) { fail ImportFault.Cancelled }
+        read_chunk(grant, source, at, mut wanted)?
+        found.clear()
+        let count = std.sys.Fs.read_at(fd, at, wanted.len(), mut found) catch { _ => fail ImportFault.Storage }
+        if count != wanted.len() || found.view_of() != wanted.view_of() { fail ImportFault.Collision }
+        at += count
+    }
+    if !proceed(at) { fail ImportFault.Cancelled }
+    if !is_granted(grant, source) { fail ImportFault.SourceChanged }
+    let after = std.sys.Fs.stat_fd(fd) catch { _ => fail ImportFault.Storage }
+    let named = std.sys.Fs.lstat(path) catch { _ => fail ImportFault.DestinationChanged }
+    if after != before || named.file_id() != before.file_id() { fail ImportFault.DestinationChanged }
+    after
+}
+
+/// Accept the file. Call this before recording the URI in the project. On
+/// failure a file we created is removed if it is still ours.
+pub fn StagedImport.keep(move staged: StagedImport) needs { std.sys.Fs } fails { ImportFailure } {
+    if staged.is_intact() {
+        let StagedImport { fd, .. } = move staged
+        std.sys.Fs.close_quiet(move fd)
+        return
+    }
+    let clean = StagedImport.discard(move staged)
+    fail ImportFailure { fault: .DestinationChanged, clean }
+}
+
+priv fn StagedImport.is_intact(staged: StagedImport) -> bool needs { std.sys.Fs } {
+    if !same_dirs(staged.root, staged.dirs) { return false }
+    let .Ok(held) = (try std.sys.Fs.stat_fd(staged.fd)) else { return false }
+    let .Ok(named) = (try std.sys.Fs.lstat(join_path(assets_root(staged.root), staged.key))) else { return false }
+    // A backup tool may touch attributes, which moves only the change time.
+    named.kind == .File && named.file_id() == held.file_id() && named.len == staged.stat.len &&
+        held.modified == staged.stat.modified
+}
+
+/// Reject the file. False means it could not be removed safely, for example
+/// because another file now has its name. Reused files are never removed.
+pub fn StagedImport.discard(move staged: StagedImport) -> bool needs { std.sys.Fs } {
+    let StagedImport { root, dirs, key, stat, created, fd } = move staged
+    let folder = join_path(assets_root(root), IMPORTS_DIRECTORY)
+    let clean = !created || remove_ours(root, dirs, join_path(assets_root(root), key), stat.file_id())
+    if created && clean { let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) }
+    // Close last: until then the inode number cannot belong to another file.
+    std.sys.Fs.close_quiet(move fd)
+    clean
+}
+
+/// What one or more staged files looked like when they were published. It
+/// owns nothing, so it may cross to the thread that commits the project.
+/// No Show or Json: it holds the bundle's host path.
+pub struct ImportWitness {
+    priv items: Vec<WitnessItem>
+}
+
+priv struct WitnessItem {
+    root: str
+    dirs: Vec<std.sys.FileId>
+    path: str
+    stat: std.sys.Stat
+}
+
+priv fn StagedImport.item(staged: StagedImport) -> WitnessItem {
+    WitnessItem {
+        root: staged.root.clone(), dirs: staged.dirs.clone(),
+        path: join_path(assets_root(staged.root), staged.key), stat: staged.stat.clone(),
+    }
+}
+
+/// Checks names only, with no opens or reads. It proves something only while
+/// the batch still holds its descriptors. An empty witness is never intact.
+pub fn ImportWitness.intact(witness: ImportWitness) -> bool needs { std.sys.Fs } {
+    let count = witness.items.len()
+    for i in 0..count {
+        // Items of one bundle share its directories; look at those once.
+        let checked = i > 0 && witness.items[i - 1].root == witness.items[i].root &&
+            witness.items[i - 1].dirs == witness.items[i].dirs
+        if !checked && !same_dirs(witness.items[i].root, witness.items[i].dirs) { return false }
+        let .Ok(named) = (try std.sys.Fs.lstat(witness.items[i].path)) else { return false }
+        if named != witness.items[i].stat { return false }
+    }
+    count > 0
+}
+
+/// Every file of one catalogue edit, held through its journal append. Linear:
+/// it ends in `discard` when refused, or `committed` once the append may have
+/// reached the journal. Stays on the worker; send the witness instead.
+pub linear struct StagedImports {
+    priv items: Vec<StagedImport>
+}
+
+pub fn StagedImports.empty() -> StagedImports { StagedImports { items: Vec.new_linear<StagedImport>() } }
+
+/// The caller has already bounded and deduplicated the grants.
+pub fn StagedImports.add(mut batch: StagedImports, move item: StagedImport) {
+    std.Vec.push_linear(mut batch.items, move item)
+}
+
+pub fn StagedImports.witness(batch: StagedImports) -> ImportWitness {
+    let items: Vec<WitnessItem> = []
+    for staged in std.Vec.view_linear(batch.items) { items.push(staged.item()) }
+    ImportWitness { items }
+}
+
+/// Stricter than `keep`: any metadata change, even the change time, counts.
+pub fn StagedImports.intact(batch: StagedImports) -> bool needs { std.sys.Fs } {
+    for staged in std.Vec.view_linear(batch.items) {
+        let .Ok(held) = (try std.sys.Fs.stat_fd(staged.fd)) else { return false }
+        if held != staged.stat { return false }
+    }
+    batch.witness().intact()
+}
+
+/// Reject every file. One failure does not stop the others; false means at
+/// least one file we created may remain. Reused files are never removed.
+pub fn StagedImports.discard(move batch: StagedImports) -> bool needs { std.sys.Fs } {
+    let StagedImports { items } = move batch
+    let clean = true
+    std.Vec.drain_with(move items) { move staged =>
+        if !StagedImport.discard(move staged) { clean = false }
+    }
+    clean
+}
+
+/// Release the locks and delete nothing. Also right after an ambiguous
+/// append: an unused file is harmless, a journaled URI without one is not.
+pub fn StagedImports.committed(move batch: StagedImports) needs { std.sys.Fs } {
+    let StagedImports { items } = move batch
+    std.Vec.drain_with(move items) { move staged =>
+        let StagedImport { fd, .. } = move staged
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
