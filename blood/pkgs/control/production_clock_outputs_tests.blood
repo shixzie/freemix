@@ -1,0 +1,41 @@
+namespace freemix.control
+
+priv fn co_recorder(slot: u8, realized: freemix.protocol.RecorderRealizedState, elapsed_ms: u64) -> freemix.protocol.RecorderStatusSample {
+    freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: slot }, realized, elapsed_ms,
+        failure: .None, free_bytes: .None, remaining_seconds: .None,
+    }
+}
+
+priv fn co_stream(target: u64, realized: freemix.protocol.StreamRealizedState, uptime_ms: u64) -> freemix.protocol.StreamStatusSample {
+    freemix.protocol.StreamStatusSample {
+        target: freemix.protocol.WireStreamTargetId { value: target }, realized, connected: realized is .Live | .Congested,
+        muxed_bytes: 0, enqueued_pairs: 0, dropped_pairs: 0, reconnects: 0, uptime_ms, bitrate_kbps: 0,
+        failure: .None, local: .None,
+    }
+}
+
+test "clock source: running recorders and connected streams show their time" {
+    let rows = output_clock_statuses([co_recorder(1, .Recording, 3_661_999), co_recorder(2, .Off, 0)],
+        [co_stream(4, .Congested, 5_000), co_stream(9, .WaitingToReconnect, 0), co_stream(10, .Live, std.u64.MAX)])
+    assert rows.len() == 5 && !(rows.any { r => !r.is_valid() })
+    assert rows[0].name == "recorder-1" && rows[0].kind == .Recording && rows[0].state == .Running
+    assert rows[0].text == "01:01:01" && rows[0].value_ms == .Some(3_661_999)
+    assert rows[1].state == .Stopped && rows[1].text == "--:--" && rows[1].value_ms.is_none()
+    assert rows[2].name == "stream-4" && rows[2].kind == .Stream && rows[2].state == .Live && rows[2].value_ms == .Some(5_000)
+    assert rows[3].state == .Idle && rows[3].value_ms.is_none()
+    assert rows[4].value_ms == .Some(std.i64.MAX)
+}
+
+test "clock source: an impossible output sample is left out and the project's clocks come first" {
+    // Only a running recorder has a time.
+    assert output_clock_statuses([co_recorder(1, .Off, 10)], []).is_empty()
+    let show = freemix.engine.ShowState.demo()
+    let ids: Vec<u64> = []
+    for id in 1..=255 { ids.push(id) }
+    let saved = ids.map { id => freemix.model.ProductionClock { id, name: "c${id}", kind: .ShowElapsed } }
+    show.clocks = freemix.engine.restore_production_clocks(saved, [])
+    let rows = diagnostic_clock_statuses(show, .None, [co_recorder(1, .Recording, 0), co_recorder(2, .Recording, 0)], [])
+    assert rows.len() == freemix.protocol.MAX_PRODUCTION_CLOCK_STATUSES
+    assert rows[0].name == "c1" && rows[255].name == "recorder-1"
+}

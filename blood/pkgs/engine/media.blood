@@ -111,6 +111,7 @@ fn apply_list_control(
             return .Err(reject_unavailable("operation", "media_list_operation", "media lists support play, pause, restart, next and previous"))
         }
     }
+    if slot.cue_generation != show.media_lists[index].cue_generation { slot.timing = .None }
     show.media_lists[index] = slot
     .Ok(())
 }

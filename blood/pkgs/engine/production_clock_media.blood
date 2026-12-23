@@ -1,0 +1,103 @@
+namespace freemix.engine
+
+// Time left on the media a production clock follows (SW-013). A movie's
+// transport is in the show. A media list's place is only known to its reader,
+// which reports it each frame. Neither is ever saved.
+
+/// Where a media list's reader is in one item.
+@derive(Copy, Eq, Show)
+pub struct MediaListTiming {
+    /// What the reader was playing. A report for another cue, item or cycle
+    /// says nothing about the active item.
+    pub cue: u64
+    pub item: u32
+    pub cycle: u64
+    /// Both count from the item's mark-in, in the item's own time. Lists
+    /// always play at normal speed.
+    pub position_ms: u64
+    /// Up to the mark-out. `None` until the reader knows it, and for good
+    /// when the item has no end.
+    pub duration_ms: Option<u64> = .None
+}
+
+/// The input whose reader supplies `input`: itself, or the end of an alias
+/// chain. `None` when a link is missing or closed, or the chain is a loop.
+priv fn clock_source(show: ShowState, input: freemix.types.InputId) -> Option<freemix.types.InputId> {
+    let at = input
+    for _ in 0..show.inputs.len() {
+        let .Some(i) = show.input_index(at) else { return .None }
+        if show.inputs[i].lifecycle.closed { return .None }
+        let .Some(.Alias { target, .. }) = show.inputs[i].saved_kind else { return .Some(at) }
+        at = target
+    }
+    .None
+}
+
+/// Time until the media ends at its own speed, in whole output frames.
+priv fn media_left(media: freemix.playback.MediaPlayback) -> Option<i64> {
+    let end = media.playable_end().value
+    if !media.complete {
+        // The end of a growing file is unknown until its out point has
+        // arrived. Playback may be held back from the live edge, but it still
+        // runs to the out point, not to where that edge is now.
+        let .Some(out) = media.trim_out else { return .None }
+        if out > media.available { return .None }
+        end = out
+    }
+    let (step, denominator) = media.frames_per_tick()
+    let rate = media.output_rate
+    if step == 0 || rate.num == 0 { return .None }
+    let left = end.saturating_mul(denominator).saturating_sub(media.units)
+    let frames = left / step + (if left % step == 0 { 0u64 } else { 1u64 })
+    let (whole, rest) = clock_span(frames, 0, rate)
+    .Some(whole + (if rest == 0 { 0i64 } else { 1i64 }))
+}
+
+priv fn movie_reading(media: freemix.playback.MediaPlayback) -> (ProductionClockPhase, Option<i64>) {
+    let .Some(left) = media_left(media) else { return (.Unavailable, .None) }
+    match media.state {
+        .Playing | .Waiting => (.Running, .Some(left)),
+        .Paused => (.Paused, .Some(left)),
+        .Stopped => (.Idle, .Some(left)),
+        .Ended => (.Expired, .Some(0)),
+    }
+}
+
+/// Time left on the active item only. Items not yet opened have no known
+/// length, so there is no time left on the whole list.
+priv fn list_reading(slot: ShowMediaList, timing: Option<MediaListTiming>) -> (ProductionClockPhase, Option<i64>) {
+    if !slot.provider { return (.Unavailable, .None) }
+    if slot.ended { return (.Expired, .Some(0)) }
+    let .Some(at) = timing else { return (.Unavailable, .None) }
+    if at.cue != slot.cue_generation || at.item != slot.list.active || at.cycle != slot.list.cycle { return (.Unavailable, .None) }
+    let .Some(length) = at.duration_ms else { return (.Unavailable, .None) }
+    let most = freemix.model.MAX_PRODUCTION_CLOCK_MS.to_u64()
+    let left = std.num.min<u64>(length.saturating_sub(at.position_ms), most).to_i64()
+    (if slot.playing { .Running } else { .Paused }, .Some(left))
+}
+
+/// `source` is a `clock_source`. `timing` only matters when it is a list.
+priv fn media_reading(show: ShowState, source: freemix.types.InputId, timing: Option<MediaListTiming>)
+    -> (ProductionClockPhase, Option<i64>) {
+    let phase = ProductionClockPhase.Unavailable
+    let left: Option<i64> = .None
+    if show.media_index(source) is .Some(i) {
+        let (now, value) = movie_reading(show.media[i].playback)
+        phase = now
+        left = value
+    } else if show.media_list_index(source) is .Some(i) {
+        let (now, value) = list_reading(show.media_lists[i], timing)
+        phase = now
+        left = value
+    }
+    // A paused input holds its reader unless a running alias needs it.
+    if phase is .Running && !show.provider_running(source) { phase = .Paused }
+    (phase, left)
+}
+
+/// Report only for the currently bound reader, item and cue.
+pub fn observe_list_timing(mut slot: ShowMediaList, timing: Option<MediaListTiming>) {
+    if !slot.provider { return }
+    if timing is .Some(at) && (at.cue != slot.cue_generation || at.item != slot.list.active || at.cycle != slot.list.cycle) { return }
+    slot.timing = timing
+}

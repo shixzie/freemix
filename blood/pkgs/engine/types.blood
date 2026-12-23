@@ -344,6 +344,8 @@ pub struct ShowMediaList {
     pub ended: bool = false
     /// Increments when the reader must start at the active item.
     pub cue_generation: u64 = 0
+    /// Last observed place, local to this reader. Never saved with the list.
+    pub timing: Option<MediaListTiming> = .None
 }
 
 /// A cue list definition + run state (freemix.automation.CueStack).

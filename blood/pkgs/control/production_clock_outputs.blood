@@ -1,0 +1,57 @@
+namespace freemix.control
+
+// How long each recorder and stream has been running, as production clocks
+// (SW-013). They follow the host's outputs, so they are never saved, edited or
+// operated, and only the diagnostics response lists them.
+
+/// Without an elapsed time the output is not running.
+priv fn output_clock(name: str, kind: freemix.protocol.ProductionClockKind, state: freemix.protocol.ProductionClockState,
+    elapsed_ms: Option<u64>) -> freemix.protocol.ProductionClockStatus {
+    let value: Option<i64> = .None
+    let text = "--:--"
+    if elapsed_ms is .Some(ms) {
+        let whole = std.num.min<u64>(ms, std.i64.MAX.to_u64()).to_i64()
+        value = .Some(whole)
+        text = freemix.engine.production_clock_text(whole, .HoursMinutesSeconds, false)
+    }
+    freemix.protocol.ProductionClockStatus { name: name.clone(), kind, state, text, value_ms: value, expired: false, zone: .None }
+}
+
+/// A recording's time is the current one's. A stream's is that of its current
+/// connection, so a reconnect starts it again from zero.
+pub fn output_clock_statuses(recorders: [freemix.protocol.RecorderStatusSample], streams: [freemix.protocol.StreamStatusSample])
+    -> Vec<freemix.protocol.ProductionClockStatus> {
+    let out: Vec<freemix.protocol.ProductionClockStatus> = []
+    for r in recorders {
+        if !r.is_valid() { continue }
+        let elapsed: Option<u64> = if r.realized is .Recording { .Some(r.elapsed_ms) } else { .None }
+        let state: freemix.protocol.ProductionClockState = match r.realized {
+            .Recording => .Running, .Starting => .Idle, .Off | .Failed => .Stopped, .Unavailable => .Unavailable,
+        }
+        out.push(output_clock("recorder-${r.recorder.value}", .Recording, state, elapsed))
+    }
+    for s in streams {
+        if !s.is_valid() { continue }
+        let elapsed: Option<u64> = if s.connected { .Some(s.uptime_ms) } else { .None }
+        let state: freemix.protocol.ProductionClockState = if s.connected { .Live } else {
+            match s.realized {
+                .Live | .Congested | .Starting | .WaitingToReconnect => .Idle,
+                .Stopped | .Failed => .Stopped, .Unavailable => .Unavailable,
+            }
+        }
+        out.push(output_clock("stream-${s.target.value}", .Stream, state, elapsed))
+    }
+    out
+}
+
+/// Every clock for one diagnostics response. The project's own come first
+/// when they do not all fit.
+pub fn diagnostic_clock_statuses(show: freemix.engine.ShowState, utc_ms: Option<i64>,
+    recorders: [freemix.protocol.RecorderStatusSample], streams: [freemix.protocol.StreamStatusSample],
+) -> Vec<freemix.protocol.ProductionClockStatus> {
+    let out = production_clock_statuses(show, utc_ms)
+    for row in output_clock_statuses(recorders, streams) {
+        if out.len() < freemix.protocol.MAX_PRODUCTION_CLOCK_STATUSES { out.push(row.clone()) }
+    }
+    out
+}

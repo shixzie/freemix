@@ -298,19 +298,6 @@ pub fn production_clock_text(value_ms: i64, format: freemix.model.ProductionCloc
     }
 }
 
-/// Time until the media ends at its own speed, in whole output frames.
-priv fn media_left(media: freemix.playback.MediaPlayback) -> Option<i64> {
-    // The end of a growing file is unknown until its out point has arrived.
-    if !media.complete && !(media.trim_out is .Some(out) && out <= media.available) { return .None }
-    let (step, denominator) = media.frames_per_tick()
-    let rate = media.output_rate
-    if step == 0 || rate.num == 0 { return .None }
-    let left = media.playable_end().value.saturating_mul(denominator).saturating_sub(media.units)
-    let frames = left / step + (if left % step == 0 { 0u64 } else { 1u64 })
-    let (whole, rest) = clock_span(frames, 0, rate)
-    .Some(whole + (if rest == 0 { 0i64 } else { 1i64 }))
-}
-
 priv fn clock_reading(show: ShowState, clock: ShowClock, utc_ms: Option<i64>) -> ProductionClockReading {
     let rule = clock.rule()
     let kind = if clock.saved is .Some(d) { d.kind } else { freemix.model.ProductionClockKind.ShowElapsed }
@@ -332,15 +319,13 @@ priv fn clock_reading(show: ShowState, clock: ShowClock, utc_ms: Option<i64>) ->
         .MediaRemaining { input } => {
             down = true
             // Without an input it follows Program.
-            let source = if input.is_some() { input } else { show.current_program() }
-            if source is .Some(id) && show.media_by_input(id) is .Some(media) {
-                value = media_left(media.playback)
-                if value.is_some() {
-                    phase = match media.playback.state {
-                        .Playing | .Waiting => .Running, .Paused => .Paused, .Stopped => .Idle, .Ended => .Expired,
-                    }
-                    if phase is .Expired { value = .Some(0) }
-                }
+            let from = if input.is_some() { input } else { show.current_program() }
+            if from is .Some(id) && clock_source(show, id) is .Some(source) {
+                let timing: Option<MediaListTiming> = .None
+                if show.media_list_index(source) is .Some(i) { timing = show.media_lists[i].timing }
+                let (now, left) = media_reading(show, source, timing)
+                phase = now
+                value = left
             }
         },
     }

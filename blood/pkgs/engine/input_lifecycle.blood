@@ -160,6 +160,7 @@ priv fn drop_transport(mut show: ShowState, input: freemix.types.InputId, mut ev
     }
     if show.media_list_index(input) is .Some(i) {
         show.media_lists[i].provider = false
+        show.media_lists[i].timing = .None
         show.media_lists[i].ended = false
         show.media_lists[i].cue_generation = show.media_lists[i].cue_generation.wrapping_add(1)
         events.push(.MediaStateChanged { input, state: "closed" })

@@ -1,0 +1,150 @@
+namespace freemix.engine
+
+priv fn pmt_id(n: u64) -> freemix.types.InputId { freemix.switcher.input(n) }
+
+/// 100 frames at 25 fps on a 50 fps show: four seconds.
+priv fn pmt_movie() -> freemix.playback.MediaPlayback fails { freemix.playback.MediaControlError } {
+    freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_25, output_rate: freemix.types.FPS_50, available_frames: 100, complete: true,
+        audio_tracks: [], selected_audio: .None,
+    })?
+}
+
+/// A clock called `T` on input 2 and one called `P` that follows Program.
+priv fn pmt_show() -> ShowState {
+    let show = ShowState.demo()
+    show.clocks = restore_production_clocks([
+        freemix.model.ProductionClock { id: 1, name: "T", kind: .MediaRemaining { input: .Some(pmt_id(2)) } },
+        freemix.model.ProductionClock { id: 2, name: "P", kind: .MediaRemaining { input: .None } },
+    ], [])
+    show
+}
+
+priv fn pmt_read(show: ShowState, name: str) -> (ProductionClockPhase, Option<i64>) {
+    let .Some(read) = read_production_clock(show, name, .None) else { return (.Unavailable, .Some(-1)) }
+    (read.phase, read.value_ms)
+}
+
+priv fn pmt_list() -> ShowMediaList {
+    let items: Vec<freemix.model.MediaListItem> = []
+    for id in 1..=2 { items.push(freemix.model.MediaListItem { id: id.to_u32(), asset_uri: "media/${id}.mov" }) }
+    ShowMediaList { input: pmt_id(2), list: freemix.model.MediaList { items: move items }, provider: true, cue_generation: 5 }
+}
+
+priv fn pmt_at(position_ms: u64, duration_ms: Option<u64>) -> Option<MediaListTiming> {
+    .Some(MediaListTiming { cue: 5, item: 1, cycle: 0, position_ms, duration_ms })
+}
+
+test "clock source: a movie's trim, speed and seek set the time left" {
+    let show = pmt_show()
+    let playback = pmt_movie()?
+    playback.set_trim(freemix.playback.FrameIndex.new(25), .Some(freemix.playback.FrameIndex.new(75)))?
+    show.media.push(ShowMedia { input: pmt_id(2), playback })
+    assert pmt_read(show, "T") == (.Idle, .Some(2_000))
+    show.media[0].playback.play()
+    show.media[0].playback.set_rate(freemix.playback.PlaybackRate.new(2, 1)?)?
+    assert pmt_read(show, "T") == (.Running, .Some(1_000))
+    show.media[0].playback.set_rate(freemix.playback.PlaybackRate.new(1, 2)?)?
+    assert pmt_read(show, "T") == (.Running, .Some(4_000))
+    show.media[0].playback.seek(freemix.playback.FrameIndex.new(50))?
+    show.media[0].playback.pause()
+    assert pmt_read(show, "T") == (.Paused, .Some(2_000))
+    show.media[0].playback.stop()
+    assert pmt_read(show, "T") == (.Idle, .Some(4_000))
+}
+
+test "clock source: a growing file has no end until its out point has arrived" {
+    let show = pmt_show()
+    let playback = pmt_movie()?
+    playback.complete = false
+    playback.set_live_edge_offset(50)
+    playback.play()
+    show.media.push(ShowMedia { input: pmt_id(2), playback })
+    assert pmt_read(show, "T") == (.Unavailable, .None)
+    show.media[0].playback.trim_out = .Some(101)
+    assert pmt_read(show, "T") == (.Unavailable, .None)
+    // The out point is recorded; the edge playback keeps away from is earlier.
+    show.media[0].playback.trim_out = .Some(75)
+    assert pmt_read(show, "T") == (.Running, .Some(3_000))
+}
+
+test "clock source: aliases, pauses and closed inputs follow the shared reader" {
+    let show = pmt_show()
+    let playback = pmt_movie()?
+    playback.play()
+    show.media.push(ShowMedia { input: pmt_id(2), playback })
+    assert pmt_read(show, "P") == (.Unavailable, .None)
+    // Input 1 is on Program and shows input 2 through input 3.
+    show.inputs[0].saved_kind = .Some(.Alias { target: pmt_id(3) })
+    show.inputs[2].saved_kind = .Some(.Alias { target: pmt_id(2) })
+    assert pmt_read(show, "P") == (.Running, .Some(4_000))
+    show.inputs[1].lifecycle.paused = true
+    assert pmt_read(show, "T") == (.Running, .Some(4_000))
+    show.inputs[0].lifecycle.paused = true
+    show.inputs[2].lifecycle.paused = true
+    assert pmt_read(show, "T") == (.Paused, .Some(4_000))
+    show.inputs[2].lifecycle.closed = true
+    assert pmt_read(show, "P") == (.Unavailable, .None) && pmt_read(show, "T") == (.Paused, .Some(4_000))
+    show.inputs[2].lifecycle.closed = false
+    show.inputs[2].saved_kind = .Some(.Alias { target: pmt_id(1) })
+    assert pmt_read(show, "P") == (.Unavailable, .None)
+}
+
+test "clock source: a media list reads its active item" {
+    let show = pmt_show()
+    show.media_lists.push(pmt_list())
+    let source = pmt_id(2)
+    assert media_reading(show, source, pmt_at(1_500, .Some(10_000))) == (.Running, .Some(8_500))
+    assert media_reading(show, source, pmt_at(10_001, .Some(10_000))) == (.Running, .Some(0))
+    assert media_reading(show, source, pmt_at(0, .Some(std.u64.MAX))) == (.Running, .Some(freemix.model.MAX_PRODUCTION_CLOCK_MS))
+    // Not probed yet, or no reader has reported.
+    assert media_reading(show, source, pmt_at(1_500, .None)) == (.Unavailable, .None)
+    assert media_reading(show, source, .None) == (.Unavailable, .None)
+    show.inputs[1].lifecycle.paused = true
+    assert media_reading(show, source, pmt_at(1_500, .Some(10_000))) == (.Paused, .Some(8_500))
+    show.inputs[1].lifecycle.paused = false
+    show.media_lists[0].playing = false
+    assert media_reading(show, source, pmt_at(1_500, .Some(10_000))) == (.Paused, .Some(8_500))
+    show.media_lists[0].ended = true
+    assert media_reading(show, source, pmt_at(1_500, .None)) == (.Expired, .Some(0))
+    show.media_lists[0].provider = false
+    assert media_reading(show, source, pmt_at(1_500, .Some(10_000))) == (.Unavailable, .None)
+}
+
+test "clock source: a cue makes the reader's last report stale" {
+    let show = pmt_show()
+    show.media_lists.push(pmt_list())
+    let source = pmt_id(2)
+    let before = pmt_at(9_000, .Some(10_000))
+    let events: Vec<EngineEvent> = []
+    for operation in [MediaTransportOperation.Restart, MediaTransportOperation.Next] {
+        assert apply_media_control(mut show, source, operation, mut events) is .Ok(_)
+        assert media_reading(show, source, before) == (.Unavailable, .None)
+    }
+    let now = MediaListTiming { cue: 7, item: 2, cycle: 0, position_ms: 0, duration_ms: .Some(6_000) }
+    assert media_reading(show, source, .Some(now)) == (.Running, .Some(6_000))
+    assert media_reading(show, source, .Some(MediaListTiming { item: 1, ..now })) == (.Unavailable, .None)
+    assert media_reading(show, source, .Some(MediaListTiming { cycle: 1, ..now })) == (.Unavailable, .None)
+    // Pausing keeps the place.
+    assert apply_media_control(mut show, source, .Pause, mut events) is .Ok(_)
+    assert media_reading(show, source, .Some(now)) == (.Paused, .Some(6_000))
+}
+
+test "clock source: the production clock drops late list reports and holds the active item while paused" {
+    let show = pmt_show()
+    show.media_lists.push(pmt_list())
+    let before = pmt_at(7_000, .Some(10_000))
+    observe_list_timing(mut show.media_lists[0], before)
+    assert pmt_read(show, "T") == (.Running, .Some(3_000))
+    let events: Vec<EngineEvent> = []
+    assert apply_media_control(mut show, pmt_id(2), .Pause, mut events).is_ok()
+    assert pmt_read(show, "T") == (.Paused, .Some(3_000))
+    assert apply_media_control(mut show, pmt_id(2), .Next, mut events).is_ok()
+    assert pmt_read(show, "T") == (.Unavailable, .None)
+    let after = MediaListTiming { cue: 6, item: 2, cycle: 0, position_ms: 3_210, duration_ms: .Some(4_000) }
+    observe_list_timing(mut show.media_lists[0], .Some(after))
+    observe_list_timing(mut show.media_lists[0], before)
+    assert pmt_read(show, "T") == (.Paused, .Some(790))
+    observe_list_timing(mut show.media_lists[0], .None)
+    assert pmt_read(show, "T") == (.Unavailable, .None)
+}
