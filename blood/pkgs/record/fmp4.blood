@@ -671,6 +671,7 @@ pub struct Fmp4TrackInfo {
 pub struct Fmp4TrunInfo {
     pub track_id: u32
     pub base_decode_time: u64
+    pub first_presentation_time: u64
     pub sample_count: u32
     pub sample_sizes: Vec<u32>
     pub sample_durations: Vec<u32>
@@ -748,6 +749,7 @@ priv fn scan_children(bytes: [u8], start: u64, end: u64) -> Vec<BoxHeader> fails
     let out: Vec<BoxHeader> = []
     let at = start
     while at < end {
+        if out.len() >= 4096 { fail RecError.TooLarge { what: "box children" } }
         let h = read_box_header(bytes, at)?
         if at + h.size > end {
             fail RecError.Corrupt { offset: at, detail: "child box escapes its parent" }
@@ -830,6 +832,12 @@ priv fn parse_moov_tracks(bytes: [u8], moov: BoxHeader) -> Vec<Fmp4TrackInfo> fa
             if track_id == 0 || timescale == 0 || handler.len() != 4 {
                 fail RecError.Corrupt { offset: child.offset, detail: "trak missing tkhd/mdhd/hdlr fields" }
             }
+            if out.len() >= MAX_FMP4_TRACKS { fail RecError.TooLarge { what: "movie tracks" } }
+            for previous in out {
+                if previous.track_id == track_id {
+                    fail RecError.Corrupt { offset: child.offset, detail: "duplicate movie track" }
+                }
+            }
             out.push(Fmp4TrackInfo { track_id, timescale, handler, width, height })
         }
     }
@@ -842,14 +850,51 @@ priv struct ParsedTrun {
     pub durations: Vec<u32>
     pub flags: Vec<u32>
     pub data_offset: u32
+    pub first_cto: i64 = 0
 }
 
-priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
+/// Fragment defaults are common in FFmpeg output, particularly the last
+/// fragment where one of the tracks can have just one sample.
+@derive(Copy)
+priv struct TrackDefaults {
+    id: u32 = 0
+    duration: u32 = 0
+    size: u32 = 0
+    flags: u32 = 0
+}
+
+priv fn parse_tfhd(bytes: [u8], h: BoxHeader) -> TrackDefaults fails { RecError } {
+    let p = h.offset + h.header_size
+    let end = h.offset + h.size
+    if end - p < 8 { fail RecError.Corrupt { offset: p, detail: "tfhd payload too short" } }
+    let flags = std.bytes.load_u24_be(bytes, p + 1)
+    // A fragment can move between files only when data offsets are relative
+    // to the moof. In particular, never interpret a base file offset as one.
+    if bytes[p] != 0 || (flags & 0x020001) != 0x020000 {
+        fail RecError.UnsupportedFormat { detail: "tfhd requires default-base-is-moof" }
+    }
+    let defaults = TrackDefaults { id: std.bytes.load_u32_be(bytes, p + 4) }
+    let at = p + 8
+    for flag in [2u32, 8, 16, 32] {
+        if (flags & flag) == 0 { continue }
+        if at + 4 > end { fail RecError.Corrupt { offset: at, detail: "tfhd missing default" } }
+        let value = std.bytes.load_u32_be(bytes, at)
+        if flag == 8 { defaults.duration = value }
+        if flag == 16 { defaults.size = value }
+        if flag == 32 { defaults.flags = value }
+        at += 4
+    }
+    if at != end { fail RecError.Corrupt { offset: at, detail: "unexpected tfhd fields" } }
+    defaults
+}
+
+priv fn parse_trun(bytes: [u8], h: BoxHeader, defaults: TrackDefaults, budget: u64) -> ParsedTrun fails { RecError } {
     let payload = h.offset + h.header_size
     let plen = h.size - h.header_size
     if plen < 8 { fail RecError.Corrupt { offset: h.offset, detail: "trun payload too short" } }
     let flags = std.bytes.load_u24_be(bytes, payload + 1)
     let count = std.bytes.load_u32_be(bytes, payload + 4)
+    if count == 0 || count.to_u64() > budget { fail RecError.TooLarge { what: "fragment sample count" } }
     let at = payload + 8
     let end = h.offset + h.size
     let data_offset: u32 = 0
@@ -859,6 +904,11 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
     let has_size = (flags & 0x000200) != 0
     let has_flags = (flags & 0x000400) != 0
     let has_cto = (flags & 0x000800) != 0
+    if bytes[payload] > 1 || !has_data_offset || (has_first_flags && has_flags) {
+        fail RecError.Corrupt { offset: h.offset, detail: "unsupported trun fields" }
+    }
+    let first_flags = defaults.flags
+    let first_cto = 0i64
     if has_data_offset {
         if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun data_offset truncated" } }
         data_offset = std.bytes.load_u32_be(bytes, at)
@@ -866,6 +916,7 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
     }
     if has_first_flags {
         if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun first_sample_flags truncated" } }
+        first_flags = std.bytes.load_u32_be(bytes, at)
         at += 4
     }
     let sizes: Vec<u32> = Vec.with_capacity(count.to_u64())
@@ -873,9 +924,9 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
     let sample_flags: Vec<u32> = Vec.with_capacity(count.to_u64())
     let i: u64 = 0
     while i < count.to_u64() {
-        let duration: u32 = 0
-        let size: u32 = 0
-        let sflags: u32 = 0
+        let duration = defaults.duration
+        let size = defaults.size
+        let sflags = if i == 0 { first_flags } else { defaults.flags }
         if has_duration {
             if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun duration truncated" } }
             duration = std.bytes.load_u32_be(bytes, at)
@@ -893,8 +944,13 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
         }
         if has_cto {
             if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun composition offset truncated" } }
+            if i == 0 {
+                first_cto = std.bytes.load_u32_be(bytes, at).to_i64()
+                if bytes[payload] == 1 && first_cto >= 2147483648 { first_cto -= 4294967296 }
+            }
             at += 4
         }
+        if size == 0 || duration == 0 { fail RecError.Corrupt { offset: h.offset, detail: "empty sample" } }
         sizes.push(size)
         durations.push(duration)
         sample_flags.push(sflags)
@@ -903,7 +959,7 @@ priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
     if at != end {
         fail RecError.Corrupt { offset: h.offset, detail: "trun has trailing bytes" }
     }
-    ParsedTrun { sample_count: count, sizes, durations, flags: sample_flags, data_offset }
+    ParsedTrun { sample_count: count, sizes, durations, flags: sample_flags, data_offset, first_cto }
 }
 
 priv struct ParsedMoof {
@@ -912,7 +968,9 @@ priv struct ParsedMoof {
 }
 
 priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError } {
+    if moof.size > MAX_FMP4_BOX_BYTES { fail RecError.TooLarge { what: "moof" } }
     let sequence: u32 = 0
+    let budget: u64 = 65536
     let tracks: Vec<Fmp4TrunInfo> = []
     let children = scan_children(bytes, moof.offset + moof.header_size, moof.offset + moof.size)?
     for child in children {
@@ -922,17 +980,16 @@ priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError 
             if plen < 8 { fail RecError.Corrupt { offset: child.offset, detail: "mfhd payload too short" } }
             sequence = std.bytes.load_u32_be(bytes, payload + 4)
         } else if child.kind == "traf" {
-            let track_id: u32 = 0
+            if tracks.len() >= MAX_FMP4_TRACKS { fail RecError.TooLarge { what: "fragment tracks" } }
+            let defaults = TrackDefaults {}
             let base_time: u64 = 0
             let has_run = false
             let run = ParsedTrun { sample_count: 0, sizes: [], durations: [], flags: [], data_offset: 0 }
             let traf_children = scan_children(bytes, child.offset + child.header_size, child.offset + child.size)?
             for tc in traf_children {
                 if tc.kind == "tfhd" {
-                    let payload = tc.offset + tc.header_size
-                    let plen = tc.size - tc.header_size
-                    if plen < 8 { fail RecError.Corrupt { offset: tc.offset, detail: "tfhd payload too short" } }
-                    track_id = std.bytes.load_u32_be(bytes, payload + 4)
+                    if defaults.id != 0 { fail RecError.Corrupt { offset: tc.offset, detail: "duplicate tfhd" } }
+                    defaults = parse_tfhd(bytes, tc)?
                 } else if tc.kind == "tfdt" {
                     let payload = tc.offset + tc.header_size
                     let plen = tc.size - tc.header_size
@@ -945,10 +1002,15 @@ priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError 
                         base_time = std.bytes.load_u32_be(bytes, payload + 4).to_u64()
                     }
                 } else if tc.kind == "trun" {
-                    run = parse_trun(bytes, tc)?
+                    if has_run || defaults.id == 0 {
+                        fail RecError.UnsupportedFormat { detail: "expected one trun after tfhd" }
+                    }
+                    run = parse_trun(bytes, tc, defaults, budget)?
+                    budget -= run.sample_count.to_u64()
                     has_run = true
                 }
             }
+            let track_id = defaults.id
             if track_id == 0 || !has_run {
                 fail RecError.Corrupt { offset: child.offset, detail: "traf missing tfhd/trun" }
             }
@@ -956,9 +1018,12 @@ priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError 
             for size in run.sizes {
                 total += size.to_u64()
             }
+            let pts = if run.first_cto < 0 { base_time.saturating_sub((0 - run.first_cto).to_u64()) }
+                else { base_time.saturating_add(run.first_cto.to_u64()) }
             tracks.push(Fmp4TrunInfo {
                 track_id,
                 base_decode_time: base_time,
+                first_presentation_time: pts,
                 sample_count: run.sample_count,
                 sample_sizes: run.sizes,
                 sample_durations: run.durations,
@@ -968,7 +1033,7 @@ priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError 
             })
         }
     }
-    if sequence == 0 {
+    if sequence == 0 || tracks.is_empty() {
         fail RecError.Corrupt { offset: moof.offset, detail: "moof missing mfhd sequence number" }
     }
     ParsedMoof { sequence_number: sequence, tracks }

@@ -1,0 +1,172 @@
+namespace freemix.record
+
+/// Size of a self-contained box at the front of a pipe or disk read. A short
+/// header asks for more bytes. A zero (to EOF) box cannot be safely replayed.
+pub fn fmp4_extent(header: [u8], expected: str) -> Option<u64> fails { RecError } {
+    if header.len() < 8 { return .None }
+    if kind_at(header, 4) != expected {
+        fail RecError.Corrupt { offset: 0, detail: "expected ${expected}" }
+    }
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    let min = 8u64
+    if size == 1 {
+        if header.len() < 16 { return .None }
+        size = std.bytes.load_u64_be(header, 8)
+        min = 16
+    }
+    let limit = if expected == "mdat" { MAX_RECORD_PAYLOAD + 16 } else { MAX_FMP4_BOX_BYTES }
+    if size < min { fail RecError.Corrupt { offset: 0, detail: "missing or invalid box size" } }
+    if size > limit { fail RecError.SizeLimit { requested: size, limit } }
+    .Some(size)
+}
+
+/// Parsed output of exactly one atomic write. The bytes are retained until
+/// the writer confirms the write or retries it on another volume.
+pub struct Fmp4Unit {
+    pub bytes: Vec<u8>
+    pub fragment: Option<Fmp4ParsedFragment>
+    pub video_frames: u64
+}
+
+/// Bounded state for a single fragmented muxer. Consume `next` until it
+/// returns None after each append. A failed parse is terminal for the pipe.
+pub struct Fmp4Framer {
+    buffer: Vec<u8> = []
+    pub tracks: Vec<Fmp4TrackInfo> = []
+    pub sequence: u32 = 0
+}
+
+pub fn Fmp4Framer.append(mut s: Fmp4Framer, chunk: [u8]) fails { RecError } {
+    if chunk.len() > 1_048_576 || s.buffer.len() > MAX_FMP4_BOX_BYTES + MAX_RECORD_PAYLOAD + 16 {
+        fail RecError.TooLarge { what: "undrained fragmented output" }
+    }
+    s.buffer.push_bytes(chunk)
+}
+
+pub fn Fmp4Framer.next(mut s: Fmp4Framer) -> Option<Fmp4Unit> fails { RecError } {
+    let first = s.tracks.is_empty()
+    let tags = if first { ("ftyp", "moov") } else { ("moof", "mdat") }
+    let .Some(a) = fmp4_extent(s.buffer, tags.0)? else { return .None }
+    if s.buffer.len() < a { return .None }
+    let .Some(b) = fmp4_extent(s.buffer[a..], tags.1)? else { return .None }
+    let n = a + b
+    if first && n > MAX_FMP4_BOX_BYTES { fail RecError.TooLarge { what: "initialization segment" } }
+    if n > s.buffer.len() { return .None }
+    let scan = scan_fmp4(s.buffer[0..n])
+    if scan.error is .Some(detail) { fail RecError.Corrupt { offset: 0, detail: detail.clone() } }
+    let frames = 0u64
+    let fragment: Option<Fmp4ParsedFragment> = .None
+    if first {
+        if scan.tracks.is_empty() { fail RecError.Malformed { detail: "init has no tracks" } }
+        s.tracks = move scan.tracks
+    } else {
+        let .Some(parsed) = scan.fragments.try_pop() else { fail RecError.Malformed { detail: "missing fragment" } }
+        if parsed.sequence_number <= s.sequence { fail RecError.Malformed { detail: "repeated or reordered fragment" } }
+        for tr in parsed.tracks {
+            let known = false
+            for track in s.tracks {
+                if track.track_id == tr.track_id {
+                    known = true
+                    if track.handler == "vide" { frames += tr.sample_count.to_u64() }
+                }
+            }
+            if !known { fail RecError.Malformed { detail: "unknown fragment track" } }
+        }
+        s.sequence = parsed.sequence_number
+        fragment = .Some(move parsed)
+    }
+    // Typically the last bytes of a fragment end on a pipe boundary. When
+    // the next header arrived too, copy only the small unconsumed suffix.
+    let bytes = std.mem.take(mut s.buffer)
+    if bytes.len() > n {
+        s.buffer = bytes[n..].to_vec()
+        bytes.truncate(n)
+    }
+    .Some(Fmp4Unit { bytes: move bytes, fragment, video_frames: frames })
+}
+
+pub fn Fmp4Framer.complete(s: Fmp4Framer) -> bool {
+    s.sequence > 0 && s.buffer.is_empty()
+}
+
+@derive(Copy)
+priv struct SeekPoint {
+    track: u32
+    time: u64
+    offset: u64
+    traf: u8
+}
+
+/// A compact random-access tail. Retain a sparser selection of whole
+/// fragments on very long shows; do not grow the index indefinitely.
+pub struct Fmp4Index {
+    points: Vec<SeekPoint> = []
+    stride: u64 = 1
+    pub fragments: u64 = 0
+}
+
+priv const MAX_SEEK_POINTS: u64 = 131072
+
+pub fn Fmp4Index.note(mut index: Fmp4Index, fragment: Fmp4ParsedFragment, offset: u64) {
+    if index.points.len() + fragment.tracks.len() > MAX_SEEK_POINTS {
+        let kept: Vec<SeekPoint> = []
+        let previous: Option<u64> = .None
+        let keep = false
+        for p in index.points {
+            if previous != .Some(p.offset) { keep = !keep }
+            if keep { kept.push(p) }
+            previous = .Some(p.offset)
+        }
+        index.points = move kept
+        index.stride = index.stride.saturating_mul(2)
+    }
+    let include = index.fragments % index.stride == 0
+    index.fragments += 1
+    if !include { return }
+    for i in 0..fragment.tracks.len() {
+        let t = fragment.tracks[i]
+        if t.sample_flags.is_empty() || (t.sample_flags[0] & 0x10000) != 0 || i >= 255 { continue }
+        if index.points.len() >= MAX_SEEK_POINTS { break }
+        index.points.push(SeekPoint {
+            track: t.track_id, time: t.first_presentation_time, offset, traf: (i + 1).to_u8(),
+        })
+    }
+}
+
+/// Build tfra addresses for this file. Offsets supplied by the original
+/// muxer would be wrong after relocating any fragment.
+pub fn Fmp4Index.trailer(index: Fmp4Index) -> Vec<u8> {
+    if index.points.is_empty() { return [] }
+    let out = std.bytes.Bytes.with_capacity(256 + index.points.len() * 19)
+    let outer = begin_box(mut out, b"mfra")
+    let tracks: Vec<u32> = []
+    for p in index.points {
+        if !tracks.contains(p.track) { tracks.push(p.track) }
+    }
+    for track in tracks {
+        let start = begin_box(mut out, b"tfra")
+        push_fullbox_header(mut out, 1, 0)
+        out.push_u32_be(track)
+        out.push_u32_be(0)
+        let count_at = out.len()
+        out.push_u32_be(0)
+        let count = 0u32
+        for p in index.points {
+            if p.track != track { continue }
+            out.push_u64_be(p.time)
+            out.push_u64_be(p.offset)
+            out.push_byte(p.traf)
+            out.push_byte(1)
+            out.push_byte(1)
+            count += 1
+        }
+        out.put_u32_be(count_at, count)
+        end_box(mut out, start)
+    }
+    let tail = begin_box(mut out, b"mfro")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be((tail + 16).to_u32())
+    end_box(mut out, tail)
+    end_box(mut out, outer)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,88 @@
+namespace freemix.record
+
+test "fmp4 pipe partitions preserve two complete fragments and regenerate file-relative indexes" (seed: u64, mut t: std.Tape) {
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let one = t_av_fragment(1, 0, 0)?
+    let two = t_av_fragment(2, 6000, 1024)?
+    let stream = init.clone()
+    stream.push_bytes(one)
+    stream.push_bytes(two)
+    let framer = Fmp4Framer {}
+    let at = 0u64
+    let index = Fmp4Index {}
+    let moved = Fmp4Index {}
+    let written = 0u64
+    let frames = 0u64
+    while at < stream.len() {
+        let end = std.num.min<u64>(stream.len(), at + t.uint_span(1, 400))
+        framer.append(stream[at..end])?
+        at = end
+        while framer.next()? is .Some(unit) {
+            assert unit.bytes.view_of() == stream[written..written + unit.bytes.len()]
+            if unit.fragment is .Some(part) {
+                index.note(part, written)
+                if part.sequence_number == 2 { moved.note(part, init.len()) }
+            } else { assert written == 0 }
+            written += unit.bytes.len()
+            frames += unit.video_frames
+        }
+    }
+    assert written == stream.len() && frames == 4 && framer.complete()
+    let tail = index.trailer()
+    assert std.bytes.load_u32_be(tail, tail.len() - 4).to_u64() == tail.len()
+    assert std.bytes.load_u64_be(tail, 40) == init.len()
+    assert std.bytes.load_u64_be(tail, 40 + 19) == init.len() + one.len()
+    let relocated = moved.trailer()
+    assert std.bytes.load_u64_be(relocated, 32) == 6000
+    assert std.bytes.load_u64_be(relocated, 40) == init.len()
+    stream.push_bytes(tail)
+    let report = scan_fmp4(stream)
+    assert report.error is .None && report.fragments.len() == 2
+}
+
+test "fmp4 stream rejects oversized boxes, absent offsets, huge sample tables and partial tails" {
+    assert fmp4_extent(b"\0\0\0\x01moof", "moof")? is .None
+    assert (try fmp4_extent(b"\0\0\0\0mdat", "mdat")).is_err()
+    assert (try fmp4_extent(b"\xff\xff\xff\xffmoov", "moov")) is .Err(.SizeLimit { .. })
+    assert (try fmp4_extent(b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff", "mdat")) is .Err(.SizeLimit { .. })
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let unit = t_av_fragment(1, 0, 0)?
+    let framer = Fmp4Framer {}
+    framer.append(init)?
+    let _ = framer.next()?
+    framer.append(unit[0..unit.len() - 1])?
+    assert framer.next()? is .None && !framer.complete()
+    framer.append(unit[unit.len() - 1..])?
+    assert framer.next()? is .Some(_) && framer.complete()
+    framer.append(unit)?
+    assert (try framer.next()).is_err()
+    let trun = t_find_tag(unit, b"trun").get()?
+    let invalid = unit.clone()
+    std.bytes.store_u32_be_slice(mut invalid, trun + 8, 0xffffffff)
+    assert scan_fmp4(invalid).error is .Some(_)
+    invalid = unit.clone()
+    invalid[trun + 7] = 0
+    assert scan_fmp4(invalid).error is .Some(_)
+    let tfhd = t_find_tag(unit, b"tfhd").get()?
+    invalid = unit.clone()
+    invalid[tfhd + 7] = 1
+    assert scan_fmp4(invalid).error is .Some(_)
+}
+
+test "fmp4 reads FFmpeg track defaults, first-sample flags and composition offsets" {
+    let b = std.bytes.Bytes.with_capacity(96)
+    let tfhd = begin_box(mut b, b"tfhd")
+    push_fullbox_header(mut b, 0, 0x020038)
+    for value in [1u32, 512, 32, FMP4_SAMPLE_FLAG_DELTA] { b.push_u32_be(value) }
+    end_box(mut b, tfhd)
+    let run = begin_box(mut b, b"trun")
+    push_fullbox_header(mut b, 0, 0x805)
+    for value in [2u32, 256, FMP4_SAMPLE_FLAG_KEYFRAME, 1024, 0] { b.push_u32_be(value) }
+    end_box(mut b, run)
+    let bytes = b.view_of()
+    let defaults = parse_tfhd(bytes, read_box_header(bytes, tfhd)?)?
+    let parsed = parse_trun(bytes, read_box_header(bytes, run)?, defaults, 100)?
+    assert parsed.durations == [512u32, 512] && parsed.sizes == [32u32, 32]
+    assert parsed.flags == [FMP4_SAMPLE_FLAG_KEYFRAME, FMP4_SAMPLE_FLAG_DELTA]
+    assert parsed.first_cto == 1024
+}
