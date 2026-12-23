@@ -24,7 +24,7 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         }
         // A mixed batch can have only existing bundle assets left after
         // preflight. Submit those immediately with the original refusals.
-        if job.copies.is_empty() { return .Some(submit_import(job.caller, job.command)) }
+        if job.copies.is_empty() { return .Some(submit_import(job.caller, job.command, job.fingerprint)) }
         if !ImportQueue.offer(move job) { return .Some(import_busy(cmd.id)) }
         .None
     }
@@ -51,9 +51,9 @@ priv fn import_busy(id: str) -> freemix.protocol.CommandResult needs { DaemonMai
     import_refusal(id, DaemonMaintenance.revision(), .Conflict, "an import is in progress", true)
 }
 
-priv fn submit_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-    -> freemix.protocol.CommandResult needs { DaemonMaintenance, freemix.ingress.Authority } {
-    freemix.ingress.Authority.submit(caller, cmd) catch {
+priv fn submit_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
+    -> freemix.protocol.CommandResult needs { DaemonMaintenance } {
+    DaemonMaintenance.commit_files(caller, cmd, fingerprint) catch {
         _ => import_refusal(cmd.id, DaemonMaintenance.revision(), .Unavailable,
             "the import could not be confirmed; retry with the same key", true),
     }
@@ -99,7 +99,7 @@ priv fn finish_files(active: bool, now: u64, wait: bool) -> Option<freemix.proto
     } else if !ImportQueue.running() || !(notice.result is .Ok(witness) && witness.intact()) {
         import_refusal(id, revision, .Conflict, "the import was cancelled or its assets changed")
     } else {
-        let answer = submit_import(notice.caller, notice.command)
+        let answer = submit_import(notice.caller, notice.command, notice.fingerprint)
         // An I/O error may mean the append completed and only its answer
         // was lost. Recovery will need the files in that case.
         keep = answer is .Accepted { .. } || DaemonMaintenance.append_uncertain()

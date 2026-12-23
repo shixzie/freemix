@@ -123,7 +123,7 @@ test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
     }
 }
 
-test "bundle: durable control retries are private to each principal across sessions and restart" {
+test "peer receipts: durable control retries are private to each principal across sessions and restart" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let ready = ensure_daemon_bundle("scope.freemix")?
         let config = control_config_for(bun_options("scope.freemix")?, ready.project)
@@ -137,7 +137,17 @@ test "bundle: durable control retries are private to each principal across sessi
                 who.session_id += 1
                 assert freemix.ingress.Authority.submit(who, first)? is .Accepted { id, revision: 1, .. } && id == "a"
                 assert freemix.ingress.Authority.submit(other, second)? is .Accepted { id, revision: 2, .. } && id == "b"
+                let retry = bun_command("after-reconnect", "same", .Cut)
+                retry.expected_revision = .Some(0)
+                retry.deadline_ms = .Some(0)
+                assert freemix.ingress.Authority.submit(who, retry)? is .Accepted { id: "after-reconnect", revision: 1, .. }
+                let different = bun_command("preview", "same", .SelectPreview { input: bun_wire_input(3) })
+                assert freemix.ingress.Authority.submit(who, different)? is .Rejected {
+                    id: "preview", reason: .Some(.Conflict), current_revision: 2, retryable: false, .. }
+                let viewer = freemix.ingress.CallerContext { role: .Viewer, ..who }
+                assert freemix.ingress.Authority.submit(viewer, retry)? is .Rejected { reason: .Some(.PermissionDenied), .. }
                 assert freemix.ingress.Authority.submit(who, bun_command("invalid", "bad key", .Cut))? is .Rejected { .. }
+                assert freemix.ingress.Authority.submit(who, bun_command("bad id", "other", .Cut))? is .Rejected { .. }
                 assert freemix.ingress.Authority.snapshot()?.revision == 2
                 let _ = DaemonMaintenance.checkpoint()?
             }

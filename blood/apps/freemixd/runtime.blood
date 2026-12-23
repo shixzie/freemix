@@ -22,6 +22,8 @@ pub service DaemonMaintenance {
     fn revision() -> u64
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
         request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult>
+    fn commit_files(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
     fn append_uncertain() -> bool
     fn progress() -> Option<ProgressWork>
     fn publish_idle(stage: freemix.persistence.IdleCheckpoint) -> bool fails { freemix.persistence.PersistenceError }
@@ -68,42 +70,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        // Distinct operators can choose the same retry key. Keep the key
-        // stable across reconnects without letting it alias another principal,
-        // a local CLI edit, or the daemon's own automatic list advances.
-        let scoped = peer_command(caller, cmd)
-        let result = state.with_try { mut core =>
-            let now = core.now_ms
-            let before = core.revision()
-            let generation = freemix.engine.authority_show_view(core.engine).input_generation
-            let reply = freemix.control.control_submit_at(mut core, caller, scoped, now)?
-            let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
-            if changed { update_inputs(media, mut core) }
-            if changed || (core.revision() != before && cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. }) {
-                update_holds(media, core)
-            }
-            // A generator or a shared resident clip can be fired by the very
-            // next command. Decoder work itself runs only at a frame or I/O turn.
-            if changed || (core.revision() != before && cmd.payload is .Bank { operation: .ConfigureStinger { .. } } |
-                .Undo { .. } | .Redo { .. }) {
-                media.with { mut live =>
-                    if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
-                        retry_stinger(mut live.stingers, media_input.value)
-                    }
-                    settle_cached_stingers(mut core, live)
-                }
-            }
-            move reply
-        }
-        // A changed PIN or disabled publication takes effect before the next
-        // HTTP socket poll, even between two widely spaced video frames.
-        if result is .Accepted { .. } && cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } {
-            state.with { core => refresh_access(media, core) }
-        }
-        if result is .Accepted { .. } && cmd.payload is .SetDisplayOutput { .. } | .ClearDisplayOutput { .. } | .Undo { .. } | .Redo { .. } {
-            state.with { core => media.with { mut live => MediaDriver.display_change(mut live, core.project_template) } }
-        }
-        result
+        submit_peer(state, media, caller, cmd, .None)?
     }
 
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
@@ -128,6 +95,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
         request: freemix.protocol.CommandMessage, now: u64) -> Result<ImportRequest, freemix.protocol.CommandResult> {
         state.with { core => plan_import(core, files, caller, request, now) }
+    }
+
+    fn commit_files(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, fingerprint: str)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        submit_peer(state, media, caller, cmd, .Some(fingerprint.clone()))?
     }
 
     fn append_uncertain() -> bool { state.with { core => core.append_uncertain() } }

@@ -5,6 +5,7 @@ namespace freemixd_main
 pub struct ImportNotice {
     caller: freemix.ingress.CallerContext
     command: freemix.protocol.CommandMessage
+    fingerprint: str
     result: Result<freemix.persistence.ImportWitness, freemix.persistence.ImportFailure>
 }
 
@@ -139,7 +140,8 @@ priv fn import_worker(root: str) -> bool needs { ImportQueue, std.sys.Fs, freemi
         let result = try stage_files(root, job.copies, mut batch)
         let complete = result.is_ok()
         if result is .Err(failure) && !failure.clean { clean = false }
-        let notice = ImportNotice { caller: job.caller, command: move job.command, result: move result }
+        let notice = ImportNotice { caller: job.caller, command: move job.command,
+            fingerprint: move job.fingerprint, result: move result }
         let keep = ImportQueue.report(move notice) && ImportQueue.wait_for_decision()
         if complete && keep { freemix.persistence.StagedImports.committed(move batch) }
         else if !freemix.persistence.StagedImports.discard(move batch) { clean = false }

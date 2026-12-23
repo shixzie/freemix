@@ -26,18 +26,10 @@ priv fn import_grant_index(files: [ImportFile], path: str) -> Option<u64> {
     .None
 }
 
-priv fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
-    -> freemix.protocol.CommandMessage {
-    let copy = cmd.clone()
-    if (try freemix.protocol.validate_request_id(cmd.idempotency_key)).is_ok() {
-        copy.idempotency_key = "peer-${caller.principal_id}-${freemix.persistence.sha256_text(cmd.idempotency_key)}"
-    }
-    move copy
-}
-
 pub struct ImportRequest {
     caller: freemix.ingress.CallerContext
     command: freemix.protocol.CommandMessage
+    fingerprint: str
     copies: Vec<freemix.persistence.ImportGrant>
 }
 
@@ -107,7 +99,15 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
     }
     let command = request.clone()
     command.payload = .Inputs { operation: move normalized }
-    let accepted = freemix.control.import_admission(core, caller, peer_command(caller, command), now)?
+    // Auto-generated labels depend on the current roster, and file names
+    // turn into grant URIs. Bind the receipt to the original request before
+    // those substitutions so an exact retry is stable across a restart.
+    let fingerprint = peer_fingerprint(request.payload)
+    let scoped = peer_command(caller, command, .Some(fingerprint.clone()))
+    let accepted = match freemix.control.import_admission(core, caller, scoped, now) {
+        .Ok(rows) => rows,
+        .Err(reply) => return .Err(peer_reply(request.id, fingerprint, reply, revision)),
+    }
     if core.append_uncertain() {
         return .Err(import_refusal(request.id, revision, .Unavailable, "reconcile the project journal before importing", true))
     }
@@ -134,5 +134,5 @@ priv fn plan_import(core: freemix.control.ControlCore, files: [ImportFile], call
             }
         }
     }
-    .Ok(ImportRequest { caller, command, copies })
+    .Ok(ImportRequest { caller, command, fingerprint, copies })
 }

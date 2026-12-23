@@ -49,7 +49,8 @@ priv fn staged_notice() -> freemix.persistence.StagedImports
     let .Some(job) = ImportQueue.next() else { fail MediaError { message: "no queued import" } }
     let batch = freemix.persistence.StagedImports.empty()
     let result = try stage_files(IMPORT_ROOT, job.copies, mut batch)
-    if !ImportQueue.report(ImportNotice { caller: job.caller, command: move job.command, result: move result }) {
+    if !ImportQueue.report(ImportNotice { caller: job.caller, command: move job.command,
+        fingerprint: move job.fingerprint, result: move result }) {
         let _ = freemix.persistence.StagedImports.discard(move batch)
         fail MediaError { message: "no staging notice" }
     }
@@ -138,6 +139,17 @@ test "host import: the foreground commits, recovers and replays once while the w
         assert back.revision() == 1 && back.show().inputs.len() == 6
         assert !std.json.encode(back.project_template).contains("/private")
         assert plan_import(back, files, admin, cmd, 8) is .Err(.Accepted { revision: 1, .. })
+        cmd.id = "reconnected"
+        assert plan_import(back, files, admin, cmd, 9) is .Err(.Accepted { id: "reconnected", revision: 1, .. })
+        let changed = import_cmd(.Import { items: [
+            freemix.protocol.WireImportItem { input: bun_wire_input(8), uri: IMPORT_ONE },
+        ] })
+        assert plan_import(back, files, admin, changed, 9) is .Err(.Rejected { reason: .Some(.Conflict), .. })
+        provide { DaemonControlLayer(back, new_media()), ImportDesk(files) } {
+            let cut = bun_command("cut", "load", .Cut)
+            assert freemix.ingress.Authority.submit(admin, cut)? is .Rejected { id: "cut", reason: .Some(.Conflict), .. }
+            assert DaemonMaintenance.revision() == 1
+        }
     }
 }
 
