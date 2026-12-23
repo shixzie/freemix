@@ -146,6 +146,7 @@ priv fn reconcile_viewers(mut live: MediaState, config: freemix.model.LiveLanCon
         finish_segment(mut slot, now_ms)
         slot.latched = false
         slot.status.fault = .None
+        slot.status.failure = .None
         slot.status.desired = config.enabled
         slot.status.output = if config.source is .Some(id) { .Some(id.value) } else { .None }
         slot.status.state = if config.enabled { "starting" } else { "off" }

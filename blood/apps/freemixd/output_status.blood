@@ -1,0 +1,100 @@
+namespace freemixd_main
+
+priv fn stream_state(d: DestinationStatus) -> freemix.protocol.StreamRealizedState {
+    match d.state {
+        "live" => .Live,
+        "congested" => .Congested,
+        "failed" => .Failed,
+        "waiting_to_reconnect" => .WaitingToReconnect,
+        "starting" | "waiting_for_source" => .Starting,
+        _ => if d.desired { .Starting } else { .Stopped },
+    }
+}
+
+priv fn recorder_sample(d: DestinationStatus) -> freemix.protocol.RecorderStatusSample {
+    let realized: freemix.protocol.RecorderRealizedState = match d.state {
+        "recording" | "congested" => .Recording,
+        "failed" => .Failed,
+        _ => if d.desired { .Starting } else { .Off },
+    }
+    freemix.protocol.RecorderStatusSample {
+        recorder: freemix.protocol.WireRecorderSlot { value: d.id.to_u8() },
+        realized, elapsed_ms: if realized == .Recording { d.elapsed_ms } else { 0 },
+        failure: if realized == .Failed { .Some(d.failure ?? freemix.protocol.OutputFailure.new(.Unknown)) } else { .None },
+        free_bytes: d.free_bytes, remaining_seconds: d.remaining_seconds,
+    }
+}
+
+priv fn stream_sample(d: DestinationStatus) -> freemix.protocol.StreamStatusSample {
+    let realized = stream_state(d)
+    let connected = realized is .Live | .Congested
+    freemix.protocol.StreamStatusSample {
+        target: freemix.protocol.WireStreamTargetId { value: d.id },
+        realized, connected, muxed_bytes: d.muxed_bytes, enqueued_pairs: d.accepted,
+        dropped_pairs: d.dropped, reconnects: d.reconnects,
+        uptime_ms: if connected { d.elapsed_ms } else { 0 },
+        bitrate_kbps: if connected { d.bitrate_kbps } else { 0 },
+        failure: d.failure, local: d.local,
+    }
+}
+
+/// Each lossy record replaces every earlier sample in its class, so send a
+/// complete, ID-ordered set. The viewer encoder has its own status channel.
+priv fn output_samples(server: freemix.protocol.ServerIdentity, media: MediaStatus, sequence: u64)
+    -> Vec<freemix.protocol.ServerMessage> {
+    let streams: Vec<freemix.protocol.StreamStatusSample> = []
+    let recorders: Vec<freemix.protocol.RecorderStatusSample> = []
+    for d in media.destinations {
+        if d.kind == "stream" { streams.push(stream_sample(d)) }
+        if d.kind == "recorder" { recorders.push(recorder_sample(d)) }
+    }
+    let out: Vec<freemix.protocol.ServerMessage> = []
+    if !streams.is_empty() {
+        streams.sort_by(|a: freemix.protocol.StreamStatusSample, b: freemix.protocol.StreamStatusSample| -> std.Ordering {
+            std.Ord.cmp(a.target, b.target)
+        })
+        out.push(.StreamStatus(freemix.protocol.StreamStatusMessage {
+            server: server.clone(), sequence, samples: move streams,
+        }))
+    }
+    if !recorders.is_empty() {
+        recorders.sort_by(|a: freemix.protocol.RecorderStatusSample, b: freemix.protocol.RecorderStatusSample| -> std.Ordering {
+            std.Ord.cmp(a.recorder, b.recorder)
+        })
+        out.push(.RecorderStatus(freemix.protocol.RecorderStatusMessage {
+            server: server.clone(), sequence, samples: move recorders,
+        }))
+    }
+    out
+}
+
+priv fn publish_outputs(server: freemix.protocol.ServerIdentity, media: MediaStatus, now_ms: u64)
+    needs { freemix.session_io.SessionIo } {
+    for message in output_samples(server, media, now_ms) {
+        freemix.session_io.SessionIo.publish_status(message, now_ms)
+    }
+}
+
+priv fn account_progress(mut d: Destination, now_ms: u64) {
+    let .Some(started) = d.started_ms else { return }
+    d.status.elapsed_ms = now_ms.saturating_sub(started)
+    let elapsed = now_ms.saturating_sub(d.sampled_ms)
+    if elapsed < 1000 { return }
+    let bytes = d.status.muxed_bytes.saturating_sub(d.sampled_bytes)
+    let rate = bytes.saturating_mul(8) / elapsed
+    d.status.bitrate_kbps = std.num.min<u64>(rate, 0xffffffff).to_u32()
+    d.sampled_bytes = d.status.muxed_bytes
+    d.sampled_ms = now_ms
+}
+
+priv fn failure_for(reason: freemix.live_sink.SinkFailure) -> freemix.protocol.OutputFailure {
+    let code: freemix.protocol.OutputFailureCode = match reason {
+        .Exited { .. } => .FfmpegExited,
+        .Stalled => .StreamStalled,
+        .Incomplete | .DrainTimeout | .Pipe => .WriteError,
+        .Aborted => .InternalError,
+    }
+    let failure = freemix.protocol.OutputFailure.new(code)
+    if reason is .Exited { exit: .Code { code: value } } { failure.exit_status = .Some(value.to_i32()) }
+    failure
+}

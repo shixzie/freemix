@@ -6,6 +6,7 @@ priv bundle NativeTestHost = {
     freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local,
     freemix.presenter.Presenter.Off, DisplayProbe.Off,
     std.sys.Random.Live, std.sys.Net.Live,
+    freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix,
 }
 
 test "native: capture and network grants cover only matching rows and all must pass before preparation" {
@@ -147,7 +148,7 @@ test "native: an occupied rotation path latches only its recorder and leaves exi
                 assert !std.sys.Fs.exists("${dir}/stream")?
                 live.destinations[0].segment_frames = 4
                 std.sys.Fs.write_atomic("${dir}/first-002.mkv", b"do not replace")?
-                provide { freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
                     for i in 1..=12 {
                         if i == 7 { show = freemix.engine.step(show, .RecordStop { recorder: 2 }).show }
                         if i == 9 { show = freemix.engine.step(show, .RecordStart { recorder: 2 }).show }
@@ -211,7 +212,7 @@ test "native: decode a clip, switch program, rotate paired MP4 and WAV files and
                     freemix.live_source.Sources.poll(10)
                     if freemix.live_source.Sources.status(handle)?.buffered_frames >= 4 { break }
                 }
-                provide { freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
                     for i in 0..40 {
                         if i == 20 {
                             let switch = freemix.engine.step(show, .Cut)

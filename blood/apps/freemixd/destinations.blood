@@ -19,6 +19,14 @@ pub struct DestinationStatus {
     pub dropped: u64 = 0
     pub samples: u64 = 0
     pub finalized: u64 = 0
+    pub failure: Option<freemix.protocol.OutputFailure> = .None
+    pub free_bytes: Option<u64> = .None
+    pub remaining_seconds: Option<u64> = .None
+    pub remaining_alert_seconds: Option<u64> = .None
+    pub local: Option<freemix.protocol.StreamLocalStatus> = .None
+    pub muxed_bytes: u64 = 0
+    pub bitrate_kbps: u32 = 0
+    pub elapsed_ms: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -42,8 +50,15 @@ priv struct Destination {
     attempts: u64 = 0
     latched: bool = false
     handle: Option<freemix.live_sink.SinkHandle> = .None
-    finishing: Vec<freemix.live_sink.SinkHandle> = []
+    finishing: Vec<(freemix.live_sink.SinkHandle, u64)> = []
+    take: u64 = 0
+    confirmed: bool = false
     completed_frames: u64 = 0
+    completed_bytes: u64 = 0
+    started_ms: Option<u64> = .None
+    sampled_ms: u64 = 0
+    sampled_bytes: u64 = 0
+    next_playlist_ms: u64 = 0
 }
 
 priv fn destination_error(id: u64, reason: str) -> MediaError {
@@ -203,7 +218,7 @@ priv fn check_new_path(path: str, mut used: Vec<str>, id: u64) needs { std.sys.F
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, cwd: str,
-) needs { freemix.live_sink.Sinks, std.sys.Fs } fails { MediaError } {
+) needs { freemix.live_sink.Sinks, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
     }
@@ -250,7 +265,10 @@ priv fn prepare_destinations(
     let caps = freemix.live_sink.Sinks.probe() catch { error => fail MediaError { message: sink_error(error) } }
     let paths: Vec<str> = []
     let budget: u64 = 0
-    for slot in live.destinations {
+    if live.destinations.len() > freemix.live_sink.SINK_MAX {
+        fail MediaError { message: "encoder capacity exhausted" }
+    }
+    for slot in mut live.destinations {
         let id = slot.status.id
         caps.require_spec(slot.spec) catch { error => fail destination_error(id, sink_error(error)) }
         if slot.alternate is .Some(other) {
@@ -266,8 +284,9 @@ priv fn prepare_destinations(
             .Hls { dir, .. } => check_new_path(dir, mut paths, id)?,
             _ => (),
         }
+        preflight_storage(mut slot)?
         budget += slot.spec.width * slot.spec.height * 4 * slot.spec.queue_frames
-        if budget > freemix.live_sink.SINK_MAX_QUEUE_BYTES || live.destinations.len() > freemix.live_sink.SINK_MAX {
+        if budget > freemix.live_sink.SINK_MAX_QUEUE_BYTES {
             fail destination_error(id, "encoder queue budget exceeded")
         }
     }

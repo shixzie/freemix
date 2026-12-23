@@ -189,7 +189,7 @@ priv fn start_sockets(ports: freemix.session_io.Ports)
     let _ = freemix.server.SessionServer.mark_ready()?
 }
 
-priv layer SessionTicker: http.Ticker needs { http.Ticker, freemix.session_io.SessionIo, DaemonMaintenance } {
+priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker needs { http.Ticker, freemix.session_io.SessionIo, DaemonMaintenance } {
     let next_report: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let reporting: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
@@ -204,7 +204,9 @@ priv layer SessionTicker: http.Ticker needs { http.Ticker, freemix.session_io.Se
                 }
             }
             if due {
-                let status = DaemonMaintenance.media_status().live_lan
+                let media = DaemonMaintenance.media_status()
+                publish_outputs(server, media, now_ms)
+                let status = media.live_lan
                 let active = status.state != .Off
                 let previous = reporting.with { mut old =>
                     let was = old

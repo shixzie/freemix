@@ -813,6 +813,9 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
     }
     try { validate_logical_outputs(project.logical_outputs.clone(), project.output_ids(), project.input_ids(), project.bus_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "logical_outputs")) }
     try { validate_secondary_mixes(project.secondary_mixes.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "secondary_mixes")) }
+    if project.stream_targets.len() > MAX_STREAM_TARGETS {
+        errors.push(ValidationError { entity: .None, field: "stream_targets", kind: .OutOfRange })
+    }
     for target in project.stream_targets {
         let entity = Option.Some(EntityRef.StreamTarget { id: target.id })
         if target.name.trim().is_empty() {

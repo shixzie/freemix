@@ -13,6 +13,8 @@ pub struct MediaStatus {
     pub live_lan: freemix.protocol.LiveLanStatus
     pub hls_targets: Vec<u64>
     pub hls_bytes: u64
+    pub disk_alert: str
+    pub disk_free_bytes: Option<u64>
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -27,6 +29,8 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         live_lan: live.delivery.status.clone(),
         hls_targets: live.delivery.targets.clone(),
         hls_bytes: live.delivery.hls_bytes,
+        disk_alert: disk_level(live.disk),
+        disk_free_bytes: live.disk.available,
     }
 }
 
@@ -40,14 +44,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         for d in status.destinations {
             if d.kind != "stream" || d.id != stream.target.value { continue }
             stream.detail = d.fault.clone()
-            stream.realized = match d.state {
-                "live" => .Live,
-                "congested" => .Congested,
-                "failed" => .Failed,
-                "waiting_to_reconnect" => .WaitingToReconnect,
-                "starting" | "waiting_for_source" => .Starting,
-                _ => if d.desired { .Starting } else { .Stopped },
-            }
+            stream.realized = stream_state(d)
         }
     }
 }
@@ -88,7 +85,7 @@ pub layer MediaDriver.Generated: MediaDriver {
 
 priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions, delivery: Delivery = Delivery {}) -> MediaState
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays,
-        std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { MediaError } {
+        std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys, freemix.live_sink.Volume } fails { MediaError } {
     let live = new_media()
     live.delivery = delivery.clone()
     if core.project_template.live_lan.enabled { live.delivery.status.state = .Unavailable }
@@ -96,6 +93,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     let prepared = freemix.engine.authority_show(core.engine)
     let project = core.project_template
     live.native = true
+    live.disk.thresholds = remaining_thresholds(std.sys.Env.var("FREEMIXD_RECORDER_REMAINING_MINUTES"))
     live.audio = .Some(freemix.live_audio.LiveAudio.new(project, prepared) catch {
         error => fail MediaError { message: "audio graph: ${std.text.show(error)}" }
     })
@@ -290,10 +288,13 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
-    freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs,
+    freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
         reconcile_viewers(mut live, config, project, now_ms)
+        // A command receipt can precede the next video tick. Never advertise
+        // the old generation as playable once its media has been withdrawn.
+        update_publications(mut live, now_ms)
     }
 
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -307,6 +308,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
                 }
             }
         }
+        monitor_storage(mut live, now_ms)
         output_tick(mut live, show, project, now_ms)
         update_publications(mut live, now_ms)
         move delivered

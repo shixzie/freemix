@@ -39,6 +39,18 @@ test "sample project has no validation issues and report JSON round-trips" {
     assert ValidationReport.count(back) == 0
 }
 
+test "stream roster fits one complete status sample" {
+    let p = sample_project()?
+    let original = p.stream_targets[0].clone()
+    p.stream_targets = []
+    for id in 1..=MAX_STREAM_TARGETS {
+        p.stream_targets.push(StreamTarget { id, name: "Stream ${id}", ..original.clone() })
+    }
+    assert p.validate().is_valid()
+    p.stream_targets.push(StreamTarget { id: 99, name: "Extra", ..original })
+    assert report_has_field_kind(p.validate(), "stream_targets", .OutOfRange)
+}
+
 test "duplicate input ids and names are reported" {
     let p = sample_project()?
     p.inputs.push(Input { id: iid(1), name: "Another".clone(), kind: InputKind.Color, required_capabilities: [] })

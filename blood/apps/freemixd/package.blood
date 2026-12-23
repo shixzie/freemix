@@ -37,6 +37,8 @@ Package {
         Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.daemon_arguments" }
+        Dep { name: "freemix.daemon_statistics" }
+        Dep { name: "freemix.record" }
         Dep { name: "timeline", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

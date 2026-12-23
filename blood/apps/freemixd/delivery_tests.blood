@@ -56,3 +56,31 @@ test "LiveLAN cleanup refuses a replaced private root" {
         assert !std.sys.Fs.exists(root.path)?
     }
 }
+
+test "LiveLAN reports source withdrawal to status readers before the next video tick" {
+    provide { NativeTestHost, std.sys.Stdio.Capture } {
+        let config = freemix.live_web.LiveWebConfig { live_lan: .Some(std.sys.SocketAddr.localhost(0)) }
+        provide { freemix.process.Processes.Posix, freemix.live_web.LiveWeb.Live(config) } { provide {
+            freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {})
+        } { provide { MediaDriver.Connected } {
+            let live = new_media()
+            let p = default_demo_project()?
+            let delivery = open_delivery(freemix.live_web.LiveWeb.open()?)?
+            defer clear_delivery(delivery)
+            live.delivery = delivery.clone()
+            let .Some(root) = delivery.root else { assert false; return }
+            let request = freemix.model.LiveLanConfig { enabled: true }
+            MediaDriver.viewer_change(mut live, request, p, 100)
+            assert live.delivery.status.state == .Starting
+            freemix.live_web.LiveWeb.set_media(.Some(root.path.clone()), .Some(root.identity))?
+            update_publications(mut live, 110)
+            assert live.delivery.status.state == .Live
+            request.source = .Some(freemix.types.OutputId { value: 1 })
+            MediaDriver.viewer_change(mut live, request, p, 120)
+            assert live.delivery.status.state == .Starting
+            request.enabled = false
+            MediaDriver.viewer_change(mut live, request, p, 121)
+            assert live.delivery.status.state == .Off && live.delivery.status.url.is_empty()
+        } } }
+    }
+}

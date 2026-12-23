@@ -1,0 +1,136 @@
+namespace freemixd_main
+
+priv layer StorageReadings(values: Vec<Option<u64>>): freemix.live_sink.Volume {
+    let index: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn available(directory: str) -> Option<u64> {
+        if directory == "/safe" { return .Some(SPACE_FLOOR * 8) }
+        index.with { mut i =>
+            let n = i
+            i += 1
+            if n >= values.len() { .None } else { values[n] }
+        }
+    }
+}
+
+priv fn local_test_recorder(id: u64, folder: str, wav: bool) -> Destination fails { MediaError } {
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    let target = file_target("${folder}/private.mp4", wav, 1)?
+    let spec = sink_spec(freemix.model.Project {}, config, target, 4000, 160)
+    Destination {
+        status: DestinationStatus { kind: "recorder", id, output: .None },
+        recorder: true, spec, route: PictureRoute { bus: .Program },
+    }
+}
+
+test "storage: startup rejects missing measurements or low volumes and accounts for the WAV sidecar" {
+    provide { StorageReadings([.None, .Some(SPACE_FLOOR - 1), .Some(SPACE_FLOOR)]) } {
+        let first = local_test_recorder(1, "/private-path", false)?
+        let second = local_test_recorder(2, "/safe", true)?
+        assert (try preflight_storage(mut first)) is .Err(e) && !e.message.contains("/private-path")
+        assert (try preflight_storage(mut first)) is .Err(e) && e.message.contains("536870911")
+        preflight_storage(mut first)?
+        assert first.status.remaining_seconds == .Some(0)
+        set_free(mut first, SPACE_FLOOR * 8)
+        preflight_storage(mut second)?
+        assert (second.status.remaining_seconds ?? 0) > 0
+        assert (first.status.remaining_seconds ?? 0) > (second.status.remaining_seconds ?? 0)
+    }
+}
+
+test "storage: five second samples retain lost measurements, apply hysteresis and isolate low volumes" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix, std.sys.Stdio.Capture,
+            freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            StorageReadings([.Some(SPACE_FLOOR * 2), .None, .Some(SPACE_FLOOR * 3), .Some(SPACE_FLOOR * 4), .Some(1)]) } {
+            let live = new_media()
+            live.destinations = [local_test_recorder(1, "/primary", false)?, local_test_recorder(2, "/safe", false)?]
+            assert disk_level(live.disk) == "unknown"
+            monitor_storage(mut live, 40)
+            assert disk_level(live.disk) == "low"
+            monitor_storage(mut live, 5039)
+            monitor_storage(mut live, 5040)
+            assert live.disk.available == .Some(SPACE_FLOOR * 2) && disk_level(live.disk) == "low"
+            monitor_storage(mut live, 10040)
+            assert live.disk.available == .Some(SPACE_FLOOR * 3) && disk_level(live.disk) == "low"
+            monitor_storage(mut live, 15040)
+            assert disk_level(live.disk) == "normal"
+            live.destinations[0].handle = .Some(freemix.live_sink.SinkHandle { id: 11 })
+            monitor_storage(mut live, 20040)
+            let status = describe_media(live)
+            assert status.disk_alert == "low" && status.disk_free_bytes == .Some(1)
+            assert status.destinations[0].failure == .Some(freemix.protocol.OutputFailure.new(.DiskFull))
+            assert status.destinations[1].failure is .None && status.destinations[1].free_bytes == .Some(SPACE_FLOOR * 8)
+            assert !std.json.encode(status).contains("private.mp4")
+            let low = "FREEMIXD_DISK\tv=1\tstate=low\tfree_bytes=1073741824\n"
+            let clear = "FREEMIXD_DISK\tv=1\tstate=normal\tfree_bytes=2147483648\n"
+            let again = "FREEMIXD_DISK\tv=1\tstate=low\tfree_bytes=1\n"
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == "${low}${clear}${again}"
+        }
+    }
+}
+
+test "storage: descending remaining time alerts enter immediately, jump and clear with a margin" {
+    let standard = remaining_thresholds(.None)
+    for bad in ["", "45,", ",2", "60,60", "0", "1441", "1, 2", "10, -2", "9,8,7,6,5,4,3,2,1"] {
+        assert remaining_thresholds(.Some(bad.clone())) == standard
+    }
+    assert remaining_thresholds(.Some("1440, 5, 1")) == [86400u64, 300, 60]
+    assert remaining_level(standard, .None, 1810) is .None
+    assert remaining_level(standard, .None, 1800) == .Some(1800)
+    assert remaining_level(standard, .Some(1800), 50) == .Some(120)
+    assert remaining_level(standard, .Some(120), 180) == .Some(120)
+    assert remaining_level(standard, .Some(120), 181) == .Some(600)
+    assert remaining_level(standard, .Some(120), 1860) == .Some(1800)
+    assert remaining_level(standard, .Some(120), 1861) is .None
+    provide { std.sys.Stdio.Capture } {
+        let slot = local_test_recorder(1, "/never-show", false)?
+        slot.status.desired = true
+        slot.status.remaining_seconds = .Some(119)
+        report_remaining(mut slot, standard, SPACE_FLOOR)
+        report_remaining(mut slot, standard, SPACE_FLOOR)
+        slot.status.remaining_seconds = .Some(3600)
+        report_remaining(mut slot, standard, SPACE_FLOOR * 8)
+        let text = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert !text.contains("never-show")
+        assert text.contains("state=low\tthreshold_s=120\tprevious_threshold_s=none")
+        assert text.contains("state=normal\tthreshold_s=none\tprevious_threshold_s=120")
+        assert text.split("\n").len() == 3
+    }
+}
+
+test "storage: output samples are ordered, sanitized, validated and separate intent from realization" {
+    let live = new_media()
+    let second = local_test_recorder(2, "/private", false)?
+    second.status.desired = true
+    second.status.state = "recording"
+    second.started_ms = .Some(10)
+    second.sampled_ms = 10
+    second.status.muxed_bytes = 125000
+    account_progress(mut second, 1010)
+    assert second.status.bitrate_kbps == 1000
+    let first = local_test_recorder(1, "/private", true)?
+    output_failed(mut first, "storage:low_space", 500, .DiskFull)
+    let stream = second.clone()
+    stream.status.kind = "stream"
+    stream.status.id = 99
+    stream.status.state = "live"
+    let retry = stream.clone()
+    retry.status.id = 3
+    retry.recorder = false
+    retry.retries = 4
+    output_failed(mut retry, "connection refused", 1100, .ConnectionRefused)
+    live.destinations = [second, first, stream, retry]
+    let server = freemix.protocol.ServerIdentity { engine_id: "live", log_id: "test", project_id: "1", state_epoch: 7 }
+    let reports = output_samples(server, describe_media(live), 7)
+    assert reports.len() == 2
+    for record in reports {
+        let line = freemix.protocol.encode_server_line(record)?
+        assert !line.contains("private") && freemix.protocol.decode_server_line(line)? == record
+    }
+    let .StreamStatus(s) = reports[0] else { assert false; return }
+    assert s.samples[0].target.value == 3 && s.samples[0].realized == .WaitingToReconnect
+    assert s.samples[1].connected && s.samples[1].uptime_ms == 1000 && s.samples[1].muxed_bytes == 125000
+    let .RecorderStatus(r) = reports[1] else { assert false; return }
+    assert r.samples[0].recorder.value == 1 && r.samples[0].failure == .Some(freemix.protocol.OutputFailure.new(.DiskFull))
+    assert r.samples[1].realized == .Recording && r.samples[1].elapsed_ms == 1000
+}

@@ -48,6 +48,7 @@ pub struct MediaState {
     presenting: bool = false
     displays: Vec<ScreenStatus> = []
     delivery: Delivery = Delivery {}
+    disk: DiskWatch = DiskWatch {}
 }
 
 priv fn new_media() -> MediaState {

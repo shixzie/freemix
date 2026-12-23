@@ -1,0 +1,157 @@
+namespace freemixd_main
+
+priv const SPACE_INTERVAL_MS: u64 = 5000
+priv const SPACE_FLOOR: u64 = freemix.daemon_statistics.RECORDING_MINIMUM_FREE_BYTES
+
+priv struct DiskWatch {
+    next_ms: u64 = 0
+    available: Option<u64> = .None
+    thresholds: Vec<u64> = [1800, 600, 120]
+    alert: freemix.daemon_statistics.DiskSpaceAlert = freemix.daemon_statistics.DiskSpaceAlert.new()
+}
+
+priv fn disk_level(watch: DiskWatch) -> str {
+    if watch.available is .None { "unknown" }
+    else if watch.alert.state() == .Firing { "low" } else { "normal" }
+}
+
+priv fn report_disk(status: MediaStatus) needs { std.sys.Stdio } {
+    let free = status.disk_free_bytes ?? 0
+    std.sys.Stdio.eprintln("FREEMIXD_TELEMETRY\tv=4\tframe=${status.frame}\tdisk_alert=${status.disk_alert}\tdisk_free_bytes=${free}")
+}
+
+/// HLS and CMAF create a new leaf on the already checked parent. Once
+/// started, measure the actual publication volume.
+priv fn storage_directory(slot: Destination) -> Option<str> {
+    match slot.spec.target {
+        .File { path, .. } => .Some(freemix.persistence.path_parent(path)),
+        .Hls { dir, .. } | .Cmaf { dir } => {
+            if slot.handle is .Some(_) { .Some(dir.clone()) } else { .Some(freemix.persistence.path_parent(dir)) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn recording_bps(slot: Destination) -> u64 {
+    let kbps = slot.spec.video_kbps + slot.spec.audio_kbps
+    if slot.spec.target is .File { wav: .Some(_), .. } { kbps += 2304 }
+    kbps * 1000
+}
+
+priv fn set_free(mut slot: Destination, available: u64) {
+    slot.status.free_bytes = .Some(available)
+    if !slot.recorder { return }
+    let estimate = freemix.record.estimate_recording_space(available, recording_bps(slot),
+        freemix.record.SpaceThresholds { reserve_bytes: SPACE_FLOOR })
+    slot.status.remaining_seconds = match estimate.remaining_ns {
+        .Some(ns) => .Some(ns / 1_000_000_000),
+        .None => .None,
+    }
+}
+
+priv fn remaining_thresholds(setting: Option<str>) -> Vec<u64> {
+    let defaults = [1800u64, 600, 120].to_vec()
+    let .Some(text) = setting else { return defaults }
+    if text.is_empty() || text.len() > 256 { return defaults }
+    let thresholds: Vec<u64> = []
+    let last = 1441u64
+    for token in text.split(",") {
+        let value = std.num.parse_u64(token.trim()) ?? 0
+        if value == 0 || value >= last || thresholds.len() >= 8 { return defaults }
+        thresholds.push(value * 60)
+        last = value
+    }
+    if thresholds.is_empty() { defaults } else { thresholds }
+}
+
+/// Enter a tighter band immediately; require a full minute of headroom
+/// before clearing a crossed threshold. This also handles multi-band jumps.
+priv fn remaining_level(thresholds: [u64], previous: Option<u64>, seconds: u64) -> Option<u64> {
+    let level: Option<u64> = .None
+    for threshold in thresholds {
+        let crossed = previous is .Some(held) && held <= threshold
+        if seconds <= threshold || (crossed && seconds <= threshold + 60) { level = .Some(threshold) }
+    }
+    level
+}
+
+priv fn remaining_token(value: Option<u64>) -> str {
+    if value is .Some(n) { "${n}" } else { "none" }
+}
+
+priv fn report_remaining(mut slot: Destination, thresholds: [u64], free: u64) needs { std.sys.Stdio } {
+    if !slot.recorder || !slot.status.desired { return }
+    let .Some(seconds) = slot.status.remaining_seconds else { return }
+    let previous = slot.status.remaining_alert_seconds
+    let next = remaining_level(thresholds, previous, seconds)
+    if previous == next { return }
+    slot.status.remaining_alert_seconds = next
+    let state = if next is .Some(_) { "low" } else { "normal" }
+    let root: u64 = if slot.status.backup { 1 } else { 0 }
+    let line = "FREEMIXD_RECORDER_REMAINING\tv=1\tslot=${slot.status.id}\tsession=program\tstate=${state}"
+    line.push("\tthreshold_s=${remaining_token(next)}\tprevious_threshold_s=${remaining_token(previous)}")
+    line.push("\tremaining_s=${seconds}\tactive_root=${root}\tfree_bytes=${free}\tbitrate_bps=${recording_bps(slot)}")
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn preflight_storage(mut slot: Destination) needs { freemix.live_sink.Volume } fails { MediaError } {
+    let .Some(dir) = storage_directory(slot) else { return }
+    let .Some(free) = freemix.live_sink.Volume.available(dir) else {
+        fail destination_error(slot.status.id, "output free space is unavailable")
+    }
+    set_free(mut slot, free)
+    let _ = freemix.daemon_statistics.preflight_available(free) catch {
+        e => fail destination_error(slot.status.id, e.message()),
+    }
+}
+
+priv fn sample_playlist(mut slot: Destination, now_ms: u64) needs { std.sys.Fs } {
+    let .Hls { dir, .. } = slot.spec.target else { return }
+    let .Some(h) = slot.handle else {
+        slot.status.local = .None
+        slot.next_playlist_ms = 0
+        return
+    }
+    if slot.next_playlist_ms > now_ms { return }
+    slot.next_playlist_ms = now_ms.saturating_add(1000)
+    slot.status.local = .None
+    let .Some(free) = slot.status.free_bytes else { return }
+    if h.directory_id is .Some(_) && freemix.live_web.playlist_health(dir, h.directory_id) is .Some(health) {
+        slot.status.local = .Some(freemix.protocol.StreamLocalStatus {
+            segments: health.segments, target_duration_ms: health.target_duration_ms, free_bytes: free,
+        })
+    }
+}
+
+/// Missing samples retain the last reading. In particular, losing a low
+/// volume must not let a second, healthy volume clear the warning.
+priv fn monitor_storage(mut live: MediaState, now_ms: u64)
+    needs { freemix.live_sink.Volume, freemix.live_sink.Sinks, std.sys.Stdio, std.sys.Fs } {
+    let due = now_ms >= live.disk.next_ms
+    let minimum: Option<u64> = .None
+    for slot in mut live.destinations {
+        if due && storage_directory(slot) is .Some(dir) {
+            if freemix.live_sink.Volume.available(dir) is .Some(free) {
+                set_free(mut slot, free)
+                report_remaining(mut slot, live.disk.thresholds.view_of(), free)
+                if free < SPACE_FLOOR && slot.handle is .Some(_) && !slot.latched {
+                    finish_segment(mut slot, now_ms)
+                    output_failed(mut slot, "storage:low_space", now_ms, .DiskFull)
+                }
+            }
+            if slot.status.free_bytes is .Some(last) {
+                minimum = .Some(std.num.min<u64>(last, minimum ?? last))
+            }
+        }
+        sample_playlist(mut slot, now_ms)
+    }
+    if !due { return }
+    live.disk.next_ms = now_ms.saturating_add(SPACE_INTERVAL_MS)
+    if minimum is .Some(free) {
+        live.disk.available = minimum
+        if live.disk.alert.observe(free) != .None {
+            let state = disk_level(live.disk)
+            std.sys.Stdio.eprintln("FREEMIXD_DISK\tv=1\tstate=${state}\tfree_bytes=${free}")
+        }
+    }
+}
