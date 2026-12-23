@@ -1,0 +1,86 @@
+namespace freemix.metal
+
+/// Objective-C object pointer. Never leaves this package.
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+/// Untyped memory address: `MTLBuffer.contents`.
+@derive(Copy)
+@repr(transparent)
+priv struct Addr { priv raw: u64 }
+
+/// `MTLSize`.
+@derive(Copy)
+@repr(C)
+priv struct Extent { priv width: u64, priv height: u64, priv depth: u64 }
+
+/// System symbols behind `MetalCompositor.Live`. Provide it at a root; its operations are private.
+@target(os: "macos")
+pub extern service MetalSys {
+    priv fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush";
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop";
+    priv fn release(obj: Obj) = "objc_release";
+    priv fn copy_in(dst: Addr, @ptr src: [u8], count: u64) -> Addr = "memcpy";
+    priv fn copy_out(@ptr mut dst: [u8], src: Addr, count: u64) -> Addr = "memcpy";
+
+    @objc_class("NSString")
+    priv fn string_class() -> Obj;
+    @objc("alloc")
+    priv fn alloc(cls: Obj) -> Obj;
+    @objc("initWithBytes:length:encoding:")
+    priv fn string(obj: Obj, @ptr data: [u8], length: u64, encoding: u64) -> Option<Obj>;
+    @objc("getCString:maxLength:encoding:")
+    priv fn c_string(obj: Obj, @ptr mut out: [u8], capacity: u64, encoding: u64) -> bool;
+    @objc("localizedDescription")
+    priv fn description(error: Obj) -> Option<Obj>;
+
+    @objc("name")
+    priv fn device_name(device: Obj) -> Option<Obj>;
+    @objc("maxBufferLength")
+    priv fn max_buffer(device: Obj) -> u64;
+    @objc("currentAllocatedSize")
+    priv fn allocated(device: Obj) -> u64;
+    @objc("newCommandQueue")
+    priv fn queue(device: Obj) -> Option<Obj>;
+    @objc("newLibraryWithSource:options:error:")
+    priv fn library(device: Obj, source: Obj, options: Option<Obj>, @ptr mut error: [u64]) -> Option<Obj>;
+    @objc("newFunctionWithName:")
+    priv fn function(library: Obj, name: Obj) -> Option<Obj>;
+    @objc("newComputePipelineStateWithFunction:error:")
+    priv fn pipeline(device: Obj, function: Obj, @ptr mut error: [u64]) -> Option<Obj>;
+    @objc("maxTotalThreadsPerThreadgroup")
+    priv fn max_threads(pipeline: Obj) -> u64;
+    @objc("newBufferWithLength:options:")
+    priv fn buffer(device: Obj, length: u64, options: u64) -> Option<Obj>;
+    @objc("contents")
+    priv fn contents(buffer: Obj) -> Addr;
+
+    @objc("commandBuffer")
+    priv fn commands(queue: Obj) -> Option<Obj>;
+    @objc("computeCommandEncoder")
+    priv fn encoder(commands: Obj) -> Option<Obj>;
+    @objc("setComputePipelineState:")
+    priv fn set_pipeline(encoder: Obj, pipeline: Obj);
+    @objc("setBuffer:offset:atIndex:")
+    priv fn set_buffer(encoder: Obj, buffer: Obj, offset: u64, index: u64);
+    @objc("setBytes:length:atIndex:")
+    priv fn set_bytes(encoder: Obj, @ptr bytes: [u32], length: u64, index: u64);
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:")
+    priv fn dispatch(encoder: Obj, move groups: Extent, move threads: Extent);
+    @objc("endEncoding")
+    priv fn end_encoding(encoder: Obj);
+    @objc("commit")
+    priv fn commit(commands: Obj);
+    @objc("waitUntilCompleted")
+    priv fn wait(commands: Obj);
+    @objc("status")
+    priv fn status(commands: Obj) -> u64;
+    @objc("error")
+    priv fn command_error(commands: Obj) -> Option<Obj>;
+    @objc("GPUStartTime")
+    priv fn gpu_start(commands: Obj) -> f64;
+    @objc("GPUEndTime")
+    priv fn gpu_end(commands: Obj) -> f64;
+}

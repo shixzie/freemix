@@ -1,0 +1,134 @@
+namespace freemix.process
+
+priv bundle MediaRig = {
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+priv const W: u64 = 64
+priv const H: u64 = 48
+priv const FRAMES: u64 = 25
+/// One second of 48 kHz stereo s16le.
+priv const PCM_BYTES: u64 = 192_000
+
+/// False only when the tool is not installed.
+priv fn installed(tool: str) -> bool needs { Processes } fails { ProcError } {
+    let id = try { Processes.start(ProcSpec { program: tool.clone(), args: ["-version"] })? } catch {
+        ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => return false,
+        _ => ?,
+    }
+    let ok = finish(id)? == .Some(.Code { code: 0 })
+    Processes.release(id)?
+    ok
+}
+
+/// Feeds both inputs in partial steps, polling as a daemon ticker would, then lets FFmpeg finish.
+priv fn feed(id: u64, video: [u8], audio: [u8]) -> Option<ProcExit> needs { Processes } fails { ProcError } {
+    let v: u64 = 0
+    let a: u64 = 0
+    for _ in 0..4000 {
+        if v < video.len() {
+            if Processes.write(id, .Stdin, video[v..])? is .Moved { bytes } { v += bytes }
+            if v == video.len() { Processes.close(id, .Stdin)? }
+        }
+        if a < audio.len() {
+            if Processes.write(id, .Extra, audio[a..])? is .Moved { bytes } { a += bytes }
+            if a == audio.len() { Processes.close(id, .Extra)? }
+        }
+        if Processes.poll_once(id)?.phase is .Exited { exit } { return .Some(exit) }
+        if v == video.len() && a == audio.len() { Processes.stop(id, StopPolicy { drain_ms: 15_000 })? }
+        let _ = Processes.wait(id, true, 5)?
+    }
+    .None
+}
+
+test "ffmpeg muxes live video and audio pipes and decodes them back" {
+    provide { MediaRig } { provide { Processes.Posix } {
+        if !installed("ffmpeg")? || !installed("ffprobe")? { return }
+        let dir = std.test.TempDir.with_prefix("fmproc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "av.mkv")
+        let video: Vec<u8> = []
+        for f in 0..FRAMES {
+            for i in 0..W * H * 3 { video.push(((f * 9 + i / 3) % 256).to_u8()) }
+        }
+        let audio: Vec<u8> = []
+        for i in 0..PCM_BYTES { audio.push((i * 7 % 64).to_u8()) }
+        let id = Processes.start(ProcSpec {
+            program: "ffmpeg"
+            args: [
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48", "-r", "25", "-i", "pipe:0",
+                "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
+                "-map", "0:v", "-map", "1:a", "-c:v", "ffv1", "-pix_fmt", "bgr0", "-c:a", "pcm_s16le", path.clone(),
+            ]
+            stdin: true
+            extra: .ToChild
+        })?
+        let exit = feed(id, video, audio)?
+        let log = std.text.from_utf8_lossy(Processes.stderr(id)?.bytes.view_of())
+        assert log == ""
+        assert exit == .Some(.Code { code: 0 })
+        Processes.release(id)?
+
+        let probe = Processes.start(ProcSpec {
+            program: "ffprobe"
+            args: [
+                "-v", "error", "-count_frames", "-show_entries",
+                "stream=codec_name,width,height,sample_rate,channels,nb_read_frames", "-of", "default=nw=1", path.clone(),
+            ]
+            stdout: true
+        })?
+        let report: Vec<u8> = []
+        assert slurp(probe, .Stdout, mut report)?
+        let text = std.text.from_utf8_lossy(report.view_of())
+        for want in ["codec_name=ffv1", "width=64", "height=48", "nb_read_frames=25", "codec_name=pcm_s16le", "sample_rate=48000", "channels=2"] {
+            assert text.contains(want)
+        }
+        assert finish(probe)? == .Some(.Code { code: 0 })
+
+        // Raw frames on stdout and PCM on descriptor 3 at once; both codecs are lossless.
+        let decode = Processes.start(ProcSpec {
+            program: "ffmpeg"
+            args: [
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path.clone(),
+                "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                "-map", "0:a", "-f", "s16le", "pipe:3",
+            ]
+            stdout: true
+            extra: .FromChild
+        })?
+        let frames: Vec<u8> = []
+        let pcm: Vec<u8> = []
+        let buf: [u8; 8192] = [0u8; 8192]
+        let done = false
+        for _ in 0..20_000 {
+            let v = Processes.read(decode, .Stdout, mut buf)?
+            if v is .Moved { bytes } { frames.push_bytes(buf[0..bytes]) }
+            let a = Processes.read(decode, .Extra, mut buf)?
+            if a is .Moved { bytes } { pcm.push_bytes(buf[0..bytes]) }
+            if v == .Closed && a == .Closed {
+                done = true
+                break
+            }
+            if v == .Blocked && a == .Blocked { let _ = Processes.wait(decode, false, 5)? }
+            let _ = Processes.poll_once(decode)?
+        }
+        assert done
+        assert finish(decode)? == .Some(.Code { code: 0 })
+        assert frames == video
+        assert pcm == audio
+    } }
+}
+
+test "an ffmpeg failure reports its exit code and message" {
+    provide { MediaRig } { provide { Processes.Posix } {
+        if !installed("ffmpeg")? { return }
+        let id = Processes.start(ProcSpec {
+            program: "ffmpeg", args: ["-nostdin", "-hide_banner", "-i", "/nonexistent/in.mkv", "-f", "null", "-"]
+        })?
+        let exit = finish(id)?
+        assert exit is .Some(.Code { .. })
+        assert exit != .Some(.Code { code: 0 })
+        assert std.text.from_utf8_lossy(Processes.stderr(id)?.bytes.view_of()).contains("No such file")
+    } }
+}

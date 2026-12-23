@@ -1,0 +1,227 @@
+namespace freemix.metal
+
+/// Premultiplied pseudo-random pixels, including fully transparent and opaque ones.
+priv fn picture(pixels: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(pixels * 4)
+    let x = seed * 2 + 1
+    for i in 0..pixels {
+        x = (x * 48_271) % 2_147_483_647
+        let a = if i % 7 == 0 { 0 } else if i % 5 == 0 { 255 } else { (x >> 8) % 256 }
+        out.push(((x >> 3) % (a + 1)).to_u8())
+        out.push(((x >> 11) % (a + 1)).to_u8())
+        out.push(((x >> 17) % (a + 1)).to_u8())
+        out.push(a.to_u8())
+    }
+    out
+}
+
+/// The existing CPU compositor, which is the reference for GPU output.
+priv fn reference(base: [u8], top: [u8], blend: MetalBlend) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(base.len())
+    match blend {
+        .Mix { numerator, denominator } => {
+            for i in 0..base.len() {
+                out.push(freemix.compositor.blend_channel_u8(base[i], top[i], numerator.to_u64(), denominator.to_u64()))
+            }
+        }
+        .AlphaOver { opacity_bp } => {
+            let opacity = freemix.compositor.opacity_u8(opacity_bp.to_u64())
+            for i in 0..base.len() / 4 {
+                let t = freemix.compositor.with_opacity_premultiplied(freemix.compositor.pixel_at(top, i * 4), opacity)
+                let p = freemix.compositor.source_over(t, freemix.compositor.pixel_at(base, i * 4))
+                out.push(p.r)
+                out.push(p.g)
+                out.push(p.b)
+                out.push(p.a)
+            }
+        }
+    }
+    out
+}
+
+test "GPU pixels equal the CPU compositor" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } {
+            assert MetalCompositor.device_name() != "unknown"
+            // One pixel, a partial last threadgroup, and more pixels than one group.
+            for size in [MetalSize { width: 1, height: 1 }, MetalSize { width: 13, height: 7 }, MetalSize { width: 257, height: 129 }] {
+                let n = size.width.to_u64() * size.height.to_u64()
+                let base = picture(n, 11)
+                let top = picture(n, 97)
+                for blend in [
+                    MetalBlend.Mix { numerator: 0, denominator: 1 },
+                    MetalBlend.Mix { numerator: 1, denominator: 1 },
+                    MetalBlend.Mix { numerator: 7, denominator: 30 },
+                    MetalBlend.Mix { numerator: 8_388_607, denominator: METAL_MAX_MIX_DENOMINATOR },
+                    MetalBlend.Mix { numerator: METAL_MAX_MIX_DENOMINATOR, denominator: METAL_MAX_MIX_DENOMINATOR },
+                    MetalBlend.AlphaOver { opacity_bp: 0 },
+                    MetalBlend.AlphaOver { opacity_bp: 3_333 },
+                    MetalBlend.AlphaOver { opacity_bp: 10_000 },
+                ] {
+                    let got = MetalCompositor.compose(size, MetalFrame { pixels: base }, MetalFrame { pixels: top }, blend)?
+                    assert got == reference(base, top, blend)
+                }
+            }
+            assert MetalCompositor.stats().composites == 24
+        }
+    }
+}
+
+test "every channel pair mixes and layers exactly" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } {
+            // Base value by column, top value and alpha by row: all 65,536 pairs.
+            let base: Vec<u8> = []
+            let top: Vec<u8> = []
+            for y in 0..256 {
+                for x in 0..256 {
+                    for c in 0..4 {
+                        base.push(x.to_u8())
+                        top.push(if c == 0 { 0u8 } else { y.to_u8() })
+                    }
+                }
+            }
+            let size = MetalSize { width: 256, height: 256 }
+            for blend in [MetalBlend.Mix { numerator: 1, denominator: 2 }, MetalBlend.Mix { numerator: 3_141, denominator: 10_000 }, MetalBlend.AlphaOver { opacity_bp: 10_000 }, MetalBlend.AlphaOver { opacity_bp: 5_000 }] {
+                let got = MetalCompositor.compose(size, MetalFrame { pixels: base }, MetalFrame { pixels: top }, blend)?
+                assert got == reference(base, top, blend)
+            }
+        }
+    }
+}
+
+test "generations skip uploads and the pool stays bounded" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
+            let size = MetalSize { width: 32, height: 16 }
+            let blend = MetalBlend.Mix { numerator: 1, denominator: 3 }
+            let still = picture(512, 1)
+            let out: Vec<u8> = Vec.zeroed_u8(2048)
+            for g in 0..20 {
+                let live = picture(512, 100 + g)
+                MetalCompositor.compose_into(size,
+                    MetalFrame { pixels: still, key: .Some(MetalFrameKey { source: 1, generation: 0 }) },
+                    MetalFrame { pixels: live, key: .Some(MetalFrameKey { source: 2, generation: g }) },
+                    blend, mut out)?
+                assert out == reference(still, live, blend)
+            }
+            let s = MetalCompositor.stats()
+            assert s.uploads == 21
+            assert s.upload_hits == 19
+            assert s.buffers_created == 3
+            assert s.pooled_bytes == 3 * 2048
+
+            // Other sources and another size evict, and still produce the right pixels.
+            let small = MetalSize { width: 5, height: 3 }
+            for source in 10..16 {
+                let a = picture(15, source)
+                let b = picture(15, source + 50)
+                let got = MetalCompositor.compose(small,
+                    MetalFrame { pixels: a, key: .Some(MetalFrameKey { source, generation: 0 }) },
+                    MetalFrame { pixels: b }, blend)?
+                assert got == reference(a, b, blend)
+            }
+            let after = MetalCompositor.stats()
+            assert after.buffers_created - after.buffers_released == 3
+            assert after.pooled_bytes == 2048 + 2 * 60
+
+            // One resident frame may be both inputs.
+            let key = MetalFrameKey { source: 1, generation: 5 }
+            let same = MetalCompositor.compose(size, MetalFrame { pixels: still, key: .Some(key) }, MetalFrame { pixels: still, key: .Some(key) }, blend)?
+            assert same == still
+
+            MetalCompositor.trim()
+            let end = MetalCompositor.stats()
+            assert end.pooled_bytes == 0
+            assert end.buffers_created == end.buffers_released
+        }
+    }
+}
+
+test "bad requests fail typed and leave the compositor usable" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } {
+            let size = MetalSize { width: 2, height: 1 }
+            let a = picture(2, 1)
+            let b = picture(2, 2)
+            let short: Vec<u8> = [1, 2, 3]
+            let mix = MetalBlend.Mix { numerator: 1, denominator: 2 }
+            let f = MetalFrame { pixels: a }
+            let g = MetalFrame { pixels: b }
+            assert (try MetalCompositor.compose(size, f, MetalFrame { pixels: short }, mix)) == .Err(MetalError.FrameLayout { expected: 8, actual: 3 })
+            assert (try MetalCompositor.compose_into(size, f, g, mix, mut short)) is .Err(.FrameLayout { expected: 8, actual: 3 })
+            assert (try MetalCompositor.compose(MetalSize { width: 0, height: 1 }, f, g, mix)) == .Err(MetalError.InvalidSize { width: 0, height: 1 })
+            assert (try MetalCompositor.compose(size, f, g, MetalBlend.Mix { numerator: 1, denominator: 0 })) is .Err(.InvalidBlend { .. })
+            assert (try MetalCompositor.compose(size, f, g, MetalBlend.Mix { numerator: 3, denominator: 2 })) is .Err(.InvalidBlend { .. })
+            assert (try MetalCompositor.compose(size, f, g, MetalBlend.AlphaOver { opacity_bp: 10_001 })) is .Err(.InvalidBlend { .. })
+            assert MetalCompositor.stats() == MetalStats {}
+            assert MetalCompositor.compose(size, f, g, mix)? == reference(a, b, mix)
+        }
+    }
+}
+
+test "a missing GPU and a rejected shader are typed failures" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys } {
+            assert (try open_engine(.None, MetalConfig {}, COMPOSE_MSL)) is .Err(.NoDevice)
+            assert (try open_engine(MetalSys.default_device(), MetalConfig { input_buffers: 1 }, COMPOSE_MSL)) is .Err(.InvalidConfig { .. })
+            let broken = try open_engine(MetalSys.default_device(), MetalConfig {}, "kernel void compose( {")
+            assert broken is .Err(.ShaderRejected { .. })
+            if broken is .Err(.ShaderRejected { detail }) { assert detail.contains("error:") }
+        }
+    }
+}
+
+priv fn device_memory() -> u64 needs { MetalSys } {
+    let .Some(gpu) = MetalSys.default_device() else { return 0 }
+    defer MetalSys.release(gpu)
+    MetalSys.allocated(gpu)
+}
+
+/// One 1080p composite in its own compositor; returns device bytes allocated while it was open.
+priv fn full_hd_cycle(base: [u8], top: [u8]) -> u64 needs { MetalSys } fails { MetalError } {
+    let size = MetalSize { width: 1920, height: 1080 }
+    let out: Vec<u8> = Vec.zeroed_u8(base.len())
+    let state = open_state(MetalConfig {})?
+    defer close_state(move state)
+    compose_locked(state, size, MetalFrame { pixels: base }, MetalFrame { pixels: top }, MetalBlend.Mix { numerator: 1, denominator: 2 }, mut out)?
+    device_memory()
+}
+
+test "closing returns GPU memory to the device" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys } {
+            let base = picture(1920 * 1080, 3)
+            let top = picture(1920 * 1080, 4)
+            let before = device_memory()
+            for _ in 0..12 {
+                assert full_hd_cycle(base, top)? >= before + 3 * 8_294_400
+            }
+            // Twelve leaked compositors would hold about 300 MB.
+            assert device_memory() < before + 8_294_400
+        }
+    }
+}
+
+test "1080p timing" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, std.sys.Clock.Live, std.sys.SystemStdio, MetalCompositor.Live(MetalConfig {}) } {
+            let size = MetalSize { width: 1920, height: 1080 }
+            let base = picture(1920 * 1080, 3)
+            let top = picture(1920 * 1080, 4)
+            let blend = MetalBlend.AlphaOver { opacity_bp: 7_500 }
+            let out: Vec<u8> = Vec.zeroed_u8(base.len())
+            MetalCompositor.compose_into(size, MetalFrame { pixels: base }, MetalFrame { pixels: top }, blend, mut out)?
+            let gpu: u64 = 0
+            let t = std.time.Timer.start()
+            for _ in 0..60 {
+                MetalCompositor.compose_into(size, MetalFrame { pixels: base }, MetalFrame { pixels: top }, blend, mut out)?
+                gpu += MetalCompositor.stats().last_gpu_ns
+            }
+            let wall = t.elapsed_ns()
+            assert out == reference(base, top, blend)
+            assert gpu > 0 && gpu <= wall
+            std.sys.Stdio.eprintln("${MetalCompositor.device_name()} 1080p x60, two uploads and readback: ${wall / 60_000} us per frame, GPU ${gpu / 60_000} us")
+        }
+    }
+}

@@ -1,0 +1,138 @@
+namespace freemix.metal
+
+// Two-frame GPU compositing on packed, premultiplied RGBA8. Integer
+// arithmetic matches freemix.compositor (blend_channel_u8, source_over).
+
+/// Largest mix denominator for which the shader's 32-bit arithmetic cannot overflow.
+pub const METAL_MAX_MIX_DENOMINATOR: u32 = 16_777_215u32
+
+@derive(Copy, Eq, Show)
+pub struct MetalSize { pub width: u32, pub height: u32 }
+
+/// Identity of a frame's contents. Equal keys promise equal pixels: the upload is then skipped.
+@derive(Copy, Eq, Show)
+pub struct MetalFrameKey { pub source: u64, pub generation: u64 }
+
+/// A borrowed, tightly packed RGBA8 frame. Without a key it is uploaded on every call.
+pub struct MetalFrame {
+    pub pixels: [u8]
+    pub key: Option<MetalFrameKey> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetalBlend {
+    /// `base` to `top` by `numerator / denominator`, on all four channels.
+    Mix { numerator: u32, denominator: u32 }
+    /// `top` over `base`, with `top` scaled by an opacity of 0 to 10,000 basis points.
+    AlphaOver { opacity_bp: u32 }
+}
+
+@derive(Eq, Show)
+pub enum MetalError {
+    /// Not running on macOS.
+    Unsupported
+    /// macOS reports no usable Metal device (some VMs, some headless sessions).
+    NoDevice
+    InvalidConfig { detail: str }
+    InvalidSize { width: u32, height: u32 }
+    InvalidBlend { detail: str }
+    FrameLayout { expected: u64, actual: u64 }
+    FrameTooLarge { bytes: u64, limit: u64 }
+    ShaderRejected { detail: str }
+    OutOfMemory { bytes: u64 }
+    CreationFailed { object: str }
+    CommandFailed { status: u64, detail: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MetalConfig {
+    /// Input buffers kept on the GPU, at least 2. Each holds one frame.
+    pub input_buffers: u64 = 4
+}
+
+@derive(Copy, Eq, Show)
+pub struct MetalStats {
+    pub composites: u64 = 0
+    pub uploads: u64 = 0
+    pub upload_hits: u64 = 0
+    pub buffers_created: u64 = 0
+    pub buffers_released: u64 = 0
+    /// Bytes of input and output buffers currently held.
+    pub pooled_bytes: u64 = 0
+    /// GPU execution time of the latest composite, as reported by Metal.
+    pub last_gpu_ns: u64 = 0
+}
+
+/// Rendering is serialized. Calls return after the GPU has finished and the pixels are readable.
+pub service MetalCompositor {
+    fn device_name() -> str
+    /// Writes the composite to `out`, which must be exactly `width * height * 4` bytes.
+    fn compose_into(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8]) fails { MetalError }
+    fn compose(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Vec<u8> fails { MetalError }
+    fn stats() -> MetalStats
+    /// Releases every pooled buffer. The next call allocates again.
+    fn trim()
+}
+
+/// The system default GPU. Construction fails typed when there is none; all objects are released
+/// when the `provide` block ends.
+pub layer MetalCompositor.Live(config: MetalConfig): MetalCompositor needs { MetalSys } fails { MetalError } {
+    let state: std.sync.Mutex<Engine> = open_state(config)?
+    defer close_state(move state)
+
+    fn device_name() -> str { state_name(state) }
+    fn compose_into(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8]) fails { MetalError } {
+        compose_locked(state, size, base, top, blend, mut out)?
+    }
+    fn compose(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Vec<u8> fails { MetalError } {
+        let out = Vec.zeroed_u8(frame_bytes(size)?)
+        compose_locked(state, size, base, top, blend, mut out)?
+        out
+    }
+    fn stats() -> MetalStats { state_stats(state) }
+    fn trim() { state_trim(state) }
+}
+
+priv fn open_state(config: MetalConfig) -> std.sync.Mutex<Engine> needs { MetalSys } fails { MetalError } {
+    if std.os.target() is .MacOs {
+        std.sync.Mutex.new(open_engine(MetalSys.default_device(), config, COMPOSE_MSL)?)
+    } else {
+        fail MetalError.Unsupported
+    }
+}
+
+priv fn state_name(state: std.sync.Mutex<Engine>) -> str { state.with { mut e => e.name.clone() } }
+priv fn state_stats(state: std.sync.Mutex<Engine>) -> MetalStats { state.with { mut e => e.stats } }
+priv fn state_trim(state: std.sync.Mutex<Engine>) needs { MetalSys } { state.with { mut e => engine_trim(mut e) } }
+
+priv fn close_state(move state: std.sync.Mutex<Engine>) needs { MetalSys } {
+    let engine = std.sync.Mutex.into_inner(move state)
+    engine_close(mut engine)
+}
+
+/// Byte length of a packed RGBA8 frame.
+priv fn frame_bytes(size: MetalSize) -> u64 fails { MetalError } {
+    if size.width == 0 || size.height == 0 || size.width > 16_384 || size.height > 16_384 {
+        fail MetalError.InvalidSize { width: size.width, height: size.height }
+    }
+    size.width.to_u64() * size.height.to_u64() * 4
+}
+
+/// Shader constants: mode, pixel count, amount, denominator.
+priv fn shader_params(size: MetalSize, blend: MetalBlend) -> [u32; 4] fails { MetalError } {
+    let pixels = size.width * size.height
+    match blend {
+        .Mix { numerator, denominator } => {
+            if denominator == 0 || denominator > METAL_MAX_MIX_DENOMINATOR || numerator > denominator {
+                fail MetalError.InvalidBlend { detail: "mix ${numerator}/${denominator}" }
+            }
+            [0u32, pixels, numerator, denominator]
+        }
+        .AlphaOver { opacity_bp } => {
+            if opacity_bp > 10_000 {
+                fail MetalError.InvalidBlend { detail: "opacity ${opacity_bp} basis points" }
+            }
+            [1u32, pixels, (opacity_bp * 255 + 5_000) / 10_000, 255u32]
+        }
+    }
+}

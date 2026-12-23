@@ -1,0 +1,262 @@
+namespace freemix.process
+
+priv bundle HostRig = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live }
+
+priv fn sh(script: str) -> ProcSpec {
+    ProcSpec { program: "/bin/sh", args: ["-c", script.clone()] }
+}
+
+/// Polls until the child is reaped; None after a bounded number of tries.
+priv fn finish(id: u64) -> Option<ProcExit> needs { Processes } fails { ProcError } {
+    for _ in 0..1000 {
+        if Processes.poll_once(id)?.phase is .Exited { exit } { return .Some(exit) }
+        let _ = Processes.wait(id, false, 5)?
+    }
+    .None
+}
+
+/// Appends stdout to `out` until end of file.
+priv fn slurp(id: u64, port: ProcPort, mut out: Vec<u8>) -> bool needs { Processes } fails { ProcError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    for _ in 0..20_000 {
+        match Processes.read(id, port, mut buf)? {
+            .Moved { bytes } => out.push_bytes(buf[0..bytes]),
+            .Closed => return true,
+            .Blocked => {
+                let _ = Processes.poll_once(id)?
+                let _ = Processes.wait(id, false, 5)?
+            }
+        }
+    }
+    false
+}
+
+test "invalid specs are refused before any process starts" {
+    let bad: Vec<ProcSpec> = [
+        ProcSpec { program: "" },
+        ProcSpec { program: "a\0b" },
+        ProcSpec { program: "a", args: ["x\0y"] },
+        ProcSpec { program: "a", cwd: .Some("") },
+        ProcSpec { program: "a", env: .Some(["=x"]) },
+        ProcSpec { program: "a", stderr_limit: 0 },
+        ProcSpec { program: "a", stderr_limit: PROC_MAX_STDERR + 1 },
+    ]
+    for spec in bad { assert (try check_spec(spec)).is_err() }
+    check_spec(ProcSpec { program: "a", args: [""] })?
+}
+
+test "a host without a backend answers Unsupported" {
+    provide { Processes.Unavailable } {
+        let refused = try { let _ = Processes.start(sh("exit 0"))?; false } catch {
+            ProcError.Unsupported => true,
+            _ => false,
+        }
+        assert refused
+    }
+}
+
+test "arguments reach the child verbatim and exit codes come back" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let id = Processes.start(ProcSpec {
+            program: "/bin/sh", args: ["-c", "printf %s \"$1\"; exit 7", "sh", "$(id); `x` * 'q'"], stdout: true
+        })?
+        let out: Vec<u8> = []
+        assert slurp(id, .Stdout, mut out)?
+        assert std.text.from_utf8_lossy(out.view_of()) == "$(id); `x` * 'q'"
+        assert finish(id)? == .Some(.Code { code: 7 })
+        Processes.release(id)?
+        assert (try Processes.poll_once(id)).is_err()
+    } }
+}
+
+test "environment and cwd are applied" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let spec = sh("printf '%s %s' \"$$FM_X\" \"$(pwd)\"")
+        spec.stdout = true
+        spec.cwd = .Some("/")
+        spec.env = .Some(["FM_X=yes", "PATH=/usr/bin:/bin"])
+        let id = Processes.start(spec)?
+        let out: Vec<u8> = []
+        assert slurp(id, .Stdout, mut out)?
+        assert std.text.from_utf8_lossy(out.view_of()) == "yes /"
+        assert finish(id)? is .Some(_)
+    } }
+}
+
+test "a missing program fails to spawn with its errno" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let code: i32 = try { let _ = Processes.start(ProcSpec { program: "freemix-no-such-program" })?; 0 } catch {
+            ProcError.SpawnFailed { code, .. } => code,
+            _ => -1,
+        }
+        assert code == std.os.ENOENT
+    } }
+}
+
+test "partial writes and reads carry eight megabytes intact" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let id = Processes.start(ProcSpec { program: "cat", stdin: true, stdout: true })?
+        let data: Vec<u8> = []
+        for i in 0..8_388_608 { data.push((i * 31 % 251).to_u8()) }
+        let buf: Vec<u8> = []
+        for _ in 0..262_144 { buf.push(0) }
+        let sent: u64 = 0
+        let got: u64 = 0
+        let partial = false
+        let intact = true
+        let ended = false
+        for _ in 0..100_000 {
+            if sent < data.len() {
+                if Processes.write(id, .Stdin, data[sent..])? is .Moved { bytes } {
+                    sent += bytes
+                    if sent < data.len() { partial = true }
+                }
+                if sent == data.len() { Processes.close(id, .Stdin)? }
+            }
+            match Processes.read(id, .Stdout, mut buf[0..])? {
+                .Moved { bytes } => {
+                    if buf[0..bytes] != data[got..got + bytes] { intact = false }
+                    got += bytes
+                }
+                .Closed => {
+                    ended = true
+                    break
+                }
+                .Blocked => { let _ = Processes.wait(id, sent < data.len(), 5)? }
+            }
+        }
+        assert ended && partial && intact
+        assert got == data.len()
+        assert finish(id)? == .Some(.Code { code: 0 })
+        Processes.release(id)?
+    } }
+}
+
+test "descriptor 3 works in both directions beside stdout" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let spec = sh("cat <&3")
+        spec.stdout = true
+        spec.extra = .ToChild
+        let a = Processes.start(spec)?
+        assert Processes.write(a, .Extra, b"audio")? == .Moved { bytes: 5 }
+        Processes.close(a, .Extra)?
+        let out: Vec<u8> = []
+        assert slurp(a, .Stdout, mut out)?
+        assert std.text.from_utf8_lossy(out.view_of()) == "audio"
+
+        let other = sh("printf video; printf pcm >&3")
+        other.stdout = true
+        other.extra = .FromChild
+        let b = Processes.start(other)?
+        let video: Vec<u8> = []
+        let pcm: Vec<u8> = []
+        assert slurp(b, .Stdout, mut video)?
+        assert slurp(b, .Extra, mut pcm)?
+        assert std.text.from_utf8_lossy(video.view_of()) == "video"
+        assert std.text.from_utf8_lossy(pcm.view_of()) == "pcm"
+        assert (try Processes.write(b, .Extra, b"x")).is_err()
+        assert (try Processes.write(b, .Stdin, b"x")).is_err()
+    } }
+}
+
+test "writing to a departed child answers Closed instead of SIGPIPE" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let spec = sh("exit 3")
+        spec.stdin = true
+        let id = Processes.start(spec)?
+        let closed = false
+        for _ in 0..1000 {
+            if Processes.write(id, .Stdin, b"x")? == .Closed {
+                closed = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        assert closed
+        assert finish(id)? == .Some(.Code { code: 3 })
+    } }
+}
+
+test "stderr keeps only its newest bytes" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let spec = sh("yes 0123456789 | head -n 20000 >&2; printf END >&2; exit 1")
+        spec.stderr_limit = 1000
+        let id = Processes.start(spec)?
+        assert finish(id)? == .Some(.Code { code: 1 })
+        let tail = Processes.stderr(id)?
+        assert tail.bytes.len() == 1000
+        assert tail.dropped == 219_003
+        assert std.text.from_utf8_lossy(tail.bytes.view_of()).ends_with("END")
+        Processes.release(id)?
+    } }
+}
+
+test "stop lets a child that reads to end of input finish by itself" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let id = Processes.start(ProcSpec { program: "cat", stdin: true })?
+        assert (try Processes.release(id)).is_err()
+        Processes.stop(id, StopPolicy {})?
+        assert finish(id)? == .Some(.Code { code: 0 })
+    } }
+}
+
+test "stop escalates to SIGTERM and then SIGKILL" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let polite = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+        Processes.stop(polite, StopPolicy { drain_ms: 10, terminate_ms: 5000 })?
+        assert finish(polite)? == .Some(.Signal { number: 15 })
+
+        let spec = sh("trap '' TERM; echo ready; while :; do sleep 1; done")
+        spec.stdout = true
+        let stubborn = Processes.start(spec)?
+        let buf: [u8; 16] = [0u8; 16]
+        for _ in 0..1000 {
+            if Processes.read(stubborn, .Stdout, mut buf)? is .Moved { .. } { break }
+            let _ = Processes.wait(stubborn, false, 5)?
+        }
+        Processes.stop(stubborn, StopPolicy { drain_ms: 0, terminate_ms: 50 })?
+        assert finish(stubborn)? == .Some(.Signal { number: 9 })
+    } }
+}
+
+test "abort and scope exit leave no process or zombie" {
+    let first: i32 = 0
+    let second: i32 = 0
+    provide { HostRig } { provide { Processes.Posix } {
+        let a = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+        first = Processes.poll_once(a)?.pid
+        Processes.abort(a)?
+        assert std.sys.ProcSys.kill(first, 0) != 0
+        let b = Processes.start(ProcSpec { program: "sleep", args: ["30"] })?
+        second = Processes.poll_once(b)?.pid
+        assert std.sys.ProcSys.kill(second, 0) == 0
+    } }
+    provide { std.sys.ProcSys } { assert std.sys.ProcSys.kill(second, 0) != 0 }
+}
+
+test "helpers left behind by an exited child are ended with it" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let spec = sh("sleep 30 & exit 0")
+        spec.stdout = true
+        let id = Processes.start(spec)?
+        assert finish(id)? == .Some(.Code { code: 0 })
+        let out: Vec<u8> = []
+        assert slurp(id, .Stdout, mut out)?
+    } }
+}
+
+test "repeated children leak no descriptors" {
+    provide { HostRig } { provide { Processes.Posix } {
+        let mark = std.os.Libc.open("/dev/null", std.os.O_RDONLY, 0)?
+        std.sys.close_raw(mark)
+        for _ in 0..40 {
+            let id = Processes.start(ProcSpec { program: "true", stdin: true, stdout: true, extra: .ToChild })?
+            assert finish(id)? is .Some(_)
+            Processes.release(id)?
+            assert (try Processes.start(ProcSpec { program: "freemix-no-such-program", stdin: true })).is_err()
+        }
+        let again = std.os.Libc.fcntl(0, DUPFD_CLOEXEC, LIFT_MIN)?
+        std.sys.close_raw(again)
+        assert again < LIFT_MIN + 20
+    } }
+}

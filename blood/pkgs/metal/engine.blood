@@ -1,0 +1,277 @@
+namespace freemix.metal
+
+/// Exact integer kernel. Every intermediate fits `uint` within the validated parameter ranges.
+priv const COMPOSE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Params { uint mode; uint count; uint amount; uint denominator; };
+static uint4 scale(uint4 c, uint by) { return (c * by + 127u) / 255u; }
+kernel void compose(device const uchar4 *base [[buffer(0)]],
+                    device const uchar4 *top [[buffer(1)]],
+                    device uchar4 *out [[buffer(2)]],
+                    constant Params &p [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= p.count) return;
+    uint4 b = uint4(base[i]);
+    uint4 t = uint4(top[i]);
+    if (p.mode == 0u) {
+        out[i] = uchar4((b * (p.denominator - p.amount) + t * p.amount + p.denominator / 2u) / p.denominator);
+    } else {
+        uint4 s = scale(t, p.amount);
+        out[i] = uchar4(min(s + scale(b, 255u - s.a), 255u));
+    }
+}
+"""
+
+priv const UTF8: u64 = 4
+priv const COMPLETED: u64 = 4
+
+/// One pooled shared-memory buffer and, for inputs, the frame it holds.
+@derive(Copy)
+priv struct Slot {
+    buffer: Obj
+    bytes: u64
+    size: MetalSize
+    key: Option<MetalFrameKey>
+    used: u64
+}
+
+priv struct Engine {
+    device: Obj
+    queue: Obj
+    pipeline: Obj
+    name: str
+    group: u64
+    limit: u64
+    capacity: u64
+    inputs: Vec<Slot>
+    output: Option<Slot>
+    tick: u64
+    stats: MetalStats
+}
+
+priv fn new_string(text: str) -> Obj needs { MetalSys } fails { MetalError } {
+    let bytes = std.bytes.of_str(text)
+    let made = MetalSys.string(MetalSys.alloc(MetalSys.string_class()), bytes, bytes.len(), UTF8)
+    let .Some(s) = made else { fail MetalError.CreationFailed { object: "string" } }
+    s
+}
+
+priv fn read_string(obj: Option<Obj>) -> str needs { MetalSys } {
+    let .Some(s) = obj else { return "unknown" }
+    let buffer: Vec<u8> = Vec.zeroed_u8(4096)
+    if !MetalSys.c_string(s, mut buffer, 4096, UTF8) { return "unknown" }
+    let n: u64 = 0
+    while n < 4096 && buffer[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buffer[0..n]) ?? "unknown"
+}
+
+/// Text of an `NSError **` result; the error itself is autoreleased.
+priv fn read_error(raw: u64) -> str needs { MetalSys } {
+    if raw == 0 { return "unknown" }
+    read_string(MetalSys.description(Obj { raw }))
+}
+
+priv fn open_engine(device: Option<Obj>, config: MetalConfig, source: str) -> Engine needs { MetalSys } fails { MetalError } {
+    let .Some(gpu) = device else { fail MetalError.NoDevice }
+    errdefer MetalSys.release(gpu)
+    if config.input_buffers < 2 || config.input_buffers > 64 {
+        fail MetalError.InvalidConfig { detail: "input_buffers must be 2 to 64" }
+    }
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    let pipeline = build_pipeline(gpu, source)?
+    errdefer MetalSys.release(pipeline)
+    let .Some(queue) = MetalSys.queue(gpu) else { fail MetalError.CreationFailed { object: "command queue" } }
+    let most = MetalSys.max_threads(pipeline)
+    Engine {
+        device: gpu, queue, pipeline,
+        name: read_string(MetalSys.device_name(gpu)),
+        group: if most < 64 { most } else { 64 },
+        limit: MetalSys.max_buffer(gpu),
+        capacity: config.input_buffers,
+        inputs: [], output: .None, tick: 0, stats: MetalStats {},
+    }
+}
+
+priv fn build_pipeline(gpu: Obj, source: str) -> Obj needs { MetalSys } fails { MetalError } {
+    let error: [u64; 1] = [0u64]
+    let text = new_string(source)?
+    defer MetalSys.release(text)
+    let .Some(library) = MetalSys.library(gpu, text, .None, mut error) else {
+        fail MetalError.ShaderRejected { detail: read_error(error[0]) }
+    }
+    defer MetalSys.release(library)
+    let entry = new_string("compose")?
+    defer MetalSys.release(entry)
+    let .Some(function) = MetalSys.function(library, entry) else {
+        fail MetalError.ShaderRejected { detail: "no compose function" }
+    }
+    defer MetalSys.release(function)
+    // A successful compile may still have reported warnings through `error`.
+    error[0] = 0
+    let .Some(pipeline) = MetalSys.pipeline(gpu, function, mut error) else {
+        fail MetalError.ShaderRejected { detail: read_error(error[0]) }
+    }
+    pipeline
+}
+
+priv fn engine_close(mut e: Engine) needs { MetalSys } {
+    engine_trim(mut e)
+    MetalSys.release(e.pipeline)
+    MetalSys.release(e.queue)
+    MetalSys.release(e.device)
+}
+
+priv fn engine_trim(mut e: Engine) needs { MetalSys } {
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    while e.inputs.try_pop() is .Some(slot) { free_slot(mut e.stats, slot) }
+    if e.output is .Some(slot) { free_slot(mut e.stats, slot) }
+    e.output = .None
+}
+
+priv fn free_slot(mut stats: MetalStats, slot: Slot) needs { MetalSys } {
+    MetalSys.release(slot.buffer)
+    stats.buffers_released += 1
+    stats.pooled_bytes -= slot.bytes
+}
+
+priv fn new_slot(mut e: Engine, size: MetalSize, bytes: u64) -> Slot needs { MetalSys } fails { MetalError } {
+    // Options 0: shared storage, default CPU cache mode, tracked hazards.
+    let .Some(buffer) = MetalSys.buffer(e.device, bytes, 0) else { fail MetalError.OutOfMemory { bytes } }
+    e.stats.buffers_created += 1
+    e.stats.pooled_bytes += bytes
+    Slot { buffer, bytes, size, key: .None, used: 0 }
+}
+
+/// Picks the buffer a frame should overwrite: an older generation of its source, then any
+/// same-size buffer without a key, then a fresh one, then the least recently used.
+priv fn choose_slot(mut e: Engine, size: MetalSize, bytes: u64, key: Option<MetalFrameKey>, pinned: Option<u64>) -> u64
+    needs { MetalSys } fails { MetalError } {
+    let spare: Option<u64> = .None
+    let oldest: Option<u64> = .None
+    for i in 0..e.inputs.len() {
+        if pinned == .Some(i) { continue }
+        let slot = e.inputs[i]
+        if slot.bytes == bytes {
+            if slot.key is .Some(held) {
+                if key is .Some(wanted) && held.source == wanted.source { return i }
+            } else {
+                spare = .Some(i)
+            }
+        }
+        if oldest is .Some(j) {
+            if slot.used < e.inputs[j].used { oldest = .Some(i) }
+        } else {
+            oldest = .Some(i)
+        }
+    }
+    if spare is .Some(i) { return i }
+    let .Some(victim) = oldest else {
+        e.inputs.push(new_slot(mut e, size, bytes)?)
+        return e.inputs.len() - 1
+    }
+    if e.inputs.len() < e.capacity {
+        e.inputs.push(new_slot(mut e, size, bytes)?)
+        return e.inputs.len() - 1
+    }
+    if e.inputs[victim].bytes != bytes {
+        let fresh = new_slot(mut e, size, bytes)?
+        let old = e.inputs[victim]
+        e.inputs[victim] = fresh
+        free_slot(mut e.stats, old)
+    }
+    victim
+}
+
+/// Index of an input buffer holding `frame`, uploading only when its key is not resident.
+priv fn resident(mut e: Engine, size: MetalSize, bytes: u64, frame: MetalFrame, pinned: Option<u64>) -> u64
+    needs { MetalSys } fails { MetalError } {
+    e.tick += 1
+    if frame.key is .Some(wanted) {
+        for i in 0..e.inputs.len() {
+            if e.inputs[i].key == .Some(wanted) && e.inputs[i].size == size {
+                e.inputs[i].used = e.tick
+                e.stats.upload_hits += 1
+                return i
+            }
+        }
+    }
+    let i = choose_slot(mut e, size, bytes, frame.key, pinned)?
+    // No command is in flight here: every submission is awaited under the same lock.
+    let _ = MetalSys.copy_in(MetalSys.contents(e.inputs[i].buffer), frame.pixels, bytes)
+    e.inputs[i].key = frame.key
+    e.inputs[i].size = size
+    e.inputs[i].used = e.tick
+    e.stats.uploads += 1
+    i
+}
+
+/// Takes the idle output buffer when it is large enough, otherwise allocates one.
+priv fn take_output(mut e: Engine, size: MetalSize, bytes: u64) -> Slot needs { MetalSys } fails { MetalError } {
+    if e.output is .Some(slot) {
+        e.output = .None
+        if slot.bytes >= bytes { return slot }
+        free_slot(mut e.stats, slot)
+    }
+    new_slot(mut e, size, bytes)?
+}
+
+/// Returns an output buffer after readback. At most one idle output is kept.
+priv fn keep_output(mut e: Engine, slot: Slot) needs { MetalSys } {
+    if e.output is .Some(_) { free_slot(mut e.stats, slot) } else { e.output = .Some(slot) }
+}
+
+/// Renders under the lock, then reads back without it: the output buffer belongs to this call.
+priv fn compose_locked(state: std.sync.Mutex<Engine>, size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8])
+    needs { MetalSys } fails { MetalError } {
+    let bytes = frame_bytes(size)?
+    check_layout(bytes, out.len())?
+    let rendered = state.with { mut e => try engine_render(mut e, size, base, top, blend) }
+    let slot = rendered?
+    let _ = MetalSys.copy_out(mut out, MetalSys.contents(slot.buffer), bytes)
+    state.with { mut e => keep_output(mut e, slot) }
+}
+
+priv fn check_layout(expected: u64, actual: u64) fails { MetalError } {
+    if actual != expected { fail MetalError.FrameLayout { expected, actual } }
+}
+
+/// Uploads what is not resident, runs the kernel to completion and returns the output buffer.
+priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Slot
+    needs { MetalSys } fails { MetalError } {
+    let bytes = frame_bytes(size)?
+    check_layout(bytes, base.pixels.len())?
+    check_layout(bytes, top.pixels.len())?
+    if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
+    let params = shader_params(size, blend)?
+
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    let under = resident(mut e, size, bytes, base, .None)?
+    let over = resident(mut e, size, bytes, top, .Some(under))?
+    let target = take_output(mut e, size, bytes)?
+    errdefer keep_output(mut e, target)
+
+    let .Some(commands) = MetalSys.commands(e.queue) else { fail MetalError.CreationFailed { object: "command buffer" } }
+    let .Some(encoder) = MetalSys.encoder(commands) else { fail MetalError.CreationFailed { object: "compute encoder" } }
+    MetalSys.set_pipeline(encoder, e.pipeline)
+    MetalSys.set_buffer(encoder, e.inputs[under].buffer, 0, 0)
+    MetalSys.set_buffer(encoder, e.inputs[over].buffer, 0, 1)
+    MetalSys.set_buffer(encoder, target.buffer, 0, 2)
+    MetalSys.set_bytes(encoder, params, 16, 3)
+    let groups = (bytes / 4 + e.group - 1) / e.group
+    MetalSys.dispatch(encoder, move Extent { width: groups, height: 1, depth: 1 }, move Extent { width: e.group, height: 1, depth: 1 })
+    MetalSys.end_encoding(encoder)
+    MetalSys.commit(commands)
+    MetalSys.wait(commands)
+    let status = MetalSys.status(commands)
+    if status != COMPLETED {
+        let detail = if MetalSys.command_error(commands) is .Some(error) { read_error(error.raw) } else { "unknown" }
+        fail MetalError.CommandFailed { status, detail }
+    }
+    e.stats.composites += 1
+    e.stats.last_gpu_ns = ((MetalSys.gpu_end(commands) - MetalSys.gpu_start(commands)) * 1.0e9).to_u64()
+    target
+}

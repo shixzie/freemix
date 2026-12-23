@@ -1,0 +1,184 @@
+namespace freemix.process
+
+pub const PROC_MAX_CHILDREN: u64 = 64
+pub const PROC_MAX_ARGS: u64 = 1024
+pub const PROC_MAX_ARG_BYTES: u64 = 131_072
+pub const PROC_MAX_STDERR: u64 = 1_048_576
+/// The longest one `wait` may block its caller.
+pub const PROC_MAX_WAIT_MS: u64 = 1000
+
+@derive(Eq, Show)
+pub enum ProcError {
+    /// This operating system has no POSIX process backend.
+    Unsupported
+    InvalidSpec { detail: str }
+    TooManyChildren
+    /// `posix_spawnp` or its setup failed; `code` is the errno (ENOENT when the program is missing).
+    SpawnFailed { program: str, code: i32 }
+    Io { operation: str, code: i32 }
+    UnknownChild { id: u64 }
+    /// The port was not requested, or it carries data the other way.
+    WrongPort
+    StillRunning { id: u64 }
+}
+
+/// What descriptor 3 (`pipe:3` to FFmpeg) carries: nothing, data to the child, or data from it.
+@derive(Copy, Eq, Show)
+pub enum ExtraPipe { Off, ToChild, FromChild }
+
+/// The caller's data ports. Stderr is drained internally and read with `stderr`.
+@derive(Copy, Eq, Show)
+pub enum ProcPort { Stdin, Stdout, Extra }
+
+/// `program` is a path or a `PATH` name and `args` follow it verbatim; no shell is involved.
+/// An unrequested stdin or stdout is `/dev/null`.
+@derive(Eq, Show)
+pub struct ProcSpec {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: Option<str> = .None
+    /// The complete `KEY=VALUE` environment, or None to inherit this process's.
+    pub env: Option<Vec<str>> = .None
+    pub stdin: bool = false
+    pub stdout: bool = false
+    pub extra: ExtraPipe = .Off
+    /// How much of the end of stderr is kept, 1..=PROC_MAX_STDERR.
+    pub stderr_limit: u64 = 65_536
+}
+
+/// One nonblocking transfer. `Closed` is end of file on a read and a departed reader on a write.
+@derive(Copy, Eq, Show)
+pub enum Transfer {
+    Moved { bytes: u64 }
+    Blocked
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProcExit {
+    Code { code: u8 }
+    Signal { number: u8 }
+    /// The status was collected elsewhere, for example by a process-wide wait.
+    Unknown
+}
+
+/// Draining: inputs are closed and the child may finish. Terminating: SIGTERM was sent.
+/// Killing: SIGKILL was sent. Exited: the child is reaped.
+@derive(Copy, Eq, Show)
+pub enum ProcPhase {
+    Running
+    Draining
+    Terminating
+    Killing
+    Exited { exit: ProcExit }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProcStatus {
+    pub id: u64
+    pub pid: i32
+    pub phase: ProcPhase
+    pub stdin_open: bool
+    pub stdout_open: bool
+    pub extra_open: bool
+    pub stderr_bytes: u64
+}
+
+/// The newest stderr bytes, and how many older ones were discarded.
+@derive(Eq, Show)
+pub struct StderrTail {
+    pub bytes: Vec<u8>
+    pub dropped: u64
+}
+
+/// How long each shutdown stage lasts before the next: end of input, then SIGTERM, then SIGKILL.
+@derive(Copy, Eq, Show)
+pub struct StopPolicy {
+    pub drain_ms: u64 = 5000
+    pub terminate_ms: u64 = 2000
+}
+
+/// Which ports `wait` found usable. End of file and errors count as ready.
+@derive(Copy, Eq, Show)
+pub struct ProcReady {
+    pub stdin: bool = false
+    pub stdout: bool = false
+    pub extra: bool = false
+    pub stderr: bool = false
+}
+
+/// Nonblocking child processes. Only `wait` and `abort` may block, each for a bounded time.
+///
+/// Call `poll_once` for each child on every tick: it drains stderr, advances a requested stop and
+/// reaps the child. Keep reading stdout while stopping, or close it, since a child blocked on a
+/// full pipe cannot finish. After `Exited`, read stdout to `Closed`, then `release`.
+pub service Processes {
+    fn start(spec: ProcSpec) -> u64 fails { ProcError }
+    /// Writes the prefix of `bytes` the pipe accepts now. Resume from the returned count.
+    fn write(id: u64, port: ProcPort, bytes: [u8]) -> Transfer fails { ProcError }
+    /// Fills the prefix of `into` that is available now.
+    fn read(id: u64, port: ProcPort, mut into: [u8]) -> Transfer fails { ProcError }
+    /// Closes one port; closing stdin is the child's end of input. Repeating it is harmless.
+    fn close(id: u64, port: ProcPort) fails { ProcError }
+    fn poll_once(id: u64) -> ProcStatus fails { ProcError }
+    /// Sleeps until an open port or stderr is ready, for at most `timeout_ms`.
+    /// `writes` includes input ports, which are ready whenever their pipe has room.
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError }
+    fn stderr(id: u64) -> StderrTail fails { ProcError }
+    /// Closes the inputs and starts the stop deadlines, which `poll_once` enforces.
+    /// A repeated call has no effect.
+    fn stop(id: u64, policy: StopPolicy) fails { ProcError }
+    /// Forgets an exited child and closes what is left open.
+    fn release(id: u64) fails { ProcError }
+    /// Kills the child's process group, reaps it (waiting at most two seconds) and forgets it.
+    /// Fails `StillRunning` and keeps the child if the system has not ended it by then.
+    fn abort(id: u64) fails { ProcError }
+}
+
+/// The typed refusal for hosts with no process backend.
+pub layer Processes.Unavailable: Processes {
+    fn start(spec: ProcSpec) -> u64 fails { ProcError } { fail ProcError.Unsupported }
+    fn write(id: u64, port: ProcPort, bytes: [u8]) -> Transfer fails { ProcError } { fail ProcError.Unsupported }
+    fn read(id: u64, port: ProcPort, mut into: [u8]) -> Transfer fails { ProcError } { fail ProcError.Unsupported }
+    fn close(id: u64, port: ProcPort) fails { ProcError } { fail ProcError.Unsupported }
+    fn poll_once(id: u64) -> ProcStatus fails { ProcError } { fail ProcError.Unsupported }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError } { fail ProcError.Unsupported }
+    fn stderr(id: u64) -> StderrTail fails { ProcError } { fail ProcError.Unsupported }
+    fn stop(id: u64, policy: StopPolicy) fails { ProcError } { fail ProcError.Unsupported }
+    fn release(id: u64) fails { ProcError } { fail ProcError.Unsupported }
+    fn abort(id: u64) fails { ProcError } { fail ProcError.Unsupported }
+}
+
+priv fn check_text(s: str, what: str) fails { ProcError } {
+    for b in std.bytes.of_str(s) {
+        if b == 0 { fail ProcError.InvalidSpec { detail: "${what} contains NUL" } }
+    }
+}
+
+/// Refuses a spec that C strings cannot carry or that exceeds the package's bounds.
+pub fn check_spec(spec: ProcSpec) fails { ProcError } {
+    if spec.program.len() == 0 { fail ProcError.InvalidSpec { detail: "program is empty" } }
+    check_text(spec.program, "program")?
+    if spec.args.len() > PROC_MAX_ARGS { fail ProcError.InvalidSpec { detail: "too many arguments" } }
+    let total = spec.program.len()
+    for a in spec.args {
+        check_text(a, "argument")?
+        total += a.len()
+    }
+    if total > PROC_MAX_ARG_BYTES { fail ProcError.InvalidSpec { detail: "arguments are too long" } }
+    if spec.cwd is .Some(dir) {
+        if dir.len() == 0 { fail ProcError.InvalidSpec { detail: "cwd is empty" } }
+        check_text(dir, "cwd")?
+    }
+    if spec.env is .Some(env) {
+        for e in env {
+            check_text(e, "environment")?
+            if (std.text.find(e, "=") ?? 0) == 0 {
+                fail ProcError.InvalidSpec { detail: "environment entry is not KEY=VALUE" }
+            }
+        }
+    }
+    if spec.stderr_limit == 0 || spec.stderr_limit > PROC_MAX_STDERR {
+        fail ProcError.InvalidSpec { detail: "stderr_limit is out of range" }
+    }
+}

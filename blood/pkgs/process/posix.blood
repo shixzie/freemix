@@ -1,0 +1,579 @@
+namespace freemix.process
+
+/// Lifted child descriptors start here, clear of every number the child's dup2 actions target.
+priv const LIFT_MIN: i32 = 10
+priv const DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+/// Darwin's POSIX_SPAWN_CLOEXEC_DEFAULT: the child keeps only descriptors its actions name.
+priv const SPAWN_CLOEXEC_DEFAULT: i16 = if std.os.linux() { 0 } else { 16384 }
+priv const SIGTERM: i32 = 15
+/// Syscalls one read or write may make, so a fast peer cannot hold the caller forever.
+priv const MAX_ROUNDS: u64 = 1024
+priv const STDERR_ROUNDS: u64 = 32
+priv const ABORT_WAIT_NS: u64 = 2_000_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+priv struct Child {
+    id: u64
+    pid: i32
+    stdin: i32 = -1
+    stdout: i32 = -1
+    errors: i32 = -1
+    extra: i32 = -1
+    has_stdin: bool
+    has_stdout: bool
+    extra_kind: ExtraPipe
+    phase: ProcPhase = .Running
+    deadline: u64 = 0
+    terminate_ns: u64 = 0
+    tail: Vec<u8> = []
+    limit: u64
+    seen: u64 = 0
+}
+
+priv struct Table {
+    next: u64
+    children: Vec<Child>
+}
+
+/// Both ends of every pipe one spawn needs, `-1` where there is none.
+@derive(Copy)
+priv struct Ends {
+    in_child: i32 = -1
+    in_parent: i32 = -1
+    out_child: i32 = -1
+    out_parent: i32 = -1
+    err_child: i32 = -1
+    err_parent: i32 = -1
+    extra_child: i32 = -1
+    extra_parent: i32 = -1
+}
+
+priv fn posix() -> bool {
+    std.os.target() is .Linux || std.os.target() is .MacOs
+}
+
+priv fn shut(mut fd: i32) needs { std.os.Libc } {
+    if fd >= 0 {
+        std.sys.close_raw(fd)
+        fd = -1
+    }
+}
+
+priv fn close_child_ends(mut e: Ends) needs { std.os.Libc } {
+    shut(mut e.in_child)
+    shut(mut e.out_child)
+    shut(mut e.err_child)
+    shut(mut e.extra_child)
+}
+
+priv fn close_ends(mut e: Ends) needs { std.os.Libc } {
+    close_child_ends(mut e)
+    shut(mut e.in_parent)
+    shut(mut e.out_parent)
+    shut(mut e.err_parent)
+    shut(mut e.extra_parent)
+}
+
+/// Moves `fd` to a close-on-exec descriptor at or above LIFT_MIN, closing the original.
+priv fn lift(mut fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let moved = std.os.Libc.fcntl(fd, DUPFD_CLOEXEC, LIFT_MIN)?
+    shut(mut fd)
+    fd = moved
+}
+
+priv fn open_pipe(mut read: i32, mut write: i32, parent_reads: bool)
+    needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.linux() {
+        let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+    } else {
+        // Darwin sets the flag afterwards, so std's own spawns are held off in between.
+        let held = std.sys.WatchedSpawn.hold()
+        defer std.sys.WatchedSpawn.release(move held)
+        let _ = std.sys.ProcSys.pipe(mut pair)?
+        read = pair.read
+        write = pair.write
+        std.sys.close_on_exec(pair.read)?
+        std.sys.close_on_exec(pair.write)?
+    }
+    read = pair.read
+    write = pair.write
+    lift(mut read)?
+    lift(mut write)?
+    let mine = if parent_reads { read } else { write }
+    let flags = std.os.Libc.fcntl(mine, std.os.F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(mine, std.os.F_SETFL, flags | std.os.O_NONBLOCK)?
+}
+
+priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    if spec.stdin { open_pipe(mut e.in_child, mut e.in_parent, false)? }
+    if spec.stdout { open_pipe(mut e.out_parent, mut e.out_child, true)? }
+    open_pipe(mut e.err_parent, mut e.err_child, true)?
+    match spec.extra {
+        .Off => (),
+        .ToChild => open_pipe(mut e.extra_child, mut e.extra_parent, false)?,
+        .FromChild => open_pipe(mut e.extra_parent, mut e.extra_child, true)?,
+    }
+}
+
+priv fn checked(rc: i32) fails { std.os.Errno } {
+    if rc != 0 { fail std.os.Errno { code: rc } }
+}
+
+priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
+    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    if e.in_child >= 0 {
+        checked(std.sys.ProcSys.actions_dup(mut a, e.in_child, 0))?
+    } else {
+        checked(std.sys.ProcSys.actions_open(mut a, 0, "/dev/null", std.os.O_RDONLY, 0))?
+    }
+    if e.out_child >= 0 {
+        checked(std.sys.ProcSys.actions_dup(mut a, e.out_child, 1))?
+    } else {
+        checked(std.sys.ProcSys.actions_open(mut a, 1, "/dev/null", std.os.O_WRONLY, 0))?
+    }
+    checked(std.sys.ProcSys.actions_dup(mut a, e.err_child, 2))?
+    if e.extra_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.extra_child, 3))? }
+    if spec.cwd is .Some(dir) { checked(std.sys.ProcSys.actions_dir(mut a, dir)?)? }
+}
+
+/// The child leads its own process group with default signal dispositions and an empty mask.
+priv fn fill_attrs(mut attrs: std.sys.SpawnAttrs) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let flags = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | SPAWN_CLOEXEC_DEFAULT
+    checked(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
+    checked(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    // HUP, INT, QUIT, PIPE, ALRM and TERM: bit n - 1 for signal n.
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = 28679
+    checked(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    let mask = std.sys.SigSet { words: [0; 16] }
+    checked(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+}
+
+priv fn spawn_with(spec: ProcSpec, e: Ends, mut actions: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs) -> i32
+    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    fill_actions(spec, e, mut actions)?
+    fill_attrs(mut attrs)?
+    let argv: Vec<str> = [spec.program.clone()]
+    for a in spec.args { argv.push(a.clone()) }
+    let env: Vec<str> = if spec.env is .Some(given) { given.clone() } else { std.sys.inherited_env() }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let acts: std.sys.SpawnActions = actions
+    let set: std.sys.SpawnAttrs = attrs
+    checked(std.sys.ProcSys.spawn_attrs(mut pid, spec.program, .Some(acts), .Some(set), argv, env)?)?
+    if pid.value <= 1 { fail std.os.Errno { code: std.os.ECHILD } }
+    pid.value
+}
+
+priv fn spawn_child(spec: ProcSpec, e: Ends) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    checked(std.sys.ProcSys.actions_init(mut actions))?
+    let ready = std.sys.ProcSys.attrs_init(mut attrs)
+    if ready != 0 {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        fail std.os.Errno { code: ready }
+    }
+    let got: Result<i32, i32> = try { .Ok(spawn_with(spec, e, mut actions, mut attrs)?) } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    match got {
+        .Ok(pid) => pid,
+        .Err(code) => fail std.os.Errno { code },
+    }
+}
+
+priv fn start_child(mut t: Table, spec: ProcSpec) -> u64
+    needs { std.os.Libc, std.sys.ProcSys } fails { ProcError } {
+    if !posix() { fail ProcError.Unsupported }
+    check_spec(spec)?
+    if t.children.len() >= PROC_MAX_CHILDREN { fail ProcError.TooManyChildren }
+    // A write to a child that has gone must answer EPIPE, not end this process.
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+    let e = Ends {}
+    let got: Result<i32, i32> = try {
+        open_ends(spec, mut e)?
+        .Ok(spawn_child(spec, e)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    match got {
+        .Err(code) => {
+            close_ends(mut e)
+            fail ProcError.SpawnFailed { program: spec.program.clone(), code }
+        }
+        .Ok(pid) => {
+            close_child_ends(mut e)
+            let id = t.next
+            t.next += 1
+            t.children.push(Child {
+                id, pid, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
+                has_stdin: spec.stdin, has_stdout: spec.stdout, extra_kind: spec.extra, limit: spec.stderr_limit
+            })
+            id
+        }
+    }
+}
+
+priv fn index_of(t: Table, id: u64) -> u64 fails { ProcError } {
+    for i in 0..t.children.len() {
+        if t.children[i].id == id { return i }
+    }
+    fail ProcError.UnknownChild { id }
+}
+
+/// The descriptor behind `port`, `-1` once it is closed.
+priv fn port_fd(c: Child, port: ProcPort, writing: bool) -> i32 fails { ProcError } {
+    let valid = match port {
+        .Stdin => c.has_stdin && writing,
+        .Stdout => c.has_stdout && !writing,
+        .Extra => c.extra_kind == (if writing { ExtraPipe.ToChild } else { ExtraPipe.FromChild }),
+    }
+    if !valid { fail ProcError.WrongPort }
+    match port {
+        .Stdin => c.stdin,
+        .Stdout => c.stdout,
+        .Extra => c.extra,
+    }
+}
+
+priv fn close_port(mut c: Child, port: ProcPort) needs { std.os.Libc } {
+    match port {
+        .Stdin => shut(mut c.stdin),
+        .Stdout => shut(mut c.stdout),
+        .Extra => shut(mut c.extra),
+    }
+}
+
+priv fn close_child(mut c: Child) needs { std.os.Libc } {
+    shut(mut c.stdin)
+    shut(mut c.stdout)
+    shut(mut c.extra)
+    shut(mut c.errors)
+}
+
+priv fn write_port(mut c: Child, port: ProcPort, bytes: [u8]) -> Transfer
+    needs { std.os.Libc } fails { ProcError } {
+    let fd = port_fd(c, port, true)?
+    if fd < 0 { return .Closed }
+    let done: u64 = 0
+    let rounds: u64 = 0
+    while done < bytes.len() && rounds < MAX_ROUNDS {
+        rounds += 1
+        let got: Result<i64, i32> = try { .Ok(std.os.Libc.write(fd, bytes[done..])?) } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(n) => {
+                if n <= 0 { break }
+                done += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                close_port(mut c, port)
+                if done > 0 { break }
+                if code == std.os.EPIPE { return .Closed }
+                fail ProcError.Io { operation: "write", code }
+            }
+        }
+    }
+    if done > 0 || bytes.len() == 0 { .Moved { bytes: done } } else { .Blocked }
+}
+
+/// One read pass: the bytes moved, whether the descriptor is spent, and the errno if that was an error.
+@derive(Copy)
+priv struct ReadPass {
+    moved: u64 = 0
+    spent: bool = false
+    code: i32 = 0
+}
+
+priv fn read_fd(fd: i32, mut into: [u8]) -> ReadPass needs { std.os.Libc } {
+    let pass = ReadPass {}
+    let rounds: u64 = 0
+    while pass.moved < into.len() && rounds < MAX_ROUNDS {
+        rounds += 1
+        let got: Result<i64, i32> = try { .Ok(std.os.Libc.read(fd, mut into[pass.moved..])?) } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(n) => {
+                if n <= 0 {
+                    pass.spent = true
+                    break
+                }
+                pass.moved += n.to_u64()
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                pass.spent = true
+                pass.code = code
+                break
+            }
+        }
+    }
+    pass
+}
+
+/// Appends to the tail, compacting only once it doubles so each byte is copied a bounded number of times.
+priv fn keep_tail(mut c: Child, bytes: [u8]) {
+    c.seen += bytes.len()
+    c.tail.push_bytes(bytes)
+    if c.tail.len() > c.limit * 2 { c.tail = c.tail[c.tail.len() - c.limit..].to_vec() }
+}
+
+priv fn drain_stderr(mut c: Child) needs { std.os.Libc } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let rounds: u64 = 0
+    while c.errors >= 0 && rounds < STDERR_ROUNDS {
+        rounds += 1
+        let got: Result<i64, i32> = try { .Ok(std.os.Libc.read(c.errors, mut buf)?) } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(n) => if n > 0 { keep_tail(mut c, buf[0..n.to_u64()]) } else { shut(mut c.errors) }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                shut(mut c.errors)
+            }
+        }
+    }
+}
+
+priv fn exited(c: Child) -> bool { c.phase is .Exited { .. } }
+
+/// Signals the child's group, or the child alone if that fails. The child is unreaped here, so
+/// neither number can have been reused.
+priv fn signal_group(c: Child, sig: i32) needs { std.sys.ProcSys } {
+    if exited(c) || c.pid <= 1 { return }
+    if std.sys.ProcSys.kill(0 - c.pid, sig) != 0 { let _ = std.sys.ProcSys.kill(c.pid, sig) }
+}
+
+/// Reaps the child if it has ended. Its group is killed while the unreaped leader still pins the
+/// group's number, so a helper it left behind can neither survive nor hold a pipe open.
+priv fn try_reap(mut c: Child) needs { std.sys.ProcSys } {
+    if exited(c) { return }
+    let info = std.sys.WaitSigInfo.zero()
+    let options = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+    let rc = try { std.sys.ProcSys.waitid(std.sys.P_PID, c.pid.to_u32(), mut info, options)? } catch {
+        std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { return },
+    }
+    if rc < 0 {
+        c.phase = .Exited { exit: .Unknown }
+        return
+    }
+    if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .None { return }
+    let _ = std.sys.ProcSys.kill(0 - c.pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let pid = try { std.sys.ProcSys.wait(c.pid, mut status, std.sys.WNOHANG)? } catch {
+        std.os.Errno { code } => if code == std.os.ECHILD { -1 } else { 0 },
+    }
+    if pid == 0 { return }
+    let exit: ProcExit = if pid < 0 { .Unknown } else {
+        match std.sys.wait_exit(status.value) {
+            .Code { code } => .Code { code },
+            .Signal { number } => .Signal { number },
+            .Unknown => .Unknown,
+        }
+    }
+    c.phase = .Exited { exit }
+}
+
+priv fn close_inputs(mut c: Child) needs { std.os.Libc } {
+    shut(mut c.stdin)
+    if c.extra_kind == .ToChild { shut(mut c.extra) }
+}
+
+priv fn after_ms(now: u64, ms: u64) -> u64 {
+    // A day is past any real deadline and keeps the arithmetic far from overflow.
+    now + std.num.min<u64>(ms, 86_400_000) * NS_PER_MS
+}
+
+priv fn stop_child(mut c: Child, policy: StopPolicy) needs { std.os.Libc, std.sys.Clock } {
+    if !(c.phase is .Running) { return }
+    close_inputs(mut c)
+    c.phase = .Draining
+    c.deadline = after_ms(std.sys.Clock.now(), policy.drain_ms)
+    c.terminate_ns = after_ms(0, policy.terminate_ms)
+}
+
+priv fn poll_child(mut c: Child) -> ProcStatus needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    // Reaping first means the status that reports Exited also covers the child's last stderr.
+    try_reap(mut c)
+    drain_stderr(mut c)
+    if exited(c) {
+        close_inputs(mut c)
+    } else if c.phase is .Draining || c.phase is .Terminating {
+        let now = std.sys.Clock.now()
+        if now >= c.deadline {
+            if c.phase is .Draining {
+                signal_group(c, SIGTERM)
+                c.phase = .Terminating
+                c.deadline = now + c.terminate_ns
+            } else {
+                signal_group(c, std.sys.SIGKILL)
+                c.phase = .Killing
+            }
+        }
+    }
+    ProcStatus {
+        id: c.id, pid: c.pid, phase: c.phase, stdin_open: c.stdin >= 0, stdout_open: c.stdout >= 0,
+        extra_open: c.extra >= 0, stderr_bytes: c.seen
+    }
+}
+
+/// Kills and reaps `c` within ABORT_WAIT_NS; false when the system has not ended it by then.
+priv fn end_child(mut c: Child) -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    close_child(mut c)
+    signal_group(c, std.sys.SIGKILL)
+    let start = std.sys.Clock.now()
+    loop {
+        try_reap(mut c)
+        if exited(c) { break true }
+        if std.sys.Clock.now() - start >= ABORT_WAIT_NS { break false }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue
+    }
+}
+
+priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if !posix() { return }
+    state.with { mut t =>
+        for c in mut t.children { let _ = end_child(mut c) }
+        t.children = []
+    }
+}
+
+priv fn tail_of(c: Child) -> StderrTail {
+    let from = if c.tail.len() > c.limit { c.tail.len() - c.limit } else { 0 }
+    let bytes = c.tail[from..].to_vec()
+    let dropped = c.seen - bytes.len()
+    StderrTail { bytes, dropped }
+}
+
+/// The poll set for `c`: stdin, stdout, extra, stderr. Poll skips a descriptor of -1.
+priv fn poll_set(c: Child, writes: bool) -> std.os.PollBatch {
+    let input = c.extra_kind == .ToChild
+    let set = std.os.poll_batch(if writes { c.stdin } else { -1 }, std.os.POLLOUT)
+    set.items[1] = std.os.PollFd { fd: c.stdout, events: std.os.POLLIN, revents: 0 }
+    set.items[2] = std.os.PollFd {
+        fd: if input && !writes { -1 } else { c.extra },
+        events: if input { std.os.POLLOUT } else { std.os.POLLIN }, revents: 0
+    }
+    set.items[3] = std.os.PollFd { fd: c.errors, events: std.os.POLLIN, revents: 0 }
+    set
+}
+
+/// Children live in this layer. Leaving its scope kills and reaps whatever is still running.
+pub layer Processes.Posix: Processes needs { std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { next: 1, children: [] })
+    defer end_all(state)
+
+    fn start(spec: ProcSpec) -> u64 fails { ProcError } {
+        state.with_try { mut t => start_child(mut t, spec)? }
+    }
+
+    fn write(id: u64, port: ProcPort, bytes: [u8]) -> Transfer fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            write_port(mut t.children[i], port, bytes)?
+        }
+    }
+
+    fn read(id: u64, port: ProcPort, mut into: [u8]) -> Transfer fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        let fd = state.with_try { mut t =>
+            let i = index_of(t, id)?
+            port_fd(t.children[i], port, false)?
+        }
+        if fd < 0 { return .Closed }
+        // `into` cannot enter the lock's block. The service is not shareable, so nothing else can
+        // close `fd` during this pass.
+        let pass = read_fd(fd, mut into)
+        if pass.spent {
+            state.with_try { mut t =>
+                let i = index_of(t, id)?
+                close_port(mut t.children[i], port)
+            }
+        }
+        if pass.moved > 0 || into.len() == 0 { return .Moved { bytes: pass.moved } }
+        if pass.code != 0 { fail ProcError.Io { operation: "read", code: pass.code } }
+        if pass.spent { .Closed } else { .Blocked }
+    }
+
+    fn close(id: u64, port: ProcPort) fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            close_port(mut t.children[i], port)
+        }
+    }
+
+    fn poll_once(id: u64) -> ProcStatus fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            poll_child(mut t.children[i])
+        }
+    }
+
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> ProcReady fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        let set = state.with_try { mut t =>
+            let i = index_of(t, id)?
+            poll_set(t.children[i], writes)
+        }
+        // The lock is not held while sleeping.
+        let ms = std.num.min<u64>(timeout_ms, PROC_MAX_WAIT_MS).to_i32()
+        let _ = try { std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(4), ms)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR { fail ProcError.Io { operation: "poll", code } }
+                return ProcReady {}
+            }
+        }
+        ProcReady {
+            stdin: set.items[0].revents != 0, stdout: set.items[1].revents != 0,
+            extra: set.items[2].revents != 0, stderr: set.items[3].revents != 0
+        }
+    }
+
+    fn stderr(id: u64) -> StderrTail fails { ProcError } {
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            tail_of(t.children[i])
+        }
+    }
+
+    fn stop(id: u64, policy: StopPolicy) fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            stop_child(mut t.children[i], policy)
+        }
+    }
+
+    fn release(id: u64) fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            if !exited(t.children[i]) { fail ProcError.StillRunning { id } }
+            close_child(mut t.children[i])
+            let _ = t.children.try_remove(i)
+        }
+    }
+
+    fn abort(id: u64) fails { ProcError } {
+        if !posix() { fail ProcError.Unsupported }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            if !end_child(mut t.children[i]) { fail ProcError.StillRunning { id } }
+            let _ = t.children.try_remove(i)
+        }
+    }
+}
