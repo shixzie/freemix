@@ -1,0 +1,68 @@
+namespace freemixd_main
+
+test "headphone driver: parse explicit local grants, never expose the path or device in status" {
+    let args = iso_args(["--native-media", "--headphone-output", HEADSET, "--headphone-ffmpeg=/opt/private/ffmpeg",
+        "--headphone-dim=on", "--headphone-source", "aux:G"])
+    let options = opt_serve(args)?
+    assert options.headphones.device == .Some(HEADSET) && options.headphones.source == .Some(.Aux { bus: 7 })
+    assert options.headphones.dim == .Some(true) && !describe_runtime_options(options).contains("private")
+    assert !describe_runtime_options(options).contains(HEADSET)
+    assert headphone_source("program")? == .Program && headphone_source("master")? == .Master
+    assert headphone_source("mix:16")? == .Mix { number: 16 }
+    assert headphone_source("output:99")? == .Output { output: freemix.types.OutputId { value: 99 } }
+    for bad in ["aux:", "aux:1", "aux:H", "mix:0", "mix:17", "output:0", "mix:01", "output:-1", "unknown"] {
+        assert (try headphone_source(bad)).is_err()
+    }
+    for flags in [
+        ["--headphone-output", HEADSET, "--headphone-ffmpeg", "/opt/private/ffmpeg"].to_vec(),
+        ["--native-media", "--headphone-source", "master"].to_vec(),
+        ["--native-media", "--headphone-output", HEADSET].to_vec(),
+        ["--native-media", "--headphone-dim=on", "--headphone-dim=off"].to_vec(),
+        ["--native-media", "--headphone-dim=maybe"].to_vec(),
+    ] {
+        let why = opt_error(iso_args(flags))
+        assert !why.is_empty() && !why.contains(HEADSET) && !why.contains("private")
+    }
+}
+
+test "headphone driver: the listener survives a mixer rebuild and a changed device cuts the simulated pipe" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let project = default_demo_project()?
+        let show = freemix.engine.from_project(project)?
+        let live = new_media()
+        prepare_headphones(mut live, project, HeadphoneGrant {}, show.frame_rate)?
+        assert live.listeners.is_empty() && headphone_status(live).is_none()
+        let o = speaker_output()?
+        let child = speaker_playing(mut o, 0)
+        install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET), dim: .Some(true) }, move o)?
+        let input = show.inputs[0].id
+        live.listeners[0].cue(show, input)?
+        let other = new_media()
+        for i in 1..=5 {
+            show.current_frame = i
+            if i == 3 { add_alias(mut show, 30, input.value) }
+            sync_headphones(mut live, project, show.frame_rate)
+            let block = freemix.live_audio.SourceBlock { input, samples: stereo_level(0.5, -0.25) }
+            advance_media(mut live, show, project, [block.clone()])
+            advance_media(mut other, show, project, [block])
+            assert live.meters.error.is_none() && other.meters.error.is_none()
+            assert live.listeners[0].is_cued(input) && live.listeners[0].block().len() == 3200
+            assert live.meters.program_peak_left == other.meters.program_peak_left
+            assert live.meters.program_peak_right == other.meters.program_peak_right
+            let .Some(report) = describe_media(live).headphones else { assert false; return }
+            assert report.state == "playing" && report.cueing && report.dimmed && !report.muted
+            assert !std.json.encode(report).contains("Headset")
+            let _ = SpeakerRoom.play(child, 1)
+            service_headphones(mut live, 25 + i * 33)
+        }
+        project.audio_monitor_output.muted = true
+        sync_headphones(mut live, project, show.frame_rate)
+        assert live.listeners[0].controls().muted
+        project.audio_monitor_output.device = .Some("coreaudio:Other")
+        sync_headphones(mut live, project, show.frame_rate)
+        assert !live.headphone_allowed && headphone_status(live) is .Some(status) && status.state == "off"
+        service_headphones(mut live, 400)
+        assert SpeakerRoom.count() == child
+        assert close_headphones(mut live) && close_headphones(mut live) && SpeakerRoom.live() == 0
+    }
+}

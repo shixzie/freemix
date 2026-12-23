@@ -19,6 +19,7 @@ pub struct MediaStatus {
     pub disk_free_bytes: Option<u64>
     pub replay: Option<freemix.live_replay.ReplayDiagnostics> = .None
     pub iso: Option<IsoReport> = .None
+    pub headphones: Option<HeadphoneOutputStatus> = .None
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -47,6 +48,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         disk_alert: disk_level(live.disk),
         disk_free_bytes: live.disk.available,
         iso: describe_iso(live.iso),
+        headphones: headphone_status(live),
     }
 }
 
@@ -139,6 +141,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     })
     let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "could not determine working directory" } }
     validate_grants(config, project)?
+    prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
     prepare_destinations(mut live, mut prepared, project, config, cwd)?
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     prepare_inputs(mut live, mut prepared, project, config)?
@@ -437,6 +440,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         now_ms: u64) -> Vec<MediaStep> {
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
+        sync_headphones(mut live, project, show.frame_rate)
         advance_media(mut live, show, project, blocks.view_of())
         PictureRenderer.advance_mixes(mut live.video, show, project, live.frames)
         if !project.multiviews.is_empty() {
@@ -465,6 +469,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             close_timed_images(mut live.images)
             let ok = live.meters.error is .None
             if !stop_helpers(mut live.cameras) { ok = false }
+            if !close_headphones(mut live) { ok = false }
             close_sting_images(mut live.sting_images, mut live.stingers, mut live.video)
             close_stingers(mut live.stingers, mut live.video)
             for feed in mut live.feeds {
@@ -475,6 +480,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         service_timed_images(mut live.images)
         service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
         poll_helpers(mut live.cameras)
+        if live.headphone_output.is_some() { service_headphones(mut live, std.sys.Clock.now() / 1_000_000) }
         if !live.feeds.is_empty() {
             freemix.live_source.Sources.poll(2)
             pump_stingers(mut live.stingers, mut live.video, live.feeds)

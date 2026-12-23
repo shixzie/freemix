@@ -47,6 +47,7 @@ pub struct DaemonRuntimeOptions {
     data_feeds: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
+    headphones: HeadphoneGrant = HeadphoneGrant {}
     pub headless: bool
     pub once: bool
     /// Bounded graceful stop after this many milliseconds (`0` = run until
@@ -84,6 +85,7 @@ priv struct Credentials {
     imports: Vec<str> = []
     data_feeds: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
+    headphones: HeadphoneGrant = HeadphoneGrant {}
 }
 
 /// An absolute path outside every `.freemix` folder. The loader checks links.
@@ -107,7 +109,7 @@ priv fn extract_extra_tokens(
         let name = raw[0..split].clone()
         at += 1
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
-            name != "--data-feeds" && !is_iso_option(name) {
+            name != "--data-feeds" && !is_iso_option(name) && !is_headphone_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -121,6 +123,10 @@ priv fn extract_extra_tokens(
             args[at - 1].clone()
         }
         if value.is_empty() { fail freemix.daemon_arguments.ArgError { message: "missing value for ${name}" } }
+        if is_headphone_option(name) {
+            headphone_option(mut secrets.headphones, name, value)?
+            continue
+        }
         if is_iso_option(name) {
             iso_option(mut secrets.iso, name, value)?
             continue
@@ -173,6 +179,9 @@ pub fn daemon_help_text() -> str {
     out.push("                                (requires --native-media). Keep it outside projects and\n")
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
     out.push(ISO_HELP)
+    out.push(HEADPHONE_OUTPUT_HELP)
+    out.push("  --headphone-source SOURCE      master (default), program, aux:A..G, mix:1..16 or output:ID\n")
+    out.push("  --headphone-dim on|off         lower this listener by 20 dB (default off)\n")
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
@@ -434,6 +443,11 @@ priv fn resolve_options_with_tokens(
             }
             check_iso_launch(secrets.iso, options.native)?
             options.iso = move secrets.iso
+            check_headphone_grant(secrets.headphones)?
+            if secrets.headphones.device.is_some() && options.native.is_none() {
+                fail freemix.daemon_arguments.ArgError { message: "--headphone-output requires --native-media" }
+            }
+            options.headphones = move secrets.headphones
             DaemonCliCommand.Serve { options }
         },
     }

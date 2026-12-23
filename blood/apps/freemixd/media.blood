@@ -47,6 +47,9 @@ pub struct MediaState {
     program: Option<MonitorFrame>
     preview: Option<MonitorFrame>
     audio: Option<freemix.live_audio.LiveAudio>
+    listeners: Vec<freemix.live_audio.Headphones> = []
+    headphone_output: Option<HeadphoneOutput> = .None
+    headphone_allowed: bool = false
     meters: AudioStatus
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
@@ -144,11 +147,11 @@ priv fn render_audio(
     let report = try {
         if !live.native { mixer.reconcile_patches(sound_patches(show, live.feeds))? }
         mixer.reconcile_outputs(project)?
-        mixer.render_with_stingers(show, sources, live.stingers.tracks)?
+        mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
     } catch {
         freemix.live_audio.RenderError.Topology => {
             mixer = mixer.rebuild_patched(project, show, sound_patches(show, live.feeds))?
-            mixer.render_with_stingers(show, sources, live.stingers.tracks)?
+            mixer.render_with_headphones(show, sources, live.stingers.tracks, mut live.listeners)?
         },
         error => fail error,
     }
@@ -186,6 +189,7 @@ priv fn render_audio(
     }
     live.meters = move status
     live.audio = .Some(move mixer)
+    deliver_headphones(mut live)
 }
 
 priv fn advance_media(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,

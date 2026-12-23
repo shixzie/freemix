@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+// What FFmpeg's `audiotoolbox` output says about the device it opened. It
+// addresses CoreAudio devices by position, which changes on hot-plug, so the
+// position alone is never trusted. At debug level the same process also logs
+// its device list, the UID it really bound and each buffer the device took.
+// The last is the device's own clock: a buffer is taken only when the one two
+// places before it has been played.
+//
+// This text is not a stable interface. If it changes, no device is ever
+// confirmed and the headphones stay silent with a fault.
+
+/// Stereo frames in one device buffer: 20 ms.
+priv const OUTPUT_PACKET: u64 = 960
+priv const OUTPUT_LOG_BYTES: u64 = 32_768
+priv const OUTPUT_LINE_BYTES: u64 = 2048
+priv const OUTPUT_MAX_DEVICES: u64 = 64
+
+/// Neither carries a device name, a UID or child output.
+@derive(Copy, Eq, Show)
+priv enum OutputFault {
+    Changed
+    Launch
+    Transport
+    Protocol
+    Timeout
+    Missing
+    Ambiguous
+    Moved
+    Device
+    Lost
+    Stalled
+    Refused
+}
+
+priv fn output_fault(fault: OutputFault) -> str {
+    match fault {
+        .Changed => "program_changed", .Launch => "launch", .Transport => "transport", .Protocol => "protocol",
+        .Timeout => "timeout", .Missing => "unplugged", .Ambiguous => "ambiguous_device", .Moved => "device_moved",
+        .Device => "device", .Lost => "lost", .Stalled => "stalled", .Refused => "not_granted",
+    }
+}
+
+/// Key and name are for the local operator only.
+@derive(Eq, Show)
+priv struct HeadphoneDevice {
+    key: str
+    name: str
+    index: u64
+}
+
+/// The key a project and a launch grant use for a CoreAudio UID. It holds no
+/// spaces, so it is a valid saved monitor device. None when it cannot fit.
+priv fn headphone_key(uid: str) -> Option<str> {
+    if uid.is_empty() || uid == "(null)" { return .None }
+    let out = "coreaudio:"
+    let hex = "0123456789ABCDEF"
+    for i in 0..uid.len() {
+        let b = uid.byte(i)
+        if b > 32 && b < 127 && b != 37 { out.push_byte(b) }
+        else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    if freemix.model.validate_audio_monitor_device(out) { .Some(out) } else { .None }
+}
+
+priv struct OutputLog {
+    /// Bytes of the child's whole log already read.
+    seen: u64 = 0
+    line: Vec<u8> = []
+    skipping: bool = false
+    devices: Vec<HeadphoneDevice> = []
+    /// The UID line has arrived; its key, if it has one.
+    bound: bool = false
+    key: Option<str> = .None
+    started: bool = false
+    failed: bool = false
+    /// Buffers the device has accepted.
+    packets: u64 = 0
+}
+
+priv fn output_line(mut log: OutputLog, text: str) {
+    let end = std.text.find(text, "] ") ?? text.len()
+    // The muxer's own context and its format context spell the name apart.
+    if end >= text.len() || !(text.starts_with("[AudioToolbox @ ") || text.starts_with("[audiotoolbox @ ")) { return }
+    let body = text[end + 2..].trim()
+    if body == "OK  : AudioQueueEnqueueBuffer" { log.packets += 1; return }
+    if body == "OK  : AudioQueueStart" { log.started = true; return }
+    if body.starts_with("Error: ") { log.failed = true; return }
+    if body.starts_with("UID:") {
+        log.bound = true
+        log.key = headphone_key(body[4..].trim())
+        return
+    }
+    if !body.starts_with("[") || log.devices.len() >= OUTPUT_MAX_DEVICES { return }
+    let close = std.text.find(body, "]") ?? body.len()
+    if close >= body.len() { return }
+    let index = std.num.parse_u64(body[1..close]) ?? 1_000_000
+    let rest = body[close + 1..].trim()
+    let parts = rest.split(", ")
+    if index >= 1_000_000 || parts.len() < 2 { return }
+    let uid = parts[parts.len() - 1].clone()
+    let .Some(key) = headphone_key(uid) else { return }
+    log.devices.push(HeadphoneDevice { key, name: rest[0..rest.len() - uid.len() - 2].trim(), index })
+}
+
+/// Take what is new at the end of the child's log. A gap would lose count of
+/// the device's clock, so it is a fault.
+priv fn read_output_log(mut log: OutputLog, tail: freemix.process.StderrTail) fails { OutputFault } {
+    let end = tail.dropped + tail.bytes.len()
+    if tail.dropped > log.seen || end < log.seen { fail OutputFault.Protocol }
+    let from = log.seen - tail.dropped
+    for i in from..tail.bytes.len() {
+        let b = tail.bytes[i]
+        if b == 10 {
+            if !log.skipping {
+                let text = std.text.from_utf8_lossy(log.line.view_of())
+                output_line(mut log, text)
+            }
+            log.line.clear()
+            log.skipping = false
+        } else if log.line.len() >= OUTPUT_LINE_BYTES { log.skipping = true }
+        else { log.line.push(b) }
+    }
+    log.seen = end
+}
+
+/// Where the granted device is now.
+priv fn output_index(log: OutputLog, key: str) -> u64 fails { OutputFault } {
+    let found: Option<u64> = .None
+    for d in log.devices {
+        if d.key != key { continue }
+        if found.is_some() { fail OutputFault.Ambiguous }
+        found = .Some(d.index)
+    }
+    let .Some(index) = found else { fail OutputFault.Missing }
+    index
+}
+
+/// No shell, network or file: raw float stereo on stdin, one device out.
+priv fn headphone_args(index: u64) -> Vec<str> {
+    ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "repeat+debug",
+        "-protocol_whitelist", "pipe", "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
+        "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+        "-af", "asetnsamples=n=${OUTPUT_PACKET}:p=0", "-c:a", "pcm_s16le",
+        "-f", "audiotoolbox", "-list_devices", "true", "-audio_device_index", "${index}", "-"].to_vec()
+}

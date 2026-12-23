@@ -1,0 +1,101 @@
+namespace freemixd_main
+
+priv fn headphone_source(text: str) -> freemix.live_audio.HeadphoneSource fails { freemix.daemon_arguments.ArgError } {
+    if text == "master" { return .Master }
+    if text == "program" { return .Program }
+    if text.starts_with("aux:") && text.len() == 5 {
+        let letter = std.text.byte(text, 4)
+        if letter >= 'A' && letter <= 'G' { return .Aux { bus: (letter - 'A').to_u64() + 1 } }
+    }
+    let parts = text.split(":")
+    if parts.len() == 2 {
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if n > 0 && parts[1] == "${n}" {
+            if parts[0] == "mix" && n <= 16 { return .Mix { number: n.to_u8() } }
+            if parts[0] == "output" { return .Output { output: freemix.types.OutputId { value: n } } }
+        }
+    }
+    fail freemix.daemon_arguments.ArgError { message: "expected master, program, aux:A..G, mix:1..16 or output:ID" }
+}
+
+// Index zero is the local device. Its controls and gain ramps outlive every
+// rebuild of the strip graph. Without a launch grant even the buffer is absent.
+priv fn install_headphones(mut live: MediaState, project: freemix.model.Project, grant: HeadphoneGrant, move out: HeadphoneOutput)
+    fails { MediaError } {
+    let settings = freemix.live_audio.HeadphoneControls { source: grant.source ?? .Master, dimmed: grant.dim ?? false }
+    let listener = freemix.live_audio.Headphones.new(settings.from_project(project)) catch {
+        _ => fail MediaError { message: "invalid headphone controls" }
+    }
+    live.headphone_allowed = headphones_granted(out, project)
+    live.listeners = [move listener]
+    live.headphone_output = .Some(move out)
+}
+
+priv fn prepare_headphones(mut live: MediaState, project: freemix.model.Project, grant: HeadphoneGrant,
+    rate: freemix.types.FrameRate) needs { std.sys.Fs } fails { MediaError } {
+    if open_headphones(grant, rate)? is .Some(out) { install_headphones(mut live, project, grant, move out)? }
+}
+
+priv fn sync_headphones(mut live: MediaState, project: freemix.model.Project, rate: freemix.types.FrameRate)
+    needs { freemix.process.Processes } {
+    let .Some(out) = live.headphone_output.take() else { return }
+    let allowed = headphones_granted(out, project) && !live.listeners.is_empty()
+    if allowed && out.rate != rate {
+        // Discard all audio for the old timebase. Keep the exact executable
+        // identity and any revocation, even if the new rate cannot be played.
+        close_output(mut out)
+        out.stage = .Off
+        match (try output_queue(rate)) {
+            .Ok(config) => {
+                out.rate = rate
+                out.config = config
+            },
+            .Err(_) => allowed = false,
+        }
+    }
+    if allowed {
+        let next = live.listeners[0].controls().from_project(project)
+        if (try live.listeners[0].set(next)).is_err() { allowed = false }
+    }
+    if !allowed {
+        close_output(mut out)
+        out.stage = .Off
+        out.fault = .Some(.Refused)
+    }
+    live.headphone_allowed = allowed
+    live.headphone_output = .Some(move out)
+}
+
+priv fn deliver_headphones(mut live: MediaState) {
+    if !live.headphone_allowed || live.listeners.is_empty() { return }
+    if live.headphone_output.take() is .Some(out) {
+        push_headphones(mut out, live.listeners[0].block())
+        live.headphone_output = .Some(move out)
+    }
+}
+
+priv fn service_headphones(mut live: MediaState, now_ms: u64) needs { std.sys.Fs, freemix.process.Processes } {
+    if live.headphone_output.take() is .Some(out) {
+        pump_headphones(mut out, live.headphone_allowed, now_ms)
+        live.headphone_output = .Some(move out)
+    }
+}
+
+priv fn close_headphones(mut live: MediaState) -> bool needs { freemix.process.Processes } {
+    live.headphone_allowed = false
+    live.listeners.clear()
+    if live.headphone_output.take() is .Some(out) { return stop_headphones(mut out) }
+    true
+}
+
+priv fn headphone_status(live: MediaState) -> Option<HeadphoneOutputStatus> {
+    let .Some(out) = live.headphone_output else { return .None }
+    let report = describe_headphones(out)
+    if !live.listeners.is_empty() {
+        report.available = live.headphone_allowed && live.meters.error.is_none() && live.listeners[0].available()
+        report.cueing = report.available && live.listeners[0].cueing()
+        report.dimmed = live.listeners[0].controls().dimmed
+        report.muted = live.listeners[0].controls().muted
+    }
+    .Some(move report)
+}

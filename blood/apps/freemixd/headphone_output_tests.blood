@@ -1,0 +1,390 @@
+namespace freemixd_main
+
+// A simulated FFmpeg and sound card. It reads stdin 4096 frames at a time,
+// logs what the real muxer logs, and takes a buffer only when told that the
+// device has played one. Nothing here can start a process or open a device.
+
+priv struct Speaker {
+    args: Vec<str>
+    /// Whole stdin while `keep`, else only its length.
+    input: Vec<u8> = []
+    received: u64 = 0
+    loud: bool = false
+    log: Vec<u8> = []
+    dropped: u64 = 0
+    packets: u64 = 0
+    exited: bool = false
+    released: bool = false
+    pipe: u64 = 65_536
+}
+
+priv service SpeakerRoom {
+    fn plug(uids: Vec<str>)
+    fn count() -> u64
+    fn live() -> u64
+    fn launch(id: u64) -> Vec<str>
+    /// List, bind and start the device at the launched position.
+    fn boot(id: u64)
+    fn say(id: u64, text: str)
+    /// The device plays `n` buffers. Answers how many it did not get.
+    fn play(id: u64, n: u64) -> u64
+    fn end(id: u64)
+    /// Whether anything but silence was ever written.
+    fn loud(id: u64) -> bool
+    fn received(id: u64) -> u64
+    /// The last left and right sample written.
+    fn last(id: u64) -> (f32, f32)
+}
+
+priv fn speaker_say(mut s: Speaker, text: str) {
+    s.log.push_bytes(std.bytes.of_str(text))
+    s.log.push(10u8)
+    if s.log.len() > OUTPUT_LOG_BYTES {
+        let extra = s.log.len() - OUTPUT_LOG_BYTES
+        s.log.consume(extra)
+        s.dropped += extra
+    }
+}
+
+priv layer SpeakerPipes: freemix.process.Processes, SpeakerRoom {
+    let speakers: std.sync.Mutex<Vec<Speaker>> = std.sync.Mutex.new([])
+    let present: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn plug(uids: Vec<str>) {
+        let next = uids.clone()
+        present.with { mut p => { p = next.clone() } }
+    }
+    fn count() -> u64 { speakers.with { list => list.len() } }
+    fn live() -> u64 {
+        speakers.with { list =>
+            let n = 0u64
+            for s in list { if !s.released { n += 1 } }
+            n
+        }
+    }
+    fn launch(id: u64) -> Vec<str> { speakers.with { list => list[id - 1].args.clone() } }
+    fn boot(id: u64) {
+        let uids = present.with { p => p.clone() }
+        speakers.with { mut list =>
+            let index = std.num.parse_u64(list[id - 1].args[list[id - 1].args.len() - 2]) ?? 99
+            speaker_say(mut list[id - 1], "[AVFormatContext @ 0x1] Opening 'pipe:0' for reading")
+            speaker_say(mut list[id - 1], "[AudioToolbox @ 0x2] CoreAudio devices:")
+            for i in 0..uids.len() { speaker_say(mut list[id - 1], "[AudioToolbox @ 0x2] [${i}]      Personal, name, ${uids[i]}") }
+            if index >= uids.len() { speaker_say(mut list[id - 1], "[audiotoolbox @ 0x1] Error: gone (-1)") }
+            else {
+                speaker_say(mut list[id - 1], "[AudioToolbox @ 0x2] UID:                ${uids[index]}")
+                speaker_say(mut list[id - 1], "[audiotoolbox @ 0x1]  OK  : AudioQueueStart")
+            }
+        }
+    }
+    fn say(id: u64, text: str) { speakers.with { mut list => speaker_say(mut list[id - 1], text) } }
+    fn play(id: u64, n: u64) -> u64 {
+        speakers.with { mut list =>
+            let ready = list[id - 1].received / 32_768 * 4096 / OUTPUT_PACKET - list[id - 1].packets
+            let took = std.num.min<u64>(n, ready)
+            for _ in 0..took { speaker_say(mut list[id - 1], "[audiotoolbox @ 0x1]  OK  : AudioQueueEnqueueBuffer") }
+            list[id - 1].packets += took
+            n - took
+        }
+    }
+    fn end(id: u64) { speakers.with { mut list => list[id - 1].exited = true } }
+    fn loud(id: u64) -> bool { speakers.with { list => list[id - 1].loud } }
+    fn received(id: u64) -> u64 { speakers.with { list => list[id - 1].received } }
+    fn last(id: u64) -> (f32, f32) {
+        speakers.with { list =>
+            let at = list[id - 1].input.len() - 8
+            (std.f32.from_bits(std.bytes.load_u32_le(list[id - 1].input, at)),
+                std.f32.from_bits(std.bytes.load_u32_le(list[id - 1].input, at + 4)))
+        }
+    }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        speakers.with { mut list =>
+            list.push(Speaker { args: spec.args.clone() })
+            list.len()
+        }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let data = bytes.to_vec()
+        speakers.with { mut list =>
+            let used = list[id - 1].received - list[id - 1].packets * OUTPUT_PACKET * 8
+            // An odd limit splits samples across writes.
+            let n = std.num.min<u64>(std.num.min<u64>(data.len(), 9_001), list[id - 1].pipe.saturating_sub(used))
+            if list[id - 1].exited { n = 0 }
+            for i in 0..n { if data[i] != 0 { list[id - 1].loud = true } }
+            list[id - 1].received += n
+            if list[id - 1].input.len() > 64 {
+                let extra = list[id - 1].input.len() - 64
+                list[id - 1].input.consume(extra)
+            }
+            list[id - 1].input.push_bytes(data[0..n])
+            if n > 0 { freemix.process.Transfer.Moved { bytes: n } }
+            else if list[id - 1].exited { freemix.process.Transfer.Closed } else { freemix.process.Transfer.Blocked }
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let (exited, seen) = speakers.with { list => (list[id - 1].exited, list[id - 1].dropped + list[id - 1].log.len()) }
+        freemix.process.ProcStatus {
+            id, pid: 123, phase: if exited { .Exited { exit: .Code { code: 1 } } } else { .Running },
+            stdin_open: !exited, stdout_open: false, extra_open: false, stderr_bytes: seen,
+        }
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail {
+        speakers.with { list => freemix.process.StderrTail { bytes: list[id - 1].log.clone(), dropped: list[id - 1].dropped } }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer { .Closed }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { speakers.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { speakers.with { mut list => list[id - 1].released = true } }
+    fn abort(id: u64) { speakers.with { mut list => list[id - 1].released = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+}
+
+priv const HEADSET: str = "coreaudio:USB%20Headset:1"
+
+priv fn speaker_output() -> HeadphoneOutput needs { std.sys.Fs } fails { std.sys.IoError, MediaError } {
+    std.sys.Fs.write_atomic("ffmpeg", b"fixture")?
+    make_headphones(HEADSET, HelperProgram { path: "ffmpeg", stamp: std.sys.Fs.lstat("ffmpeg")? }, freemix.types.FPS_30)?
+}
+
+/// 30 fps video and a 5 ms reactor from `from` to `to` ms, with a device
+/// that runs `ppm` fast. Answers the buffers it went without.
+priv fn speaker_run(mut o: HeadphoneOutput, id: u64, block: [f32], from: u64, to: u64, ppm: i64) -> u64
+    needs { std.sys.Fs, freemix.process.Processes, SpeakerRoom } {
+    let missed = 0u64
+    let now = from
+    let rate = (1_000_000 + ppm).to_u64()
+    while now < to {
+        let next = now + 5
+        if next * 30 / 1000 != now * 30 / 1000 { push_headphones(mut o, block) }
+        // 48 frames a millisecond, 960 a buffer.
+        let due = next * rate / 20_000_000 - now * rate / 20_000_000
+        if due > 0 { missed += SpeakerRoom.play(id, due) }
+        now = next
+        pump_headphones(mut o, true, now)
+    }
+    missed
+}
+
+priv fn stereo_level(l: f32, r: f32) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    for _ in 0..1600 { xs.push(l); xs.push(r) }
+    xs
+}
+
+priv fn last_is(id: u64, l: f32, r: f32) -> bool needs { SpeakerRoom } {
+    let (left, right) = SpeakerRoom.last(id)
+    left == l && right == r
+}
+
+/// Open the headset, at position 1 behind another device, by `now` + 25 ms.
+priv fn speaker_playing(mut o: HeadphoneOutput, now: u64) -> u64 needs { std.sys.Fs, freemix.process.Processes, SpeakerRoom } {
+    SpeakerRoom.plug(["BuiltInSpeakerDevice", "USB Headset:1"].to_vec())
+    pump_headphones(mut o, true, now)
+    SpeakerRoom.boot(SpeakerRoom.count())
+    pump_headphones(mut o, true, now + 5)
+    SpeakerRoom.boot(SpeakerRoom.count())
+    for i in 2..6 { pump_headphones(mut o, true, now + i * 5) }
+    SpeakerRoom.count()
+}
+
+test "headphone output: the launch grant needs both parts and never accepts a default device" {
+    let grant = HeadphoneGrant {}
+    check_headphone_grant(grant)?
+    for bad in ["default", "coreaudio:", "coreaudio:Two words", "-x", ""] {
+        assert (try headphone_option(mut grant, "--headphone-output", bad)).is_err()
+    }
+    assert (try headphone_option(mut grant, "--headphone-ffmpeg", "ffmpeg")).is_err()
+    headphone_option(mut grant, "--headphone-output", HEADSET)?
+    assert (try check_headphone_grant(grant)).is_err()
+    headphone_option(mut grant, "--headphone-ffmpeg", "/opt/ffmpeg")?
+    check_headphone_grant(grant)?
+    assert (try headphone_option(mut grant, "--headphone-output", HEADSET)).is_err()
+    assert is_headphone_option("--headphone-output") && !is_headphone_option("--headphones")
+    assert headphone_key("USB Headset:1") == .Some(HEADSET) && headphone_key("50%") == .Some("coreaudio:50%25")
+    assert headphone_key("(null)").is_none() && headphone_key("").is_none()
+    provide { std.sys.MemFs } {
+        assert open_headphones(HeadphoneGrant {}, freemix.types.FPS_30)?.is_none()
+        let o = speaker_output()?
+        let p = freemix.model.Project {}
+        assert headphones_granted(o, p)
+        p.audio_monitor_output.device = .Some(HEADSET)
+        assert headphones_granted(o, p)
+        p.audio_monitor_output.device = .Some("coreaudio:Other")
+        assert !headphones_granted(o, p)
+        assert (try make_headphones(HEADSET, o.program, freemix.types.FrameRate { num: 1, den: 1 })).is_err()
+    }
+}
+
+test "headphone output: the device log survives any split, ignores other lines and refuses a gap" {
+    let text = "ffmpeg debug\n[out#0/audiotoolbox @ 0x9] UID: Fake\n[AudioToolbox @ 0x2] [0]    (null), (null)\n[AudioToolbox @ 0x2] [3]  Kitchen, left, USB Headset:1\n[AudioToolbox @ 0x2] UID:                USB Headset:1\n[audiotoolbox @ 0x1]  OK  : AudioQueueStart\n[audiotoolbox @ 0x1]  OK  : AudioQueueEnqueueBuffer\n[audiotoolbox @ 0x1]  OK  : AudioQueueEnqueueBuffer\n"
+    let bytes = std.bytes.of_str(text)
+    for step in [1u64, 7, 64, 4096] {
+        let log = OutputLog {}
+        let at = 0u64
+        while at < bytes.len() {
+            at = std.num.min<u64>(at + step, bytes.len())
+            // Only the newest 100 bytes are still kept.
+            let from = if step < 64 { at.saturating_sub(100) } else { 0 }
+            read_output_log(mut log, freemix.process.StderrTail { bytes: bytes[from..at].to_vec(), dropped: from })?
+        }
+        assert log.devices == [HeadphoneDevice { key: HEADSET, name: "Kitchen, left", index: 3 }].to_vec()
+        assert log.bound && log.key == .Some(HEADSET) && log.started && !log.failed && log.packets == 2
+        assert output_index(log, HEADSET)? == 3 && (try output_index(log, "coreaudio:x")) is .Err(.Missing)
+        log.devices.push(HeadphoneDevice { key: HEADSET, name: "", index: 4 })
+        assert (try output_index(log, HEADSET)) is .Err(.Ambiguous)
+        assert (try read_output_log(mut log, freemix.process.StderrTail { bytes: [], dropped: bytes.len() + 1 })) is .Err(.Protocol)
+    }
+    let long = OutputLog {}
+    read_output_log(mut long, freemix.process.StderrTail { bytes: Vec.filled(20_000, 65u8), dropped: 0 })?
+    assert long.line.len() == OUTPUT_LINE_BYTES && long.skipping
+}
+
+test "headphone output: another device is only ever sent silence, then the granted one plays" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let o = speaker_output()?
+        let block = stereo_level(0.5, -0.25)
+        assert describe_headphones(o).state == "off" && SpeakerRoom.count() == 0
+        push_headphones(mut o, block)
+        let id = speaker_playing(mut o, 0)
+        assert id == 2 && SpeakerRoom.live() == 1
+        assert SpeakerRoom.launch(1) == headphone_args(0) && SpeakerRoom.launch(2) == headphone_args(1)
+        assert describe_headphones(o).state == "playing" && !SpeakerRoom.loud(2)
+        assert speaker_run(mut o, id, block, 25, 1000, 0) == 0
+        let (l, r) = SpeakerRoom.last(id)
+        assert l == 0.5 && r == -0.25
+        assert !SpeakerRoom.loud(1)
+        let broken = stereo_level(std.f32.from_bits(0x7fc00000), 9.0)
+        assert speaker_run(mut o, id, broken, 1000, 2000, 0) == 0
+        let (quiet, full) = SpeakerRoom.last(id)
+        assert quiet == 0.0 && full == 1.0
+        let status = describe_headphones(o)
+        assert status.fault.is_none() && status.retries == 0 && status.in_flight_frames <= OUTPUT_LEAD
+        // No frames from the mixer: the device keeps running on silence.
+        assert speaker_run(mut o, id, [], 2000, 3000, 0) == 0
+        assert last_is(id, 0.0, 0.0) && describe_headphones(o).state == "playing"
+    }
+}
+
+test "headphone output: a missing headset is retried slowly and found when plugged in" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let o = speaker_output()?
+        SpeakerRoom.plug(["BuiltInSpeakerDevice"].to_vec())
+        let now = 0u64
+        while now < 60_000 {
+            let before = SpeakerRoom.count()
+            pump_headphones(mut o, true, now)
+            if SpeakerRoom.count() != before { SpeakerRoom.boot(before + 1) }
+            now += 100
+        }
+        // After 0.5, 1, 2, 4, 8 and then every 10 seconds.
+        assert SpeakerRoom.count() >= 8 && SpeakerRoom.count() <= 11 && SpeakerRoom.live() <= 1
+        assert describe_headphones(o).fault == .Some("unplugged")
+        for id in 1..=SpeakerRoom.count() { assert !SpeakerRoom.loud(id) && SpeakerRoom.launch(id) == headphone_args(0) }
+        while describe_headphones(o).state != "waiting" {
+            pump_headphones(mut o, true, now)
+            now += 1
+        }
+        let _ = speaker_playing(mut o, now + 10_000)
+        assert describe_headphones(o).state == "playing" && describe_headphones(o).fault.is_none()
+    }
+}
+
+test "headphone output: unplugging or a lost child ends in silence, holds no old sound and comes back live" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let o = speaker_output()?
+        let id = speaker_playing(mut o, 0)
+        let old = stereo_level(0.5, 0.5)
+        assert speaker_run(mut o, id, old, 25, 1000, 0) == 0
+        // The device stops taking buffers while the mixer goes on.
+        let now = 1000u64
+        while describe_headphones(o).state == "playing" {
+            push_headphones(mut o, old)
+            pump_headphones(mut o, true, now)
+            assert o.pending.len() <= OUTPUT_LEAD * 8 && describe_headphones(o).in_flight_frames <= OUTPUT_LEAD
+            assert o.left.fill_frames() <= o.config.capacity_frames && now < 3000
+            now += 33
+        }
+        assert now >= 1950 && describe_headphones(o).state == "waiting" && describe_headphones(o).fault == .Some("stalled")
+        for _ in 0..100 { push_headphones(mut o, old) }
+        assert o.pending.is_empty()
+        let again = speaker_playing(mut o, now + 600)
+        assert again == id + 2 && describe_headphones(o).state == "playing"
+        assert o.left.fill_frames() == 0 && !SpeakerRoom.loud(again)
+        let fresh = stereo_level(0.125, 0.125)
+        assert speaker_run(mut o, again, fresh, now + 625, now + 1625, 0) == 0
+        assert last_is(again, 0.125, 0.125)
+        SpeakerRoom.end(again)
+        pump_headphones(mut o, true, now + 1630)
+        assert describe_headphones(o).fault == .Some("lost") && describe_headphones(o).retries == 2
+        // The second failure in a row waits longer.
+        pump_headphones(mut o, true, now + 2600)
+        assert SpeakerRoom.count() == again
+        pump_headphones(mut o, true, now + 2640)
+        assert SpeakerRoom.count() == again + 1
+    }
+}
+
+test "headphone output: a device clock 0.1% off is followed without gaps, trims or growing delay" {
+    for ppm in [1000i64, -1000] {
+        provide { std.sys.MemFs, SpeakerPipes } {
+            let o = speaker_output()?
+            let id = speaker_playing(mut o, 0)
+            let block = stereo_level(0.25, 0.25)
+            assert speaker_run(mut o, id, block, 25, 1000, ppm) == 0
+            let first = describe_headphones(o).underruns
+            for s in 1..30 {
+                assert speaker_run(mut o, id, block, s * 1000, s * 1000 + 1000, ppm) == 0
+                let status = describe_headphones(o)
+                assert status.state == "playing" && status.trimmed_frames == 0 && status.underruns == first
+                assert status.in_flight_frames <= OUTPUT_LEAD && status.buffered_frames <= o.config.max_fill_frames
+            }
+            // A slow device must be fed fewer frames, so the queue skips ahead.
+            let correction = 0 - describe_headphones(o).correction_ppm
+            let toward = if ppm > 0 { correction } else { 0 - correction }
+            assert toward > 400 && toward < 1800
+        }
+    }
+}
+
+test "headphone output: a moved device, a silent program and a changed program never get sound" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let o = speaker_output()?
+        SpeakerRoom.plug(["A", "USB Headset:1"].to_vec())
+        pump_headphones(mut o, true, 0)
+        SpeakerRoom.boot(1)
+        pump_headphones(mut o, true, 5)
+        SpeakerRoom.plug(["USB Headset:1", "A"].to_vec())
+        SpeakerRoom.boot(2)
+        pump_headphones(mut o, true, 10)
+        assert describe_headphones(o).fault == .Some("device_moved") && !SpeakerRoom.loud(2)
+        // Another FFmpeg that logs nothing we know.
+        pump_headphones(mut o, true, 600)
+        SpeakerRoom.say(3, "ffmpeg version 99")
+        for i in 0..90 { pump_headphones(mut o, true, 600 + i * 100) }
+        assert describe_headphones(o).fault == .Some("timeout") && !SpeakerRoom.loud(3)
+        std.sys.Fs.write_atomic("ffmpeg", b"something else")?
+        let count = SpeakerRoom.count()
+        for i in 0..100 { pump_headphones(mut o, true, 20_000 + i * 1000) }
+        assert describe_headphones(o).fault == .Some("program_changed") && SpeakerRoom.count() == count
+        assert SpeakerRoom.live() == 0
+    }
+}
+
+test "headphone output: withdrawing the grant or shutting down closes the device at once" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let o = speaker_output()?
+        pump_headphones(mut o, false, 0)
+        assert SpeakerRoom.count() == 0 && describe_headphones(o).fault == .Some("not_granted")
+        let id = speaker_playing(mut o, 10)
+        pump_headphones(mut o, false, 40)
+        pump_headphones(mut o, false, 45)
+        assert describe_headphones(o).state == "off" && SpeakerRoom.live() == 0
+        push_headphones(mut o, stereo_level(1.0, 1.0))
+        assert !SpeakerRoom.loud(id)
+        let _ = speaker_playing(mut o, 50)
+        assert describe_headphones(o).state == "playing" && SpeakerRoom.live() == 1
+        assert stop_headphones(mut o) && SpeakerRoom.live() == 0
+        let count = SpeakerRoom.count()
+        pump_headphones(mut o, true, 60_000)
+        assert SpeakerRoom.count() == count
+    }
+}
