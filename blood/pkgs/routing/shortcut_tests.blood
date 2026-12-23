@@ -1,0 +1,37 @@
+namespace freemix.routing
+
+test "shortcut control: the shared grammar covers list, edits and firing with matching roles" {
+    assert parse(["shortcut", "list"])?.role() == .Viewer
+    let add = parse(["shortcut", "add", "3", "Lower third", "key=Ctrl+k@cues", "osc=lt", "off", "do",
+        "overlay:2:selected", "title:selected:7:Now: live", "media:4:seek@90", "script:2"])?
+    assert add.role() == .Graphics
+    let .Shortcut(.Create { shortcut, spec }) = add else { assert false; return }
+    assert shortcut == 3 && spec.name == "Lower third" && !spec.enabled && spec.osc == .Some("lt")
+    assert spec.key is .Some(key) && freemix.protocol.shortcut_key_text(key) == "Ctrl+K@cues"
+    let .Actions(steps) = spec.action else { assert false; return }
+    assert steps.len() == 4 && steps[1] is .TitleText { text, .. } && text == "Now: live"
+    assert steps[2] is .Media { operation: .Seek { frame }, .. } && frame == 90
+    assert parse(["shortcut", "set", "3", "key=-", "on"])? == .Shortcut(.Update { shortcut: 3,
+        patch: freemix.protocol.ShortcutPatch { key: .Some(.Clear), enabled: .Some(true) } })
+    let run = parse(["shortcut", "run", "3", "selected:5"])?
+    assert run.role() == .Operator && run.payload() == .Some(.Shortcut { operation: .Invoke {
+        shortcut: 3, selected: .Some(freemix.protocol.WireInputId { value: 5 }) } })
+    assert parse(["shortcut", "add", "4", "Go", "do", "cue:1:go@2"])? is .Shortcut(.Create { spec, .. }) &&
+        spec.action == .Cue { list: 1, operation: .Go { cue: .Some(2) } }
+}
+
+test "shortcut control: refused grammar never repeats private words" {
+    for bad in ["add 1 SECRET do", "add 1 SECRET", "add 1 X do title:9:0:SECRET", "add 1 X do title:SECRET:1:SECRET",
+        "add 1 X do cue:1:go cut", "add 1 X do cut cut", "add 0 X do cut", "set 1", "set 1 key=SECRET+K", "set 1 on off",
+        "set 1 osc=SECRET", "remove 1 2", "run 1 selected:0", "run 1 SECRET", "add 1 X do fade:2:0", "set 1 do"] {
+        let .Err(e) = (try parse(std.text.split_whitespace("shortcut ${bad}"))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+}
+
+test "shortcut control: listing shows bindings and needs, or an honest count" {
+    let row = freemix.protocol.ShortcutEntry { id: 3, name: "Go", key: freemix.protocol.parse_shortcut_key("F9"),
+        osc: .Some("go"), needs_selection: true, run: .Actions { steps: [.Take, .TitleText] } }
+    assert shortcuts_text([row], 1) == "shortcut 3 name=\"Go\" on key=F9 osc=/freemix/user/go runs=take,title-text needs=selection\n"
+    assert shortcuts_text([], 0) == "No shortcuts\n" && shortcuts_text([], 60).contains("60 shortcuts")
+}

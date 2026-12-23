@@ -1,0 +1,16 @@
+namespace freemix.client
+
+test "shortcut control: a replica applies exact changes and refuses drift without a partial update" {
+    let s = ts_ready_session(7)?
+    let row = freemix.protocol.ShortcutEntry { id: 3, name: "Go", run: .Script { script: 1 } }
+    let empty = freemix.protocol.EditHistoryStatus.empty()
+    s.replica.apply_event(ts_event(8, .ShortcutChanged { change: .Set { row: row.clone() }, total: 1, history: empty }))?
+    let before = s.replica.snapshot.clone()
+    assert before is .Some(v) && v.shortcuts == [row] && v.shortcut_count == 1
+    for change in [freemix.protocol.ShortcutChange.Removed { shortcut: 4 }, .Fired { shortcut: 4, frame: 1 }] {
+        assert (try s.replica.apply_event(ts_event(9, .ShortcutChanged { change: change.clone(), total: 1, history: empty }))).is_err()
+        assert s.replica.snapshot == before && s.replica.revision == 8
+    }
+    s.replica.apply_event(ts_event(9, .ShortcutChanged { change: .Removed { shortcut: 3 }, total: 0, history: empty }))?
+    assert s.replica.snapshot is .Some(v) && v.shortcuts.is_empty() && v.shortcut_count == 0
+}

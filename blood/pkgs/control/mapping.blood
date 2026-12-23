@@ -293,6 +293,7 @@ pub fn command_payload_to_engine_plan(
 ) -> Result<ControlCommandPlan, ControlRefusal> {
     match payload.clone() {
         .Inputs { operation } => catalogue_plan(operation),
+        .Shortcut { operation } => shortcut_plan(operation, show, now_frame),
         .ReorderInputs { inputs } => {
             match wire_inputs(inputs.clone()) {
                 .Ok(ids) => .Ok(ControlCommandPlan {
@@ -527,6 +528,9 @@ pub fn command_payload_to_engine(
             if plan.commands.len() == 0 {
                 return .Err(ControlRefusal.invalid("payload", "empty_plan", "command translated to no engine command"))
             }
+            if payload is .Shortcut { .. } && plan.commands.len() > 1 {
+                return .Err(ControlRefusal.unsupported("shortcut", "needs_plan", "this shortcut has several steps and needs a running show"))
+            }
             .Ok(plan.commands[plan.commands.len() - 1].clone())
         }
     }
@@ -632,6 +636,9 @@ pub fn payload_required_action(
         .Inputs { .. } | .ReorderInputs { .. } | .RenameInput { .. } | .AddInput { .. } | .RemoveInput { .. } => {
             freemix.auth.Action.EditProject
         }
+        // Submission also checks what a fired shortcut would run.
+        .Shortcut { operation: .Invoke { .. } } => .FireShortcut,
+        .Shortcut { .. } => .EditProject,
         .SelectPreview { .. } => freemix.auth.Action.SelectPreview,
         .Bank { operation } => match operation.action() {
             .Edit => .EditProject, .Preview => .SelectPreview, .Cut => .Cut, .Transition => .AutoTransition,

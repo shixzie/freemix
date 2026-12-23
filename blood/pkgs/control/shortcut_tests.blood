@@ -1,0 +1,226 @@
+namespace freemix.control
+
+priv fn sc_cmd(tag: str, op: freemix.protocol.ShortcutCommand) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .Shortcut { operation: op.clone() })
+}
+
+priv fn sc_spec(name: str, key: str, steps: Vec<freemix.protocol.WireCueAction>) -> freemix.protocol.ShortcutSpec {
+    freemix.protocol.ShortcutSpec { name: name.clone(), enabled: true, osc: .None,
+        key: freemix.protocol.parse_shortcut_key(key), action: .Actions(steps.clone()) }
+}
+
+priv fn sc_issue(result: freemix.protocol.CommandResult) -> str {
+    match result { .Rejected { code, fields, .. } if !fields.is_empty() => "${code}:${fields[0].field}:${fields[0].code}",
+        .Rejected { code, .. } => code.clone(), .Accepted { .. } => "accepted" }
+}
+
+priv fn sc_take(input: freemix.protocol.WireInputTarget) -> freemix.protocol.WireCueAction {
+    .Take { input: .Some(input), effect: .Cut, duration_frames: 0 }
+}
+
+test "shortcut control: durable edits replicate, undo, replay and recover without publishing title text" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "shortcuts.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let editor = pc_caller(.Graphics)
+        let secret = freemix.protocol.WireCueAction.TitleText { input: .Selected,
+            field: freemix.protocol.WireTitleFieldId { value: 1 }, text: "SECRET" }
+        let create = sc_cmd("create", .Create { shortcut: 7, spec: sc_spec("Lower", "Ctrl+k@mixer", [secret]) })
+        for role in [freemix.protocol.Role.Viewer, .Operator, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), create, 1)?) == "forbidden"
+        }
+        let ops = [
+            create.clone(),
+            sc_cmd("two", .Create { shortcut: 2, spec: sc_spec("Two", "F2", [sc_take(.Input(pc_id(2)))]) }),
+            sc_cmd("rename", .Update { shortcut: 7, patch: freemix.protocol.ShortcutPatch { name: .Some("Third"), enabled: .Some(false) } }),
+            pc_cmd("undo", "undo", .Undo { expected_edit: 3 }),
+            pc_cmd("redo", "redo", .Redo { expected_edit: 3 }),
+            sc_cmd("gone", .Remove { shortcut: 2 }),
+            pc_cmd("undo2", "undo2", .Undo { expected_edit: 4 }),
+        ]
+        for i in 0..ops.len() {
+            let cmd = ops[i].clone()
+            cmd.expected_revision = .Some(i)
+            let receipt = control_submit_at(mut core, editor, cmd, 10 + i)?
+            assert receipt is .Accepted { revision, .. } && revision == i + 1
+            assert control_submit_at(mut core, editor, cmd, 11 + i)? == receipt
+            let batch = core.events_page(i, 1).batches[0].clone()
+            assert !freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?.contains("SECRET")
+            replica.apply_durable_batch(batch)?
+            let .Some(view) = replica.snapshot else { assert false; return }
+            let current = core.snapshot()
+            assert view.shortcuts == current.shortcuts && view.shortcut_count == current.shortcut_count
+            assert view.edit_history == current.edit_history
+        }
+        let stale = sc_cmd("stale", .Remove { shortcut: 7 })
+        stale.expected_revision = .Some(1)
+        assert control_submit_at(mut core, editor, stale, 50)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert !freemix.protocol.encode_server_line(.Snapshot(core.snapshot()))?.contains("SECRET")
+        for mutation in freemix.persistence.scan_journal(root)?.records { assert !mutation.payload.contains("SECRET") }
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().shortcuts == core.snapshot().shortcuts && restored.snapshot().shortcuts.len() == 2
+        let saved = restored.project_template.shortcuts[0].clone()
+        assert saved.name == "Third" && !saved.enabled && saved.key is .Some(k) && k.key == "K" && k.scope == .Some("audio")
+        assert saved.action is .Actions { actions } && actions[0] is .TitleText { text, .. } && text == "SECRET"
+    }
+}
+
+test "shortcut control: conflicts, unsupported actions and unknown IDs are refused before commit" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let editor = pc_caller(.Admin)
+        let first = sc_spec("First", "Ctrl+K@cues", [sc_take(.Preview)])
+        first.osc = .Some("go")
+        assert pc_accepted_revision(control_submit_at(mut core, editor, sc_cmd("a", .Create { shortcut: 1, spec: first }), 1)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor,
+            sc_cmd("b", .Create { shortcut: 2, spec: sc_spec("Second", "Ctrl+K@mixer", [sc_take(.Preview)]) }), 1)?) == 2
+        let osc = sc_spec("X", "F9", [sc_take(.Preview)])
+        osc.osc = .Some("go")
+        let off = freemix.protocol.WireCueAction.FadeToBlack { active: true, duration_frames: 5 }
+        let bad: Vec<(freemix.protocol.ShortcutCommand, str)> = [
+            (.Create { shortcut: 1, spec: sc_spec("X", "F8", [sc_take(.Preview)]) }, "conflict:shortcut:id_in_use"),
+            (.Create { shortcut: 3, spec: sc_spec("X", "Ctrl+k", [sc_take(.Preview)]) }, "conflict:key:key_in_use"),
+            (.Create { shortcut: 3, spec: osc }, "conflict:osc:osc_in_use"),
+            (.Update { shortcut: 2, patch: freemix.protocol.ShortcutPatch {
+                key: .Some(.Bind(freemix.protocol.parse_shortcut_key("Ctrl+K@cues") ?? { assert false; return })) } }, "conflict:key:key_in_use"),
+            (.Create { shortcut: 3, spec: sc_spec("X", "F8@replay", [sc_take(.Preview)]) }, "unsupported_command:key:scope_unsupported"),
+            (.Create { shortcut: 3, spec: sc_spec("X", "F8", [off]) }, "unsupported_command:action:action_unsupported"),
+            (.Update { shortcut: 9, patch: freemix.protocol.ShortcutPatch { enabled: .Some(true) } }, "not_found:shortcut:unknown_shortcut"),
+            (.Remove { shortcut: 9 }, "not_found:shortcut:unknown_shortcut"),
+            (.Invoke { shortcut: 9, selected: .None }, "not_found:shortcut:unknown_shortcut"),
+        ]
+        for i in 0..bad.len() {
+            let (op, issue) = bad[i].clone()
+            let got = sc_issue(control_submit_at(mut core, editor, sc_cmd("bad${i}", op), 2)?)
+            assert got == issue
+            assert core.revision() == 2 && core.show().shortcuts.len() == 2
+        }
+    }
+}
+
+test "shortcut control: firing binds the caller's selection and never lends the editor's rights" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let editor = pc_caller(.Graphics)
+        let operator = pc_caller(.Operator)
+        let secret = freemix.protocol.WireCueAction.TitleText { input: .Input(pc_id(1)),
+            field: freemix.protocol.WireTitleFieldId { value: 1 }, text: "SECRET" }
+        let specs = [sc_spec("Three", "F3", [sc_take(.Input(pc_id(3)))]), sc_spec("Pick", "F4", [sc_take(.Selected)]),
+            sc_spec("Text", "F5", [secret])]
+        for i in 0..specs.len() {
+            assert pc_accepted_revision(control_submit_at(mut core, editor,
+                sc_cmd("new${i}", .Create { shortcut: i + 1, spec: specs[i].clone() }), 1)?) == i + 1
+        }
+        let rows = core.snapshot().shortcuts
+        assert !rows[0].needs_edit && rows[1].needs_selection && rows[2].needs_edit
+        let fire = sc_cmd("fire", .Invoke { shortcut: 1, selected: .None })
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), fire, 2)?) == "forbidden"
+        }
+        let receipt = control_submit_at(mut core, operator, fire, 2)?
+        assert pc_accepted_revision(receipt) == 4 && core.snapshot().desired_program == pc_id(3)
+        let batch = core.events_page(3, 1).batches[0].clone()
+        assert batch.events.any { e => e.event_type == "shortcut_changed" && e.payload.contains("Fired") }
+        // The operator may fire shortcuts, but may not edit title text.
+        let text = sc_cmd("text", .Invoke { shortcut: 3, selected: .None })
+        assert sc_issue(control_submit_at(mut core, operator, text, 3)?) == "forbidden:shortcut:permission_denied"
+        let pick = sc_cmd("pick", .Invoke { shortcut: 2, selected: .None })
+        assert sc_issue(control_submit_at(mut core, operator, pick, 3)?) == "invalid_command:selected:unbound"
+        let lost = sc_cmd("lost", .Invoke { shortcut: 2, selected: .Some(pc_id(99)) })
+        assert sc_issue(control_submit_at(mut core, operator, lost, 3)?) == "not_found:selected:unknown_input"
+        let picked = sc_cmd("picked", .Invoke { shortcut: 2, selected: .Some(pc_id(2)) })
+        assert pc_accepted_revision(control_submit_at(mut core, operator, picked, 3)?) == 5
+        assert core.snapshot().desired_program == pc_id(2)
+        let off = sc_cmd("off", .Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { enabled: .Some(false) } })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, off, 4)?) == 6
+        assert sc_issue(control_submit_at(mut core, operator, sc_cmd("again", .Invoke { shortcut: 1, selected: .None }), 5)?)
+            == "conflict:shortcut:disabled"
+        // A retry of the accepted fire keeps its receipt, though it is now off.
+        assert control_submit_at(mut core, operator, fire, 6)? == receipt && core.revision() == 6
+    }
+}
+
+test "shortcut control: a full set stays within one record, and an oversized show still connects" {
+    let show = freemix.engine.ShowState.demo()
+    let steps: Vec<freemix.model.CueAction> = []
+    for _ in 0..16 { steps.push(.TitleNumber {}) }
+    for i in 1..=64 {
+        show.shortcuts.push(freemix.model.Shortcut { id: i, name: "${i} \"quoted\" and a rather long name for one shortcut button", osc: .Some("o${i}"),
+            key: .Some(freemix.model.ShortcutKey { key: "F${i}", command: true }), action: .Actions { actions: steps.clone() } })
+    }
+    let engine = pc_server().engine_identity()
+    let full = snapshot_from_show(show, 1, engine)
+    assert full.shortcuts.len() == 64 && full.shortcut_count == 64
+    let _ = freemix.protocol.encode_server_line(.Snapshot(full))?
+    let row = show.inputs[0].clone()
+    for i in 100..250 {
+        row.id = freemix.types.InputId { value: i }
+        row.name = "Input ${i}"
+        show.inputs.push(row.clone())
+    }
+    let crowded = snapshot_from_show(show, 1, engine)
+    assert crowded.shortcuts.is_empty() && crowded.shortcut_count == 64
+    let _ = freemix.protocol.encode_server_line(.Snapshot(crowded))?
+    show.shortcuts[0].action = .Actions { actions: [.Take { input: .Selected }, .AudioMute { input: .Selected }] }
+    let fire = freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut: 1, selected: .Some(pc_id(1)) } }
+    assert command_payload_to_engine_plan(fire, show, 0) is .Ok(plan) && plan.commands.len() == 2
+    assert command_payload_to_engine(fire, show, 0) is .Err(_)
+    let edit = freemix.protocol.ShortcutCommand.Update { shortcut: 1, patch: freemix.protocol.ShortcutPatch { enabled: .Some(false) } }
+    assert shortcut_admission(edit, show, pc_server(), 2) is .Some(refusal) && refusal.code == "resource_exhausted"
+    assert shortcut_admission(.Remove { shortcut: 1 }, show, pc_server(), 2).is_none()
+}
+
+priv fn sc_script(tag: str, source: str) -> freemix.protocol.CommandMessage {
+    pc_cmd(tag, tag, .SetScript { script: 1, spec: freemix.protocol.ScriptSpec { name: "Auto", source: source.clone() }, position: .None })
+}
+
+priv fn sc_fire(tag: str, shortcut: u64) -> freemix.protocol.CommandMessage {
+    sc_cmd(tag, .Invoke { shortcut, selected: .None })
+}
+
+test "shortcut control: a script shortcut needs the rights of every verb in any branch, and rows follow script edits" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(ControlConfig.demo(), pc_new_project()?)?
+        let editor = pc_caller(.Graphics)
+        let operator = pc_caller(.Operator)
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        let _ = pc_accepted_revision(control_submit_at(mut core, editor, sc_script("s1", "cut\n"), 1)?)
+        let direct = sc_spec("Direct", "F6", [])
+        direct.action = .Script { script: 1 }
+        let _ = pc_accepted_revision(control_submit_at(mut core, editor, sc_cmd("d", .Create { shortcut: 1, spec: direct }), 1)?)
+        let step = sc_spec("Step", "F7", [.RunScript { script: 1 }])
+        let _ = pc_accepted_revision(control_submit_at(mut core, editor, sc_cmd("st", .Create { shortcut: 2, spec: step }), 1)?)
+        replica.install_snapshot(core.snapshot())
+        assert control_submit_at(mut core, operator, sc_fire("plain", 1), 2)? is .Accepted { .. }
+        assert !core.snapshot().shortcuts[0].needs_edit
+
+        // The privileged verb sits in a branch that would not run.
+        let source = "if 1 == 2\ntitle_text 1, 1, \"SECRET\"\nend\n"
+        let base = core.revision()
+        assert pc_accepted_revision(control_submit_at(mut core, editor, sc_script("s2", source), 3)?) == base + 1
+        let rows = core.snapshot().shortcuts
+        assert rows[0].needs_edit && rows[1].needs_edit && !std.json.encode(rows).contains("SECRET")
+        let batch = core.events_page(base, 1).batches[0].clone()
+        batch.validate()?
+        assert batch.events.len() == 3 && batch.events[2].event_type == "shortcut_changed"
+        for id in 1..=2 {
+            assert sc_issue(control_submit_at(mut core, operator, sc_fire("no${id}", id), 4)?) == "forbidden:shortcut:permission_denied"
+            assert core.revision() == base + 1
+        }
+        assert control_submit_at(mut core, pc_caller(.Admin), sc_fire("yes", 2), 5)? is .Accepted { .. }
+        // A fire decided on an older configuration does not run.
+        let stale = sc_fire("stale", 1)
+        stale.expected_revision = .Some(base)
+        assert control_submit_at(mut core, pc_caller(.Admin), stale, 6)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        for verb in freemix.script.Verb.all() {
+            let wants: freemix.auth.Permission = match verb {
+                .Preview => .SelectPreview, .Gain | .Mute | .Unmute => .ControlAudio, .TitleText => .EditProject, _ => .Transition,
+            }
+            assert shortcut_verb_action(verb).required_permissions() == freemix.auth.PermissionSet.single(wants)
+        }
+    }
+}

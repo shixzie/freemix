@@ -710,9 +710,13 @@ pub struct SnapshotMessage {
     pub secondary_mixes: Vec<WireSecondaryMixConfig> = [],
     pub secondary_mix_states: Vec<WireSecondaryMixState> = [],
     pub stingers: Vec<StingerStatus> = [],
+    pub shortcuts: Vec<ShortcutEntry> = [],
+    /// More than the rows above when they did not fit in this record.
+    pub shortcut_count: u16 = 0,
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
+    validate_shortcut_entries(msg.shortcuts, msg.shortcut_count)?
     validate_catalogue(msg.inputs, msg.input_categories)?
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?
@@ -1055,6 +1059,7 @@ pub struct ScriptStateMessage {
 @derive(Eq, Show, std.Json)
 pub enum CommandPayload {
     Inputs { operation: InputCommand }
+    Shortcut { operation: ShortcutCommand }
     ReorderInputs { inputs: Vec<WireInputId> }
     RenameInput { input: WireInputId, name: str }
     AddInput { input: WireInputId, name: str, source: LiveInputSource }
@@ -1098,6 +1103,7 @@ pub enum CommandPayload {
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
     match payload {
         .Inputs { operation } => operation.token(),
+        .Shortcut { operation } => operation.token(),
         .ReorderInputs { .. } => "input_reorder",
         .RenameInput { .. } => "input_rename",
         .AddInput { .. } => "input_add",
@@ -1164,6 +1170,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     }
     match command.payload {
         .Inputs { operation } => operation.validate()?,
+        .Shortcut { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
         .Replay { operation } => if !operation.is_valid() {
@@ -1296,6 +1303,7 @@ pub enum CommandResult {
 pub enum EventPayload {
     InputOrderChanged { inputs: Vec<WireInputId> }
     InputLifecycleChanged { change: InputChange, history: EditHistoryStatus }
+    ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
     InputRenamed { input: WireInputId, name: str }
     InputAdded { input: WireInputId, name: str }
     InputRemoved { input: WireInputId }
@@ -1333,6 +1341,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
     match payload {
         .InputOrderChanged { .. } => "input_order_changed",
         .InputLifecycleChanged { .. } => "input_lifecycle_changed",
+        .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
         .InputAdded { .. } => "input_added",
         .InputRemoved { .. } => "input_removed",
@@ -1402,6 +1411,11 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
                 else { fail catalogue_error("input_lifecycle") }
             validate_edit_history(history, batch.cursor.revision)?
             change.validate()?
+        }
+        if kind == "shortcut_changed" {
+            let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_shortcut("event") }
+            if payload.kind() != kind { fail bad_shortcut("event") }
+            validate_shortcut_event(payload, batch.cursor.revision)?
         }
         if kind == "playlist_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_playlist() }

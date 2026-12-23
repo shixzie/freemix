@@ -1,0 +1,409 @@
+namespace freemix.control
+
+// Shortcut edits, conflict checks and firing over the engine's shortcut store.
+// The saved model and the wire name some panels differently, and each has
+// actions the other lacks. Anything that cannot be saved exactly is refused.
+
+priv fn shortcut_saved_scope(scope: str) -> Option<str> {
+    match scope {
+        "mixer" => .Some("audio"),
+        "color-window" => .Some("tool-color"),
+        "animation-window" => .Some("tool-animation"),
+        "designer-window" => .Some("tool-designer"),
+        "scopes-window" => .Some("tool-scopes"),
+        _ => if freemix.model.shortcut_scope_is_valid(scope) { .Some(scope.clone()) } else { .None },
+    }
+}
+
+priv fn shortcut_public_scope(scope: str) -> str {
+    match scope {
+        "audio" => "mixer",
+        "tool-color" => "color-window",
+        "tool-animation" => "animation-window",
+        "tool-designer" => "designer-window",
+        "tool-scopes" => "scopes-window",
+        _ => scope.clone(),
+    }
+}
+
+priv fn shortcut_saved_target(target: freemix.protocol.WireInputTarget) -> freemix.model.InputTarget {
+    match target {
+        .Input(id) => .Fixed { input: freemix.types.InputId { value: id.value } },
+        .Preview => .Preview,
+        .Program => .Program,
+        .Selected => .Selected,
+    }
+}
+
+priv fn no_shortcut_action(what: str) -> ControlRefusal {
+    ControlRefusal.unsupported("action", "action_unsupported", "a shortcut cannot run ${what} on this engine")
+}
+
+priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<freemix.model.CueAction, ControlRefusal> {
+    match action {
+        .Take { input, effect, duration_frames } => match effect {
+            .Cut => .Ok(match input { .Some(target) => .Take { input: shortcut_saved_target(target) }, .None => .Cut }),
+            .Mix(.Fade) => .Ok(.Fade { duration_frames, input: match input {
+                .Some(target) => shortcut_saved_target(target), .None => .Preview,
+            } }),
+            _ => .Err(no_shortcut_action("this transition")),
+        },
+        .OverlayOn { channel, input } => match freemix.model.OverlayChannel.check(channel.number.to_u64()) {
+            .Some(number) => .Ok(.Overlay { channel: number, input: shortcut_saved_target(input) }),
+            .None => .Err(ControlRefusal.invalid("channel", "invalid_overlay_channel", "overlay channel must be 1 through 8")),
+        },
+        .TitleText { input, field, text } =>
+            .Ok(.TitleText { input: shortcut_saved_target(input), field: field.value, text: text.clone() }),
+        .Media { input, operation } => .Ok(.Media { input: shortcut_saved_target(input), operation: match operation {
+            .Play => .Play, .Pause => .Pause, .Restart => .Restart, .Seek { frame } => .Seek { frame },
+        } }),
+        .RunScript { script } => .Ok(.Script { script }),
+        .Preview { .. } => .Err(no_shortcut_action("a Preview selection")),
+        .OverlayOff { .. } => .Err(no_shortcut_action("an overlay off")),
+        .FadeToBlack { .. } => .Err(no_shortcut_action("a fade to black")),
+        .Page { .. } => .Err(no_shortcut_action("page navigation")),
+        .Wait { .. } | .Delay { .. } => .Err(no_shortcut_action("a wait")),
+    }
+}
+
+priv fn shortcut_saved_action(action: freemix.protocol.WireShortcutAction) -> Result<freemix.model.ShortcutAction, ControlRefusal> {
+    match action {
+        .Actions(steps) => {
+            let actions: Vec<freemix.model.CueAction> = []
+            for step in steps { actions.push(shortcut_saved_step(step)?) }
+            .Ok(.Actions { actions })
+        },
+        .Cue { list, operation } => .Ok(.Cue { list, operation: match operation {
+            .Go { cue } => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset,
+        } }),
+        .Script { script } => .Ok(.Script { script }),
+    }
+}
+
+priv fn shortcut_saved_key(key: freemix.protocol.WireShortcutKey) -> Result<freemix.model.ShortcutKey, ControlRefusal> {
+    let k = key.normalized()
+    let scope: Option<str> = .None
+    if k.scope is .Some(name) {
+        scope = shortcut_saved_scope(name)
+        if scope.is_none() {
+            return .Err(ControlRefusal.unsupported("key", "scope_unsupported", "this project format cannot save that panel scope"))
+        }
+    }
+    .Ok(freemix.model.ShortcutKey { key: k.key.clone(), command: k.command, shift: k.shift, alt: k.alt, scope })
+}
+
+priv fn shortcut_public_step(action: freemix.model.CueAction) -> freemix.protocol.ShortcutStep {
+    match action {
+        .Take { .. } => .Take, .Cut => .Cut, .Fade { .. } => .Fade,
+        .TitleOn { .. } => .TitleOn, .TitleOff { .. } => .TitleOff,
+        .TitleText { .. } => .TitleText, .TitleNumber { .. } => .TitleNumber,
+        .Media { .. } => .Media, .Page { .. } => .Page, .Stream { .. } => .Stream, .Overlay { .. } => .Overlay,
+        .AudioMute { .. } => .AudioMute, .AudioGain { .. } => .AudioGain,
+        .Script { .. } => .Script, .Cue { .. } => .Cue, .Wait { .. } | .Delay { .. } => .Wait,
+    }
+}
+
+priv fn shortcut_verb_action(verb: freemix.script.Verb) -> freemix.auth.Action {
+    match verb {
+        .Preview => .SelectPreview,
+        .Cut => .Cut,
+        .Transition | .Stinger => .AutoTransition,
+        .Overlay => .TakeOverlay,
+        .OverlayOff => .OverlayOff,
+        .TitleOn => .TakeTitle,
+        .TitleOff => .TitleOffAir,
+        .TitleText => .SetTitleFields,
+        // Live scoring, and clocks, are operator controls in the protocol.
+        .TitleNumber | .TitleAdd | .Clock => .Transition,
+        .Ftb | .FtbOff => .FadeToBlack,
+        .PlaylistStart | .PlaylistStop => .PlaylistControl,
+        .Gain => .AudioGain,
+        .Mute | .Unmute => .AudioMute,
+        .RecordStart | .RecordStop => .Record,
+        .StreamStart | .StreamStop => .Stream,
+        .Play | .Pause | .Seek | .Restart
+            | .PageNext | .PagePrevious | .PageFirst | .PageLast | .PageGoto => .MediaTransport,
+    }
+}
+
+/// Which branch a script takes is not known until it runs, so firing needs
+/// the rights of every verb it holds. Source that does not parse runs nothing.
+priv fn shortcut_script_actions(show: freemix.engine.ShowState, script: u64, mut out: Vec<freemix.auth.Action>) {
+    out.push(.RunScript)
+    let .Some(i) = show.script_index(script) else { return }
+    if freemix.script.parse(show.scripts[i].source.clone()) is .Ok(program) {
+        for verb in program.verbs() { out.push(shortcut_verb_action(verb)) }
+    }
+}
+
+priv fn shortcut_runs_script(saved: freemix.model.Shortcut, id: u64) -> bool {
+    match saved.action {
+        .Script { script } => script == id,
+        .Actions { actions } => actions.any { action => action is .Script { script } && script == id },
+        .Cue { .. } => false,
+    }
+}
+
+/// A script edit can change which rights a shortcut needs. Send the rows
+/// that run it again, so sessions do not keep the old ones.
+priv fn shortcut_script_events(show: freemix.engine.ShowState, script: u64, revision: u64) -> Vec<freemix.protocol.EventPayload> {
+    let out: Vec<freemix.protocol.EventPayload> = []
+    for saved in show.shortcuts {
+        if shortcut_runs_script(saved, script) {
+            out.push(shortcut_event(show, .Set { row: public_shortcut(show, saved) }, revision))
+        }
+    }
+    out
+}
+
+/// A GO can follow on into later cues, so it needs the rights of every step
+/// in its list. The other cue operations run nothing.
+priv fn shortcut_cue_actions(show: freemix.engine.ShowState, list: u64, mut out: Vec<freemix.auth.Action>) {
+    out.push(.CueGo)
+    for row in show.cues {
+        if row.list != list { continue }
+        for cue in row.stack.cues {
+            for step in cue.steps {
+                if step is .Action(action) {
+                    out.push(match action {
+                        .Program { .. } => .Cut, .Preview { .. } => .SelectPreview,
+                        .Overlay { active, .. } => if active { .TakeOverlay } else { .OverlayOff },
+                        .AudioGain { .. } => .AudioGain, .BusMute { .. } => .AudioMute,
+                        .Transition { .. } => .AutoTransition, .CueGo { .. } | .CueBack | .CueStop => .CueGo,
+                        .Record { .. } => .Record, .Stream { .. } => .Stream, .Custom { .. } => .EditProject,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn shortcut_saved_required_actions(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> Vec<freemix.auth.Action> {
+    let out: Vec<freemix.auth.Action> = []
+    match saved.action {
+        .Actions { actions } => for action in actions {
+            match action {
+                .Take { .. } | .Cut => out.push(.Cut),
+                .Fade { .. } => out.push(.Fade),
+                .TitleOn { .. } => out.push(.TakeTitle),
+                .TitleOff { .. } => out.push(.TitleOffAir),
+                .TitleText { .. } | .TitleNumber { .. } => out.push(.SetTitleFields),
+                .Media { .. } | .Page { .. } => out.push(.MediaTransport),
+                .Stream { .. } => out.push(.Stream),
+                .Overlay { .. } => out.push(.TakeOverlay),
+                .AudioMute { .. } => out.push(.AudioMute),
+                .AudioGain { .. } => out.push(.AudioGain),
+                .Script { script } => shortcut_script_actions(show, script, mut out),
+                .Cue { list, .. } => shortcut_cue_actions(show, list, mut out),
+                .Wait { .. } | .Delay { .. } => {},
+            }
+        },
+        .Cue { list, operation: .Go { .. } } => shortcut_cue_actions(show, list, mut out),
+        .Cue { .. } => out.push(.CueGo),
+        .Script { script } => shortcut_script_actions(show, script, mut out),
+    }
+    out
+}
+
+/// What firing this shortcut would do on the caller's behalf. An unknown
+/// shortcut needs nothing here; planning refuses it.
+pub fn shortcut_required_actions(show: freemix.engine.ShowState, shortcut: u64) -> Vec<freemix.auth.Action> {
+    match show.shortcut_index(shortcut) {
+        .Some(i) => shortcut_saved_required_actions(show, show.shortcuts[i]),
+        .None => [],
+    }
+}
+
+priv fn shortcut_acts_on_selection(saved: freemix.model.Shortcut) -> bool {
+    saved.action is .Actions { actions } && (actions.any { action => action.target() == .Some(.Selected) })
+}
+
+/// The row any session may see. It has no title text, stream or script data.
+pub fn public_shortcut(show: freemix.engine.ShowState, saved: freemix.model.Shortcut) -> freemix.protocol.ShortcutEntry {
+    let needs = freemix.auth.PermissionSet.empty()
+    for action in shortcut_saved_required_actions(show, saved) { needs = needs.union(action.required_permissions()) }
+    freemix.protocol.ShortcutEntry {
+        id: saved.id, name: saved.name.clone(), enabled: saved.enabled, osc: saved.osc.clone(),
+        key: if saved.key is .Some(k) { .Some(freemix.protocol.WireShortcutKey {
+            key: k.key.clone(), command: k.command, shift: k.shift, alt: k.alt,
+            scope: if k.scope is .Some(scope) { .Some(shortcut_public_scope(scope)) } else { .None },
+        }) } else { .None },
+        run: match saved.action {
+            .Actions { actions } => .Actions { steps: actions.map { action => shortcut_public_step(action) } },
+            .Cue { list, operation } => .Cue { list, operation: match operation {
+                .Go { cue } => .Go { cue }, .Stop => .Stop, .Back => .Back, .Skip => .Skip, .Reset => .Reset,
+            } },
+            .Script { script } => .Script { script },
+        },
+        needs_selection: shortcut_acts_on_selection(saved),
+        needs_edit: needs.contains(.EditProject),
+        needs_audio: needs.contains(.ControlAudio),
+    }
+}
+
+/// The complete public list, for hosts that serve it apart from the snapshot.
+pub fn public_shortcuts(show: freemix.engine.ShowState) -> Vec<freemix.protocol.ShortcutEntry> {
+    show.shortcuts.map { saved => public_shortcut(show, saved) }
+}
+
+priv fn shortcut_event(show: freemix.engine.ShowState, change: freemix.protocol.ShortcutChange, revision: u64)
+    -> freemix.protocol.EventPayload {
+    .ShortcutChanged {
+        change: change.clone(), total: show.shortcuts.len().to_u16(), history: edit_history_from_show(show, revision),
+    }
+}
+
+/// An existing show must always admit a reconnecting session. If the rows
+/// would push the snapshot past the record limit, send only their number.
+priv fn include_shortcuts(mut snapshot: freemix.protocol.SnapshotMessage, show: freemix.engine.ShowState) {
+    if show.shortcuts.is_empty() { return }
+    snapshot.shortcut_count = show.shortcuts.len().to_u16()
+    snapshot.shortcuts = public_shortcuts(show)
+    // Input availability is added later. Leave room for its longest reason.
+    let full = snapshot.clone()
+    for row in mut full.inputs {
+        if !row.lifecycle.closed { row.lifecycle.offline = .Some("network_unavailable") }
+    }
+    if (try freemix.protocol.encode_server_line(.Snapshot(full))).is_err() { snapshot.shortcuts.clear() }
+}
+
+/// Do not let an edit be the reason the list stops fitting.
+priv fn shortcut_admission(operation: freemix.protocol.ShortcutCommand, draft: freemix.engine.ShowState,
+    server: freemix.protocol.ServerIdentity, revision: u64) -> Option<ControlRefusal> {
+    if !(operation is .Create { .. } | .Update { .. }) { return .None }
+    let snapshot = snapshot_from_show(draft, revision, server.engine_identity())
+    if snapshot.shortcuts.len() == draft.shortcuts.len() { return .None }
+    let refusal = catalogue_limit("the shortcut list exceeds the control record limit")
+    refusal.field = "shortcuts"
+    .Some(refusal)
+}
+
+priv fn shortcut_conflict(field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: "conflict", field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(.Conflict),
+    }
+}
+
+priv fn unknown_shortcut(shortcut: u64) -> ControlRefusal {
+    ControlRefusal {
+        code: "not_found", field: "shortcut", issue: "unknown_shortcut", message: "shortcut ${shortcut} does not exist",
+        retryable: false, reason: .Some(.NotFound),
+    }
+}
+
+/// The engine checks one row at a time. Uniqueness across the set is checked
+/// here, before the command reaches it.
+priv fn shortcut_edit(saved: freemix.model.Shortcut, show: freemix.engine.ShowState) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try freemix.model.validate_shortcut(saved)).is_err() {
+        return .Err(ControlRefusal.invalid("shortcut", "invalid_shortcut", "check the shortcut's name, key and actions"))
+    }
+    let row = public_shortcut(show, saved)
+    let clashes = freemix.protocol.shortcut_clashes(public_shortcuts(show), row.id, row.key, row.osc)
+    if !clashes.is_empty() {
+        let c = clashes[0]
+        let field = c.field.token()
+        return .Err(shortcut_conflict(field, "${field}_in_use", "shortcut ${c.shortcut} (${c.name}) already uses this ${field}"))
+    }
+    .Ok(ControlCommandPlan { commands: [.SetShortcut { shortcut: saved.clone() }] })
+}
+
+priv fn shortcut_bind_selection(action: freemix.model.CueAction, input: freemix.types.InputId) -> freemix.model.CueAction {
+    if action.target() != .Some(.Selected) { return action.clone() }
+    let fixed = freemix.model.InputTarget.Fixed { input }
+    match action {
+        .Take { .. } => .Take { input: fixed },
+        .Fade { duration_frames, .. } => .Fade { input: fixed, duration_frames },
+        .TitleOn { .. } => .TitleOn { input: fixed },
+        .TitleOff { .. } => .TitleOff { input: fixed },
+        .TitleText { field, text, .. } => .TitleText { input: fixed, field, text: text.clone() },
+        .TitleNumber { field, update, .. } => .TitleNumber { input: fixed, field, update },
+        .Media { operation, .. } => .Media { input: fixed, operation },
+        .Page { page, .. } => .Page { input: fixed, page },
+        .Overlay { channel, .. } => .Overlay { channel, input: fixed },
+        .AudioMute { muted, .. } => .AudioMute { input: fixed, muted },
+        .AudioGain { gain_millidb, .. } => .AudioGain { input: fixed, gain_millidb },
+        _ => action.clone(),
+    }
+}
+
+priv fn shortcut_fire_plan(shortcut: u64, selected: Option<freemix.protocol.WireInputId>, show: freemix.engine.ShowState,
+    now_frame: u64) -> Result<ControlCommandPlan, ControlRefusal> {
+    let .Some(i) = show.shortcut_index(shortcut) else { return .Err(unknown_shortcut(shortcut)) }
+    let saved = show.shortcuts[i].clone()
+    if !saved.enabled {
+        return .Err(shortcut_conflict("shortcut", "disabled", "shortcut ${shortcut} is disabled"))
+    }
+    if !shortcut_acts_on_selection(saved) {
+        return .Ok(ControlCommandPlan { commands: [.FireShortcut { shortcut, frame: now_frame }] })
+    }
+    // The engine has no console selection and would use Preview instead. Bind
+    // the caller's input here and run the same steps as one transaction.
+    let .Some(wire) = selected else {
+        return .Err(ControlRefusal.invalid("selected", "unbound", "this shortcut acts on the selected input; select one first"))
+    }
+    let input = wire_input(wire)?
+    if !show.has_input(input) {
+        return .Err(ControlRefusal {
+            code: "not_found", field: "selected", issue: "unknown_input", message: "the selected input does not exist",
+            retryable: false, reason: .Some(.NotFound),
+        })
+    }
+    let commands: Vec<freemix.engine.EngineCommand> = []
+    if saved.action is .Actions { actions } {
+        for action in actions {
+            match freemix.engine.cue_action_to_command(show, shortcut_bind_selection(action, input), now_frame) {
+                .Ok(command) => commands.push(command),
+                .Err(_) => return .Err(ControlRefusal.unsupported("action", "action_refused", "an action of this shortcut cannot run")),
+            }
+        }
+    }
+    .Ok(ControlCommandPlan { commands })
+}
+
+priv fn shortcut_plan(operation: freemix.protocol.ShortcutCommand, show: freemix.engine.ShowState, now_frame: u64)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try operation.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("shortcut", "invalid_shortcut", "check the shortcut's name, key and actions"))
+    }
+    match operation {
+        .Create { shortcut, spec } => {
+            if show.shortcut_index(shortcut).is_some() {
+                return .Err(shortcut_conflict("shortcut", "id_in_use", "shortcut ${shortcut} already exists"))
+            }
+            if show.shortcuts.len() >= freemix.protocol.MAX_SHORTCUTS {
+                let refusal = catalogue_limit("a project holds at most 64 shortcuts")
+                refusal.field = "shortcuts"
+                return .Err(refusal)
+            }
+            shortcut_edit(freemix.model.Shortcut {
+                id: shortcut, name: spec.name.clone(), enabled: spec.enabled, osc: spec.osc.clone(),
+                key: match spec.key { .Some(key) => .Some(shortcut_saved_key(key)?), .None => .None },
+                action: shortcut_saved_action(spec.action)?,
+            }, show)
+        },
+        .Update { shortcut, patch } => {
+            let .Some(i) = show.shortcut_index(shortcut) else { return .Err(unknown_shortcut(shortcut)) }
+            let saved = show.shortcuts[i].clone()
+            if patch.name is .Some(name) { saved.name = name.clone() }
+            if patch.enabled is .Some(enabled) { saved.enabled = enabled }
+            match patch.key {
+                .Some(.Bind(key)) => saved.key = .Some(shortcut_saved_key(key)?),
+                .Some(.Clear) => saved.key = .None,
+                .None => {},
+            }
+            match patch.osc {
+                .Some(.Bind(osc)) => saved.osc = .Some(osc.clone()),
+                .Some(.Clear) => saved.osc = .None,
+                .None => {},
+            }
+            if patch.action is .Some(action) { saved.action = shortcut_saved_action(action)? }
+            shortcut_edit(saved, show)
+        },
+        .Remove { shortcut } => {
+            if show.shortcut_index(shortcut).is_none() { return .Err(unknown_shortcut(shortcut)) }
+            .Ok(ControlCommandPlan { commands: [.RemoveShortcut { shortcut }] })
+        },
+        .Invoke { shortcut, selected } => shortcut_fire_plan(shortcut, selected, show, now_frame),
+    }
+}

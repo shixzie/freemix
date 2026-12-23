@@ -247,6 +247,9 @@ pub fn Replica.apply_event(
         (history != event.edit_history || (try freemix.protocol.validate_edit_history(history, received_revision)).is_err()) {
         fail ClientError.InvalidEvent { reason: "input history disagrees with the carrying revision" }
     }
+    if event.payload is .ShortcutChanged { history, .. } && history != event.edit_history {
+        fail ClientError.InvalidEvent { reason: "shortcut history disagrees with the carrying revision" }
+    }
     apply_payload(mut replica, mut snapshot, event.payload)?
     snapshot.revision = received_revision
     snapshot.edit_history = event.edit_history
@@ -262,6 +265,13 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
     match payload.clone() {
         .InputLifecycleChanged { change, history } => {
             apply_catalogue(mut replica, mut snapshot, change)?
+            snapshot.edit_history = history
+            replica.last_edit_history = .Some(history)
+        }
+        .ShortcutChanged { change, total, history } => {
+            change.apply(total, mut snapshot.shortcuts, mut snapshot.shortcut_count) catch {
+                _ => fail ClientError.InvalidEvent { reason: "shortcut change does not match this show" }
+            }
             snapshot.edit_history = history
             replica.last_edit_history = .Some(history)
         }
@@ -566,6 +576,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
 priv fn is_projection(kind: str) -> bool {
     match kind {
         "input_order_changed" | "input_renamed" | "input_added" | "input_removed" | "input_lifecycle_changed"
+        | "shortcut_changed"
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"

@@ -1,0 +1,135 @@
+namespace freemix.ui
+
+/// The project key a stroke would be saved as. Punctuation keys have no
+/// project spelling and stay available to this console's own bindings.
+pub fn project_key(stroke: KeyStroke, scope: Option<str>) -> Option<freemix.protocol.WireShortcutKey> {
+    if !freemix.protocol.shortcut_key_is_valid(stroke.key) { return .None }
+    let key = freemix.protocol.WireShortcutKey {
+        key: stroke.key.clone(), command: stroke.ctrl, shift: stroke.shift, alt: stroke.alt, scope: scope.clone(),
+    }
+    .Some(key.normalized())
+}
+
+/// What an editor should warn about before saving. A clash with another
+/// project shortcut is refused by the authority. A clash with this console's
+/// own binding is allowed, but the console's binding answers first.
+@derive(Eq, Show)
+pub struct ShortcutConflicts {
+    pub project: Vec<freemix.protocol.ShortcutClash>
+    pub console: Vec<str>
+}
+
+pub fn shortcut_conflicts(model: StudioModel, shortcut: u64, key: Option<freemix.protocol.WireShortcutKey>,
+    osc: Option<str>) -> ShortcutConflicts {
+    let console: Vec<str> = []
+    if key is .Some(k) {
+        for row in model.shortcuts.bindings {
+            if row.scope is .WhenTextEditing { continue }
+            let .Some(local) = project_key(row.chord.first, match row.scope { .Panel(p) => .Some(p.clone()), _ => .None })
+                else { continue }
+            if freemix.protocol.WireShortcutKey.clashes(local, k.normalized()) { console.push(row.label.clone()) }
+        }
+    }
+    ShortcutConflicts {
+        project: freemix.protocol.shortcut_clashes(model.project_shortcuts, shortcut, key, osc),
+        console,
+    }
+}
+
+/// Only an unambiguous selection can stand in for `selected`.
+priv fn selected_input(model: StudioModel) -> Option<freemix.protocol.WireInputId> {
+    if model.selection.ids.len() != 1 { return .None }
+    .Some(wire_input(model.selection.ids[0]))
+}
+
+/// Why this session cannot fire a shortcut now. `None` means it can try;
+/// the authority still checks every action.
+pub fn shortcut_refusal(model: StudioModel, shortcut: u64) -> Option<str> {
+    let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
+    if gate.control_refusal(.Transition) is .Some(reason) { return .Some(switching_refusal_text(reason)) }
+    let listed = model.project_shortcuts.len() == model.project_shortcut_count.to_u64()
+    for row in model.project_shortcuts {
+        if row.id != shortcut { continue }
+        if !row.enabled { return .Some("This shortcut is disabled.") }
+        if row.needs_edit && gate.control_refusal(.EditProject) is .Some(reason) { return .Some(switching_refusal_text(reason)) }
+        if row.needs_audio && gate.control_refusal(.ControlAudio) is .Some(reason) { return .Some(switching_refusal_text(reason)) }
+        if row.needs_selection && selected_input(model).is_none() {
+            return .Some("This shortcut acts on the selected input. Select one first.")
+        }
+        return .None
+    }
+    if listed { .Some("The shortcut was removed.") } else { .None }
+}
+
+/// The project shortcut a key press fires. A binding for the focused panel
+/// goes before an unscoped one. This console's own bindings go first, and a
+/// focused text field keeps plain keys to itself.
+pub fn project_shortcut_for(model: StudioModel, stroke: KeyStroke, context: ShortcutContext) -> Option<u64> {
+    if context.editing_text && !stroke.ctrl && !stroke.alt { return .None }
+    let pressed = project_key(stroke, .None)?
+    if shortcut_resolve(model.shortcuts, KeyChord { first: stroke.clone(), then: .None }, context).is_some() { return .None }
+    let general: Option<u64> = .None
+    for row in model.project_shortcuts {
+        let .Some(key) = row.key else { continue }
+        if !row.enabled || !freemix.protocol.WireShortcutKey.same_stroke(key.normalized(), pressed) { continue }
+        match key.scope {
+            .None => general = .Some(row.id),
+            .Some(scope) => if context.panel is .Some(panel) &&
+                freemix.protocol.shortcut_scope_panel(scope) == freemix.protocol.shortcut_scope_panel(panel) {
+                return .Some(row.id)
+            },
+        }
+    }
+    general
+}
+
+/// Fires at most once per press: a held key repeats but must not re-fire.
+/// `None` means the press belongs to someone else.
+pub fn press_project_shortcut(model: StudioModel, stroke: KeyStroke, context: ShortcutContext, repeated: bool) -> Option<UiStep> {
+    let shortcut = project_shortcut_for(model, stroke, context)?
+    if repeated { return .Some(studio_step_ok(model, [], [])) }
+    .Some(queue_shortcut(model, .Invoke { shortcut, selected: .None }))
+}
+
+priv fn queue_shortcut(model: StudioModel, operation: freemix.protocol.ShortcutCommand) -> UiStep {
+    if (try operation.validate()).is_err() { return studio_step_refused(model, ["Check the shortcut's name, key and actions."]) }
+    if operation is .Invoke { shortcut, selected } {
+        // An explicit selection from the caller wins over this console's.
+        let bound = model.clone()
+        if selected is .Some(id) { bound.selection = SelectionSet { ids: [input_from_wire(id)], anchor: .None } }
+        if shortcut_refusal(bound, shortcut) is .Some(reason) { return studio_step_refused(model, [reason]) }
+        return studio_project_edit(model, .Shortcut { operation: .Invoke { shortcut, selected: selected_input(bound) } })
+    }
+    let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
+    if gate.control_refusal(.EditProject) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    let shortcut = operation.shortcut()
+    let exists = model.project_shortcuts.any { row => row.id == shortcut }
+    let listed = model.project_shortcuts.len() == model.project_shortcut_count.to_u64()
+    let key: Option<freemix.protocol.WireShortcutKey> = .None
+    let osc: Option<str> = .None
+    match operation {
+        .Create { spec, .. } => {
+            if exists { return studio_step_refused(model, ["Choose an unused shortcut ID."]) }
+            if model.project_shortcut_count.to_u64() >= freemix.protocol.MAX_SHORTCUTS {
+                return studio_step_refused(model, ["This show already has 64 shortcuts."])
+            }
+            key = spec.key.clone()
+            osc = spec.osc.clone()
+        },
+        .Update { patch, .. } => {
+            if patch.key is .Some(.Bind(k)) { key = .Some(k.clone()) }
+            if patch.osc is .Some(.Bind(o)) { osc = .Some(o.clone()) }
+        },
+        _ => {},
+    }
+    if listed && !exists && !(operation is .Create { .. }) { return studio_step_refused(model, ["The shortcut was removed."]) }
+    let clashes = freemix.protocol.shortcut_clashes(model.project_shortcuts, shortcut, key, osc)
+    if !clashes.is_empty() {
+        let c = clashes[0]
+        return studio_step_refused(model, ["${c.name} already uses this ${if c.field == .Key { "key" } else { "OSC name" }}."])
+    }
+    studio_project_edit(model, .Shortcut { operation: operation.clone() })
+}

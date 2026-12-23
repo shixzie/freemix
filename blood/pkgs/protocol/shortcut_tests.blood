@@ -1,0 +1,61 @@
+namespace freemix.protocol
+
+priv fn sc_row(id: u64, key: str) -> ShortcutEntry {
+    ShortcutEntry { id, name: "Key ${id}", key: parse_shortcut_key(key), run: .Actions { steps: [.Take, .TitleText] } }
+}
+
+test "shortcut control: keys have one spelling and clash across overlapping panels only" {
+    for text in ["F9", "Ctrl+K", "Ctrl+Shift+Alt+1@cues", "MouseBack@mixer-window"] {
+        let .Some(key) = parse_shortcut_key(text) else { assert false; return }
+        assert shortcut_key_text(key) == text
+    }
+    assert parse_shortcut_key("Cmd+k") == parse_shortcut_key("Ctrl+K")
+    for bad in ["", "Ctrl+", "Ctrl+Ctrl+K", "K@", "K@attic", "K@cues@cues", "é", "Hyper+K", "+"] { assert parse_shortcut_key(bad).is_none() }
+    let rows = [sc_row(1, "Ctrl+K@cues"), sc_row(2, "F2"), sc_row(3, "Ctrl+K@mixer")]
+    rows[1].osc = .Some("go")
+    let found = shortcut_clashes(rows, 9, parse_shortcut_key("Ctrl+K@cues-window"), .Some("go"))
+    assert found.map { c => c.shortcut } == [1, 2] && found[0].field == .Key && found[1].field == .Osc
+    assert shortcut_clashes(rows, 9, parse_shortcut_key("Ctrl+K"), .None).len() == 2
+    assert shortcut_clashes(rows, 2, parse_shortcut_key("F2"), .Some("go")).is_empty()
+}
+
+test "shortcut control: commands are bounded and wire errors never repeat private title text" {
+    let spec = ShortcutSpec { name: "Lower third", enabled: true, key: .None, osc: .None,
+        action: .Actions([.TitleText { input: .Selected, field: WireTitleFieldId { value: 1 }, text: "SECRET" }]) }
+    let ok = ShortcutCommand.Create { shortcut: 1, spec: spec.clone() }
+    ok.validate()?
+    let take = WireCueAction.Take { input: .None, effect: .Cut, duration_frames: 0 }
+    let long: Vec<WireCueAction> = []
+    for _ in 0..17 { long.push(.RunScript { script: 1 }) }
+    let steps: Vec<Vec<WireCueAction>> = [[], [take.clone(), take.clone()], [.Wait { frames: 1 }], long,
+        [.TitleText { input: .Selected, field: WireTitleFieldId { value: 1 }, text: "SECRET\n" }]]
+    for list in steps {
+        let bad = spec.clone()
+        bad.action = .Actions(list.clone())
+        let .Err(e) = (try ShortcutCommand.validate(.Create { shortcut: 1, spec: bad })) else { assert false; return }
+        assert !e.to_structured().message.contains("SECRET")
+    }
+    assert (try ShortcutCommand.validate(.Create { shortcut: 0, spec })).is_err()
+    assert (try ShortcutCommand.validate(.Update { shortcut: 1, patch: ShortcutPatch {} })).is_err()
+    assert (try ShortcutCommand.validate(.Invoke { shortcut: 1, selected: .Some(WireInputId { value: 0 }) })).is_err()
+}
+
+test "shortcut control: changes keep order, reject drift whole and follow only the total of an unlisted set" {
+    let rows: Vec<ShortcutEntry> = [sc_row(4, "F4"), sc_row(2, "F2")]
+    let shown = 2u16
+    let row = sc_row(4, "F5")
+    ShortcutChange.apply(.Set { row: row.clone() }, 2, mut rows, mut shown)?
+    ShortcutChange.apply(.Set { row: sc_row(1, "F1") }, 3, mut rows, mut shown)?
+    assert rows.map { r => r.id } == [4, 2, 1] && rows[0] == row && shown == 3
+    let before = rows.clone()
+    assert (try ShortcutChange.apply(.Removed { shortcut: 9 }, 2, mut rows, mut shown)).is_err()
+    assert (try ShortcutChange.apply(.Removed { shortcut: 4 }, 1, mut rows, mut shown)).is_err()
+    assert (try ShortcutChange.apply(.Fired { shortcut: 9, frame: 1 }, 3, mut rows, mut shown)).is_err()
+    assert rows == before && shown == 3
+    let none: Vec<ShortcutEntry> = []
+    shown = 5
+    ShortcutChange.apply(.Set { row }, 6, mut none, mut shown)?
+    assert none.is_empty() && shown == 6
+    validate_shortcut_entries(none, shown)?
+    assert (try validate_shortcut_entries(before, 4)).is_err() && (try validate_shortcut_entries(none, 65)).is_err()
+}

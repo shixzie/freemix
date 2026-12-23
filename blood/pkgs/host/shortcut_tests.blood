@@ -1,0 +1,7 @@
+namespace freemix.host
+
+test "shortcut control: the HTTP bridge separates editing from firing" {
+    let fire = command_required_action(.Shortcut { operation: .Invoke { shortcut: 1, selected: .None } })
+    assert fire == .FireShortcut && fire.command_class() == .Transition
+    assert command_required_action(.Shortcut { operation: .Remove { shortcut: 1 } }) == .EditProject
+}

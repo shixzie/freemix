@@ -1,0 +1,346 @@
+namespace freemix.protocol
+
+// Project shortcuts on the running authority (RC-004). `ShortcutSpec` is what
+// an editor sends. `ShortcutEntry` is what every session sees: it names the
+// kind of each step but never the title text a step writes.
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutKeyEdit {
+    Clear
+    Bind(WireShortcutKey)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutOscEdit {
+    Clear
+    Bind(str)
+}
+
+/// Fields left out keep their saved value, so an editor can rename or rebind
+/// a shortcut whose private action text it was never sent.
+@derive(Eq, Show, std.Json)
+pub struct ShortcutPatch {
+    pub name: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub key: Option<ShortcutKeyEdit> = .None
+    pub osc: Option<ShortcutOscEdit> = .None
+    pub action: Option<WireShortcutAction> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutCommand {
+    Create { shortcut: u64, spec: ShortcutSpec }
+    Update { shortcut: u64, patch: ShortcutPatch }
+    Remove { shortcut: u64 }
+    Invoke { shortcut: u64, selected: Option<WireInputId> }
+}
+
+pub fn ShortcutCommand.token(cmd: ShortcutCommand) -> str {
+    match cmd {
+        .Create { .. } => "shortcut_create",
+        .Update { .. } => "shortcut_update",
+        .Remove { .. } => "shortcut_remove",
+        .Invoke { .. } => "shortcut_fire",
+    }
+}
+
+pub fn ShortcutCommand.shortcut(cmd: ShortcutCommand) -> u64 {
+    match cmd {
+        .Create { shortcut, .. } | .Update { shortcut, .. } | .Remove { shortcut } | .Invoke { shortcut, .. } => shortcut,
+    }
+}
+
+/// The kind of one step, without its text or settings.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ShortcutStep {
+    Take
+    Cut
+    Fade
+    TitleOn
+    TitleOff
+    TitleText
+    TitleNumber
+    Media
+    Page
+    Stream
+    Overlay
+    AudioMute
+    AudioGain
+    Script
+    Cue
+    Wait
+}
+
+pub fn ShortcutStep.token(step: ShortcutStep) -> str {
+    match step {
+        .Take => "take", .Cut => "cut", .Fade => "fade", .TitleOn => "title-on", .TitleOff => "title-off",
+        .TitleText => "title-text", .TitleNumber => "title-number", .Media => "media", .Page => "page",
+        .Stream => "stream", .Overlay => "overlay", .AudioMute => "mute", .AudioGain => "gain",
+        .Script => "script", .Cue => "cue", .Wait => "wait",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutRun {
+    Actions { steps: Vec<ShortcutStep> }
+    Cue { list: u64, operation: WireShortcutCueOperation }
+    Script { script: u64 }
+}
+
+/// One public row. The `needs` flags are in addition to the Transition
+/// permission that every fire requires; the authority checks them again.
+@derive(Eq, Show, std.Json)
+pub struct ShortcutEntry {
+    pub id: u64
+    pub name: str
+    pub enabled: bool = true
+    pub key: Option<WireShortcutKey> = .None
+    pub osc: Option<str> = .None
+    pub run: ShortcutRun
+    pub needs_selection: bool = false
+    pub needs_edit: bool = false
+    pub needs_audio: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutChange {
+    Set { row: ShortcutEntry }
+    Removed { shortcut: u64 }
+    Fired { shortcut: u64, frame: u64 }
+}
+
+/// Which binding two shortcuts share.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ShortcutClashField {
+    Key
+    Osc
+}
+
+pub fn ShortcutClashField.token(field: ShortcutClashField) -> str {
+    match field { .Key => "key", .Osc => "osc" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutClash {
+    pub shortcut: u64
+    pub name: str
+    pub field: ShortcutClashField
+}
+
+/// Keyboards report `k` or `K` depending on Shift. Shift is a separate flag,
+/// so a letter always has one spelling.
+pub fn WireShortcutKey.normalized(key: WireShortcutKey) -> WireShortcutKey {
+    let out = key.clone()
+    if key.key.len() == 1 {
+        let b = key.key.byte(0)
+        if b >= 'a' && b <= 'z' {
+            let upper = std.bytes.Bytes.with_capacity(1)
+            upper.push_byte(b - 32)
+            out.key = upper.to_str() ?? key.key.clone()
+        }
+    }
+    out
+}
+
+pub fn shortcut_key_text(key: WireShortcutKey) -> str {
+    let text = ""
+    if key.command { text.push("Ctrl+") }
+    if key.shift { text.push("Shift+") }
+    if key.alt { text.push("Alt+") }
+    text.push(key.key)
+    if key.scope is .Some(scope) { text.push("@${scope}") }
+    text
+}
+
+/// `Ctrl+Shift+Alt+KEY@SCOPE`; every part but the key is optional.
+pub fn parse_shortcut_key(text: str) -> Option<WireShortcutKey> {
+    if text.is_empty() || text.len() > 64 { return .None }
+    let halves = text.split("@")
+    if halves.len() > 2 { return .None }
+    let scope: Option<str> = .None
+    if halves.len() == 2 {
+        if !shortcut_scope_is_valid(halves[1]) { return .None }
+        scope = .Some(halves[1].clone())
+    }
+    let parts = halves[0].split("+")
+    let key = WireShortcutKey { key: parts[parts.len() - 1].clone(), command: false, shift: false, alt: false, scope }
+    for i in 0..parts.len() - 1 {
+        match parts[i] {
+            "Ctrl" | "Cmd" if !key.command => key.command = true,
+            "Shift" if !key.shift => key.shift = true,
+            "Alt" if !key.alt => key.alt = true,
+            _ => return .None,
+        }
+    }
+    if !shortcut_key_is_valid(key.key) { return .None }
+    .Some(key.normalized())
+}
+
+/// Every row that would answer the same key or OSC address, in list order.
+pub fn shortcut_clashes(rows: [ShortcutEntry], shortcut: u64, key: Option<WireShortcutKey>, osc: Option<str>)
+    -> Vec<ShortcutClash> {
+    let out: Vec<ShortcutClash> = []
+    for row in rows {
+        if row.id == shortcut { continue }
+        if key is .Some(a) && row.key is .Some(b) && WireShortcutKey.clashes(a.normalized(), b.normalized()) {
+            out.push(ShortcutClash { shortcut: row.id, name: row.name.clone(), field: .Key })
+        }
+        if osc is .Some(a) && row.osc is .Some(b) && a == b {
+            out.push(ShortcutClash { shortcut: row.id, name: row.name.clone(), field: .Osc })
+        }
+    }
+    out
+}
+
+/// Never includes the offending value: it may be private title text.
+priv fn bad_shortcut(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid shortcut" }
+}
+
+priv fn check_target(target: WireInputTarget) fails { WireError } {
+    if target is .Input(id) && id.value == 0 { fail bad_shortcut("input") }
+}
+
+priv fn check_step(action: WireCueAction) fails { WireError } {
+    match action {
+        .Preview { input } | .Page { input, .. } | .Media { input, .. } => check_target(input)?,
+        .Take { input, duration_frames, .. } => {
+            if input is .Some(target) { check_target(target)? }
+            if duration_frames > 3_600 { fail bad_shortcut("duration_frames") }
+        },
+        .OverlayOn { channel, input } => {
+            check_target(input)?
+            if channel.number < 1 || channel.number > 8 { fail bad_shortcut("channel") }
+        },
+        .OverlayOff { channel } => if channel.number < 1 || channel.number > 8 { fail bad_shortcut("channel") },
+        .TitleText { input, field, text } => {
+            check_target(input)?
+            if field.value == 0 || !no_control_bytes(text) { fail bad_shortcut("title") }
+        },
+        .FadeToBlack { duration_frames, .. } => if duration_frames > 3_600 { fail bad_shortcut("duration_frames") },
+        // A timed sequence is a cue or a script.
+        .Wait { .. } | .Delay { .. } => fail bad_shortcut("wait"),
+        .RunScript { script } => if script == 0 { fail bad_shortcut("script") },
+    }
+}
+
+pub fn WireShortcutAction.validate(action: WireShortcutAction) fails { WireError } {
+    match action {
+        .Actions(steps) => {
+            if steps.is_empty() || steps.len() > MAX_SHORTCUT_ACTIONS { fail bad_shortcut("actions") }
+            let takes = 0u64
+            let text_bytes = 0u64
+            for step in steps {
+                check_step(step)?
+                if step is .Take { .. } { takes += 1 }
+                if step is .TitleText { text, .. } { text_bytes += text.len() }
+            }
+            if takes > 1 { fail bad_shortcut("take") }
+            if text_bytes > MAX_SHORTCUT_TEXT_BYTES { fail bad_shortcut("title") }
+        },
+        .Cue { list, operation } => {
+            if list == 0 || (operation is .Go { cue: .Some(cue) } && cue == 0) { fail bad_shortcut("cue") }
+        },
+        .Script { script } => if script == 0 { fail bad_shortcut("script") },
+    }
+}
+
+priv fn check_key(key: WireShortcutKey) fails { WireError } {
+    if !shortcut_key_is_valid(key.key) { fail bad_shortcut("key") }
+    if key.scope is .Some(scope) && !shortcut_scope_is_valid(scope) { fail bad_shortcut("scope") }
+}
+
+pub fn ShortcutCommand.validate(cmd: ShortcutCommand) fails { WireError } {
+    if cmd.shortcut() == 0 { fail bad_shortcut("shortcut") }
+    match cmd {
+        .Create { spec, .. } => {
+            if !shortcut_name_is_valid(spec.name) { fail bad_shortcut("name") }
+            if spec.key is .Some(key) { check_key(key)? }
+            if spec.osc is .Some(osc) && !shortcut_osc_is_valid(osc) { fail bad_shortcut("osc") }
+            spec.action.validate()?
+        },
+        .Update { patch, .. } => {
+            if patch == (ShortcutPatch {}) { fail bad_shortcut("patch") }
+            if patch.name is .Some(name) && !shortcut_name_is_valid(name) { fail bad_shortcut("name") }
+            if patch.key is .Some(.Bind(key)) { check_key(key)? }
+            if patch.osc is .Some(.Bind(osc)) && !shortcut_osc_is_valid(osc) { fail bad_shortcut("osc") }
+            if patch.action is .Some(action) { action.validate()? }
+        },
+        .Remove { .. } => {},
+        .Invoke { selected, .. } => if selected is .Some(id) && id.value == 0 { fail bad_shortcut("selected") },
+    }
+}
+
+/// A saved project can name panels an editor may no longer choose. Report
+/// those as they are, within bounds.
+pub fn ShortcutEntry.validate(row: ShortcutEntry) fails { WireError } {
+    if row.id == 0 { fail bad_shortcut("shortcut") }
+    if !shortcut_name_is_valid(row.name) { fail bad_shortcut("name") }
+    if row.key is .Some(key) {
+        if !shortcut_key_is_valid(key.key) { fail bad_shortcut("key") }
+        if key.scope is .Some(scope) && (scope.is_empty() || scope.len() > 32 || !no_control_bytes(scope)) {
+            fail bad_shortcut("scope")
+        }
+    }
+    if row.osc is .Some(osc) && (osc.is_empty() || osc.len() > MAX_SHORTCUT_OSC_BYTES || !no_control_bytes(osc)) {
+        fail bad_shortcut("osc")
+    }
+    if row.run is .Actions { steps } && (steps.is_empty() || steps.len() > MAX_SHORTCUT_ACTIONS) {
+        fail bad_shortcut("actions")
+    }
+}
+
+/// `total` is the number the project holds. The snapshot leaves the rows out,
+/// never a part of them, when they do not fit beside the rest of the show.
+pub fn validate_shortcut_entries(rows: [ShortcutEntry], total: u16) fails { WireError } {
+    if total.to_u64() > MAX_SHORTCUTS || (!rows.is_empty() && rows.len() != total.to_u64()) {
+        fail bad_shortcut("shortcuts")
+    }
+    for i in 0..rows.len() {
+        rows[i].validate()?
+        for j in 0..i { if rows[i].id == rows[j].id { fail bad_shortcut("shortcuts") } }
+    }
+}
+
+priv fn validate_shortcut_event(payload: EventPayload, revision: u64) fails { WireError } {
+    if payload is .ShortcutChanged { change, total, history } {
+        validate_edit_history(history, revision)?
+        if total.to_u64() > MAX_SHORTCUTS { fail bad_shortcut("shortcuts") }
+        match change {
+            .Set { row } => {
+                row.validate()?
+                if total == 0 { fail bad_shortcut("shortcuts") }
+            },
+            .Removed { shortcut } | .Fired { shortcut, .. } => if shortcut == 0 { fail bad_shortcut("shortcut") },
+        }
+    }
+}
+
+/// Replicas and operator views share this. A set replaces its row in place
+/// or appends, as the authority does. `shown` is the previous total; when
+/// the snapshot left the rows out, only the total can be followed.
+pub fn ShortcutChange.apply(change: ShortcutChange, total: u16, mut rows: Vec<ShortcutEntry>, mut shown: u16)
+    fails { WireError } {
+    if rows.is_empty() && shown > 0 {
+        shown = total
+        return
+    }
+    let next = rows.clone()
+    match change {
+        .Set { row } => {
+            row.validate()?
+            let at: Option<u64> = .None
+            for i in 0..next.len() { if next[i].id == row.id { at = .Some(i) } }
+            if at is .Some(i) { next[i] = row.clone() } else { next.push(row.clone()) }
+        },
+        .Removed { shortcut } => {
+            let before = next.len()
+            next.retain { row => row.id != shortcut }
+            if next.len() == before { fail bad_shortcut("shortcut") }
+        },
+        .Fired { shortcut, .. } => if !(next.any { row => row.id == shortcut }) { fail bad_shortcut("shortcut") },
+    }
+    if next.len() != total.to_u64() { fail bad_shortcut("shortcuts") }
+    rows = move next
+    shown = total
+}

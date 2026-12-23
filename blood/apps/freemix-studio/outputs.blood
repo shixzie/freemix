@@ -259,6 +259,7 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
             let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories)
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
+        .Routing(.Shortcuts) | .Routing(.Shortcut(_)) => return failed(2, "expected an output operation"),
         .Routing(.Inputs(operation)) => .Inputs { operation: operation.clone(), revision: view.revision },
         .Routing(.PlaylistStatus) => {
             let text = freemix.routing.playlist_text(view.playlist, view.mix_frame)

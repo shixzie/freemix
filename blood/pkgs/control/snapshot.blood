@@ -437,7 +437,7 @@ pub fn snapshot_from_show(
             duration = run.duration_frames
         }
     }
-    freemix.protocol.SnapshotMessage {
+    let snapshot = freemix.protocol.SnapshotMessage {
         engine: engine.clone()
         revision
         frame: show.current_frame
@@ -483,4 +483,6 @@ pub fn snapshot_from_show(
         secondary_mix_states: secondary_states(show)
         stingers: stinger_statuses(show)
     }
+    include_shortcuts(mut snapshot, show)
+    snapshot
 }

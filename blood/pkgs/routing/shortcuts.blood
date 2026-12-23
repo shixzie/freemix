@@ -1,0 +1,167 @@
+namespace freemix.routing
+
+pub const SHORTCUT_USAGE: str = "shortcut list | add ID NAME [key=KEY] [osc=NAME] [off] do ACTION... | set ID [name=NAME] [key=KEY|-] [osc=NAME|-] [on|off] [do ACTION...] | remove ID | run ID [selected:INPUT]"
+pub const SHORTCUT_ACTION_USAGE: str = "ACTION = cut | take:TARGET | fade:TARGET:FRAMES | overlay:CHANNEL:TARGET | title:TARGET:FIELD:TEXT | media:TARGET:play|pause|restart|seek@FRAME | script:ID | cue:LIST:go[@CUE]|stop|back|skip|reset. TARGET = an input ID, preview, program or selected. A cue runs alone. KEY = [Ctrl+][Shift+][Alt+]KEY[@PANEL]"
+
+priv fn shortcut_target(text: str) -> freemix.protocol.WireInputTarget fails { Usage } {
+    match freemix.protocol.WireInputTarget.from_token(text) {
+        .Some(target) => target,
+        .None => fail problem("a target is an input ID, preview, program or selected"),
+    }
+}
+
+priv fn shortcut_media(text: str) -> freemix.protocol.WireCueMediaOperation fails { Usage } {
+    match text {
+        "play" => .Play,
+        "pause" => .Pause,
+        "restart" => .Restart,
+        _ => {
+            if !text.starts_with("seek@") { fail problem(SHORTCUT_ACTION_USAGE) }
+            .Seek { frame: bounded(text[5..], "seek frame", 0, freemix.protocol.MAX_PLAYLIST_FRAME)? }
+        },
+    }
+}
+
+/// Title text is private: no message may repeat the word being parsed.
+pub fn shortcut_step(text: str) -> freemix.protocol.WireCueAction fails { Usage } {
+    let f = text.split(":")
+    match f[0] {
+        "cut" if f.len() == 1 => .Take { input: .None, effect: .Cut, duration_frames: 0 },
+        "take" if f.len() == 2 => .Take { input: .Some(shortcut_target(f[1])?), effect: .Cut, duration_frames: 0 },
+        "fade" if f.len() == 3 => .Take {
+            input: .Some(shortcut_target(f[1])?), effect: .Mix(.Fade), duration_frames: duration(f[2])?,
+        },
+        "overlay" if f.len() == 3 => .OverlayOn {
+            channel: freemix.protocol.WireOverlayChannelId { number: bounded(f[1], "overlay channel", 1, 8)?.to_u8() },
+            input: shortcut_target(f[2])?,
+        },
+        "title" if f.len() >= 4 => {
+            // The text may itself contain colons.
+            let skip = f[0].len() + f[1].len() + f[2].len() + 3
+            .TitleText {
+                input: shortcut_target(f[1])?,
+                field: freemix.protocol.WireTitleFieldId { value: positive(f[2], "title field")? },
+                text: text[skip..].clone(),
+            }
+        },
+        "media" if f.len() == 3 => .Media { input: shortcut_target(f[1])?, operation: shortcut_media(f[2])? },
+        "script" if f.len() == 2 => .RunScript { script: positive(f[1], "script ID")? },
+        _ => fail problem(SHORTCUT_ACTION_USAGE),
+    }
+}
+
+priv fn shortcut_cue(text: str) -> freemix.protocol.WireShortcutAction fails { Usage } {
+    let f = text.split(":")
+    if f.len() != 3 { fail problem(SHORTCUT_ACTION_USAGE) }
+    let list = positive(f[1], "cue list ID")?
+    let operation: freemix.protocol.WireShortcutCueOperation = match f[2] {
+        "go" => .Go { cue: .None },
+        "stop" => .Stop,
+        "back" => .Back,
+        "skip" => .Skip,
+        "reset" => .Reset,
+        _ => {
+            if !f[2].starts_with("go@") { fail problem(SHORTCUT_ACTION_USAGE) }
+            .Go { cue: .Some(positive(f[2][3..], "cue ID")?) }
+        },
+    }
+    .Cue { list, operation }
+}
+
+pub fn shortcut_action(words: [str]) -> freemix.protocol.WireShortcutAction fails { Usage } {
+    if words.is_empty() || words.len() > freemix.protocol.MAX_SHORTCUT_ACTIONS { fail problem("give a shortcut 1 to 16 actions") }
+    if words.len() == 1 {
+        if words[0].starts_with("cue:") { return shortcut_cue(words[0])? }
+        if words[0].starts_with("script:") { return .Script { script: positive(words[0][7..], "script ID")? } }
+    }
+    let steps: Vec<freemix.protocol.WireCueAction> = []
+    for word in words { steps.push(shortcut_step(word)?) }
+    .Actions(move steps)
+}
+
+priv fn shortcut_patch(words: [str]) -> freemix.protocol.ShortcutPatch fails { Usage } {
+    let patch = freemix.protocol.ShortcutPatch {}
+    for i in 0..words.len() {
+        let word = words[i]
+        if word == "do" {
+            patch.action = .Some(shortcut_action(words[i + 1..])?)
+            break
+        }
+        if (word == "on" || word == "off") && patch.enabled.is_none() {
+            patch.enabled = .Some(word == "on")
+        } else if word.starts_with("name=") && patch.name.is_none() {
+            patch.name = .Some(word[5..].clone())
+        } else if word.starts_with("key=") && patch.key.is_none() {
+            if word == "key=-" { patch.key = .Some(.Clear); continue }
+            let .Some(key) = freemix.protocol.parse_shortcut_key(word[4..].clone()) else {
+                fail problem("a key is written like F9, Ctrl+K or Shift+1@cues")
+            }
+            patch.key = .Some(.Bind(key))
+        } else if word.starts_with("osc=") && patch.osc.is_none() {
+            patch.osc = .Some(if word == "osc=-" { .Clear } else { .Bind(word[4..].clone()) })
+        } else { fail problem(SHORTCUT_USAGE) }
+    }
+    patch
+}
+
+priv fn parse_shortcut(words: [str]) -> Action fails { Usage } {
+    if words.len() == 2 && words[1] == "list" { return .Shortcuts }
+    if words.len() < 3 { fail problem(SHORTCUT_USAGE) }
+    let shortcut = positive(words[2], "shortcut ID")?
+    let args = words[3..]
+    let operation: freemix.protocol.ShortcutCommand = match words[1] {
+        "add" if args.len() >= 3 => {
+            let patch = shortcut_patch(args[1..])?
+            let .Some(action) = patch.action else { fail problem(SHORTCUT_USAGE) }
+            if patch.name.is_some() { fail problem(SHORTCUT_USAGE) }
+            .Create { shortcut, spec: freemix.protocol.ShortcutSpec {
+                name: args[0].clone(), enabled: patch.enabled ?? true,
+                key: if patch.key is .Some(.Bind(key)) { .Some(key.clone()) } else { .None },
+                osc: if patch.osc is .Some(.Bind(osc)) { .Some(osc.clone()) } else { .None },
+                action: action.clone(),
+            } }
+        },
+        "set" if !args.is_empty() => .Update { shortcut, patch: shortcut_patch(args)? },
+        "remove" if args.is_empty() => .Remove { shortcut },
+        "run" if args.is_empty() => .Invoke { shortcut, selected: .None },
+        "run" if args.len() == 1 && args[0].starts_with("selected:") =>
+            .Invoke { shortcut, selected: .Some(input_id(args[0][9..])?) },
+        _ => fail problem(SHORTCUT_USAGE),
+    }
+    operation.validate() catch { _ => fail problem("check the shortcut's name, key, OSC name and actions") }
+    .Shortcut(move operation)
+}
+
+priv fn shortcut_run_text(run: freemix.protocol.ShortcutRun) -> str {
+    match run {
+        .Actions { steps } => {
+            let names = steps.map { step => step.token() }
+            std.text.join(names, ",")
+        },
+        .Script { script } => "script:${script}",
+        .Cue { list, operation } => {
+            let verb = match operation {
+                .Go { cue: .Some(cue) } => "go@${cue}", .Go { cue: .None } => "go",
+                .Stop => "stop", .Back => "back", .Skip => "skip", .Reset => "reset",
+            }
+            "cue:${list}:${verb}"
+        },
+    }
+}
+
+pub fn shortcuts_text(rows: [freemix.protocol.ShortcutEntry], total: u16) -> str {
+    if total == 0 { return "No shortcuts\n" }
+    if rows.is_empty() { return "${total} shortcuts (too many to list beside this show)\n" }
+    let out = ""
+    for row in rows {
+        out.push("shortcut ${row.id} name=${std.json.encode(row.name)} ${if row.enabled { "on" } else { "off" }}")
+        if row.key is .Some(key) { out.push(" key=${freemix.protocol.shortcut_key_text(key)}") }
+        if row.osc is .Some(osc) { out.push(" osc=${freemix.protocol.SHORTCUT_OSC_PREFIX}${osc}") }
+        out.push(" runs=${shortcut_run_text(row.run)}")
+        if row.needs_selection { out.push(" needs=selection") }
+        if row.needs_edit { out.push(" needs=edit") }
+        if row.needs_audio { out.push(" needs=audio") }
+        out.push("\n")
+    }
+    out
+}

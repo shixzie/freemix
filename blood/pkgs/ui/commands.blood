@@ -244,6 +244,11 @@ pub fn CommandTracker.queue(
         .ClearDisplayOutput { .. } | .Bank { .. } | .Inputs { .. } {
         command.expected_revision = .Some(tracker.known_revision)
     }
+    // A key must not fire what it was changed to after the operator last saw
+    // it, so a fire depends on the revision seen just as an edit does.
+    if payload is .Shortcut { .. } {
+        command.expected_revision = .Some(tracker.known_revision)
+    }
     let next = CommandTracker.track(tracker, command.clone(), optimistic)?
     Result.Ok((CommandTracker { next_id: id, ..next }, command))
 }

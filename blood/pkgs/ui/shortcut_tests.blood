@@ -1,0 +1,59 @@
+namespace freemix.ui
+
+priv fn sc_event(rev: u64, row: freemix.protocol.ShortcutEntry, total: u16) -> freemix.protocol.ServerMessage {
+    .Event(t_event(rev, .ShortcutChanged { change: .Set { row: row.clone() }, total, history: freemix.protocol.EditHistoryStatus.empty() }))
+}
+
+priv fn sc_stroke(text: str) -> KeyStroke { parse_key_stroke(text) ?? KeyStroke { key: "", ctrl: false, shift: false, alt: false } }
+
+test "shortcut control: Studio fires the focused panel's key once, with the right gates and selection" {
+    let model = update(t_studio_ready(), .RoleGranted { role: .Operator }).model
+    let any = freemix.protocol.ShortcutEntry { id: 1, name: "Any", key: freemix.protocol.parse_shortcut_key("Ctrl+K"), run: .Script { script: 1 } }
+    let pick = freemix.protocol.ShortcutEntry { id: 2, name: "Pick", key: freemix.protocol.parse_shortcut_key("J@cues"),
+        needs_selection: true, run: .Actions { steps: [.Take] } }
+    let text = freemix.protocol.ShortcutEntry { id: 3, name: "Text", needs_edit: true, run: .Actions { steps: [.TitleText] } }
+    model = apply_server_message(model, sc_event(4, any, 1), 20).model
+    model = apply_server_message(model, sc_event(5, pick, 2), 21).model
+    model = apply_server_message(model, sc_event(6, text, 3), 22).model
+    assert model.revision == 6 && model.project_shortcuts.len() == 3
+    assert !apply_server_message(model, sc_event(7, any, 9), 23).handled
+    let desk = ShortcutContext { editing_text: false, panel: .None }
+    let cues = ShortcutContext { editing_text: false, panel: .Some("cues") }
+    let typing = ShortcutContext { editing_text: true, panel: .Some("cues") }
+    assert project_shortcut_for(model, sc_stroke("Ctrl+k"), desk) == .Some(1)
+    assert project_shortcut_for(model, sc_stroke("j"), desk).is_none() && project_shortcut_for(model, sc_stroke("j"), cues) == .Some(2)
+    assert project_shortcut_for(model, sc_stroke("j"), typing).is_none() && project_shortcut_for(model, sc_stroke("Ctrl+K"), typing) == .Some(1)
+    assert press_project_shortcut(model, sc_stroke("Ctrl+K"), desk, true) is .Some(held) && held.commands.is_empty()
+    assert press_project_shortcut(model, sc_stroke("Ctrl+K"), desk, false) is .Some(sent) && sent.commands.len() == 1 &&
+        sent.commands[0].expected_revision == .Some(6)
+    assert press_project_shortcut(model, sc_stroke("j"), cues, false) is .Some(unbound) && unbound.refused
+    model.selection = SelectionSet { ids: [input_from_u64(2)], anchor: .None }
+    let .Some(bound) = press_project_shortcut(model, sc_stroke("j"), cues, false) else { assert false; return }
+    assert bound.commands[0].payload == .Shortcut { operation: .Invoke { shortcut: 2, selected: .Some(wire_input(input_from_u64(2))) } }
+    assert update(model, .Shortcut(.Invoke { shortcut: 3, selected: .None })).refused
+    assert update(model, .Shortcut(.Remove { shortcut: 1 })).refused
+}
+
+test "shortcut control: Studio names conflicts before sending and keeps its own keys first" {
+    let model = update(t_studio_ready(), .RoleGranted { role: .Admin }).model
+    let key = freemix.protocol.parse_shortcut_key("Ctrl+K")
+    let row = freemix.protocol.ShortcutEntry { id: 1, name: "Any", key: key.clone(), run: .Script { script: 1 } }
+    model = apply_server_message(model, sc_event(4, row, 1), 20).model
+    let chord = KeyChord { first: sc_stroke("Ctrl+K"), then: .None }
+    let binding = ShortcutBinding { id: "cut", chord, scope: .Global, label: "Quick cut" }
+    let local = update(model, .ShortcutBind { binding }).model
+    let found = shortcut_conflicts(local, 9, freemix.protocol.parse_shortcut_key("Ctrl+K@cues"), .None)
+    assert found.project.len() == 1 && found.project[0].name == "Any" && found.console == ["Quick cut"]
+    let desk = ShortcutContext { editing_text: false, panel: .None }
+    assert project_shortcut_for(local, sc_stroke("Ctrl+K"), desk).is_none()
+    let spec = freemix.protocol.ShortcutSpec { name: "New", enabled: true, key, osc: .None, action: .Script { script: 1 } }
+    let clash = update(model, .Shortcut(.Create { shortcut: 2, spec: spec.clone() }))
+    assert clash.refused && clash.notices[0].contains("Any")
+    spec.key = .None
+    let sent = update(model, .Shortcut(.Create { shortcut: 2, spec: spec.clone() }))
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(4)
+    assert update(model, .Shortcut(.Create { shortcut: 1, spec })).refused
+    assert update(model, .Shortcut(.Remove { shortcut: 8 })).refused
+    model.edit_locks_project = true
+    assert update(model, .Shortcut(.Remove { shortcut: 1 })).refused
+}

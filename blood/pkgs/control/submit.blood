@@ -133,6 +133,13 @@ fn authorize_submit(
     caller: freemix.ingress.CallerContext,
     payload: freemix.protocol.CommandPayload,
 ) -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    authorize_action(caller, payload_required_action(payload))
+}
+
+priv fn authorize_action(
+    caller: freemix.ingress.CallerContext,
+    action: freemix.auth.Action,
+) -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
     let auth_role = match protocol_role_to_auth_role(caller.role) {
         .Some(value) => value,
         .None => return .Err(ControlRefusal {
@@ -169,7 +176,6 @@ fn authorize_submit(
         }),
     }
     let principal = freemix.auth.Principal.for_role(user, session, auth_role)
-    let action = payload_required_action(payload)
     let denied = try {
         freemix.auth.AuthGate.authorize(principal, action)?
         false
@@ -315,6 +321,17 @@ pub fn control_submit_at(
         )
     }
 
+    // A shortcut cannot lend its editor's rights to whoever fires it.
+    if cmd.payload is .Shortcut { operation: .Invoke { shortcut, .. } } {
+        for action in shortcut_required_actions(freemix.engine.authority_show_view(core.engine), shortcut) {
+            if authorize_action(caller, action) is .Err(refusal) {
+                refusal.field = "shortcut"
+                refusal.message = "caller role is not authorized for an action of this shortcut"
+                return refused_result(cmd.id, refusal, core.revision())
+            }
+        }
+    }
+
     // (e) Pure protocol -> engine mapping (never silently drops).
     if core.recorded_replay.is_some() && cmd.payload is .Replay { operation } &&
         !(operation is .Configure { .. } | .Return { .. }) {
@@ -419,6 +436,10 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                             .Err(refusal) => return refused_result(cmd.id, refusal, core.revision()),
                         }
                     }
+                    if cmd.origin is .Peer(.Shortcut { operation }) &&
+                        shortcut_admission(operation, draft_show, core.server, new_revision) is .Some(refusal) {
+                        return refused_result(cmd.id, refusal, core.revision())
+                    }
                     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result.clone())
                     let target_frame: u64 = match scheduled_frame {
                         .Some(value) => value
@@ -433,6 +454,8 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                             let payload_json = match cmd.origin {
                                 .Peer(.Inputs { operation }) => "{\"operation\":\"${operation.token()}\"}",
                                 .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
+                                .Peer(.Shortcut { operation }) =>
+                                    "{\"operation\":\"${operation.token()}\",\"shortcut\":${operation.shortcut()}}",
                                 .Peer(.LiveLanSet { .. }) => std.json.encode(public_live_lan(draft_show.live_lan)),
                                 .Peer(.SetDisplayOutput { .. }) => std.json.encode(public_display_routes(draft_show)),
                                 .Peer(payload) => std.json.encode(payload),

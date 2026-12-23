@@ -244,6 +244,11 @@ pub fn engine_event_to_payload_in(
             frame: show.current_frame
         }),
         .LiveLanChanged => .Some(.LiveLanChanged { config: public_live_lan(show.live_lan) }),
+        .ShortcutSet { shortcut } => .Some(shortcut_event(show, match show.shortcut_index(shortcut) {
+            .Some(i) => .Set { row: public_shortcut(show, show.shortcuts[i]) },
+            .None => .Removed { shortcut },
+        }, revision)),
+        .ShortcutFired { shortcut } => .Some(shortcut_event(show, .Fired { shortcut, frame: show.current_frame }, revision)),
         .MultiviewChanged { .. } => .Some(.MultiviewChanged { slots: public_multiviews(show.multiviews) }),
         .DisplayOutputChanged { .. } => .Some(.DisplayOutputChanged { slots: public_display_routes(show) }),
         .ReplayConfigured => .Some(.ReplayChanged {
@@ -379,6 +384,14 @@ pub fn durable_events_from_engine(
                 event_type: engine_event_type_token(engine_event.clone())
                 payload: std.json.encode(engine_event)
             }),
+        }
+        if engine_event is .ScriptSet { script } {
+            for payload in shortcut_script_events(show, script, event.revision.value) {
+                if out.len() >= limit { break }
+                out.push(freemix.protocol.DurableEvent {
+                    sequence: out.len().to_u16(), event_type: payload.kind(), payload: std.json.encode(payload),
+                })
+            }
         }
     }
     out

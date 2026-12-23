@@ -134,6 +134,9 @@ pub struct StudioModel {
     pub main_mix_busy: bool = false,
     pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None,
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
+    /// Shortcuts saved in the show. `shortcuts` holds this console's own.
+    pub project_shortcuts: Vec<freemix.protocol.ShortcutEntry> = [],
+    pub project_shortcut_count: u16 = 0,
     pub last_tick_ms: Option<u64>,
 }
 
@@ -377,7 +380,12 @@ fn studio_apply_snapshot(
     if (try snapshot.validate_banks()).is_err() {
         return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid mix snapshot"] }
     }
+    if (try freemix.protocol.validate_shortcut_entries(snapshot.shortcuts, snapshot.shortcut_count)).is_err() {
+        return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid shortcuts"] }
+    }
     let next = model.clone()
+    next.project_shortcuts = snapshot.shortcuts.clone()
+    next.project_shortcut_count = snapshot.shortcut_count
     if (try freemix.protocol.validate_catalogue(snapshot.inputs, snapshot.input_categories)).is_err() {
         return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid input catalogue"] }
     }
@@ -527,6 +535,13 @@ fn studio_apply_event(
             }
             if change is .Added { refused, .. } {
                 for item in refused { notices.push("Input ${item.index + 1}: ${item.issue.replace("_", " ")}") }
+            }
+        }
+        .ShortcutChanged { change, total, history } => {
+            if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
+                revision - model.revision != 1 || (try freemix.protocol.validate_edit_history(history, revision)).is_err() ||
+                (try change.apply(total, mut next.project_shortcuts, mut next.project_shortcut_count)).is_err() {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid shortcut update"] }
             }
         }
         .PlaylistChanged { playlist, program, preview } => {
@@ -722,7 +737,7 @@ fn studio_apply_event(
         _ => {}
     }
     let updated = next.clone()
-    updated.edit_history = event.edit_history
+    updated.edit_history = if event.payload is .ShortcutChanged { history, .. } { history } else { event.edit_history }
     if event.payload is .InputLifecycleChanged { .. } | .InputAdded { .. } | .InputRemoved { .. } |
         .InputRenamed { .. } | .InputOrderChanged { .. } {
         updated = studio_mixer_observe(updated)
@@ -1001,6 +1016,7 @@ pub enum StudioMsg {
     Bank(freemix.protocol.BankCommand)
     Inputs(freemix.protocol.InputCommand)
     Playlist(freemix.protocol.PlaylistOperation)
+    Shortcut(freemix.protocol.ShortcutCommand)
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     History(HistoryVerb)
@@ -1905,6 +1921,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .Bank(operation) => queue_bank(model, operation),
         .Inputs(operation) => queue_input_edit(model, operation),
         .Playlist(operation) => queue_playlist(model, operation),
+        .Shortcut(operation) => queue_shortcut(model, operation),
         .ConfigureDisplayOutput { slot, config } => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])

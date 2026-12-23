@@ -10,6 +10,8 @@ pub enum Action {
     Mixes
     Catalogue
     Inputs(freemix.protocol.InputCommand)
+    Shortcuts
+    Shortcut(freemix.protocol.ShortcutCommand)
     PlaylistStatus
     Playlist(freemix.protocol.PlaylistOperation)
     Bank(freemix.protocol.BankCommand)
@@ -28,14 +30,16 @@ pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload>
         .Route { slot, config: .None } => .Some(.ClearLogicalOutput { slot }),
         .Bank(operation) => .Some(.Bank { operation: operation.clone() }),
         .Inputs(operation) => .Some(.Inputs { operation: operation.clone() }),
+        .Shortcut(operation) => .Some(.Shortcut { operation: operation.clone() }),
         .Playlist(operation) => .Some(.Playlist { operation: operation.clone() }),
-        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue => .None,
+        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .None,
     }
 }
 
 pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
-        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue => .Viewer,
+        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .Viewer,
+        .Shortcut(.Invoke { .. }) => .Operator,
         .Playlist(.Set { .. }) => .Graphics,
         .Playlist(_) => .Operator,
         .Bank(op) if op.action() != .Edit => .Operator,
@@ -52,6 +56,7 @@ priv fn problem(message: str) -> Usage { Usage { message: message.clone() } }
 /// Errors omit the arguments, which may contain private selectors.
 pub fn parse(words: [str]) -> Action fails { Usage } {
     if !words.is_empty() && words[0] == "input" { return parse_input(words)? }
+    if !words.is_empty() && words[0] == "shortcut" { return parse_shortcut(words)? }
     if !words.is_empty() && words[0] == "playlist" { return parse_playlist(words)? }
     if !words.is_empty() && (words[0] == "mix" || words[0] == "stinger") { return parse_bank(words)? }
     if words.len() < 2 {
