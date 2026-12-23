@@ -204,6 +204,70 @@ test "avahi-publish messages map to states" {
         .Some(.Code { code: 0 }), "A") is .Failed { error: .Unavailable { .. } }
 }
 
+test "avahi environment: the spec names every variable and never inherits" {
+    let record = ServiceRecord { instance: "Studio", kind: HTTPS_SERVICE, port: 8443, txt: ["path=/"] }
+    let bus = "unix:path=/run/dbus/a=b;unix:path=/tmp/bus"
+    for (given, expected) in [
+        (Option<str>.None, ["PATH=/usr/bin:/bin"].to_vec()),
+        (Option<str>.Some(""), ["PATH=/usr/bin:/bin"].to_vec()),
+        (Option<str>.Some(bus.clone()), ["PATH=/usr/bin:/bin", "DBUS_SYSTEM_BUS_ADDRESS=${bus}"].to_vec()),
+    ] {
+        let spec = avahi_spec("avahi-publish-service", record, given)
+        assert spec.env == .Some(expected.clone())
+        assert (try freemix.process.check_spec(spec)).is_ok()
+        assert spec.program == "/bin/sh" && spec.stdin && !spec.stdout && spec.stderr_limit == 16_384
+        assert spec.args == ["-c", AVAHI_SCRIPT, "freemix-discovery", "avahi-publish-service", "-s", "-v", "-d", "local", "--",
+            "Studio", HTTPS_SERVICE, "8443", "path=/"].to_vec()
+    }
+}
+
+priv service SpecLog {
+    fn add(spec: freemix.process.ProcSpec) -> u64
+    fn all() -> Vec<freemix.process.ProcSpec>
+}
+
+priv layer SpecLog.Memory: SpecLog {
+    let kept: std.sync.Mutex<Vec<freemix.process.ProcSpec>> = std.sync.Mutex.new([])
+    fn add(spec: freemix.process.ProcSpec) -> u64 { kept.with { mut k => k.push(spec.clone()); k.len() } }
+    fn all() -> Vec<freemix.process.ProcSpec> { kept.with { k => k.clone() } }
+}
+
+/// Keeps each spec it is asked to start and runs nothing.
+priv layer Recorded: freemix.process.Processes needs { SpecLog } {
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } { SpecLog.add(spec) }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn release(id: u64) fails { freemix.process.ProcError } { fail freemix.process.ProcError.Unsupported }
+    fn abort(id: u64) fails { freemix.process.ProcError } {}
+}
+
+test "avahi environment: registering passes on the bus address and no secret" {
+    let record = ServiceRecord { instance: "Studio", kind: HTTPS_SERVICE, port: 8443, txt: ["path=/"] }
+    provide { SpecLog.Memory, std.sys.Env.Test } {
+        provide { Recorded } {
+            for name in ["FREEMIX_OPERATOR_TOKEN", "FREEMIX_VIEWER_TOKEN", "FREEMIX_ADMIN_TOKEN", "FREEMIXD_HLS_TOKEN", "FREEMIXD_FEED_LIVE",
+                "AWS_SECRET_ACCESS_KEY", "DBUS_SESSION_BUS_ADDRESS", "LD_PRELOAD", "ENV", "HOME", "PATH"] {
+                std.sys.Env.Test.set(name, "private-${name}")
+            }
+            provide { Responder.Avahi("avahi-publish-service") } {
+                Responder.withdraw(Responder.register(record)?)?
+                std.sys.Env.Test.set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/bus")
+                Responder.withdraw(Responder.register(record)?)?
+            }
+            let specs = SpecLog.all()
+            assert specs.len() == 2
+            assert specs[0].env == .Some(["PATH=/usr/bin:/bin"].to_vec())
+            assert specs[1].env == .Some(["PATH=/usr/bin:/bin", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/bus"].to_vec())
+            for spec in specs { assert !std.text.show(spec).contains("private-") }
+        }
+    }
+}
+
 priv bundle AvahiHost = { std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemEnv }
 
 /// Polls until `id` leaves Pending, for a bounded time.
@@ -226,7 +290,7 @@ test "the Avahi supervisor runs, reports a missing tool, and ends its publisher"
             assert (try Responder.poll_once(id)).is_err()
         }
         // `echo` stands in for the publisher and shows the exact arguments it receives.
-        let spec = avahi_spec("echo", record)
+        let spec = avahi_spec("echo", record, .None)
         spec.stdout = true
         let id = freemix.process.Processes.start(spec)?
         let buf: [u8; 256] = [0u8; 256]

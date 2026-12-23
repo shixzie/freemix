@@ -4,13 +4,28 @@ namespace freemix.discovery
 /// which also happens if the daemon dies, so a dead daemon is never advertised.
 priv const AVAHI_SCRIPT: str = "LC_ALL=C; export LC_ALL; exec 3<&0; { cat <&3 >/dev/null; kill $$$$; } & exec \"$$@\" 3<&- </dev/null"
 
-priv fn avahi_spec(tool: str, record: ServiceRecord) -> freemix.process.ProcSpec {
+/// Where `cat` and a `tool` given by name are looked up.
+priv const AVAHI_PATH: str = "/usr/bin:/bin"
+/// libdbus reads this to find a system bus that is not at its default address.
+priv const AVAHI_BUS: str = "DBUS_SYSTEM_BUS_ADDRESS"
+
+/// Everything the publisher and its shell are told about our environment. Ours
+/// holds login tokens and other secrets, so it is never inherited.
+priv fn avahi_env(bus: Option<str>) -> Vec<str> {
+    let env: Vec<str> = ["PATH=${AVAHI_PATH}"]
+    if bus is .Some(address) && !address.is_empty() { env.push("${AVAHI_BUS}=${address}") }
+    env
+}
+
+priv fn avahi_spec(tool: str, record: ServiceRecord, bus: Option<str>) -> freemix.process.ProcSpec {
     let args: Vec<str> = [
         "-c", AVAHI_SCRIPT, "freemix-discovery", tool.clone(), "-s", "-v", "-d", "local", "--",
         record.instance.clone(), record.kind.clone(), "${record.port}",
     ]
     for entry in record.txt { args.push(entry.clone()) }
-    freemix.process.ProcSpec { program: "/bin/sh", args, stdin: true, stderr_limit: 16_384 }
+    freemix.process.ProcSpec {
+        program: "/bin/sh", args, env: .Some(avahi_env(bus)), stdin: true, stderr_limit: 16_384
+    }
 }
 
 priv fn process_error(e: freemix.process.ProcError) -> DiscoveryError {
@@ -58,8 +73,9 @@ priv fn avahi_state(log: str, exit: Option<freemix.process.ProcExit>, instance: 
 }
 
 priv fn avahi_register(tool: str, record: ServiceRecord) -> u64
-    needs { freemix.process.Processes } fails { DiscoveryError } {
-    try { freemix.process.Processes.start(avahi_spec(tool, record))? } catch { e => fail process_error(e) }
+    needs { freemix.process.Processes, std.sys.Env } fails { DiscoveryError } {
+    let spec = avahi_spec(tool, record, std.sys.Env.var(AVAHI_BUS))
+    try { freemix.process.Processes.start(spec)? } catch { e => fail process_error(e) }
 }
 
 priv fn avahi_poll(id: u64, instance: str) -> RecordState
@@ -86,7 +102,8 @@ priv fn avahi_host() -> str needs { std.sys.Env } fails { DiscoveryError } {
     "${name[0..end]}.local"
 }
 
-/// Avahi through its command-line publisher, `tool` being a path or a `PATH` name.
+/// Avahi through its command-line publisher, `tool` being an absolute path or a name in
+/// `/usr/bin` or `/bin`.
 pub layer Responder.Avahi(tool: str): Responder needs { freemix.process.Processes, std.sys.Env } {
     let names: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
 
