@@ -257,6 +257,9 @@ fn source_from_kind(kind: freemix.model.InputKind) -> EngineInputSource {
         .Scene { scene_id, .. } => EngineInputSource.Scene { scene: scene_id }
         .Title { .. } => EngineInputSource.Title
         .Replay => EngineInputSource.Replay
+        .Simulated { video: .Solid { red, green, blue, alpha }, .. } => {
+            EngineInputSource.Color { r: red, g: green, b: blue, a: alpha }
+        }
         .Simulated { .. } => EngineInputSource.Bars
         .Color => EngineInputSource.Color { r: 128, g: 128, b: 128, a: 255 }
         _ => EngineInputSource.Bars

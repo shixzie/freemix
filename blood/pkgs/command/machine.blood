@@ -348,6 +348,12 @@ pub fn CommandState.state<S: Clone + std.Storable, R>(state: CommandState<S, R>)
     state.state.clone()
 }
 
+/// Borrow the last committed state for a read on the authority thread.
+/// The caller cannot retain it across a commit or runtime update.
+pub fn CommandState.state_view<S, R>(state: CommandState<S, R>) -> view S from { state } {
+    state.state
+}
+
 pub fn CommandState.state_epoch<S, R>(state: CommandState<S, R>) -> StateEpoch {
     state.state_epoch
 }

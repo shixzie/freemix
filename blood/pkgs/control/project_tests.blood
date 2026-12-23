@@ -53,6 +53,9 @@ test "project round-trip preserves names order program preview and audio strips"
     let loaded = freemix.engine.from_project(project.clone())?
     assert loaded.name == show.name
     assert loaded.inputs.len() == 4
+    for i in 0..loaded.inputs.len() {
+        assert loaded.inputs[i].source == show.inputs[i].source
+    }
     assert loaded.inputs[0].id == freemix.types.InputId { value: 4 }
     assert loaded.inputs[0].name == "Wide"
     assert loaded.inputs[1].id == freemix.types.InputId { value: 3 }
@@ -76,6 +79,25 @@ test "project round-trip preserves names order program preview and audio strips"
         }
         .None => assert false,
     }
+}
+
+test "project round-trip preserves generator alpha, audio, rate and source requirements" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Color { r: 17, g: 220, b: 49, a: 128 }
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 7 }, "Test")?
+    let saved = project_from_show(template, show)
+    let .Simulated { video, video_format, .. } = saved.inputs[1].kind else {
+        assert false
+        return
+    }
+    assert video_format.frame_rate == show.frame_rate
+    saved.inputs[1].kind = .Simulated { video, video_format, audio: .Sine { frequency_hz: 1000 } }
+    saved.inputs[1].required_capabilities = ["video.capture"].to_vec()
+    assert freemix.model.validate_project(saved).is_valid()
+    let loaded = freemix.engine.from_project(saved)?
+    assert loaded.inputs[1].source == show.inputs[1].source
+    let next = project_from_show(saved, loaded)
+    assert next.inputs[1] == saved.inputs[1]
 }
 
 test "project round-trip preserves scenes playlist grading shortcuts scripts and lifecycle" {

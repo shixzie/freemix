@@ -72,19 +72,24 @@ fn model_strip_state_from_engine(
         muted: strip.muted
         soloed: strip.soloed
         follow_video: strip.follow_video
-        sends: model_audio_sends_from_engine(strip.clone())
+        sends: model_audio_sends_from_engine(strip)
     }
 }
 
 fn model_input_kind_from_engine(
     source: freemix.engine.EngineInputSource,
+    format: freemix.model.SimulatedVideoFormat,
 ) -> freemix.model.InputKind {
     match source {
-        .Color { .. } => freemix.model.InputKind.Color,
+        .Color { r, g, b, a } => freemix.model.InputKind.Simulated {
+            video: .Solid { red: r, green: g, blue: b, alpha: a }
+            audio: .Silence
+            video_format: format
+        },
         .Bars => freemix.model.InputKind.Simulated {
             video: freemix.model.SimulatedVideo.Bars
             audio: freemix.model.SimulatedAudio.Silence
-            video_format: freemix.model.SimulatedVideoFormat {}
+            video_format: format
         },
         .Media { asset_uri } => freemix.model.InputKind.Media {
             asset_uri: asset_uri.clone()
@@ -113,19 +118,6 @@ fn model_input_kind_from_engine(
         },
         .Replay => freemix.model.InputKind.Replay,
     }
-}
-
-fn template_input_kind(
-    template: freemix.model.Project,
-    id: freemix.types.InputId,
-    fallback: freemix.model.InputKind,
-) -> freemix.model.InputKind {
-    for input in template.inputs {
-        if input.id == id {
-            return input.kind.clone()
-        }
-    }
-    fallback.clone()
 }
 
 fn template_strip_base(
@@ -210,23 +202,35 @@ pub fn project_from_show(
     let lifecycle: Vec<freemix.model.InputLifecycleEntry> = Vec.new()
     let delays: Vec<freemix.model.InputVideoDelay> = Vec.new()
     let locked: Vec<freemix.types.InputId> = Vec.new()
+    let format = freemix.model.SimulatedVideoFormat {
+        width: project.settings.video.dims.width
+        height: project.settings.video.dims.height
+        frame_rate: show.frame_rate
+    }
     for input in show.inputs {
-        let fallback_kind = model_input_kind_from_engine(input.source.clone())
-        let kind = template_input_kind(template.clone(), input.id, fallback_kind)
+        let kind = model_input_kind_from_engine(input.source, format)
+        let required_capabilities: Vec<str> = []
+        for existing in template.inputs {
+            if existing.id == input.id {
+                kind = existing.kind.clone()
+                required_capabilities = existing.required_capabilities.clone()
+                break
+            }
+        }
         inputs.push(freemix.model.Input {
             id: input.id
             name: input.name.clone()
             kind
-            required_capabilities: Vec.new()
+            required_capabilities
         })
-        let base = template_strip_base(template.clone(), input.id)
+        let base = template_strip_base(template, input.id)
         strips.push(freemix.model.InputAudioStrip {
             input: input.id
-            state: model_strip_state_from_engine(input.strip.clone())
-            label: base.label.clone()
+            state: model_strip_state_from_engine(input.strip)
+            label: move base.label
             group: base.group
-            dsp: base.dsp.clone()
-            plugins: base.plugins.clone()
+            dsp: move base.dsp
+            plugins: move base.plugins
         })
         lifecycle.push(freemix.model.InputLifecycleEntry {
             input: input.id
@@ -250,7 +254,7 @@ pub fn project_from_show(
 
     let buses: Vec<freemix.model.AudioBus> = Vec.new()
     for bus in show.buses {
-        buses.push(template_bus(template.clone(), bus.bus, bus.name.clone()))
+        buses.push(template_bus(template, bus.bus, bus.name))
     }
     project.audio_buses = buses
 
@@ -269,6 +273,6 @@ pub fn project_from_show(
     project.grading = show.grading.clone()
     project.playlist = show.playlist.clone()
     project.recording_desired = show.recording_desired.clone()
-    project.main_mix = project_main_mix(show.clone())
+    project.main_mix = project_main_mix(show)
     project
 }
