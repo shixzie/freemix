@@ -310,6 +310,7 @@ priv fn prepare_inputs(
     let canvas = native_canvas(p)?
     prepare_cameras(mut live, p, config, canvas)?
     live.roster.root = config.project.clone()
+    live.images.root = config.project.clone()
     live.roster.canvas = .Some(canvas)
     live.roster.generation = show.input_generation
     for row in p.inputs {
@@ -332,7 +333,12 @@ priv fn prepare_inputs(
         }
         if show.inputs[index].lifecycle.closed { clear_picture(mut live.frames, id.value); continue }
         let ticket = input_ticket(show.inputs[index])
-        if !register_input(mut live, show, row, ticket, canvas, p.settings.video)? { continue }
+        // Startup only creates reel ownership. No decode job can be queued
+        // until the foreground driver and its worker are mounted together.
+        let inspect = provide { TimedImageQueue.Off } {
+            register_input(mut live, show, row, ticket, canvas, p.settings.video)?
+        }
+        if !inspect { continue }
         let request = input_request(live.roster, show, row, ticket, canvas, p.settings.video)
         // Startup has no render deadlines. Use the same inspection and
         // installation boundaries the running reactor uses after an edit.

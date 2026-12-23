@@ -26,6 +26,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     let inputs = live.feeds.map { feed => feed.status.clone() }
     for status in live.inactive_inputs { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
+    for item in live.images.inputs { inputs.push(item.status.clone()) }
     alias_statuses(live.roster.aliases, mut inputs)
     MediaStatus {
         native: live.native, frame: live.meters.frame,
@@ -346,7 +347,8 @@ priv fn receive(
 }
 
 priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project, now_ms: u64)
-    -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs, freemix.process.Processes } {
+    -> Vec<MediaStep> needs { freemix.live_source.Sources, freemix.live_replay.ReplayDesk, std.sys.Fs,
+        freemix.process.Processes, TimedImageQueue } {
     // Replay borrows pre-fader strips before render_audio. Give it the
     // current roster, including generation changes that preserve ID/order.
     if live.audio is .Some(previous) && !previous.matches_inputs(show) {
@@ -355,7 +357,10 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []
-    if live.native { reconcile_stingers(mut live, show) }
+    if live.native {
+        tick_timed_images(mut live.images, show, mut live.frames)
+        reconcile_stingers(mut live, show)
+    }
     stinger_changes(live, show, project, mut delivered)
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
     helper_tick(mut live.cameras, show, project.settings.video, mut live.frames, mut blocks, samples, now_ms)
@@ -379,7 +384,7 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 }
 
 pub layer MediaDriver.Connected: MediaDriver needs {
-    InputQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+    InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
@@ -423,6 +428,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         if !live.native { return true }
         if draining {
             withdraw_publications(mut live.delivery)
+            close_timed_images(mut live.images)
             let ok = live.meters.error is .None
             if !stop_helpers(mut live.cameras) { ok = false }
             close_stingers(mut live.stingers, mut live.video)
@@ -431,6 +437,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             }
             return service_outputs(mut live, true) && ok
         }
+        service_timed_images(mut live.images)
         poll_helpers(mut live.cameras)
         if !live.feeds.is_empty() {
             freemix.live_source.Sources.poll(2)

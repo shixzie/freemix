@@ -218,8 +218,12 @@ test "timed images: links, lost folders and swapped bundles go offline without l
             assert status[0].state == "failed" && status[0].offline == .Some(reason) && frames.is_empty()
             assert !std.json.encode(status).contains("asset")
         }
-        let p = timed_project([timed_show("pics")])?
+        let p = timed_project([timed_show("asset://pics")])?
         let show = freemix.engine.from_project(p)?
+        // A relative folder is already refused at project load. Keep the
+        // provider boundary strict even for a caller bypassing that check.
+        p.inputs[0].kind = timed_show("pics")
+        assert (try freemix.engine.from_project(p)).is_err()
         assert (try mount_timed(show, p, 1)) is .Err(e) && e.offline == .Some(.Unsupported)
     }
 }

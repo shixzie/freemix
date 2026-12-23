@@ -1,0 +1,92 @@
+namespace freemixd_main
+
+// No host descriptors. CountedReader is a memory source that records every
+// attempt to accidentally open an image as an ordinary movie or device.
+test "timed images: the native driver prepares, draws and retires a sequence with its aliases" {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off } {
+        put_timed("f_1.png", 31, 0)?
+        put_timed("f_2.png", 67, 0)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 32, height: 32 }
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        p.inputs[2].kind = timed_sequence(.Loop)
+        let id = p.inputs[2].id
+        let alias = p.inputs[3].id
+        p.inputs[3].kind = .Alias { target: id, crop: .None, effects: [], opacity: 255, mask: .None }
+        let show = freemix.engine.from_project(p)?
+        let live = new_media()
+        live.native = true
+        prepare_inputs(mut live, mut show, p, freemix.daemon_arguments.DaemonConfig.new("show"))?
+        assert live.images.root == "show" && live.images.inputs.len() == 1 && live.roster.stills.is_empty()
+        assert ReaderLog.opened() == 0 && InputQueue.idle()
+        let waiting = describe_media(live)
+        for row in [id, alias] {
+            assert input_issue(waiting.inputs, row.value) is .Some(issue) && issue.reason.is_none()
+            let blank = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(row), 32, 32)?
+            // The bus composites its transparent source over opaque black.
+            // No test-pattern pixels may leak through before the first decode.
+            for i in 0..1024 {
+                for c in 0..3 { assert blank.data[i * 4 + c] == 0 }
+                assert blank.data[i * 4 + 3] == 255
+            }
+        }
+        let order: Vec<u64> = []
+        settle_timed(mut live.images, mut order)?
+        for red in [31u8, 67u8, 31u8] {
+            show.current_frame += 1
+            let _ = source_tick(mut live, show, p, show.current_frame * 40)
+            assert live.frames.len() == 1 && timed_red(live.frames, id.value) == .Some(red)
+            let out = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(alias), 32, 32)?
+            assert out.data[0] == red && out.data[3] == 255 && live.meters.error.is_none()
+            assert input_issue(describe_media(live).inputs, alias.value).is_none()
+        }
+        let first = live.images.inputs[0].reel_id
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: id, closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert live.images.inputs.is_empty() && live.frames.is_empty()
+        assert input_issue(describe_media(live).inputs, alias.value) is .Some(issue) && issue.reason == .Some(.SourceMissing)
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, p)
+        assert live.images.inputs.len() == 1 && live.images.inputs[0].reel_id != first
+        assert state_of(live, id.value) == "buffering" && ReaderLog.opened() == 0
+        close_timed_images(mut live.images)
+    }
+}
+
+test "timed images: replacing a folder in flight with a still or a sequence never installs the old reply" {
+    provide { InputTestHost, CountedReader, freemix.live_replay.ReplayDesk.Off } {
+        put_timed("f_1.png", 71, 0)?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 32, height: 32 }
+        p.inputs[2].kind = timed_show("asset://pics")
+        let id = p.inputs[2].id
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        prepare_inputs(mut live, mut show, p, freemix.daemon_arguments.DaemonConfig.new("show"))?
+        assert state_of(live, id.value) == "buffering" && live.images.inputs[0].status.kind == "slideshow"
+        service_timed_images(mut live.images)
+        assert live.images.inputs[0].reel.outstanding() == 1
+        let still = freemix.model.ImageInputConfig { asset_uri: "asset://pics/f_1.png" }
+        show = with_input(show, .Catalogue { edit: .Replace { input: id, source: .Image { config: still.clone() } } })
+        admit_edits(mut live, mut show, p)
+        assert live.images.inputs.is_empty() && !InputQueue.idle()
+        assert !run_timed_job()?
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        service_timed_images(mut live.images)
+        assert timed_red(live.frames, id.value) == .Some(71) && live.roster.stills == [id].to_vec()
+        still.sequence = .Some(freemix.model.ImageSequenceConfig {})
+        show = with_input(show, .Catalogue { edit: .Replace { input: id, source: .Image { config: still } } })
+        admit_edits(mut live, mut show, p)
+        assert live.frames.is_empty() && live.roster.stills.is_empty() && InputQueue.idle()
+        assert live.images.inputs.len() == 1 && live.images.inputs[0].status.kind == "sequence"
+        let order: Vec<u64> = []
+        settle_timed(mut live.images, mut order)?
+        show.current_frame += 1
+        let current = freemix.control.project_from_show(p, show)
+        let _ = source_tick(mut live, show, current, 40)
+        assert timed_red(live.frames, id.value) == .Some(71) && ReaderLog.opened() == 0
+        assert !std.json.encode(describe_media(live)).contains("pics")
+    }
+}

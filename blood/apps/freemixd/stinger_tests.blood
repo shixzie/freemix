@@ -154,7 +154,7 @@ test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only a
                 let ordinary = live.feeds[0].handle
                 let editor = freemix.ingress.CallerContext { principal_id: 55, session_id: 55, role: .Admin }
                 let slot = freemix.protocol.WireStingerSlotId { number: 1 }
-                provide { InputQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { InputQueue.Off, TimedImageQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let before = freemix.ingress.Authority.snapshot()?
                     assert before.stingers[0].readiness == .Missing && before.stingers[1].readiness == .Missing
                     let not_ready = stinger_call("early", .Stinger { slot, duration_frames: 14 })

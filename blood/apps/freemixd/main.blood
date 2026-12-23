@@ -284,7 +284,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     }
     track_displays(mut initial, options, core.project_template, displays)
     initial.replay = move session
-    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live } {
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live } {
         if recording is .Some(c) {
             provide { freemix.live_replay.ReplayDesk.Live(c.clone()), MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
                 // Only the worker moves off the main thread. All display,
@@ -322,16 +322,18 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>)
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
-        std.sys.Process, std.sys.Env, InputQueue, freemix.live_sink.VolumeSys,
+        std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, freemix.live_sink.VolumeSys,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
     let root = options.bundle.clone()
     let enabled = !files.is_empty()
+    let native = options.native.is_some()
     provide { ProgressQueue.Live, ImportQueue.Live, ImportDesk(files) } {
         scope {
             let writer = fork { progress_worker(root) }
             let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
+            let pictures = fork { if native { timed_image_worker() } }
             let copier = fork {
                 if enabled { provide { freemix.live_sink.Volume.Posix } { import_worker(root) } }
                 else { true }
@@ -339,7 +341,9 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
             let result = serve_sessions(options, server, timebase, gateway, delivery, displays)
             ImportQueue.close()
             InputQueue.close()
+            TimedImageQueue.close()
             ProgressQueue.close()
+            let _ = std.tasks.Task.join(move pictures)
             let _ = std.tasks.Task.join(move loader)
             let _ = std.tasks.Task.join(move writer)
             if !(std.tasks.Task.join(move copier) is .Ok(true)) {

@@ -37,6 +37,8 @@ priv fn asset_path(root: str, uri: str, id: freemix.types.InputId) -> str
     let key = freemix.persistence.asset_uri_key(uri) catch {
         _ => fail unsafe_asset(id)
     }
+    let bundle = std.sys.Fs.lstat(root) catch { e => fail unavailable_asset(id, e) }
+    if bundle.kind != .Dir { fail unsafe_asset(id) }
     let path = std.path.join(root, freemix.persistence.ASSETS_DIRECTORY)
     for segment in key.split("/") {
         let stat = std.sys.Fs.lstat(path) catch { e => fail unavailable_asset(id, e) }
@@ -129,26 +131,25 @@ priv struct AssetTemplate {
     fonts: Vec<FontAsset> = []
 }
 
-priv fn field_value(value: freemix.model.TitleFieldValue) -> freemix.titles.FieldValue {
-    match value {
-        .Text { text } => .Text(text.clone()),
-        .Number { value: n } => .Number(n),
-        .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
-        .Image { asset_uri } => .Image(asset_uri.clone()),
-    }
-}
-
 priv struct AssetSet {
     pictures: Vec<str> = []
     fonts: Vec<FontAsset> = []
+    stamps: Vec<AssetStamp> = []
     decoded: freemix.titles.TitleAssets
+}
+
+priv fn title_asset_bytes(mut assets: AssetSet, root: str, uri: str, id: freemix.types.InputId, limit: u64)
+    -> std.bytes.Bytes needs { std.sys.Fs } fails { MediaError } {
+    let (bytes, stamp) = stamped_asset(root, uri, id, limit)?
+    assets.stamps.push(move stamp)
+    move bytes
 }
 
 priv fn load_title(
     mut assets: AssetSet, root: str, id: freemix.types.InputId, spec: freemix.model.TitleInput,
     instance: u64,
 ) -> freemix.engine.ShowTitle needs { std.sys.Fs } fails { MediaError } {
-    let bytes = asset_bytes(root, spec.template_uri, id, 4_194_304)?
+    let bytes = title_asset_bytes(mut assets, root, spec.template_uri, id, 4_194_304)?
     let text = bytes.to_str() catch { _ => fail input_error(id, "title template must be UTF-8") }
     let document = std.json.decode<AssetTemplate>(text) catch {
         _ => {
@@ -161,22 +162,13 @@ priv fn load_title(
     let runtime = freemix.titles.TitleRuntime.load(document.template, freemix.titles.TitleId.new(instance)) catch {
         _ => fail input_error(id, "invalid title design")
     }
-    let fields = runtime.scene.fields
-    for entry in spec.fields {
-        let key = freemix.titles.FieldId.new(entry.id.value)
-        let .Some(i) = fields.field_index(key) else { fail input_error(id, "unknown title field") }
-        let value = field_value(entry.value)
-        if fields.definitions[i].field_type() != value.field_type() || entry.revision > spec.field_revision {
-            fail input_error(id, "invalid title field type or revision")
-        }
-        fields.values[i] = move value
-        fields.field_revisions[i] = entry.revision
+    let .Some(fields) = freemix.engine.restore_title_fields(runtime.scene.fields, spec) else {
+        fail input_error(id, "saved title fields do not match the design")
     }
-    fields.revision = spec.field_revision
     let limits = picture_limits()
     for value in fields.values {
         if value is .Image(uri) && !uri.is_empty() && !assets.pictures.contains(uri) {
-            let data = asset_bytes(root, uri, id, limits.max_encoded_bytes)?
+            let data = title_asset_bytes(mut assets, root, uri, id, limits.max_encoded_bytes)?
             let image = freemix.video.decode_still(data.view_of(), limits) catch {
                 _ => fail input_error(id, "invalid title image")
             }
@@ -196,7 +188,7 @@ priv fn load_title(
             }
         }
         if existing { continue }
-        let data = asset_bytes(root, face.asset_uri, id, 16 * 1024 * 1024)?
+        let data = title_asset_bytes(mut assets, root, face.asset_uri, id, 16 * 1024 * 1024)?
         assets.decoded.add_font(face.family, face.weight, std.bytes.Bytes.into_vec(move data)) catch {
             _ => fail input_error(id, "unsupported title typeface")
         }

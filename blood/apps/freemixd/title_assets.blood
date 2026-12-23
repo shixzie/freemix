@@ -1,0 +1,59 @@
+namespace freemixd_main
+
+/// Decoded pixels and faces live once in the renderer. These small records
+/// bind their names to the exact files seen by each open title generation.
+priv struct TitleLease {
+    ticket: InputTicket
+    pictures: Vec<str>
+    fonts: Vec<FontAsset>
+    stamps: Vec<AssetStamp>
+}
+
+priv fn install_title_assets(mut live: MediaState, ticket: InputTicket, spec: freemix.model.TitleInput,
+    move set: AssetSet) needs { std.sys.Fs } fails { MediaError } {
+    let id = ticket.input
+    if set.stamps.is_empty() || set.stamps[0].uri != spec.template_uri { fail input_error(id, "title changed") }
+    // The worker may have finished several frames ago. Check all files
+    // again before publishing any of the prepared pixels, even for a name
+    // that's already cached by a different input.
+    for stamp in set.stamps { check_asset(live.roster.root, stamp, id)? }
+    for other in live.roster.titles {
+        if other.ticket.input == id { fail input_error(id, "title already active") }
+        for stamp in set.stamps {
+            for old in other.stamps {
+                if stamp.uri == old.uri && stamp.original != old.original {
+                    fail decoder_error(id, "image", .Replaced)
+                }
+            }
+        }
+        for font in set.fonts {
+            for old in other.fonts {
+                if font.family == old.family && font.weight == old.weight && font.asset_uri != old.asset_uri {
+                    fail input_error(id, "conflicting title font")
+                }
+            }
+        }
+    }
+    live.video.extend_assets(move set.decoded) catch { _ => fail input_error(id, "title asset capacity") }
+    live.roster.titles.push(TitleLease {
+        ticket, pictures: move set.pictures, fonts: move set.fonts, stamps: move set.stamps,
+    })
+}
+
+priv fn release_title_assets(mut live: MediaState, ticket: InputTicket) {
+    let leases = live.roster.titles.len()
+    live.roster.titles.retain { owner => owner.ticket != ticket }
+    if leases == live.roster.titles.len() { return }
+    let pictures: Vec<str> = []
+    let fonts: Vec<freemix.titles.TitleFontKey> = []
+    for owner in live.roster.titles {
+        for uri in owner.pictures {
+            if !pictures.contains(uri) { pictures.push(uri.clone()) }
+        }
+        for font in owner.fonts {
+            let key = freemix.titles.TitleFontKey { family: font.family.clone(), weight: font.weight }
+            if !fonts.contains(key) { fonts.push(move key) }
+        }
+    }
+    live.video.retain_title_assets(pictures, fonts)
+}

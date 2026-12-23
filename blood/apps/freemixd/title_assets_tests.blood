@@ -1,0 +1,97 @@
+namespace freemixd_main
+
+priv fn logo_template() -> str {
+    let key = freemix.titles.FieldId.new(1)
+    std.json.encode(freemix.titles.TitleTemplate {
+        id: freemix.titles.TemplateId.new(2), name: "Logo", width: 64, height: 32,
+        background: freemix.titles.COLOR_TRANSPARENT,
+        fields: [freemix.titles.FieldDefinition.new(key, "Bug", .Image("asset://logo.png"))],
+        elements: [freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Bug",
+            freemix.titles.Bounds.new(0, 0, 64, 32), key, freemix.titles.COLOR_GREEN)],
+        animation: freemix.titles.TitleAnimation.empty(),
+    })
+}
+
+priv fn logo_picture(mut live: MediaState, show: freemix.engine.ShowState, p: freemix.model.Project,
+    input: freemix.types.InputId) -> u8 fails { freemix.live_video.VideoError } {
+    let picture = freemix.live_video.render(mut live.video, show, p, live.frames, .Input(input), 64, 32)?
+    picture.data[(16 * 64 + 32) * 4]
+}
+
+test "title ownership: a duplicate shares a live logo until the last close and a reopened title reloads the pixels" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        p.inputs[2].kind = .Title { title: freemix.model.TitleInput { template_uri: "asset://logo.json" } }
+        let id = p.inputs[2].id
+        let twin = freemix.types.InputId { value: 27 }
+        let a = image.png_encode(image.Image { w: 1, h: 1, pixels: [203, 1, 1, 255] })?
+        let b = image.png_encode(image.Image { w: 1, h: 1, pixels: [37, 1, 1, 255] })?
+        std.sys.Fs.make_dir_all("show/assets")?
+        std.sys.Fs.write_atomic("show/assets/logo.json", std.bytes.of_str(logo_template()).view_of())?
+        std.sys.Fs.write_atomic("show/assets/logo.png", a.view_of())?
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        prepare_inputs(mut live, mut show, p, freemix.daemon_arguments.DaemonConfig.new("show"))?
+        assert live.roster.titles.len() == 1 && logo_picture(mut live, show, p, id)? == 203
+        let old = live.roster.titles[0].ticket
+        show = with_input(show, .Catalogue { edit: .Duplicate { source: id, input: twin, name: .None } })
+        admit_edits(mut live, mut show, p)
+        assert show.title_index(twin).is_none() && logo_picture(mut live, show, p, twin)? == 0
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        assert live.roster.titles.len() == 2 && logo_picture(mut live, show, p, twin)? == 203
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: id, closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert live.roster.titles.len() == 1 && show.title_index(id).is_none()
+        assert logo_picture(mut live, show, p, twin)? == 203
+        std.sys.Fs.write_atomic("show/assets/logo.png", b.view_of())?
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        // Different bytes under the same name may not replace the twin's
+        // live logo or silently reuse its old pixels.
+        assert show.title_index(id).is_none() && live.roster.titles.len() == 1
+        assert input_issue(live.inactive_inputs, id.value) is .Some(issue) && issue.reason == .Some(.SourceChanged)
+        assert logo_picture(mut live, show, p, twin)? == 203
+        show = with_input(show, .Catalogue { edit: .Remove { inputs: [twin] } })
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: id, closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert live.roster.titles.is_empty()
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: id, closed: false } })
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        release_title_assets(mut live, old)
+        assert live.roster.titles.len() == 1 && live.roster.titles[0].ticket != old
+        assert logo_picture(mut live, show, p, id)? == 37 && live.video.title_diagnostics().is_empty()
+    }
+}
+
+test "title ownership: queued designs and image dependencies are checked again before activating the runtime" {
+    for path in ["show/assets/logo.json", "show/assets/logo.png"] {
+        provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+            let p = default_demo_project()?
+            p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+            p.inputs[2].kind = .Title { title: freemix.model.TitleInput { template_uri: "asset://logo.json" } }
+            let id = p.inputs[2].id
+            let image = image.png_encode(image.Image { w: 1, h: 1, pixels: [202, 1, 1, 255] })?
+            std.sys.Fs.make_dir_all("show/assets")?
+            std.sys.Fs.write_atomic("show/assets/logo.json", std.bytes.of_str(logo_template()).view_of())?
+            std.sys.Fs.write_atomic("show/assets/logo.png", image.view_of())?
+            let live = test_roster(p)?
+            let show = freemix.engine.from_project(p)?
+            live.roster.generation = show.input_generation.wrapping_add(1)
+            admit_edits(mut live, mut show, p)
+            let answer = complete_preparation(pending_request()?)
+            assert answer.result.is_ok()
+            std.sys.Fs.write_atomic(path, b"changed")?
+            assert InputQueue.finish(move answer)
+            admit_edits(mut live, mut show, p)
+            assert show.titles.is_empty() && live.roster.titles.is_empty()
+            assert input_issue(live.inactive_inputs, id.value) is .Some(issue) && issue.reason == .Some(.SourceChanged)
+            assert logo_picture(mut live, show, p, id)? == 0
+        }
+    }
+}

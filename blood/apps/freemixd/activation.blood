@@ -13,7 +13,7 @@ priv struct InputRoster {
     owners: Vec<InputTicket> = []
     grants: Vec<BoundGrant> = []
     stills: Vec<freemix.types.InputId> = []
-    fonts: Vec<FontAsset> = []
+    titles: Vec<TitleLease> = []
     aliases: Vec<AliasBinding> = []
 }
 
@@ -90,7 +90,7 @@ priv fn offline_status(id: freemix.types.InputId, kind: str, reason: freemix.pro
 /// reserves queue space and does not initiate a connection.
 priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row: freemix.model.Input,
     ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat)
-    -> bool needs { freemix.live_source.Sources, freemix.devices.Displays } fails { MediaError } {
+    -> bool needs { freemix.live_source.Sources, freemix.devices.Displays, TimedImageQueue } fails { MediaError } {
     let id = row.id
     if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
     // An alias reads its target's provider and never opens one.
@@ -103,6 +103,10 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
         if granted.is_none() { fail input_error(id, "missing runtime grant") }
     }
     live.roster.owners.push(ticket)
+    if is_timed_image(row.kind) {
+        register_timed_image(mut live.images, row, ticket, canvas)?
+        return false
+    }
     let kind = match row.kind {
         .Replay => {
             put_picture(mut live.frames, id.value, freemix.live_replay.blank_deck(format))
@@ -154,22 +158,6 @@ priv fn bind_pictures(mut live: MediaState, show: freemix.engine.ShowState) {
     live.stingers.aliases = live.roster.aliases.clone()
 }
 
-priv fn install_fonts(mut live: MediaState, id: freemix.types.InputId, move set: AssetSet) fails { MediaError } {
-    for font in set.fonts {
-        for old in live.roster.fonts {
-            if font.family == old.family && font.weight == old.weight && font.asset_uri != old.asset_uri {
-                fail input_error(id, "conflicting title font")
-            }
-        }
-    }
-    live.video.extend_assets(move set.decoded) catch { _ => fail input_error(id, "title asset capacity") }
-    for font in move set.fonts {
-        if !(live.roster.fonts.any { f => f.family == font.family && f.weight == font.weight }) {
-            live.roster.fonts.push(move font)
-        }
-    }
-}
-
 priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     ticket: InputTicket, move prepared: PreparedInput) -> Option<InputActivation>
     needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
@@ -194,7 +182,7 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
         },
         .Image { frame, stamp } => {
             let bytes = canvas.width * canvas.height * 4
-            if !(row.kind is .Image { config } && config.asset_uri == stamp.uri) ||
+            if !(row.kind is .Image { config } && config.sequence.is_none() && config.asset_uri == stamp.uri) ||
                 frame.format.dims != project.settings.video.dims ||
                 frame.format.pixel != .Rgba8 || frame.data.len() != bytes ||
                 bytes * (live.roster.stills.len() + 1) > 268_435_456 {
@@ -206,10 +194,11 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             .None
         },
         .Title { title, assets } => {
-            if title.input != id || !(row.kind is .Title { .. }) || show.title_index(id).is_some() {
+            let .Title { title: spec } = row.kind else { fail input_error(id, "title changed") }
+            if title.input != id || show.title_index(id).is_some() || title.runtime.scene.fields.revision != spec.field_revision {
                 fail input_error(id, "title changed")
             }
-            install_fonts(mut live, id, move assets)?
+            install_title_assets(mut live, ticket, spec, move assets)?
             .Some(.Title { ticket, title: move title })
         },
         .Capture { device, mic } => {

@@ -3,8 +3,7 @@ namespace freemixd_main
 // Slideshows and numbered sequences (IN-009, IN-010). The foreground plans, installs and draws;
 // its only file access is rechecking identities. Reading and decoding happen in a worker.
 
-/// Decoded pictures cached by all timed inputs together, shared equally.
-priv const TIMED_IMAGE_BYTES: u64 = 536_870_912
+/// A single reel can use at most half the daemon's decoded-picture budget.
 priv const MAX_TIMED_CACHE: u64 = 268_435_456
 
 priv struct TimedImage {
@@ -22,7 +21,7 @@ priv struct TimedImage {
 pub struct TimedImages {
     root: str = ""
     inputs: Vec<TimedImage> = []
-    budget: u64 = TIMED_IMAGE_BYTES
+    budget: u64 = freemix.control.TIMED_IMAGE_CACHE_BYTES
     next_reel: u64 = 1
     /// Whose turn it is to have a job planned.
     turn: u64 = 0
@@ -86,7 +85,8 @@ priv fn register_timed_image(mut timed: TimedImages, row: freemix.model.Input, t
     let others: u64 = 0
     for item in timed.inputs { if item.ticket.input != row.id { others += 1 } }
     // Everyone must keep room for the two pictures of a transition.
-    if (others + 1) * canvas.width * canvas.height * 8 > timed.budget { fail MediaError {
+    if !freemix.control.timed_images_fit(canvas.width, canvas.height, others + 1) ||
+        (others + 1) * canvas.width * canvas.height * 8 > timed.budget { fail MediaError {
         message: "input ${row.id.value}: image cache capacity", offline: .Some(.DecodeFailed)
     } }
     let spec = timed_spec(row, canvas, timed_share(timed, others + 1))?

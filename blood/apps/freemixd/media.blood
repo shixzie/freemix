@@ -53,6 +53,7 @@ pub struct MediaState {
     feeds: Vec<Feed> = []
     inactive_inputs: Vec<FeedStatus> = []
     roster: InputRoster = InputRoster {}
+    images: TimedImages = TimedImages {}
     stingers: StingerPool = StingerPool {}
     cameras: Cameras = Cameras {}
     destinations: Vec<Destination> = []
