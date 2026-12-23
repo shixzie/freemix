@@ -1,7 +1,8 @@
 namespace freemix.live_replay
 
-/// Checks that an export lands in a new .mp4 or .mkv below `dir`, following symbolic links.
-priv fn check_export_path(dir: str, path: str) needs { std.sys.Fs } fails { LiveReplayError } {
+/// Recovery must check the current grant too. A completed hard link may
+/// already exist if the process exited between publication and saving.
+priv fn check_export_location(dir: str, path: str) needs { std.sys.Fs } fails { LiveReplayError } {
     if !path.starts_with("${dir}/") || path.len() > 800 { fail LiveReplayError.BadPath { detail: "must be inside the export directory" } }
     if !path.ends_with(".mp4") && !path.ends_with(".mkv") { fail LiveReplayError.BadPath { detail: "must end in .mp4 or .mkv" } }
     for b in std.bytes.of_str(path) {
@@ -17,6 +18,10 @@ priv fn check_export_path(dir: str, path: str) needs { std.sys.Fs } fails { Live
         std.sys.Fs.stat(real)?.kind == .Dir && is_within(real, std.sys.Fs.resolve(dir)?)
     } catch { e => fail LiveReplayError.BadPath { detail: "its directory cannot be read: ${e.kind}" } }
     if !inside { fail LiveReplayError.BadPath { detail: "its directory is not a directory inside the export directory" } }
+}
+
+priv fn check_export_path(dir: str, path: str) needs { std.sys.Fs } fails { LiveReplayError } {
+    check_export_location(dir, path)?
     match (try std.sys.Fs.exists(path)) {
         .Ok(there) => { if there { fail LiveReplayError.BadPath { detail: "already exists" } } }
         .Err(e) => fail LiveReplayError.BadPath { detail: "cannot be checked: ${e.kind}" },
@@ -56,8 +61,8 @@ priv fn save_done(mut w: Worker, done: ReplayDone) -> ReplayDone needs { std.sys
 
 /// IDs are not used again while the worker runs, so a playlist never plays a different event.
 priv fn next_event(w: Worker) -> u64 {
-    let next = w.last_event + 1
-    for e in w.store.state.events.events { next = std.num.max<u64>(next, e.id.value + 1) }
+    let next = w.last_event.saturating_add(1)
+    for e in w.store.state.events.events { next = std.num.max<u64>(next, e.id.value.saturating_add(1)) }
     next
 }
 
@@ -102,6 +107,7 @@ priv fn save_event(
         if angles.len() == 0 { refuse("no camera recorded all of that time")? }
     }
     let id = freemix.replay.EventId { value: next_event(w) }
+    if !fits_u32(id.value) { refuse("event identifiers exhausted")? }
     let first = angles[0]
     let event = freemix.replay.ReplayEvent {
         id, name: name.clone(), timeline: range, angles, preferred_angle: first, tags: [], note: "", folders: []
@@ -143,7 +149,10 @@ priv fn protect_reel(
 ) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
     if (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) is .Err(e) { refuse("${e}")? }
     let next: u64 = 1
-    for r in w.store.state.reels { next = std.num.max<u64>(next, r.id.value + 1) }
+    for r in w.store.state.reels {
+        if wanted.is_none() && r.id.value == std.u64.MAX { refuse("reel identifiers exhausted")? }
+        next = std.num.max<u64>(next, r.id.value.saturating_add(1))
+    }
     let id = wanted ?? freemix.replay.ReelId { value: next }
     let reel = freemix.replay.NamedReel { id, name: name.clone(), timeline: timeline.clone() }
     try { freemix.replay.ReplayState.put_reel(mut w.store.state, reel)? } catch {
@@ -169,17 +178,21 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
     let next: u64 = 1
     let ended: Option<freemix.replay.ExportJobId> = .None
     for j in w.store.state.exports.jobs {
-        next = std.num.max<u64>(next, j.id.value + 1)
+        if wanted.is_none() && j.id.value == std.u64.MAX { refuse("export identifiers exhausted")? }
+        next = std.num.max<u64>(next, j.id.value.saturating_add(1))
         if j.state.is_terminal() {
             if ended is .None { ended = .Some(j.id) }
         } else if j.output_path == path { fail LiveReplayError.BadPath { detail: "another export writes it" } }
+    }
+    let job = wanted ?? freemix.replay.ExportJobId { value: next }
+    if (try std.sys.Fs.lstat("${path}.replay-${job.value}.partial")) is .Ok(_) {
+        fail LiveReplayError.BadPath { detail: "the partial file already exists" }
     }
     if w.store.state.exports.jobs.len() >= most {
         if ended is .None { refuse("too many exports are waiting")? }
         // The oldest finished job makes room; its file stays.
         if ended is .Some(old) { let _ = try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, old) }
     }
-    let job = wanted ?? freemix.replay.ExportJobId { value: next }
     note_job(mut w, job, id)?
     if (try w.store.submit_export(job, path, reel.timeline)) is .Err(e) { refuse(store_text(e))? }
     .Export(job)

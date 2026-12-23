@@ -44,6 +44,11 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker
     let host_ns = std.sys.Clock.now()
     let wall_ns = std.sys.Clock.wall().ns
     let mounted = try { freemix.replay_io.mount_replay(c.store)? } catch { error => fail LiveReplayError.Store { error } }
+    // A stored queue describes work, never authority to write there. Check
+    // before the exporter can even inspect or remove an earlier partial.
+    for job in mounted.store.state.exports.jobs {
+        if !job.state.is_terminal() { check_export_location(c.export_dir, job.output_path)? }
+    }
     let exporter = try { freemix.replay_io.ReplayExporter.new(c.export)? } catch { error => fail LiveReplayError.Store { error } }
     let path = "${c.store.dir}/edge.json"
     let start_ns = first_time(wall_ns, read_edge(path)?, mounted.store.live_edge_ns())?
@@ -207,8 +212,8 @@ priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     for j in w.store.state.exports.jobs {
         let info = ReplayExportInfo { job: j.id, path: j.output_path.clone(), state: j.state.clone(), progress: j.progress() }
         for n in w.jobs { if n.job == j.id.value { info.reel = .Some(freemix.replay.ReelId { value: n.reel }) } }
-        if j.state == .Completed {
-            if (try std.sys.Fs.stat(j.output_path)) is .Ok(s) { info.bytes = .Some(s.len) }
+        if j.state == .Completed && (try check_export_location(w.config.export_dir, j.output_path)).is_ok() {
+            if (try std.sys.Fs.lstat(j.output_path)) is .Ok(s) && s.kind == .File { info.bytes = .Some(s.len) }
         }
         exports.push(move info)
     }

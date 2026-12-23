@@ -250,6 +250,38 @@ test "clients set reels and control exports by their own job IDs" {
     }
 }
 
+test "restart refuses unfinished exports outside this run's grant, including their partial files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/out")?
+        std.sys.Fs.make_dir_all("/t/new")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 60)
+            assert tell(mut w, .CaptureLast { seconds: 5 }) is .Done(.Event(_))
+            let spec = wire_spec(std.u64.MAX, [wire_clip(1, 1, 100, 0)])
+            assert tell_reel(mut w, "/t", .Set { spec: spec.clone() }) is .Done(.Reel(_))
+            assert tell_reel(mut w, "/t", .Set { spec }) is .Done(.Reel(_))
+            let path = "/t/out/a.mp4.replay-7.partial"
+            std.sys.Fs.write_atomic(path, b"owned by someone else")?
+            assert refused(tell_reel(mut w, "/t", .Export { job: 7, reel: std.u64.MAX, destination: "/exports/a.mp4" }))
+            assert tell_reel(mut w, "/t", .Export { job: std.u64.MAX, reel: std.u64.MAX,
+                destination: "/exports/b.mp4" }) is .Done(.Export(_))
+            assert tell_reel(mut w, "/t", .Export { job: 3, reel: std.u64.MAX,
+                destination: "/exports/c.mp4" }) is .Done(.Export(_))
+            stop_worker(mut w)?
+            std.sys.Fs.write_atomic("/t/out/c.mp4.replay-3.partial", b"unfinished")?
+            c.export_dir = "/t/new"
+            assert (try mount_worker(c)) is .Err(.BadPath { .. })
+            assert std.sys.Fs.read_text(path)? == "owned by someone else"
+            assert std.sys.Fs.read_text("/t/out/c.mp4.replay-3.partial")? == "unfinished"
+            c.export_dir = "/t/out"
+            let back = mount_worker(c)?
+            assert back.store.state.exports.jobs.len() == 2
+        }
+    }
+}
+
 test "the largest library still fits one protocol line" {
     provide { ReplayDesk.Live(test_config("/t")) } {
         let w = wiring("/t")
