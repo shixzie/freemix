@@ -9,7 +9,11 @@ priv fn install_playlist(mut model: StudioModel, status: freemix.protocol.Playli
     for entry in status.entries {
         let name: Option<str> = .None
         for input in model.inputs {
-            if input.input.value == entry.input.value { name = .Some(input.name.clone()); break }
+            if input.input.value == entry.input.value {
+                if entry.follow_media && !input.movie { return false }
+                name = .Some(input.name.clone())
+                break
+            }
         }
         let .Some(title) = move name else { return false }
         let row = PlaylistRow.new(entry.id, title, entry.duration_frames)
@@ -61,6 +65,9 @@ priv fn queue_playlist(model: StudioModel, operation: freemix.protocol.PlaylistO
             for row in entries {
                 if !(model.inputs.any { input => input.input.value == row.input.value }) {
                     return studio_step_refused(model, ["Playlist entry ${row.id} needs an input from this show."])
+                }
+                if row.follow_media && !(model.inputs.any { input => input.input.value == row.input.value && input.movie }) {
+                    return studio_step_refused(model, ["Entry ${row.id} must use a movie to follow its end."])
                 }
             }
         }

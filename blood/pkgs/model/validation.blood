@@ -583,7 +583,8 @@ priv fn validate_content_report(project: Project, mut errors: Vec<ValidationErro
     try { project.playlist.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "playlist.entries")) }
     for entry in project.playlist.entries {
         if project.input_position(entry.input) is .Some(i) {
-            if entry.follow_media && !(project.inputs[i].kind is .Media { .. }) {
+            if entry.follow_media && (!(project.inputs[i].kind is .Media { .. }) ||
+                (project.media_lists.any { list => list.input == entry.input })) {
                 errors.push(ValidationError { entity: .Some(EntityRef.input(entry.input)), field: "playlist.entries.follow_media", kind: .FormatMismatch })
             }
         } else {

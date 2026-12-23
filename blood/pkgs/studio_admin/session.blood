@@ -89,7 +89,7 @@ pub struct StreamRow {
 }
 
 @derive(Eq, Show)
-pub struct OutputChoice { pub id: u64, pub name: str }
+pub struct OutputChoice { pub id: u64, pub name: str, pub movie: bool = false }
 
 /// Everything an outputs surface shows. It carries no credential, PIN or
 /// stream endpoint. A `*_refusal` says why a group of controls is unavailable.
@@ -200,7 +200,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         main_mix_busy: m.main_mix_busy, main_stinger: m.main_stinger,
         can_take_mix: secondary.transition_available(), can_preview_mix: secondary.preview_available(),
         displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
-        inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone() } },
+        inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone(), movie: row.movie } },
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },

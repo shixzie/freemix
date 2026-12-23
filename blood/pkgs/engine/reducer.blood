@@ -1113,7 +1113,7 @@ fn apply_command_body(
             }
             for entry in entries {
                 let i = require_input_index(show, entry.input)?
-                if entry.follow_media && !(show.inputs[i].source is .Media { .. }) {
+                if entry.follow_media && (!(show.inputs[i].source is .Media { .. }) || show.media_list_index(entry.input).is_some()) {
                     return .Err(reject_invalid("entries", "playlist_media", "follow-media requires a movie input"))
                 }
             }

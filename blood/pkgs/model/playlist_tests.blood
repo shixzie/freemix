@@ -3,6 +3,9 @@ namespace freemix.model
 test "playlist positions require a representable show clock and a movie for media end" {
     let p = sample_project()?
     p.playlist.entries = [PlaylistEntry { input: iid(2), follow_media: true }]
+    assert p.media_lists[0].input == iid(2)
+    assert report_has_field_kind(validate_project(p), "playlist.entries.follow_media", .FormatMismatch)
+    p.media_lists.clear()
     assert validate_project(p).errors.is_empty()
     p.playlist.entries[0].input = iid(1)
     assert report_has_field_kind(validate_project(p), "playlist.entries.follow_media", .FormatMismatch)

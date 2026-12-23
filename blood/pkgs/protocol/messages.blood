@@ -576,6 +576,8 @@ pub struct InputLifecycleStatus {
 pub struct InputStatus {
     pub input: WireInputId,
     pub name: str,
+    /// A single movie can drive playlist timing. Never send its asset URI.
+    pub movie: bool = false,
     pub lifecycle: InputLifecycleStatus,
 }
 

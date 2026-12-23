@@ -9,11 +9,14 @@ test "Studio playlist: stay on the authoritative cursor, respect roles and keep 
     let run = StudioMsg.Playlist(.Start { at: .At { frame: 60 }, from: .Some(80) })
     assert update(model, edit).refused && update(model, run).refused
     let admin = update(model, .RoleGranted { role: .Admin }).model
+    assert update(admin, edit).refused
+    admin.inputs[1].movie = true
     let sent = update(admin, edit)
     assert !sent.refused && sent.commands.len() == 1 && sent.model.playlist.rows.is_empty()
     admin.edit_locks_project = true
     assert update(admin, edit).refused
     let snapshot = t_snapshot(4)
+    snapshot.inputs[1].movie = true
     snapshot.playlist_follows = true
     snapshot.frame = 39
     model = apply_server_message(model, .Snapshot(snapshot), 50).model

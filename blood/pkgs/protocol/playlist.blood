@@ -117,7 +117,7 @@ pub fn PlaylistStatus.validate(p: PlaylistStatus) fails { WireError } {
 
 pub fn PlaylistStatus.references_exist(p: PlaylistStatus, inputs: [InputStatus]) -> bool {
     for row in p.entries {
-        if !(inputs.any { item => item.input == row.input }) { return false }
+        if !(inputs.any { item => item.input == row.input && (!row.follow_media || item.movie) }) { return false }
     }
     true
 }

@@ -79,6 +79,9 @@ test "media lists: stepping needs a player, follows play order and stops or wrap
         freemix.model.MediaListItem { id: 4, asset_uri: "asset://a.mp4" },
         freemix.model.MediaListItem { id: 9, asset_uri: "asset://b.mp4" },
     ], active: 4 } })
+    let _ = refused(show, .SetPlaylist { loop_mode: .Off, entries: [
+        freemix.model.PlaylistEntry { id: 1, input: input5(), duration_frames: 60, follow_media: true },
+    ] })
     let _ = refused(show, .MediaControl { input: input5(), operation: .Next })
     show.media_lists[0].provider = true
     let next = ok(show, .MediaControl { input: input5(), operation: .Next })

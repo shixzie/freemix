@@ -65,13 +65,14 @@ test "playlist client: disconnected, early, late, unannounced or mismatched reco
     s.start_connect(500)?
     assert s.transport_connected(501)?.resume_cursor.is_none()
     let good = sheet_record()
-    for i in 0..6 {
+    for i in 0..7 {
         let other = if i == 0 { ts_ready_session(7)? } else { sheet_snapshot()? }
         let msg = good.clone()
         if i == 1 { msg.revision = 6 }
         if i == 2 { msg.playlist.entries[0].input = ts_id(8) }
         if i == 3 { msg.playlist.frame = 39 }
         if i == 4 { msg.playlist.entries[0].enabled = false }
+        if i == 6 { msg.playlist.entries[0].follow_media = true }
         let frame: freemix.protocol.ServerMessage = if i == 5 { .DurableEventBatch(ts_batch(8, "outcome")) }
             else { .PlaylistState(msg) }
         assert (try other.intake_server(frame, 20)).is_err()

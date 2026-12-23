@@ -7,6 +7,7 @@ namespace freemix.ui
 pub struct UiInputEntry {
     pub input: freemix.types.InputId,
     pub name: str,
+    pub movie: bool = false,
 }
 
 @derive(Eq, Show)
@@ -376,6 +377,7 @@ fn studio_apply_snapshot(
         inputs.push(UiInputEntry {
             input: input_from_wire(input_status.input),
             name: input_status.name.clone(),
+            movie: input_status.movie,
         })
     }
     let outputs: Vec<UiOutputEntry> = Vec.with_capacity(snapshot.outputs.len())
@@ -561,12 +563,17 @@ fn studio_apply_event(
             let inputs: Vec<UiInputEntry> = Vec.with_capacity(next.inputs.len())
             for entry in next.inputs.clone() {
                 if entry.input == domain {
-                    inputs.push(UiInputEntry { input: domain, name: name.clone() })
+                    inputs.push(UiInputEntry { input: domain, name: name.clone(), movie: entry.movie })
                 } else {
                     inputs.push(entry.clone())
                 }
             }
             next.inputs = inputs
+            for i in 0..next.playlist_status.entries.len() {
+                if next.playlist_status.entries[i].input == input && i < next.playlist.rows.len() {
+                    next.playlist.rows[i].name = name.clone()
+                }
+            }
         }
         .InputOrderChanged { inputs } => {
             let ordered: Vec<UiInputEntry> = Vec.with_capacity(inputs.len())
@@ -592,6 +599,9 @@ fn studio_apply_event(
             next.inputs = inputs
         }
         .InputRemoved { input } => {
+            if (model.playlist_status.entries.any { row => row.input == input }) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Input still in the playlist"] }
+            }
             let domain = input_from_wire(input)
             let inputs: Vec<UiInputEntry> = Vec.with_capacity(next.inputs.len())
             for entry in next.inputs.clone() {

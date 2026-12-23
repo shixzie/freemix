@@ -413,6 +413,7 @@ pub fn snapshot_from_show(
         inputs.push(freemix.protocol.InputStatus {
             input: snapshot_wire_input(input.id)
             name: input.name.clone()
+            movie: input.source is .Media { .. } && show.media_list_index(input.id).is_none()
             lifecycle: freemix.protocol.InputLifecycleStatus {
                 category: snapshot_category_name(show, input.lifecycle.category)
                 color_label: snapshot_color_label(input.lifecycle)
