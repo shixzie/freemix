@@ -438,7 +438,10 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                     draft_project
                                 )?
                             } catch {
-                                error => fail authority_error_from_persistence(error)
+                                error => {
+                                    failed_append(mut core, error)
+                                    fail authority_error_from_persistence(error)
+                                }
                             }
                             core.project_template = draft_project
                             core.project_sha256 = if mutation.project_delta is .Some(delta) { delta.after.clone() } else { "" }

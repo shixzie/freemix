@@ -191,6 +191,9 @@ pub fn new_control_project(
     config.project_template = project.clone()
     match config.bundle_root.clone() {
         .Some(root) => {
+            if core.uncertain_checkpoint.is_some() || core.pending_manifest_sync {
+                fail freemix.ingress.AuthorityError.Unavailable { detail: "confirm the current project before replacing it" }
+            }
             try {
                 let _ = freemix.persistence.ProjectPersistence.checkpoint(root, project, core.journal_sequence)?
             } catch {
@@ -209,7 +212,14 @@ pub fn new_control_project(
     }
 }
 
-/// A save may fail *after* the atomic manifest rename, including during
+/// A write, sync or close error can leave a complete record on disk. Pin
+/// the current base until a fresh recovery proves that the head did not
+/// change. This also covers receipt-only writes, which keep the revision.
+priv fn failed_append(mut core: ControlCore, error: freemix.persistence.PersistenceError) {
+    if error is .Io { .. } { core.uncertain_checkpoint = .Some(core.project_sha256.clone()) }
+}
+
+/// A save may fail after the atomic manifest rename, including during
 /// journal compaction. Resolve which base won before accepting another edit.
 /// Keep the live show, in-flight work and retry table intact.
 priv fn confirm_checkpoint(mut core: ControlCore, root: str)
@@ -223,7 +233,7 @@ priv fn confirm_checkpoint(mut core: ControlCore, root: str)
     let digest = freemix.persistence.project_digest(disk.project) catch { e => fail authority_error_from_persistence(e) }
     if disk.last_revision != core.revision() || disk.head_sequence != core.journal_sequence ||
         (digest != candidate && digest != core.project_sha256) {
-        fail freemix.ingress.AuthorityError.Unavailable { detail: "journal changed during a failed checkpoint; reopen the project" }
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "journal changed during a failed write; reopen the project" }
     }
     if digest == candidate {
         // Recovering the new file proves the rename was visible. A failed

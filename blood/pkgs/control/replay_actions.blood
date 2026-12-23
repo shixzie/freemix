@@ -50,7 +50,13 @@ priv fn write_decision(
                 permit.id, permit.operation, 0, mark)?
         }
     }
-    let .Ok(mutation) = written else { return false }
+    let mutation = match written {
+        .Ok(value) => value,
+        .Err(error) => {
+            failed_append(mut core, error)
+            return false
+        },
+    }
     if mark is .Some(position) {
         core.project_template.playlist.observed_frame = position.frame
         core.project_template.playlist.movie = position.movie

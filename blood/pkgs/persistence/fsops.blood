@@ -127,12 +127,12 @@ pub fn append_bytes_durable(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs 
     } catch {
         e => fail fs_io_error(path, e)
     }
-    let outcome: Result<(), std.sys.IoError> = try {
-        let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, bytes.view_of())?
+    let outcome: Result<u64, std.sys.IoError> = try {
+        let count = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, bytes.view_of())?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-        Result<(), std.sys.IoError>.Ok(())
+        Result<u64, std.sys.IoError>.Ok(count)
     } catch {
-        e => Result<(), std.sys.IoError>.Err(e)
+        e => Result<u64, std.sys.IoError>.Err(e)
     }
     let closed: Result<(), std.sys.IoError> = try {
         std.sys.Fs.close(move fd)?
@@ -141,7 +141,8 @@ pub fn append_bytes_durable(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs 
         e => Result<(), std.sys.IoError>.Err(e)
     }
     match outcome {
-        .Ok(()) => {}
+        .Ok(count) if count == bytes.len() => ()
+        .Ok(_) => fail PersistenceError.Io { path: path.clone(), detail: "short journal write" }
         .Err(e) => fail fs_io_detail(path, e)
     }
     match closed {

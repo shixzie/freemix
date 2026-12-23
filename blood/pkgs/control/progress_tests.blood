@@ -110,6 +110,66 @@ priv layer UnflushedManifest: freemix.persistence.ProjectPersistence needs { fre
     ..
 }
 
+priv layer LoseAppendAnswer: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence } {
+    fn append_project(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64,
+        previous: freemix.model.Project, next: freemix.model.Project)
+        -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        let _ = freemix.persistence.ProjectPersistence.append_project(root, base_revision, key, command_id, payload,
+            target_frame, previous, next)?
+        fail freemix.persistence.PersistenceError.Io { path: root.clone(), detail: "lost append answer" }
+    }
+    fn append_refusal(root: str, base_revision: u64, key: str, command_id: str, payload: str, code: str, message: str,
+        retryable: bool, progress: Option<freemix.persistence.JournalProgress>)
+        -> freemix.persistence.JournalMutation fails { freemix.persistence.PersistenceError } {
+        let _ = freemix.persistence.ProjectPersistence.append_refusal(root, base_revision, key, command_id, payload,
+            code, message, retryable, progress)?
+        fail freemix.persistence.PersistenceError.Io { path: root.clone(), detail: "lost reservation answer" }
+    }
+    ..
+}
+
+test "journal progress: an ambiguous append fences later splices, idle publication and shutdown until the receipt is recovered" {
+    for reservation in [false, true] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "unsure.freemix"
+            let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+            let core = ControlCore.from_project(cfg, scheduled_project()?)?
+            let _ = save_control_project(mut core)?
+            let _ = tick_control(mut core, 9000, 300_000)
+            let .Some(mark) = core.idle_position()? else { assert false; return }
+            freemix.persistence.write_journal_progress(root, mark)?
+            let .Some(stage) = freemix.persistence.stage_idle_checkpoint(root, mark)? else { assert false; return }
+            defer freemix.persistence.discard_idle_checkpoint(stage)
+            let op = pc_caller(.Operator)
+            let take = pc_cmd("cut", "cut", .Cut)
+            let clip = pc_cmd("mark", "capture", .Replay { operation: .CaptureMarks { name: .None } })
+            provide { LoseAppendAnswer } {
+                if reservation {
+                    assert reserve_replay_action(mut core, pc_caller(.Replay), clip, 300_001) is .Err(_)
+                } else {
+                    assert (try control_submit_at(mut core, op, take, 300_001)).is_err()
+                }
+            }
+            assert core.revision() == 0 && core.journal_sequence == 0 && !core.publish_idle(stage)?
+            assert (try core.idle_position()).is_err()
+            assert (try save_control_project(mut core)).is_err()
+            assert (try control_submit_at(mut core, op, pc_cmd("later", "later", .Cut), 300_002)).is_err()
+            assert (try new_control_project(core, pc_new_project()?)).is_err()
+            let back = recover_control_core(cfg, root)?
+            assert back.now_frame == 9000 && back.journal_sequence == 1
+            if reservation {
+                assert back.revision() == 0
+                assert reserve_replay_action(mut back, pc_caller(.Replay), clip, 300_003) is .Err(.Rejected { retryable: false, .. })
+            } else {
+                assert back.revision() == 1 && pc_accepted_revision(control_submit_at(mut back, op, take, 300_003)?) == 1
+            }
+            assert back.journal_sequence == 1
+            let _ = control_submit_at(mut back, op, pc_cmd("later", "later", .Cut), 300_004)?
+            assert recover_control_core(cfg, root)?.journal_sequence == 2
+        }
+    }
+}
+
 test "journal progress: interrupted manual checkpoints reconcile either side of the manifest rename before the next edit" {
     for published in [false, true] {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
