@@ -1,0 +1,173 @@
+namespace freemix.presenter
+
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Spot { priv x: f64, priv y: f64 }
+
+@derive(Copy, Eq)
+@repr(C)
+priv struct Area { priv x: f64, priv y: f64, priv w: f64, priv h: f64 }
+
+/// System symbols behind `Stage.Mac`. Provide it at a root; its operations are private.
+@target(os: "macos")
+pub extern service PresenterSys {
+    priv fn main_thread() -> i32 = "pthread_main_np";
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush";
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop";
+    priv fn release(obj: Obj) = "objc_release";
+    @objc_class("NSApplication")
+    priv fn app_class() -> Obj;
+    @objc_class("NSWindow")
+    priv fn window_class() -> Obj;
+    @objc_class("NSString")
+    priv fn string_class() -> Obj;
+    @objc_class("NSColor")
+    priv fn color_class() -> Obj;
+    @objc_class("NSScreen")
+    priv fn screen_class() -> Obj;
+    @objc_class("NSCursor")
+    priv fn cursor_class() -> Obj;
+    @objc_class("NSEvent")
+    priv fn event_class() -> Obj;
+    @objc_class("CALayer")
+    priv fn layer_class() -> Obj;
+    @objc_class("CATransaction")
+    priv fn transaction_class() -> Obj;
+
+    @objc("alloc")
+    priv fn alloc(cls: Obj) -> Obj;
+    @objc("autorelease")
+    priv fn autorelease(obj: Obj) -> Obj;
+    @objc("initWithBytes:length:encoding:")
+    priv fn string(obj: Obj, @ptr data: [u8], length: u64, encoding: u64) -> Obj;
+    @objc("getCString:maxLength:encoding:")
+    priv fn c_string(obj: Obj, @ptr mut out: [u8], capacity: u64, encoding: u64) -> bool;
+
+    @objc("sharedApplication")
+    priv fn shared(cls: Obj) -> Obj;
+    @objc("setActivationPolicy:")
+    priv fn policy(app: Obj, policy: i64) -> bool;
+    @objc("finishLaunching")
+    priv fn launch(app: Obj);
+    @objc("isActive")
+    priv fn active(app: Obj) -> bool;
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    priv fn next_event(app: Obj, mask: u64, until: Option<Obj>, mode: Obj, dequeue: bool) -> Option<Obj>;
+    @objc("sendEvent:")
+    priv fn send(app: Obj, event: Obj);
+    @objc("type")
+    priv fn kind(event: Obj) -> u64;
+    @objc("keyCode")
+    priv fn key(event: Obj) -> u16;
+    @objc("isARepeat")
+    priv fn repeating(event: Obj) -> bool;
+    // Builds a local event value for the hidden test. No event is posted.
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    priv fn press(cls: Obj, kind: u64, move pos: Spot, flags: u64, time: f64, number: i64,
+        context: Option<Obj>, text: Obj, plain: Obj, repeated: bool, code: u16) -> Option<Obj>;
+    @objc("mouseLocation")
+    priv fn pointer(cls: Obj) -> Spot;
+    @objc("hide")
+    priv fn hide(cls: Obj);
+    @objc("unhide")
+    priv fn unhide(cls: Obj);
+
+    @objc("screens")
+    priv fn screens(cls: Obj) -> Obj;
+    @objc("count")
+    priv fn count(list: Obj) -> u64;
+    @objc("objectAtIndex:")
+    priv fn object(list: Obj, index: u64) -> Obj;
+    @objc("deviceDescription")
+    priv fn description(screen: Obj) -> Obj;
+    @objc("objectForKey:")
+    priv fn lookup(dictionary: Obj, key: Obj) -> Option<Obj>;
+    @objc("unsignedIntValue")
+    priv fn number(value: Obj) -> u32;
+    @objc("localizedName")
+    priv fn name(screen: Obj) -> Obj;
+    @objc("frame")
+    priv fn frame(obj: Obj) -> Area;
+    @objc("backingScaleFactor")
+    priv fn scale(obj: Obj) -> f64;
+    @objc("maximumFramesPerSecond")
+    priv fn rate(screen: Obj) -> i64;
+    @objc("maximumPotentialExtendedDynamicRangeColorComponentValue")
+    priv fn headroom(screen: Obj) -> f64;
+
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    priv fn window(obj: Obj, move rect: Area, mask: u64, backing: u64, later: bool) -> Option<Obj>;
+    @objc("setReleasedWhenClosed:")
+    priv fn release_on_close(win: Obj, flag: bool);
+    @objc("setTitle:")
+    priv fn title(win: Obj, title: Obj);
+    @objc("blackColor")
+    priv fn black(cls: Obj) -> Obj;
+    @objc("setBackgroundColor:")
+    priv fn background(win: Obj, color: Obj);
+    @objc("setHasShadow:")
+    priv fn shadow(win: Obj, flag: bool);
+    @objc("setCanHide:")
+    priv fn can_hide(win: Obj, flag: bool);
+    @objc("setLevel:")
+    priv fn level(win: Obj, level: i64);
+    @objc("setCollectionBehavior:")
+    priv fn behavior(win: Obj, flags: u64);
+    @objc("setAnimationBehavior:")
+    priv fn animation(win: Obj, mode: i64);
+    @objc("contentView")
+    priv fn content(win: Obj) -> Obj;
+    @objc("setLayer:")
+    priv fn host(view: Obj, layer: Obj);
+    @objc("setWantsLayer:")
+    priv fn layered(view: Obj, flag: bool);
+    @objc("setFrame:display:")
+    priv fn place(win: Obj, move rect: Area, display: bool);
+    @objc("orderFrontRegardless")
+    priv fn show(win: Obj);
+    @objc("isVisible")
+    priv fn visible(win: Obj) -> bool;
+    @objc("close")
+    priv fn close(win: Obj);
+
+    @objc("layer")
+    priv fn layer(cls: Obj) -> Obj;
+    @objc("setFrame:")
+    priv fn size_layer(layer: Obj, move rect: Area);
+    @objc("setMasksToBounds:")
+    priv fn clip(layer: Obj, flag: bool);
+    @objc("setContents:")
+    priv fn contents(layer: Obj, image: Option<Obj>);
+    @objc("setContentsGravity:")
+    priv fn gravity(layer: Obj, mode: Obj);
+    @objc("setContentsScale:")
+    priv fn density(layer: Obj, scale: f64);
+    @objc("begin")
+    priv fn begin(cls: Obj);
+    @objc("setDisableActions:")
+    priv fn no_actions(cls: Obj, flag: bool);
+    @objc("commit")
+    priv fn commit(cls: Obj);
+    @objc("flush")
+    priv fn flush(cls: Obj);
+
+    priv fn active_displays(capacity: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetActiveDisplayList";
+    priv fn data(allocator: Option<Obj>, @ptr bytes: [u8], count: i64) -> Option<Obj> = "CFDataCreate";
+    priv fn drop(obj: Obj) = "CFRelease";
+    priv fn color_space(name: Obj) -> Option<Obj> = "CGColorSpaceCreateWithName";
+    priv fn provider(data: Obj) -> Option<Obj> = "CGDataProviderCreateWithCFData";
+    priv fn image(width: u64, height: u64, component: u64, pixel: u64, row: u64, space: Obj, info: u32,
+        provider: Obj, decode: Option<Obj>, smooth: bool, intent: i32) -> Option<Obj> = "CGImageCreate";
+
+    // Offscreen rendering for tests: the layer is drawn into our own memory, never captured from a screen.
+    @objc("renderInContext:")
+    priv fn render(layer: Obj, context: Obj);
+    priv fn canvas(memory: Option<Obj>, width: u64, height: u64, component: u64, row: u64, space: Obj, info: u32)
+        -> Option<Obj> = "CGBitmapContextCreate";
+    priv fn pixels(context: Obj) -> Obj = "CGBitmapContextGetData";
+    priv fn copy_out(@ptr mut out: [u8], from: Obj, count: u64) -> Obj = "memcpy";
+}

@@ -1,0 +1,135 @@
+namespace freemix.presenter
+
+// Draws the layer into memory. No window is on screen and no screen is read.
+priv fn drawn(frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, w: u64, h: u64) -> Vec<u8>
+    needs { PresenterSys } fails { PresenterError } {
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    let layer = new_layer()
+    PresenterSys.size_layer(layer, Area { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() })
+    show_picture(layer, frame, scaling, 1.0)?
+    let .Some(space) = PresenterSys.color_space(ns("kCGColorSpaceSRGB")) else { fail PresenterError.ImageFailed }
+    defer PresenterSys.drop(space)
+    let .Some(canvas) = PresenterSys.canvas(.None, w, h, 8, w * 4, space, RGBX) else { fail PresenterError.ImageFailed }
+    defer PresenterSys.drop(canvas)
+    PresenterSys.render(layer, canvas)
+    let out = Vec.zeroed_u8(w * h * 4)
+    let _ = PresenterSys.copy_out(mut out, PresenterSys.pixels(canvas), w * h * 4)
+    out
+}
+
+priv fn pixel(data: Vec<u8>, w: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * w + x) * 4
+    (data[at], data[at + 1], data[at + 2])
+}
+
+// Red over blue in 16x8. Alpha is zero to prove that it is ignored.
+priv fn halves() -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    for y in 0..8 {
+        for _ in 0..16 {
+            data.push(if y < 4 { 255 } else { 0 })
+            data.push(0)
+            data.push(if y < 4 { 0 } else { 255 })
+            data.push(0)
+        }
+    }
+    picture(16, 8, data)
+}
+
+test "native pictures keep channel order, orientation and scaling" {
+    if std.os.target() is .MacOs {
+        provide { PresenterSys } {
+            let red = (255u8, 0u8, 0u8)
+            let blue = (0u8, 0u8, 255u8)
+            let black = (0u8, 0u8, 0u8)
+            let fit = drawn(halves(), .Fit, 32, 32)?
+            assert pixel(fit, 32, 16, 2) == black && pixel(fit, 32, 16, 29) == black
+            assert pixel(fit, 32, 1, 10) == red && pixel(fit, 32, 30, 21) == blue
+            let stretch = drawn(halves(), .Stretch, 32, 32)?
+            assert pixel(stretch, 32, 1, 2) == red && pixel(stretch, 32, 30, 29) == blue
+            let fill = drawn(halves(), .Fill, 32, 32)?
+            assert pixel(fill, 32, 1, 2) == red && pixel(fill, 32, 30, 29) == blue
+            let exact = drawn(halves(), .OneToOne, 32, 32)?
+            assert pixel(exact, 32, 7, 13) == black && pixel(exact, 32, 8, 12) == red
+            assert pixel(exact, 32, 23, 19) == blue && pixel(exact, 32, 24, 18) == black
+        }
+    }
+}
+
+// Uses NSScreen directly: a sleeping display is missing from the inventory but still has a screen.
+test "hidden native panes describe, fill, paint, pump and restart off screen" {
+    if std.os.target() is .MacOs {
+        provide { PresenterSys, std.sys.Clock.Live } {
+            let pool = PresenterSys.pool()
+            defer PresenterSys.drain(pool)
+            let screens = PresenterSys.screens(PresenterSys.screen_class())
+            // A host without a login session has no screens.
+            if PresenterSys.count(screens) == 0 { return }
+            let screen = PresenterSys.object(screens, 0)
+            let .Some(value) = PresenterSys.lookup(PresenterSys.description(screen), ns("NSScreenNumber")) else {
+                fail PresenterError.InventoryFailed
+            }
+            let area = PresenterSys.frame(screen)
+            let id = freemix.io.DisplayId { value: "cg:test" }
+            let info = describe(screen, id, "Display 1", area.y + area.h)
+            assert info.current_mode.is_valid() && info.x == 0 && info.y == 0 && info.name.len > 0
+            assert info.current_mode.width.to_f64() >= area.w
+
+            let rig = Rig { panes: [.None, .None], known: [Known { id: id.clone(), number: PresenterSys.number(value) }] }
+            assert error_of(try rig_attach(mut rig, 1, id, false)) == .Some(.NotStarted)
+            for _ in 0..2 {
+                rig_begin(mut rig, false)?
+                rig_attach(mut rig, 1, id, false)?
+                let .Some(pane) = rig.panes[1] else { fail PresenterError.WindowFailed }
+                assert PresenterSys.frame(pane.win) == area
+                PresenterSys.place(pane.win, Area { x: 5.0, y: 5.0, w: 50.0, h: 50.0 }, false)
+                rig_attach(mut rig, 1, id, false)?
+                assert PresenterSys.frame(pane.win) == area
+                rig_paint(rig, 1, halves(), .Fit)?
+                rig_blank(rig, 1)
+                // The pump must never wait: 20 turns on an idle queue, with room for a busy test host.
+                let began = std.sys.Clock.now()
+                for _ in 0..20 { assert !rig_pump(mut rig, false) }
+                assert std.sys.Clock.now() - began < 100_000_000
+                assert !PresenterSys.visible(pane.win)
+                rig_end(mut rig, false)
+                assert rig.panes[1] is .None
+                assert error_of(try rig_paint(rig, 1, halves(), .Fit)) == .Some(.NotAttached)
+            }
+        }
+    }
+}
+
+test "only a fresh Escape press stops" {
+    if std.os.target() is .MacOs {
+        provide { PresenterSys } {
+            let pool = PresenterSys.pool()
+            defer PresenterSys.drain(pool)
+            for (code, repeated, stops) in [(53u16, false, true), (53u16, true, false), (3u16, false, false)] {
+                let text = ns("x")
+                let made = PresenterSys.press(PresenterSys.event_class(), 10, Spot { x: 0.0, y: 0.0 }, 0, 0.0, 0, .None,
+                    text, text, repeated, code)
+                let .Some(event) = made else { fail PresenterError.WindowFailed }
+                assert is_stop(event) == stops
+            }
+        }
+    }
+}
+
+test "the native presenter starts, polls and stops whatever displays are awake" {
+    if std.os.target() is .MacOs {
+        provide { PresenterSys, freemix.devices.Displays } {
+            provide { Stage.Mac(false) } { provide { Presenter.Live } {
+                let awake = Presenter.inventory()?.len() > 0
+                Presenter.start([program_on(0)])?
+                let _ = Presenter.poll(0)
+                assert Presenter.status().error is .None
+                assert only_health() == (if awake { OutputHealth.Blank } else { OutputHealth.Waiting })
+                if awake { Presenter.present(0, .Program, halves())? }
+                Presenter.shutdown()
+                assert !Presenter.status().enabled
+            } }
+        }
+    }
+}

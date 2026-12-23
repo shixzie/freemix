@@ -1,0 +1,226 @@
+namespace freemix.presenter
+
+priv struct FakeState {
+    displays: Vec<freemix.io.DisplayInfo> = []
+    broken: bool = false
+    refuse: bool = false
+    escape: bool = false
+    log: Vec<str> = []
+}
+
+priv service FakeDesk {
+    fn edit(change: FakeEdit)
+    fn log() -> Vec<str>
+    fn note(line: str, window: bool) fails { PresenterError }
+    fn listed() -> Vec<freemix.io.DisplayInfo> fails { PresenterError }
+    fn escaped() -> bool
+}
+
+priv enum FakeEdit { Plug(freemix.io.DisplayInfo), Unplug, Broken(bool), Refuse(bool), Escape }
+
+priv layer FakeDesk.Memory: FakeDesk {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
+    fn edit(change: FakeEdit) {
+        state.with { mut s =>
+            match change {
+                .Plug(d) => s.displays.push(d.clone()),
+                .Unplug => { s.displays = [] },
+                .Broken(b) => { s.broken = b },
+                .Refuse(b) => { s.refuse = b },
+                .Escape => { s.escape = true },
+            }
+        }
+    }
+    fn log() -> Vec<str> {
+        state.with { mut s =>
+            let out = s.log.clone()
+            s.log = []
+            out
+        }
+    }
+    fn note(line: str, window: bool) fails { PresenterError } {
+        let refused = state.with { mut s =>
+            s.log.push(line.clone())
+            window && s.refuse
+        }
+        if refused { fail PresenterError.WindowFailed }
+    }
+    fn listed() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } {
+        if (state.with { mut s => s.broken }) { fail PresenterError.InventoryFailed }
+        state.with { mut s => s.displays.clone() }
+    }
+    fn escaped() -> bool {
+        state.with { mut s =>
+            let hit = s.escape
+            s.escape = false
+            hit
+        }
+    }
+}
+
+priv layer Stage.Fake: Stage needs { FakeDesk } {
+    fn begin() fails { PresenterError } { FakeDesk.note("begin", false)? }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { FakeDesk.listed()? }
+    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError } {
+        FakeDesk.note("attach ${output} ${display.value}", true)?
+    }
+    fn detach(output: u64) { FakeDesk.note("detach ${output}", false) ?? () }
+    fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {
+        FakeDesk.note("paint ${output}", false)?
+    }
+    fn blank(output: u64) { FakeDesk.note("blank ${output}", false) ?? () }
+    fn pump() -> bool { FakeDesk.escaped() }
+    fn end() { FakeDesk.note("end", false) ?? () }
+}
+
+priv fn screen(id: str, x: i64) -> freemix.io.DisplayInfo {
+    let info = freemix.io.DisplayInfo.new(freemix.io.DisplayId { value: id.clone() }, "Wall ${id}",
+        freemix.io.DisplayMode.new(1920, 1080, 60_000))
+    info.x = x
+    info
+}
+
+priv fn program_on(index: u64) -> freemix.io.DisplayOutputConfig {
+    freemix.io.DisplayOutputConfig.program_on(.Index { index })
+}
+
+priv fn picture(width: u64, height: u64, data: Vec<u8>) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: data.clone(),
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width, height }, rate: freemix.types.FrameRate { num: 30, den: 1 },
+            pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns: 7, duration_ns: 33_333_333,
+    }
+}
+
+priv fn error_of(outcome: Result<(), PresenterError>) -> Option<PresenterError> {
+    match outcome { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn only_health() -> OutputHealth needs { Presenter } { Presenter.status().outputs[0].health }
+
+test "arguments become at most two distinct outputs" {
+    let words = ["--native-media", "--display-output", "display=index:0", "--display-output",
+        "display=id:cg:1:2:3,source=multiview:2,mode=1280x720@50,scaling=1:1,hdr=auto", "show.freemix"].to_vec()
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    config.native_media = true
+    config.display_outputs = [
+        freemix.daemon_arguments.parse_display_output(words[2])?,
+        freemix.daemon_arguments.parse_display_output(words[4])?,
+    ]
+    let outputs = requested_outputs(config)?
+    assert outputs[0] == program_on(0)
+    assert outputs[1].format() == "display=id:cg:1:2:3,source=multiview:2,mode=1280x720@50000,scaling=1:1,hdr=auto"
+    config.display_outputs[1] = config.display_outputs[0].clone()
+    assert try { let _ = requested_outputs(config)?; false } catch { e => e == .InvalidOutputs }
+    config.display_outputs = []
+    assert requested_outputs(config)?.len() == 0
+}
+
+test "nothing opens before start and shutdown can be retried" {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        let frame = picture(1, 1, [1, 2, 3, 4])
+        assert Presenter.poll(0) == (PollReport {}) && !Presenter.status().enabled
+        assert Presenter.inventory()?.len() == 1
+        assert error_of(try Presenter.present(0, .Program, frame)) == .Some(.NotStarted)
+        assert error_of(try Presenter.configure(0, program_on(0))) == .Some(.NotStarted)
+        assert error_of(try Presenter.start([])) == .Some(.InvalidOutputs)
+        assert FakeDesk.log().len() == 0
+        for _ in 0..2 {
+            Presenter.start([program_on(0)])?
+            assert error_of(try Presenter.start([program_on(0)])) == .Some(.AlreadyStarted)
+            assert error_of(try Presenter.present(0, .Program, frame)) == .Some(.NotAttached)
+            assert Presenter.poll(10).changes.len() == 1
+            Presenter.present(0, .Program, frame)?
+            Presenter.shutdown()
+            Presenter.shutdown()
+            assert FakeDesk.log() == ["begin", "attach 0 a", "paint 0", "detach 0", "detach 1", "end"].to_vec()
+            assert Presenter.routes().len() == 0
+        }
+    } } }
+}
+
+test "outputs follow hot plug, report health and never show a stale route" {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+        let frame = picture(1, 1, [1, 2, 3, 4])
+        Presenter.start([program_on(0)])?
+        let _ = Presenter.poll(0)
+        assert only_health() == .Waiting && Presenter.routes().len() == 0
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        // Displays are listed on a schedule; `retry` skips the wait.
+        assert Presenter.poll(5).changes.len() == 0
+        Presenter.retry()
+        assert Presenter.poll(10).changes.len() == 1 && only_health() == .Blank
+        assert Presenter.routes() == [Route { output: 0, source: .Program, width: 1920, height: 1080 }].to_vec()
+        Presenter.present(0, .Program, frame)?
+        assert only_health() == .Live && Presenter.status().outputs[0].last_pts_ns == .Some(7)
+        let _ = Presenter.poll(1_010)
+        assert only_health() == .Stale
+
+        let next = program_on(0)
+        next.source = .Preview
+        Presenter.configure(0, next)?
+        assert only_health() == .Blank
+        assert error_of(try Presenter.present(0, .Program, frame)) == .Some(.StaleRoute)
+        Presenter.present(0, .Preview, frame)?
+        let short = picture(2, 1, [1, 2, 3, 4])
+        assert error_of(try Presenter.present(0, .Preview, short)) == .Some(.InvalidFrame)
+        assert only_health() == .Faulted(.InvalidFrame) && Presenter.status().outputs[0].rejected == 1
+        Presenter.present(0, .Preview, frame)?
+
+        let _ = FakeDesk.log()
+        FakeDesk.edit(.Unplug)
+        let _ = Presenter.poll(2_000)
+        assert only_health() == .Waiting && FakeDesk.log() == ["detach 0"].to_vec()
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        FakeDesk.edit(.Refuse(true))
+        let _ = Presenter.poll(2_500)
+        assert only_health() == .Faulted(.WindowFailed) && Presenter.routes().len() == 0
+        FakeDesk.edit(.Refuse(false))
+        let _ = Presenter.poll(3_000)
+        assert only_health() == .Blank
+        FakeDesk.edit(.Broken(true))
+        let _ = Presenter.poll(3_500)
+        assert Presenter.status().error == .Some(.InventoryFailed) && only_health() == .Waiting
+        FakeDesk.edit(.Broken(false))
+        FakeDesk.edit(.Escape)
+        assert Presenter.poll(4_000).stop_requested && !Presenter.poll(4_001).stop_requested
+        assert only_health() == .Blank
+    } } }
+}
+
+test "revoking one output leaves the other running" {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        FakeDesk.edit(.Plug(screen("b", 1920)))
+        Presenter.start([program_on(0), program_on(1)])?
+        let _ = Presenter.poll(0)
+        assert Presenter.routes().len() == 2
+        let _ = FakeDesk.log()
+        assert error_of(try Presenter.configure(1, program_on(0))) == .Some(.InvalidOutputs)
+        assert error_of(try Presenter.revoke(2)) == .Some(.UnknownOutput)
+        Presenter.revoke(0)?
+        assert FakeDesk.log() == ["detach 0"].to_vec()
+        let frame = picture(1, 1, [1, 2, 3, 4])
+        assert error_of(try Presenter.present(0, .Program, frame)) == .Some(.UnknownOutput)
+        Presenter.present(1, .Program, frame)?
+        let _ = Presenter.poll(500)
+        assert Presenter.routes().len() == 1 && Presenter.routes()[0].output == 1
+        Presenter.configure(0, program_on(0))?
+        let _ = Presenter.poll(501)
+        assert Presenter.routes().len() == 2
+    } } }
+}
+
+test "unsupported pictures are refused rather than shown wrong" {
+    let frame = picture(1, 1, [1, 2, 3, 4])
+    check_frame(frame)?
+    frame.format.color.transfer = .Pq
+    assert error_of(try check_frame(frame)) == .Some(.UnsupportedFrame)
+    frame.format.color.transfer = .Srgb
+    frame.format.pixel = .Bgra8
+    assert error_of(try check_frame(frame)) == .Some(.UnsupportedFrame)
+}

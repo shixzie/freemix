@@ -1,0 +1,31 @@
+Package {
+    name: "freemix.presenter"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.devices" }
+        Dep { name: "freemix.daemon_arguments" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pthread_main_np", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release", "memcpy",
+            "NSApplication", "NSWindow", "NSString", "NSColor", "NSScreen", "NSCursor", "NSEvent", "CALayer", "CATransaction",
+            "alloc", "autorelease", "initWithBytes:length:encoding:", "getCString:maxLength:encoding:",
+            "sharedApplication", "setActivationPolicy:", "finishLaunching", "isActive",
+            "nextEventMatchingMask:untilDate:inMode:dequeue:", "sendEvent:", "type", "keyCode", "isARepeat", "mouseLocation",
+            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            "hide", "unhide", "screens", "count", "objectAtIndex:", "objectForKey:", "deviceDescription",
+            "unsignedIntValue", "localizedName", "frame", "backingScaleFactor", "maximumFramesPerSecond",
+            "maximumPotentialExtendedDynamicRangeColorComponentValue",
+            "initWithContentRect:styleMask:backing:defer:", "setReleasedWhenClosed:", "setTitle:", "blackColor",
+            "setBackgroundColor:", "setHasShadow:", "setCanHide:", "setLevel:", "setCollectionBehavior:",
+            "setAnimationBehavior:", "contentView", "setLayer:", "setWantsLayer:", "setFrame:display:",
+            "orderFrontRegardless", "isVisible", "close",
+            "layer", "setFrame:", "setMasksToBounds:", "setContents:", "setContentsGravity:", "setContentsScale:",
+            "begin", "setDisableActions:", "commit", "flush", "renderInContext:",
+            "CGGetActiveDisplayList", "CFDataCreate", "CFRelease", "CGColorSpaceCreateWithName",
+            "CGDataProviderCreateWithCFData", "CGImageCreate", "CGBitmapContextCreate", "CGBitmapContextGetData",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreFoundation"] }
+    }
+}

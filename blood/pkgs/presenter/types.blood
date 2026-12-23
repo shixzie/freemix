@@ -1,0 +1,115 @@
+namespace freemix.presenter
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PresenterError {
+    Unsupported
+    MainThreadRequired
+    NotStarted
+    AlreadyStarted
+    InvalidOutputs
+    UnknownOutput
+    NotAttached
+    StaleRoute
+    InvalidFrame
+    UnsupportedFrame
+    InventoryFailed
+    WindowFailed
+    ImageFailed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputHealth {
+    /// No display is attached. The reason is in `OutputStatus.state`.
+    Waiting
+    /// The window is up and black: no picture since it was attached or rerouted.
+    Blank
+    Live
+    /// The last picture is still up but none arrived for `STALE_MS`.
+    Stale
+    Faulted(PresenterError)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutputStatus {
+    pub output: u64
+    pub source: freemix.io.DisplayOutputSource
+    pub state: freemix.io.DisplayOutputState
+    pub health: OutputHealth
+    pub frames: u64
+    pub rejected: u64
+    pub last_pts_ns: Option<i64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PresenterStatus {
+    pub enabled: bool = false
+    pub error: Option<PresenterError> = .None
+    pub outputs: Vec<OutputStatus> = []
+}
+
+/// One attached window that wants pictures. Sizes are backing pixels of the display.
+@derive(Copy, Eq, Show)
+pub struct Route {
+    pub output: u64
+    pub source: freemix.io.DisplayOutputSource
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show)
+pub struct PollReport {
+    /// Escape was pressed on an output. The host decides what to stop.
+    pub stop_requested: bool = false
+    pub changes: Vec<freemix.io.DisplayOutputChange> = []
+}
+
+/// The operator's `--fullscreen-program` / `--display-output` choices. The argument
+/// parser already folds the former into `display_outputs`.
+pub fn requested_outputs(config: freemix.daemon_arguments.DaemonConfig) -> Vec<freemix.io.DisplayOutputConfig>
+    fails { PresenterError } {
+    let out: Vec<freemix.io.DisplayOutputConfig> = []
+    for item in config.display_outputs { out.push(output_config(item)?) }
+    if out.len() > 0 { check_outputs(out)? }
+    out
+}
+
+priv fn output_config(item: freemix.daemon_arguments.DisplayOutputConfig) -> freemix.io.DisplayOutputConfig
+    fails { PresenterError } {
+    let selector = match item.selector {
+        .Index { index } => "index:${index}",
+        .Name { name } => "name:${name}",
+        .PlatformId { id } => "id:${id}",
+    }
+    let display = freemix.io.parse_display_selector(selector) catch { _ => { fail PresenterError.InvalidOutputs } }
+    let mode = item.mode
+    freemix.io.DisplayOutputConfig {
+        display,
+        source: match item.source {
+            .Program => .Program,
+            .Preview => .Preview,
+            .Output { output_id } => .Output { id: output_id },
+            .Multiview { index } => .Multiview { slot: index },
+            .Confidence { index } => .Confidence { slot: index },
+        },
+        mode: if mode.width == 0 { .Current } else {
+            .Exact { mode: freemix.io.DisplayMode.new(mode.width, mode.height, mode.hz * 1_000) }
+        },
+        scaling: match item.scaling { .Fit => .Fit, .Fill => .Fill, .Stretch => .Stretch, .OneToOne => .OneToOne },
+        hdr: if item.hdr { .Auto } else { .Off },
+    }
+}
+
+priv fn check_outputs(outputs: Vec<freemix.io.DisplayOutputConfig>) -> freemix.io.DisplayOutputSet fails { PresenterError } {
+    freemix.io.DisplayOutputSet.make(outputs) catch { _ => { fail PresenterError.InvalidOutputs } }
+}
+
+/// Packed display-referred RGBA8 only. Nothing is converted or tone mapped here.
+priv fn check_frame(frame: freemix.types.RawVideo) fails { PresenterError } {
+    let d = frame.format.dims
+    if d.width == 0 || d.height == 0 || d.width > 16_384 || d.height > 16_384 { fail PresenterError.InvalidFrame }
+    if frame.format.pixel != .Rgba8 { fail PresenterError.UnsupportedFrame }
+    if frame.data.len() != d.width * d.height * 4 { fail PresenterError.InvalidFrame }
+    let color = frame.format.color
+    if color.transfer is .Pq | .Hlg | .Linear { fail PresenterError.UnsupportedFrame }
+    if color.primaries is .Rec2020 | .AcesAP1 { fail PresenterError.UnsupportedFrame }
+}

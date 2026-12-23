@@ -1,0 +1,317 @@
+namespace freemix.presenter
+
+priv const UTF8: u64 = 4
+// RGBA byte order with the alpha byte ignored: pictures are already composed over black.
+priv const RGBX: u32 = 16_389
+// Above the menu bar and the Dock, below system alerts and the screen saver.
+priv const OUTPUT_LEVEL: i64 = 25
+// Every space, unmoved by Mission Control, not in the window cycle, allowed beside fullscreen apps.
+priv const OUTPUT_BEHAVIOR: u64 = 337
+priv const KEY_DOWN: u64 = 10
+priv const ESCAPE: u16 = 53
+priv const MAX_EVENTS: u64 = 16
+
+@derive(Copy)
+priv struct Pane { win: Obj, layer: Obj }
+
+priv struct Known { id: freemix.io.DisplayId, number: u32 }
+
+priv struct Rig {
+    app: Option<Obj> = .None
+    launched: bool = false
+    known: Vec<Known> = []
+    panes: Vec<Option<Pane>>
+    cursor_hidden: bool = false
+}
+
+/// Real borderless AppKit windows. With `visible: false` windows are built but never
+/// ordered on screen and the application keeps its activation policy.
+pub layer Stage.Mac(visible: bool): Stage needs { PresenterSys, freemix.devices.Displays } {
+    let rig: std.sync.Mutex<Rig> = std.sync.Mutex.new(Rig { panes: [.None, .None] })
+    defer close_rig(move rig, visible)
+
+    fn begin() fails { PresenterError } { rig.with_try(|mut r: Rig| -> () { rig_begin(mut r, visible)? }) }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } {
+        rig.with_try(|mut r: Rig| -> Vec<freemix.io.DisplayInfo> { rig_displays(mut r)? })
+    }
+    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError } {
+        rig.with_try(|mut r: Rig| -> () { rig_attach(mut r, output, display, visible)? })
+    }
+    fn detach(output: u64) { rig.with { mut r => rig_detach(mut r, output) } }
+    fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError } {
+        rig.with_try(|mut r: Rig| -> () { rig_paint(r, output, frame, scaling)? })
+    }
+    fn blank(output: u64) { rig.with { mut r => rig_blank(r, output) } }
+    fn pump() -> bool { rig.with { mut r => rig_pump(mut r, visible) } }
+    fn end() { rig.with { mut r => rig_end(mut r, visible) } }
+}
+
+priv fn close_rig(move state: std.sync.Mutex<Rig>, visible: bool) needs { PresenterSys } {
+    let rig = std.sync.Mutex.into_inner(move state)
+    rig_end(mut rig, visible)
+}
+
+priv fn ns(value: str) -> Obj needs { PresenterSys } {
+    let bytes = std.bytes.of_str(value)
+    let obj = PresenterSys.alloc(PresenterSys.string_class())
+    PresenterSys.autorelease(PresenterSys.string(obj, bytes.view_of(), value.len, UTF8))
+}
+
+priv fn read_name(obj: Obj, fallback: str) -> str needs { PresenterSys } {
+    let buffer: Vec<u8> = Vec.zeroed_u8(1024)
+    if !PresenterSys.c_string(obj, mut buffer, 1024, UTF8) { return fallback.clone() }
+    let n: u64 = 0
+    while n < 1024 && buffer[n] != 0 {
+        // A comma separates `--display-output` fields.
+        if buffer[n] == ',' { buffer[n] = ' ' }
+        n += 1
+    }
+    let name = std.text.from_utf8_slice(buffer[0..n]) ?? ""
+    if (try freemix.io.validate_display_text(name)).is_err() { return fallback.clone() }
+    name
+}
+
+priv fn rig_begin(mut r: Rig, visible: bool) needs { PresenterSys } fails { PresenterError } {
+    if PresenterSys.main_thread() == 0 { fail PresenterError.MainThreadRequired }
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    let app = PresenterSys.shared(PresenterSys.app_class())
+    if visible {
+        // Accessory: no Dock icon or menu bar, and showing an output never takes focus.
+        let _ = PresenterSys.policy(app, 1)
+        if !r.launched { PresenterSys.launch(app) }
+        r.launched = true
+    }
+    r.app = .Some(app)
+}
+
+priv fn active_ids() -> Vec<u32> needs { PresenterSys } fails { PresenterError } {
+    let ids: [u32; 32] = [0u32; 32]
+    let count = 0u32
+    if PresenterSys.active_displays(32, mut ids, mut count) != 0 || count >= 32 { fail PresenterError.InventoryFailed }
+    let out: Vec<u32> = []
+    for i in 0..count.to_u64() { out.push(ids[i]) }
+    out
+}
+
+priv fn find_screen(number: u32) -> Option<Obj> needs { PresenterSys } {
+    let screens = PresenterSys.screens(PresenterSys.screen_class())
+    let key = ns("NSScreenNumber")
+    for i in 0..PresenterSys.count(screens) {
+        let screen = PresenterSys.object(screens, i)
+        if PresenterSys.lookup(PresenterSys.description(screen), key) is .Some(value) {
+            if PresenterSys.number(value) == number { return .Some(screen) }
+        }
+    }
+    .None
+}
+
+// `top` is the upper edge of the primary display: AppKit counts y upwards, inventories downwards.
+priv fn describe(screen: Obj, id: freemix.io.DisplayId, label: str, top: f64) -> freemix.io.DisplayInfo needs { PresenterSys } {
+    let area = PresenterSys.frame(screen)
+    let scale = PresenterSys.scale(screen)
+    let rate = PresenterSys.rate(screen)
+    let mode = freemix.io.DisplayMode.new((area.w * scale).to_u64(), (area.h * scale).to_u64(),
+        if rate > 0 { rate.to_u64() * 1_000 } else { 0 })
+    let info = freemix.io.DisplayInfo.new(id, read_name(PresenterSys.name(screen), label), mode)
+    info.x = area.x.to_i64()
+    info.y = (top - area.y - area.h).to_i64()
+    info.hdr = if PresenterSys.headroom(screen) > 1.0 { .Hdr } else { .Sdr }
+    info
+}
+
+// Ids are the `freemix.devices` keys, so a display has one name across capture and output.
+priv fn rig_displays(mut r: Rig) -> Vec<freemix.io.DisplayInfo>
+    needs { PresenterSys, freemix.devices.Displays } fails { PresenterError } {
+    if PresenterSys.main_thread() == 0 { fail PresenterError.MainThreadRequired }
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    let ids = active_ids()?
+    let devices = freemix.devices.displays() catch { _ => { fail PresenterError.InventoryFailed } }
+    // A sleeping display is not active and counts as absent until it wakes.
+    // Both lists share an order only if nothing was plugged in between.
+    if devices.len() != ids.len() || active_ids()? != ids { fail PresenterError.InventoryFailed }
+    let screens = PresenterSys.screens(PresenterSys.screen_class())
+    let top = 0.0
+    if PresenterSys.count(screens) > 0 {
+        let first = PresenterSys.frame(PresenterSys.object(screens, 0))
+        top = first.y + first.h
+    }
+    let known: Vec<Known> = []
+    let out: Vec<freemix.io.DisplayInfo> = []
+    for i in 0..ids.len() {
+        let .Some(screen) = find_screen(ids[i]) else { continue }
+        let key = devices[i].key.clone()
+        for j in 0..devices.len() {
+            if j != i && devices[j].key == devices[i].key { key = "${devices[i].key}:session:${ids[i]}" }
+        }
+        let id = freemix.io.DisplayId { value: key }
+        let info = describe(screen, id, devices[i].label, top)
+        known.push(Known { id, number: ids[i] })
+        out.push(info)
+    }
+    r.known = known
+    out
+}
+
+priv fn new_layer() -> Obj needs { PresenterSys } {
+    let layer = PresenterSys.layer(PresenterSys.layer_class())
+    PresenterSys.clip(layer, true)
+    layer
+}
+
+priv fn new_pane(output: u64, area: Area) -> Pane needs { PresenterSys } fails { PresenterError } {
+    let made = PresenterSys.window(PresenterSys.alloc(PresenterSys.window_class()), area, 0, 2, false)
+    let .Some(win) = made else { fail PresenterError.WindowFailed }
+    PresenterSys.release_on_close(win, false)
+    PresenterSys.title(win, ns("FreeMix Display Output ${output + 1}"))
+    PresenterSys.background(win, PresenterSys.black(PresenterSys.color_class()))
+    PresenterSys.shadow(win, false)
+    PresenterSys.can_hide(win, false)
+    PresenterSys.animation(win, 2)
+    PresenterSys.level(win, OUTPUT_LEVEL)
+    PresenterSys.behavior(win, OUTPUT_BEHAVIOR)
+    let view = PresenterSys.content(win)
+    // The view owns the layer from here on; the window owns the view.
+    let layer = new_layer()
+    PresenterSys.host(view, layer)
+    PresenterSys.layered(view, true)
+    Pane { win, layer }
+}
+
+priv fn rig_attach(mut r: Rig, output: u64, display: freemix.io.DisplayId, visible: bool)
+    needs { PresenterSys } fails { PresenterError } {
+    if r.app is .None { fail PresenterError.NotStarted }
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    let number = 0u32
+    for item in r.known { if item.id == display { number = item.number } }
+    let .Some(screen) = find_screen(number) else { fail PresenterError.WindowFailed }
+    let area = PresenterSys.frame(screen)
+    let pane = match r.panes[output] {
+        .Some(p) => p,
+        .None => new_pane(output, area)?,
+    }
+    r.panes[output] = .Some(pane)
+    // macOS moves windows off a removed display by itself.
+    if PresenterSys.frame(pane.win) != area { PresenterSys.place(pane.win, area, true) }
+    if visible && !PresenterSys.visible(pane.win) { PresenterSys.show(pane.win) }
+}
+
+priv fn rig_detach(mut r: Rig, output: u64) needs { PresenterSys } {
+    let .Some(pane) = r.panes[output] else { return }
+    r.panes[output] = .None
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    set_contents(pane.layer, .None)
+    PresenterSys.close(pane.win)
+    PresenterSys.release(pane.win)
+}
+
+// Without this, Core Animation cross-fades between pictures.
+priv fn set_contents(layer: Obj, image: Option<Obj>) needs { PresenterSys } {
+    let cls = PresenterSys.transaction_class()
+    PresenterSys.begin(cls)
+    PresenterSys.no_actions(cls, true)
+    PresenterSys.contents(layer, image)
+    PresenterSys.commit(cls)
+    PresenterSys.flush(cls)
+}
+
+priv fn rig_blank(r: Rig, output: u64) needs { PresenterSys } {
+    if r.panes[output] is .Some(pane) { set_contents(pane.layer, .None) }
+}
+
+/// An owned CGImage holding its own copy of the frame's bytes.
+priv fn make_image(frame: freemix.types.RawVideo) -> Obj needs { PresenterSys } fails { PresenterError } {
+    let d = frame.format.dims
+    let name = if frame.format.color.primaries is .DisplayP3 { "kCGColorSpaceDisplayP3" } else { "kCGColorSpaceSRGB" }
+    let .Some(space) = PresenterSys.color_space(ns(name)) else { fail PresenterError.ImageFailed }
+    defer PresenterSys.drop(space)
+    let .Some(data) = PresenterSys.data(.None, frame.data.view_of(), frame.data.len().to_i64()) else {
+        fail PresenterError.ImageFailed
+    }
+    defer PresenterSys.drop(data)
+    let .Some(provider) = PresenterSys.provider(data) else { fail PresenterError.ImageFailed }
+    defer PresenterSys.drop(provider)
+    let made = PresenterSys.image(d.width, d.height, 8, 32, d.width * 4, space, RGBX, provider, .None, true, 0)
+    let .Some(image) = made else { fail PresenterError.ImageFailed }
+    image
+}
+
+priv fn show_picture(layer: Obj, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling, scale: f64)
+    needs { PresenterSys } fails { PresenterError } {
+    let image = make_image(frame)?
+    defer PresenterSys.drop(image)
+    PresenterSys.gravity(layer, ns(match scaling {
+        .Fit => "resizeAspect",
+        .Fill => "resizeAspectFill",
+        .Stretch => "resize",
+        .OneToOne => "center",
+    }))
+    // One picture pixel per display pixel for 1:1 on a Retina display.
+    PresenterSys.density(layer, scale)
+    set_contents(layer, .Some(image))
+}
+
+priv fn rig_paint(r: Rig, output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
+    needs { PresenterSys } fails { PresenterError } {
+    let .Some(pane) = r.panes[output] else { fail PresenterError.NotAttached }
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    show_picture(pane.layer, frame, scaling, PresenterSys.scale(pane.win))?
+}
+
+priv fn is_stop(event: Obj) -> bool needs { PresenterSys } {
+    // `isARepeat` raises for anything but a key event.
+    PresenterSys.kind(event) == KEY_DOWN && PresenterSys.key(event) == ESCAPE && !PresenterSys.repeating(event)
+}
+
+priv fn rig_pump(mut r: Rig, visible: bool) -> bool needs { PresenterSys } {
+    let .Some(app) = r.app else { return false }
+    let pool = PresenterSys.pool()
+    defer PresenterSys.drain(pool)
+    let mode = ns("kCFRunLoopDefaultMode")
+    let stop = false
+    for _ in 0..MAX_EVENTS {
+        // No date: return at once when the queue is empty.
+        let .Some(event) = PresenterSys.next_event(app, 0xffff_ffff_ffff_ffff, .None, mode, true) else { break }
+        if PresenterSys.kind(event) == KEY_DOWN {
+            // Borderless windows are never key; forwarding a key press only beeps.
+            if is_stop(event) { stop = true }
+        } else {
+            PresenterSys.send(app, event)
+        }
+    }
+    if visible {
+        let over = false
+        if PresenterSys.active(app) {
+            let at = PresenterSys.pointer(PresenterSys.event_class())
+            for pane in r.panes {
+                if pane is .Some(p) && inside(PresenterSys.frame(p.win), at) { over = true }
+            }
+        }
+        set_cursor(mut r, over)
+    }
+    stop
+}
+
+priv fn inside(area: Area, at: Spot) -> bool {
+    at.x >= area.x && at.x < area.x + area.w && at.y >= area.y && at.y < area.y + area.h
+}
+
+// NSCursor counts hides, so each one is paired with exactly one unhide.
+priv fn set_cursor(mut r: Rig, hidden: bool) needs { PresenterSys } {
+    if r.cursor_hidden == hidden { return }
+    r.cursor_hidden = hidden
+    let cls = PresenterSys.cursor_class()
+    if hidden { PresenterSys.hide(cls) } else { PresenterSys.unhide(cls) }
+}
+
+priv fn rig_end(mut r: Rig, visible: bool) needs { PresenterSys } {
+    let .Some(app) = r.app else { return }
+    for i in 0..r.panes.len() { rig_detach(mut r, i) }
+    set_cursor(mut r, false)
+    if visible { let _ = PresenterSys.policy(app, 2) }
+    r.app = .None
+}

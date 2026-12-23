@@ -1,0 +1,258 @@
+namespace freemix.presenter
+
+/// How often displays are listed again and failed windows retried.
+pub const RECONCILE_MS: u64 = 500
+pub const STALE_MS: u64 = 1_000
+
+/// Fullscreen outputs. Call every operation on the process main thread. Nothing is
+/// opened until `start`, which only the host's own command line should reach.
+pub service Presenter default Presenter.Off {
+    /// Enable one or two outputs. Also restarts after `shutdown` or a failed start.
+    fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError }
+    /// Change an output while started. A new source blanks the window until its first picture.
+    fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError }
+    /// Take an output off its display and drop its picture. It stays off until configured again.
+    fn revoke(output: u64) fails { PresenterError }
+    /// Handle pending window events without waiting and follow display changes.
+    fn poll(now_ms: u64) -> PollReport
+    fn routes() -> Vec<Route>
+    /// Show one packed RGBA8 picture. `source` must still be the output's route.
+    fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError }
+    /// List displays again on the next poll instead of after `RECONCILE_MS`.
+    fn retry()
+    fn status() -> PresenterStatus
+    /// Read-only; works before `start`.
+    fn inventory() -> Vec<freemix.io.DisplayInfo> fails { PresenterError }
+    /// Close every window. Safe to repeat.
+    fn shutdown()
+}
+
+/// For headless hosts and platforms without a presenter.
+pub layer Presenter.Off: Presenter {
+    fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError } { fail PresenterError.Unsupported }
+    fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } { fail PresenterError.NotStarted }
+    fn revoke(output: u64) fails { PresenterError } { fail PresenterError.NotStarted }
+    fn poll(now_ms: u64) -> PollReport { PollReport {} }
+    fn routes() -> Vec<Route> { [] }
+    fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError } {
+        fail PresenterError.NotStarted
+    }
+    fn retry() {}
+    fn status() -> PresenterStatus { PresenterStatus {} }
+    fn inventory() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { fail PresenterError.Unsupported }
+    fn shutdown() {}
+}
+
+/// The platform half of the presenter: `Stage.Mac` on macOS.
+pub service Stage {
+    fn begin() fails { PresenterError }
+    fn displays() -> Vec<freemix.io.DisplayInfo> fails { PresenterError }
+    /// Create the output's window or move it. Repeating it for the same display changes nothing.
+    fn attach(output: u64, display: freemix.io.DisplayId) fails { PresenterError }
+    fn detach(output: u64)
+    fn paint(output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling) fails { PresenterError }
+    fn blank(output: u64)
+    /// Returns whether the operator pressed Escape.
+    fn pump() -> bool
+    fn end()
+}
+
+priv struct Slot {
+    attached: bool = false
+    frames: u64 = 0
+    rejected: u64 = 0
+    pts: Option<i64> = .None
+    /// When the picture now on screen arrived.
+    shown: Option<u64> = .None
+    fault: Option<PresenterError> = .None
+}
+
+priv struct Core {
+    started: bool = false
+    tracker: freemix.io.DisplayOutputTracker
+    slots: Vec<Slot>
+    error: Option<PresenterError> = .None
+    now: u64 = 0
+    due: u64 = 0
+}
+
+priv fn new_core() -> Core {
+    Core { tracker: freemix.io.DisplayOutputTracker.empty(false), slots: [Slot {}, Slot {}] }
+}
+
+pub layer Presenter.Live: Presenter needs { Stage } {
+    let state: std.sync.Mutex<Core> = std.sync.Mutex.new(new_core())
+    defer close_core(move state)
+
+    fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () { core_start(mut c, outputs)? })
+    }
+    fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () { core_configure(mut c, output, .Some(config.clone()))? })
+    }
+    fn revoke(output: u64) fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () { core_configure(mut c, output, .None)? })
+    }
+    fn poll(now_ms: u64) -> PollReport { state.with { mut c => core_poll(mut c, now_ms) } }
+    fn routes() -> Vec<Route> { state.with { mut c => core_routes(c) } }
+    fn present(output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo) fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () { core_present(mut c, output, source, frame)? })
+    }
+    fn retry() { state.with { mut c => { c.due = 0 } } }
+    fn status() -> PresenterStatus { state.with { mut c => core_status(c) } }
+    fn inventory() -> Vec<freemix.io.DisplayInfo> fails { PresenterError } { freemix.io.sort_displays(Stage.displays()?) }
+    fn shutdown() { state.with { mut c => core_stop(mut c) } }
+}
+
+priv fn close_core(move state: std.sync.Mutex<Core>) needs { Stage } {
+    let core = std.sync.Mutex.into_inner(move state)
+    core_stop(mut core)
+}
+
+priv fn core_start(mut c: Core, outputs: Vec<freemix.io.DisplayOutputConfig>) needs { Stage } fails { PresenterError } {
+    if c.started { fail PresenterError.AlreadyStarted }
+    let set = check_outputs(outputs)?
+    Stage.begin()?
+    c = new_core()
+    c.tracker = freemix.io.DisplayOutputTracker.new(set, false)
+    c.started = true
+}
+
+priv fn core_stop(mut c: Core) needs { Stage } {
+    if !c.started { return }
+    for i in 0..c.slots.len() { Stage.detach(i) }
+    Stage.end()
+    c = new_core()
+}
+
+priv fn core_configure(mut c: Core, output: u64, config: Option<freemix.io.DisplayOutputConfig>)
+    needs { Stage } fails { PresenterError } {
+    if !c.started { fail PresenterError.NotStarted }
+    if output >= c.slots.len() { fail PresenterError.UnknownOutput }
+    let before = c.tracker.config(output)
+    if config is .Some(next) {
+        let all: Vec<freemix.io.DisplayOutputConfig> = [next.clone()]
+        if c.tracker.config(1 - output) is .Some(other) { all.push(other) }
+        let _ = check_outputs(all)?
+    }
+    match c.tracker.configure(output, config.clone()) {
+        .Unchanged => (),
+        .Retargeted => {
+            if before is .Some(old) && config is .Some(next) && old.source != next.source {
+                if c.slots[output].attached { Stage.blank(output) }
+                c.slots[output].shown = .None
+            }
+            // A new mode or HDR request is resolved on the next poll.
+            c.due = 0
+        },
+        .Rebinding | .Cleared => {
+            Stage.detach(output)
+            c.slots[output] = Slot {}
+            c.due = 0
+        },
+    }
+}
+
+priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage } {
+    if !c.started { return PollReport {} }
+    c.now = now
+    let report = PollReport { stop_requested: Stage.pump() }
+    if now >= c.due {
+        c.due = now.saturating_add(RECONCILE_MS)
+        report.changes = reconcile(mut c)
+    }
+    report
+}
+
+priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { Stage } {
+    let changes = try {
+        let found = Stage.displays()?
+        c.error = .None
+        c.tracker.reconcile(found)
+    } catch {
+        e => {
+            c.error = .Some(e)
+            c.tracker.enumeration_failed()
+        }
+    }
+    for i in 0..c.slots.len() {
+        let target: Option<freemix.io.DisplayId> = match c.tracker.state(i) {
+            .Some(.Active(active)) => .Some(active.id.clone()),
+            _ => .None,
+        }
+        if target is .Some(id) {
+            let fault: Option<PresenterError> = try {
+                Stage.attach(i, id)?
+                .None
+            } catch { e => .Some(e) }
+            if fault is .None {
+                // A picture fault stays reported until a picture succeeds.
+                if !c.slots[i].attached { c.slots[i].fault = .None }
+                c.slots[i].attached = true
+                continue
+            }
+            c.slots[i].fault = fault
+        } else {
+            c.slots[i].fault = .None
+        }
+        if c.slots[i].attached || target is .Some(_) { Stage.detach(i) }
+        c.slots[i].attached = false
+        c.slots[i].shown = .None
+    }
+    changes
+}
+
+priv fn core_routes(c: Core) -> Vec<Route> {
+    let out: Vec<Route> = []
+    for i in 0..c.slots.len() {
+        if !c.slots[i].attached { continue }
+        if c.tracker.config(i) is .Some(config) && c.tracker.state(i) is .Some(.Active(active)) {
+            out.push(Route { output: i, source: config.source, width: active.mode.width, height: active.mode.height })
+        }
+    }
+    out
+}
+
+priv fn core_present(mut c: Core, output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo)
+    needs { Stage } fails { PresenterError } {
+    if !c.started { fail PresenterError.NotStarted }
+    let .Some(config) = c.tracker.config(output) else { fail PresenterError.UnknownOutput }
+    if config.source != source { fail PresenterError.StaleRoute }
+    if !c.slots[output].attached { fail PresenterError.NotAttached }
+    let fault: Option<PresenterError> = try {
+        check_frame(frame)?
+        Stage.paint(output, frame, config.scaling)?
+        .None
+    } catch { e => .Some(e) }
+    c.slots[output].fault = fault
+    if fault is .Some(e) {
+        c.slots[output].rejected += 1
+        fail e
+    }
+    c.slots[output].frames += 1
+    c.slots[output].pts = .Some(frame.pts_ns)
+    c.slots[output].shown = .Some(c.now)
+}
+
+priv fn core_status(c: Core) -> PresenterStatus {
+    let outputs: Vec<OutputStatus> = []
+    for i in 0..c.slots.len() {
+        if c.tracker.config(i) is .Some(config) && c.tracker.state(i) is .Some(state) {
+            let slot = c.slots[i]
+            outputs.push(OutputStatus {
+                output: i, source: config.source, state, health: health(slot, c.now),
+                frames: slot.frames, rejected: slot.rejected, last_pts_ns: slot.pts,
+            })
+        }
+    }
+    PresenterStatus { enabled: c.started, error: c.error, outputs }
+}
+
+priv fn health(slot: Slot, now: u64) -> OutputHealth {
+    if slot.fault is .Some(e) { return .Faulted(e) }
+    if !slot.attached { return .Waiting }
+    match slot.shown {
+        .None => .Blank,
+        .Some(at) => if now.saturating_sub(at) >= STALE_MS { .Stale } else { .Live },
+    }
+}
