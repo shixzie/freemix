@@ -53,7 +53,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         cmd: freemix.protocol.CommandMessage,
     ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        freemix.control.control_submit(state, caller, cmd)?
+        let result = freemix.control.control_submit(state, caller, cmd)?
+        // A changed PIN or disabled publication takes effect before the next
+        // HTTP socket poll, even between two widely spaced video frames.
+        if result is .Accepted { .. } && cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } {
+            state.with { core => refresh_access(media, core) }
+        }
+        result
     }
 
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
@@ -183,10 +189,33 @@ priv fn start_sockets(ports: freemix.session_io.Ports)
     let _ = freemix.server.SessionServer.mark_ready()?
 }
 
-priv layer SessionTicker: http.Ticker needs { http.Ticker, freemix.session_io.SessionIo } {
+priv layer SessionTicker: http.Ticker needs { http.Ticker, freemix.session_io.SessionIo, DaemonMaintenance } {
+    let next_report: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let reporting: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
     fn on_tick(now_ms: u64) -> http.TickAction {
         let action = http.Ticker.on_tick(now_ms)
-        if action is .Continue { let _ = freemix.session_io.SessionIo.poll_once(now_ms) }
+        if action is .Continue {
+            let peers = freemix.session_io.SessionIo.poll_once(now_ms)
+            let due = peers > 0 && next_report.with { mut next =>
+                if now_ms < next { false } else {
+                    next = now_ms.saturating_add(1000)
+                    true
+                }
+            }
+            if due {
+                let status = DaemonMaintenance.media_status().live_lan
+                let active = status.state != .Off
+                let previous = reporting.with { mut old =>
+                    let was = old
+                    old = active
+                    was
+                }
+                if active || previous {
+                    freemix.session_io.SessionIo.publish_status(.LiveLanStatus(status), now_ms)
+                }
+            }
+        }
         action
     }
 }

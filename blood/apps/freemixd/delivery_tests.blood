@@ -1,0 +1,58 @@
+namespace freemixd_main
+
+test "LiveLAN and local HLS require grants and a separate bearer with no port collisions" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let other = "abcdef0123456789abcdef0123456789"
+    let admin = "76543210fedcba9876543210fedcba98"
+    let plain = opt_serve(["serve", "a.freemix", "--port", "8010", "--native-media"])?
+    assert viewer_listeners(plain, .Some(key.clone()))? == (freemix.live_web.LiveWebConfig {})
+    let options = opt_serve(["serve", "a.freemix", "--port", "8010", "--native-media",
+        "--hls-listen", "127.0.0.1:0", "--live-lan-listen", "127.0.0.1:0",
+        "--control-listen", "127.0.0.1:0", "--admin-token", admin.clone(), "--token", key.clone(), "--viewer-token", other.clone()])?
+    for invalid in ["", "short", key, other, admin, "fmd1_0123456789abcdef0123456789abcdef", "x 0123456789abcdef0123456789abcdef"] {
+        assert (try viewer_listeners(options, .Some(invalid.clone()))).is_err()
+    }
+    let ready = viewer_listeners(options, .Some("different-0123456789abcdef0123456789abcdef"))?
+    assert ready.hls is .Some(_) && ready.live_lan is .Some(_)
+    assert opt_error(["serve", "a.freemix", "--port", "8010", "--native-media",
+        "--hls-listen", "127.0.0.1:8010"]).contains("duplicate listener port")
+}
+
+test "LiveLAN access stays unavailable without a listener and status omits secrets and destinations" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
+            let live = new_media()
+            let project = default_demo_project()?
+            let config = freemix.model.LiveLanConfig {
+                enabled: true, pin: .Some(freemix.model.LiveLanPin { digits: "00077821" }),
+            }
+            reconcile_viewers(mut live, config, project, 1)
+            assert live.destinations.is_empty() && live.delivery.status.state == .Unavailable
+            assert !std.json.encode(describe_media(live)).contains("00077821")
+            config.enabled = false
+            reconcile_viewers(mut live, config, project, 2)
+            assert live.delivery.status.state == .Off
+        }
+    }
+}
+
+test "LiveLAN cleanup refuses a replaced private root" {
+    provide { NativeTestHost, std.sys.Stdio.Capture } {
+        let delivery = open_delivery(freemix.live_web.LiveWebAddresses { live_lan: .Some(std.sys.SocketAddr.localhost(0)) })?
+        let .Some(root) = delivery.root else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(root.path) }
+        assert (std.sys.Fs.lstat(root.path)?.mode & 0o777) == 0o700
+        let moved = "${root.path}-original"
+        std.sys.Fs.rename(root.path, moved)?
+        defer { let _ = try std.sys.Fs.remove_tree(moved) }
+        std.sys.Fs.create_dir_mode(root.path, 0o700)?
+        std.sys.write_text("${root.path}/unrelated", "keep")?
+        clear_delivery(delivery)
+        assert std.sys.Fs.read_text("${root.path}/unrelated")? == "keep"
+        std.sys.Fs.remove_tree(root.path)?
+        std.sys.Fs.rename(moved, root.path)?
+        clear_delivery(delivery)
+        assert !std.sys.Fs.exists(root.path)?
+    }
+}

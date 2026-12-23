@@ -3,6 +3,7 @@ namespace freemixd_main
 /// The switcher records operator intent. The following state machine tracks
 /// what the encoder actually did, including a separate lifetime per segment.
 priv fn wants_output(d: Destination, show: freemix.engine.ShowState) -> bool {
+    if d.spec.target is .Cmaf { .. } { return show.live_lan.enabled }
     if d.recorder {
         if show.switcher.recorder_state(d.status.id.to_u8()) is .Some(r) { return r.armed && r.running }
     } else if show.switcher.stream_state(d.status.id) is .Some(s) {
@@ -80,7 +81,7 @@ priv fn finalizers(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
                 d.status.encoded += st.encoded_frames
                 d.completed_frames += st.encoded_frames
                 if st.phase == .Finished { d.status.finalized += 1 }
-                else { output_failed(mut d, "encoder did not finalize the output", now_ms) }
+                else if !(d.spec.target is .Cmaf { .. }) { output_failed(mut d, "encoder did not finalize the output", now_ms) }
             },
             .Err(error) => output_failed(mut d, sink_error(error), now_ms),
         }
@@ -239,6 +240,7 @@ priv fn output_tick(
         let desired = wants_output(slot, show)
         set_desired(mut slot, desired, now_ms)
         if !desired || slot.latched || slot.retry_at > now_ms { continue }
+        if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
         if !routes.contains(slot.route) { routes.push(slot.route) }
     }
     for route in routes {
@@ -252,6 +254,7 @@ priv fn output_tick(
         }
         for slot in mut live.destinations {
             if slot.route != route || !slot.status.desired || slot.latched || slot.retry_at > now_ms { continue }
+            if slot.spec.target is .Cmaf { .. } && !slot.finishing.is_empty() { continue }
             match result {
                 .Ok(frame) => {
                     if live.audio is .Some(mixer) {

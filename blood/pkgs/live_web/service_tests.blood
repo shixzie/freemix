@@ -105,7 +105,7 @@ test "ranges and bounded socket reuse recheck credentials on every media request
         let at = LiveWeb.open()?.live_lan
         defer LiveWeb.close()
         LiveWeb.set_access(on("", 1))?
-        LiveWeb.set_media(.Some("/media"))?
+        LiveWeb.set_media(.Some("/media"), .None)?
         let auth = cookie(ask(at, join("", ""), 0)?)
         let p = "/live/init.mp4"
         let raw = dial(at, get(p, "${auth}Connection: Keep-Alive\r\nRange: bytes=2-5\r\n"))?
@@ -156,7 +156,7 @@ test "LiveLAN page, PIN session, media, limits and revocation" {
         assert std.text.contains(joined, "; Path=/; HttpOnly; SameSite=Strict\r\n")
         let session = cookie(joined)
         assert code(ask(at, get("/live/index.m3u8", session), 0)?) == "503"
-        LiveWeb.set_media(.Some("/cast/1"))?
+        LiveWeb.set_media(.Some("/cast/1"), .None)?
         assert std.text.ends_with(ask(at, get("/live/index.m3u8", session), 0)?, PLAYLIST)
         assert code(ask(at, get("/live/index.m3u8", ""), 0)?) == "401"
         assert code(ask(at, get("/live/../index.m3u8", session), 0)?) == "404"
@@ -173,7 +173,7 @@ test "LiveLAN page, PIN session, media, limits and revocation" {
         let locked = ask(at, join("5555", ""), 1000)?
         assert code(locked) == "429"
         assert std.text.contains(locked, "Retry-After: 60\r\n")
-        assert (try LiveWeb.set_media(.Some("/missing"))) is .Err(.InvalidMedia)
+        assert (try LiveWeb.set_media(.Some("/missing"), .None)) is .Err(.InvalidMedia)
         assert LiveWeb.status(1000).phase == .Starting
         assert (try LiveWeb.set_access(on("12", 1))) is .Err(.InvalidAccess)
         assert LiveWeb.status(1000).phase == .Off
@@ -192,7 +192,7 @@ test "large segments arrive whole from disk while a stalled reader and revoked t
         let at = LiveWeb.open()?.live_lan
         defer LiveWeb.close()
         LiveWeb.set_access(on("", 4))?
-        LiveWeb.set_media(.Some(dir.clone()))?
+        LiveWeb.set_media(.Some(dir.clone()), std.sys.Fs.lstat(dir)?.file_id())?
         let session = cookie(ask(at, join("", ""), 0)?)
         let stalled = dial(at, get("/live/seg-000000.ts", session))?
         for _ in 0..50 { let _ = LiveWeb.poll_once(0) }

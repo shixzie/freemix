@@ -53,7 +53,7 @@ test "native list: crossfade two readers, journal automatic steps, cue first pau
                 assert freemix.live_source.Sources.list().len() == 2
                 let media = std.sync.Mutex.new(move live)
                 defer { let _ = std.sync.Mutex.into_inner(move media) }
-                provide { MediaDriver.Connected } {
+                provide { freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
                     let purple = false
                     let blue = false
                     let red = false

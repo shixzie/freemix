@@ -124,6 +124,9 @@ pub fn daemon_help_text() -> str {
     out.push("  Pairing uses --web-state-dir or the private per-user web state directory.\n")
     out.push("  For LAN: choose --web-listen with TLS and two distinct random tokens (32+ bytes).\n")
     out.push("  Use --web-host for each allowed name or address on a wildcard listener.\n")
+    out.push("  --hls-listen requires a distinct FREEMIXD_HLS_TOKEN (32..256 visible ASCII bytes).\n")
+    out.push("  Only explicitly granted HLS targets are served, on loopback. LiveLAN is a\n")
+    out.push("  separate plain HTTP viewer on --live-lan-listen. Use a trusted network.\n")
     out.push("\nChoose one HTTP listener with --port, --listen or --web-listen. Control TCP,\n")
     out.push("vMix TCP/HTTP and status listeners are optional on 127.0.0.1 (port 0 selects\n")
     out.push("a free port). TCP control requires a Bearer line before the JSON handshake.\n")
@@ -149,7 +152,9 @@ priv fn session_ports(config: freemix.daemon_arguments.DaemonConfig, http_port: 
         status_http: loopback_port("--status-listen", config.status_listen)?,
     }
     let used = [http_port].to_vec()
-    for requested in [ports.control, ports.vmix_tcp, ports.vmix_http, ports.status_http] {
+    let hls: Option<u16> = if config.hls_listen is .Some(addr) { .Some(addr.port()) } else { .None }
+    let lan: Option<u16> = if config.live_lan_listen is .Some(addr) { .Some(addr.port()) } else { .None }
+    for requested in [ports.control, ports.vmix_tcp, ports.vmix_http, ports.status_http, hls, lan] {
         if requested is .Some(port) && port != 0 {
             for previous in used {
                 if previous == port {
@@ -178,9 +183,6 @@ priv fn resolve_serve(
     }
     if (try freemix.presenter.requested_outputs(config)).is_err() {
         fail freemix.daemon_arguments.ArgError { message: "invalid or duplicate display selector" }
-    }
-    if config.hls_listen is .Some(_) || config.live_lan_listen is .Some(_) {
-        fail freemix.daemon_arguments.ArgError { message: "separate HLS and LiveLAN listeners are unavailable" }
     }
     if config.record_fallback_dir is .Some(_) {
         fail freemix.daemon_arguments.ArgError { message: "recorder directory failover is unavailable" }

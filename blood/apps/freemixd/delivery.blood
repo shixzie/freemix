@@ -1,0 +1,239 @@
+namespace freemixd_main
+
+/// The daemon owns only this private tree. Public HLS files belong to the
+/// operator and are never removed on shutdown.
+priv struct ViewerRoot {
+    path: str
+    identity: std.sys.FileId
+}
+
+priv struct Delivery {
+    bound: freemix.live_web.LiveWebAddresses = freemix.live_web.LiveWebAddresses {}
+    root: Option<ViewerRoot> = .None
+    requested: Option<freemix.model.LiveLanConfig> = .None
+    published: Option<u64> = .None
+    current: Option<ViewerRoot> = .None
+    routes: Vec<freemix.live_web.HlsRoute> = []
+    targets: Vec<u64> = []
+    hls_bytes: u64 = 0
+    status: freemix.protocol.LiveLanStatus = freemix.protocol.LiveLanStatus {
+        state: .Off, url: "", viewers: 0, egress_kbps: 0,
+    }
+}
+
+priv fn has_listeners(delivery: Delivery) -> bool {
+    delivery.bound.hls is .Some(_) || delivery.bound.live_lan is .Some(_)
+}
+
+priv fn viewer_listeners(options: DaemonRuntimeOptions, token: Option<str>)
+    -> freemix.live_web.LiveWebConfig fails { MediaError } {
+    let listeners = freemix.live_web.LiveWebConfig {}
+    let .Some(c) = options.native else { return listeners }
+    listeners.live_lan = c.live_lan_listen
+    if c.hls_listen is .Some(address) {
+        let value = token ?? ""
+        let digest = freemix.auth.TokenDigest.from_token(value)
+        let keys = options.keys
+        if !valid_bearer_token(value) || value.len() < 32 || value.starts_with(freemix.web_access.DEVICE_TOKEN_PREFIX)
+            || keys.operator.matches(digest) || keys.viewer.matches(digest)
+            || (keys.admin is .Some(admin) && admin.matches(digest)) {
+            fail MediaError { message: "--hls-listen requires a distinct random FREEMIXD_HLS_TOKEN (32..256 visible ASCII bytes)" }
+        }
+        listeners.hls = .Some(freemix.live_web.HlsListen {
+            address, token: freemix.live_web.WebSecret.new(value),
+        })
+    }
+    listeners
+}
+
+priv fn open_delivery(bound: freemix.live_web.LiveWebAddresses) -> Delivery
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { MediaError } {
+    let delivery = Delivery { bound }
+    if bound.live_lan is .None { return delivery }
+    let error = MediaError { message: "cannot create private LiveLAN storage" }
+    let nonce = std.Uuid.v4() catch { _ => fail error.clone() }
+    let path = std.path.join(std.sys.temp_dir(), "freemix-live-${nonce.text()}")
+    if !std.path.is_abs_in(.Posix, path) { fail error }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail error.clone() }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .Dir && (st.mode & 0o077) == 0 &&
+        st.file_id() is .Some(identity) {
+        delivery.root = .Some(ViewerRoot { path, identity })
+        return delivery
+    }
+    let _ = try std.sys.Fs.remove(path)
+    fail error
+}
+
+priv fn announce_delivery(delivery: Delivery) needs { std.sys.Stdio } {
+    if delivery.bound.hls is .Some(a) {
+        std.sys.Stdio.eprintln("FREEMIXD_HLS_READY\tv=1\taddress=${a.text()}")
+    }
+    if delivery.bound.live_lan is .Some(a) {
+        std.sys.Stdio.eprintln("FREEMIXD_LIVE_LAN_READY\tv=1\taddress=${a.text()}")
+        if !freemix.daemon_arguments.addr_is_loopback(a) {
+            std.sys.Stdio.eprintln("freemixd: LiveLAN uses plain HTTP; use only on a trusted network")
+        }
+    }
+}
+
+priv fn original_root(root: ViewerRoot) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(root.path)) is .Ok(st) && st.kind == .Dir && st.file_id() == .Some(root.identity)
+}
+
+priv fn clear_delivery(delivery: Delivery) needs { std.sys.Fs, std.sys.Stdio } {
+    if delivery.root is .Some(root) {
+        if !original_root(root) || (try std.sys.Fs.remove_tree(root.path)).is_err() {
+            std.sys.Stdio.eprintln("freemixd: could not remove private LiveLAN storage")
+        }
+    }
+}
+
+priv fn viewer_access(config: freemix.model.LiveLanConfig) -> Option<freemix.live_web.LiveLanAccess> {
+    if !config.enabled { return .None }
+    .Some(freemix.live_web.LiveLanAccess {
+        max_viewers: config.max_viewers.to_u64(),
+        pin: match config.pin {
+            .None => .None,
+            .Some(pin) => .Some(freemix.live_web.WebSecret.new(pin.digits)),
+        },
+    })
+}
+
+priv fn refresh_access(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore) needs { MediaDriver } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    media.with { mut live => MediaDriver.viewer_change(mut live, show.live_lan, core.project_template, core.now_ms) }
+}
+
+priv fn unpublish(mut delivery: Delivery) needs { freemix.live_web.LiveWeb } {
+    let _ = try freemix.live_web.LiveWeb.set_media(.None, .None)
+    freemix.live_web.LiveWeb.end_sessions()
+    delivery.published = .None
+}
+
+priv fn withdraw_publications(mut delivery: Delivery) needs { freemix.live_web.LiveWeb } {
+    if !has_listeners(delivery) { return }
+    unpublish(mut delivery)
+    let _ = try freemix.live_web.LiveWeb.set_access(.None)
+    let _ = freemix.live_web.LiveWeb.set_hls([])
+    delivery.routes.clear()
+    delivery.targets.clear()
+}
+
+/// Never run a saved viewer request until the listener is explicitly
+/// granted. PIN and capacity edits do not interrupt the encoder.
+priv fn reconcile_viewers(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
+    needs { freemix.live_web.LiveWeb, freemix.live_sink.Sinks } {
+    if live.delivery.requested is .Some(old) && old == config { return }
+    let changed = match live.delivery.requested {
+        .Some(old) => old.source != config.source || old.enabled != config.enabled,
+        .None => true,
+    }
+    live.delivery.requested = .Some(config.clone())
+    if live.delivery.root is .None {
+        live.delivery.status.state = if config.enabled { .Unavailable } else { .Off }
+        return
+    }
+    if changed { unpublish(mut live.delivery) }
+    let valid = (try freemix.live_web.LiveWeb.set_access(viewer_access(config))).is_ok()
+    for slot in mut live.destinations {
+        if !(slot.spec.target is .Cmaf { .. }) { continue }
+        if !valid {
+            finish_segment(mut slot, now_ms)
+            output_failed(mut slot, "invalid viewer settings", now_ms)
+            continue
+        }
+        if !changed { continue }
+        finish_segment(mut slot, now_ms)
+        slot.latched = false
+        slot.status.fault = .None
+        slot.status.desired = config.enabled
+        slot.status.output = if config.source is .Some(id) { .Some(id.value) } else { .None }
+        slot.status.state = if config.enabled { "starting" } else { "off" }
+        if !config.enabled { continue }
+        match (try picture_route(project, slot.status.output)) {
+            .Ok(route) => slot.route = route,
+            .Err(_) => output_failed(mut slot, "viewer output is unavailable", now_ms),
+        }
+    }
+}
+
+/// A new generation always receives a fresh directory. Finish the old
+/// encoder and withdraw its files before recycling storage.
+priv fn prepare_viewer_directory(mut delivery: Delivery, mut slot: Destination, now_ms: u64)
+    needs { std.sys.Fs } {
+    let .Some(root) = delivery.root else { return }
+    if slot.handle is .Some(_) || !slot.finishing.is_empty() || slot.latched { return }
+    if !original_root(root) {
+        output_failed(mut slot, "viewer storage changed", now_ms)
+        return
+    }
+    if delivery.current.take() is .Some(old) {
+        if !original_root(old) || (try std.sys.Fs.remove_tree(old.path)).is_err() {
+            output_failed(mut slot, "cannot retire viewer media", now_ms)
+            return
+        }
+    }
+    slot.spec.target = .Cmaf { dir: "${root.path}/${slot.status.generation + 1}" }
+}
+
+/// Publish only once the encoder's atomic playlist rename has succeeded.
+/// A live process or a frame sitting in its queue is not a playable stream.
+priv fn publish_viewer(mut delivery: Delivery, slot: Destination, dir: str)
+    needs { freemix.live_web.LiveWeb, std.sys.Fs } {
+    if !slot.status.desired || slot.latched || slot.handle is .None {
+        if delivery.published is .Some(_) { unpublish(mut delivery) }
+        return
+    }
+    let .Some(handle) = slot.handle else { return }
+    let .Some(identity) = handle.directory_id else { return }
+    if delivery.published == .Some(handle.id) { return }
+    if delivery.current is .None {
+        delivery.current = .Some(ViewerRoot { path: dir.clone(), identity })
+    }
+    if (try std.sys.Fs.lstat("${dir}/index.m3u8")) is .Ok(st) && st.kind == .File && st.len > 0 &&
+        (try freemix.live_web.LiveWeb.set_media(.Some(dir.clone()), .Some(identity))).is_ok() {
+        delivery.published = .Some(handle.id)
+    }
+}
+
+priv fn update_publications(mut live: MediaState, now_ms: u64) needs { freemix.live_web.LiveWeb, std.sys.Fs } {
+    if !has_listeners(live.delivery) { return }
+    let routes: Vec<freemix.live_web.HlsRoute> = []
+    let failed = false
+    for d in live.destinations {
+        match d.spec.target {
+            .Hls { dir, .. } => {
+                if live.delivery.bound.hls is .Some(_) && d.status.desired && !d.latched &&
+                    d.handle is .Some(h) && h.directory_id is .Some(_) {
+                    routes.push(freemix.live_web.HlsRoute {
+                        target: "${d.status.id}", directory: dir.clone(), expected: h.directory_id,
+                    })
+                }
+            }
+            .Cmaf { dir } => {
+                publish_viewer(mut live.delivery, d, dir)
+                failed = d.latched || d.status.state == "failed"
+            }
+            _ => (),
+        }
+    }
+    if routes != live.delivery.routes {
+        let refused = freemix.live_web.LiveWeb.set_hls(routes)
+        live.delivery.targets.clear()
+        for route in routes {
+            if !refused.contains(route.target) { live.delivery.targets.push(std.num.parse_u64(route.target) ?? 0) }
+        }
+        live.delivery.routes = move routes
+    }
+    let summary = freemix.live_web.LiveWeb.status(now_ms)
+    live.delivery.hls_bytes = summary.hls_bytes
+    if live.delivery.root is .None { return }
+    live.delivery.status = freemix.protocol.LiveLanStatus {
+        state: if failed { .Failed } else { match summary.phase {
+            .Off => .Off, .Unavailable => .Unavailable, .Starting => .Starting,
+            .Live => if summary.url.is_empty() { .Unavailable } else { .Live },
+        } },
+        url: summary.url.clone(), viewers: summary.viewers.to_u8(),
+        egress_kbps: std.num.min<u64>(summary.egress_kbps, 4_294_967_295).to_u32(),
+    }
+}

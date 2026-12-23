@@ -14,6 +14,7 @@ priv struct Output {
 
 priv struct Sink {
     id: u64
+    directory_id: Option<std.sys.FileId> = .None
     proc: u64
     frame_bytes: u64
     num: u64
@@ -81,7 +82,7 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         .Starting
     } else { .Running }
     SinkStatus {
-        handle: SinkHandle { id: s.id }, phase, ended: s.ended, accepted_frames: s.accepted,
+        handle: SinkHandle { id: s.id, directory_id: s.directory_id }, phase, ended: s.ended, accepted_frames: s.accepted,
         accepted_samples: s.samples, dropped_frames: s.dropped, repaired_values: s.repaired,
         queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
         encoded_us: s.encoded_us, output_bytes: s.output_bytes
@@ -167,8 +168,17 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
         .Some(write_private(dir, preset_text(hidden.lines))?)
     } else { .None }
     let made: Vec<Output> = []
+    let directory_id: Option<std.sys.FileId> = .None
     let started: Result<u64, SinkError> = match (try reserve(spec.target, mut made)) {
-        .Ok(_) => try start_ffmpeg(config, spec, preset),
+        .Ok(_) => if working_dir(spec.target) is .Some(root) {
+            match (try std.sys.Fs.lstat(root)) {
+                .Ok(st) if st.kind == .Dir && st.file_id() is .Some(_) => {
+                    directory_id = st.file_id()
+                    try start_ffmpeg(config, spec, preset)
+                }
+                _ => .Err(.InvalidSpec { detail: "cannot pin output directory" }),
+            }
+        } else { try start_ffmpeg(config, spec, preset) },
         .Err(e) => .Err(io_failed("create output", e)),
     }
     match started {
@@ -181,12 +191,12 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, spec: SinkSpec) ->
             let id = t.next
             t.next += 1
             t.sinks.push(Sink {
-                id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
+                id, directory_id, proc, frame_bytes: spec.width * spec.height * 4, num: spec.fps_num, den: spec.fps_den,
                 queue_frames: spec.queue_frames, stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made
             })
-            SinkHandle { id }
+            SinkHandle { id, directory_id }
         }
     }
 }

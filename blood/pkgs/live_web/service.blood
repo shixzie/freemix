@@ -22,7 +22,7 @@ pub service LiveWeb {
     fn set_access(access: Option<LiveLanAccess>) fails { LiveWebError }
     /// The encoder's directory, once it has written `index.m3u8`. Another directory than the last
     /// makes each viewer join again and start the new stream from its beginning.
-    fn set_media(directory: Option<str>) fails { LiveWebError }
+    fn set_media(directory: Option<str>, expected: Option<std.sys.FileId>) fails { LiveWebError }
     /// Ends every viewer session, as for a change of source.
     fn end_sessions()
     /// Advances every connection once and returns how many remain.
@@ -75,13 +75,16 @@ pub layer LiveWeb.Live(config: LiveWebConfig): LiveWeb needs {
             if !valid { fail LiveWebError.InvalidAccess }
         }
     }
-    fn set_media(directory: Option<str>) fails { LiveWebError } {
+    fn set_media(directory: Option<str>, expected: Option<std.sys.FileId>) fails { LiveWebError } {
         state.with_try { mut w =>
-            w.viewers.media = .None
-            if directory is .Some(d) {
-                let .Some(root) = approve(d) else { fail LiveWebError.InvalidMedia }
-                viewers_publish(mut w.viewers, root)
+            let next: Option<Root> = if directory is .Some(d) { approve(d) } else { .None }
+            let allowed = expected is .None || (next is .Some(root) && root.id == expected)
+            if !allowed || next != w.viewers.media {
+                drop_lan(mut w)
+                w.viewers.media = .None
             }
+            if !allowed || (directory is .Some(_) && next is .None) { fail LiveWebError.InvalidMedia }
+            if next is .Some(root) { viewers_publish(mut w.viewers, root) }
         }
     }
     fn end_sessions() {
@@ -182,8 +185,9 @@ priv fn replace_routes(mut w: Web, routes: Vec<HlsRoute>) -> Vec<str> needs { st
         for other in next { if other.target == r.target { good = false } }
         let root: Option<Root> = if good { approve(r.directory) } else { .None }
         match root {
-            .Some(root) => next.push(Route { target: r.target.clone(), root: root.clone() }),
-            .None => left_out.push(r.target.clone()),
+            .Some(root) if r.expected is .None || r.expected == root.id =>
+                next.push(Route { target: r.target.clone(), root: root.clone() }),
+            _ => left_out.push(r.target.clone()),
         }
     }
     for c in mut w.conns {

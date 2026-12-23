@@ -10,6 +10,9 @@ pub struct MediaStatus {
     pub audio_error: Option<str>
     pub gpu_composites: u64
     pub displays: Vec<ScreenStatus>
+    pub live_lan: freemix.protocol.LiveLanStatus
+    pub hls_targets: Vec<u64>
+    pub hls_bytes: u64
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -21,6 +24,9 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
         displays: live.displays.clone(),
+        live_lan: live.delivery.status.clone(),
+        hls_targets: live.delivery.targets.clone(),
+        hls_bytes: live.delivery.hls_bytes,
     }
 }
 
@@ -59,12 +65,16 @@ pub enum MediaStep {
 /// The frame callback alone may consume media. Socket wakes can service the
 /// bounded queues without advancing playback or the mixer's sample clock.
 pub service MediaDriver default MediaDriver.Generated {
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep>
     fn service_io(mut live: MediaState, draining: bool) -> bool
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
+        live.delivery.status.state = if config.enabled { .Unavailable } else { .Off }
+    }
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         advance_media(mut live, show, project, [])
@@ -76,10 +86,12 @@ pub layer MediaDriver.Generated: MediaDriver {
     }
 }
 
-priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions) -> MediaState
+priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRuntimeOptions, delivery: Delivery = Delivery {}) -> MediaState
     needs { freemix.live_source.Sources, freemix.live_sink.Sinks, freemix.devices.Displays,
         std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { MediaError } {
     let live = new_media()
+    live.delivery = delivery.clone()
+    if core.project_template.live_lan.enabled { live.delivery.status.state = .Unavailable }
     let .Some(config) = options.native else { return move live }
     let prepared = freemix.engine.authority_show(core.engine)
     let project = core.project_template
@@ -278,18 +290,32 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 
 pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
-    freemix.presenter.Presenter, DisplayProbe,
+    freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs,
 } {
+    fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
+        reconcile_viewers(mut live, config, project, now_ms)
+    }
+
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         let delivered = source_tick(mut live, show, project)
+        reconcile_viewers(mut live, show.live_lan, project, now_ms)
+        if live.delivery.root is .Some(_) {
+            for slot in mut live.destinations {
+                if slot.spec.target is .Cmaf { .. } && (slot.status.desired || live.delivery.current is .Some(_)) {
+                    prepare_viewer_directory(mut live.delivery, mut slot, now_ms)
+                }
+            }
+        }
         output_tick(mut live, show, project, now_ms)
+        update_publications(mut live, now_ms)
         move delivered
     }
 
     fn service_io(mut live: MediaState, draining: bool) -> bool {
         if !live.native { return true }
         if draining {
+            withdraw_publications(mut live.delivery)
             let ok = live.meters.error is .None
             for feed in mut live.feeds {
                 if feed.status.state == "failed" { ok = false }
@@ -298,6 +324,11 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             return service_outputs(mut live, true) && ok
         }
         if !live.feeds.is_empty() { freemix.live_source.Sources.poll(2) }
-        service_outputs(mut live, false)
+        let ok = service_outputs(mut live, false)
+        if has_listeners(live.delivery) {
+            let now = std.sys.Clock.now() / 1_000_000
+            let _ = freemix.live_web.LiveWeb.poll_once(now)
+        }
+        ok
     }
 }

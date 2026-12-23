@@ -238,6 +238,14 @@ priv fn prepare_destinations(
         })
     }
     show.deferred_streams = move deferred
+    if live.delivery.root is .Some(root) {
+        let spec = sink_spec(p, config, .Cmaf { dir: "${root.path}/1" }, 4000, 128)
+        spec.keyframe_s = 1
+        live.destinations.push(Destination {
+            status: DestinationStatus { kind: "live_lan", id: 0, output: .None },
+            spec, route: PictureRoute { bus: .Program }, recorder: false,
+        })
+    }
     if live.destinations.is_empty() { return }
     let caps = freemix.live_sink.Sinks.probe() catch { error => fail MediaError { message: sink_error(error) } }
     let paths: Vec<str> = []
