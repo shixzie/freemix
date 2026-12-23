@@ -382,9 +382,10 @@ pub fn output_reaches(state: SwitcherState, start: u8, target: u8) -> bool {
     false
 }
 
-/// First switcher reference to `input`, if any (on-air, Preview, transition
-/// endpoints, overlay source or queue, Stinger media, or logical output).
+/// An on-air use always outranks Preview, including when the same input is
+/// cued on Main and live on another bank. Preview alone permits closing.
 pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Option<InputUsage> {
+    let preview = false
     for mix in state.mixes {
         if mix.program == .Input(input) { return .Some(.Program) }
         for i in 0..mix.keys.len() {
@@ -393,7 +394,7 @@ pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Opt
             }
         }
         match mix.preview {
-            .Some(.Input(id)) if id == input => return .Some(.Preview),
+            .Some(.Input(id)) if id == input => preview = true,
             _ => {},
         }
         match mix.transition {
@@ -441,7 +442,7 @@ pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Opt
             .None => {},
         }
     }
-    .None
+    if preview { .Some(.Preview) } else { .None }
 }
 
 pub fn config_source_uses_input(source: OutputSource, input: freemix.types.InputId) -> bool {

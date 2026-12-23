@@ -254,7 +254,7 @@ fn start_transition(
                     return .Ok(events)
                 }
                 .Fallback(fallback) => {
-                    let events: Vec<SwitcherEvent> = [SwitcherEvent.StingerFallbackApplied { slot, fallback }]
+                    let events: Vec<SwitcherEvent> = [SwitcherEvent.StingerFallbackApplied { mix: mix.number, slot, fallback }]
                     match fallback {
                         .Cut => {
                             swap_take_on_mix(mut state, mix_index, to, mut events)
@@ -782,6 +782,7 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
             state.fade_to_black_curve = fade_curve_code(curve)
             .Ok([SwitcherEvent.FadeToBlackCurveChanged { curve: curve.clone() }])
         }
+        .ApplyMixEffect { targets, effect } => apply_mix_effect(mut state, targets, effect),
         .SetMixOverlay { mix, channel, source, duration_frames } => {
             if mix == 1 { return .Err(Refusal.InvalidMix { mix }) }
             let index = require_mix_index(state, mix)?

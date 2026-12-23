@@ -431,6 +431,8 @@ pub enum Refusal {
     TooManyInputs { requested: u64, maximum: u64 }
     InputInUse { input: freemix.types.InputId, usage: InputUsage }
     InvalidMix { mix: u8 }
+    InvalidMixTargets
+    MainOverlayRequiresInput
     UnknownMix { mix: u8 }
     MixAlreadyExists { mix: u8 }
     MainMixIsPermanent
@@ -515,7 +517,7 @@ pub enum SwitcherEvent {
     StingerConfigured { slot: u8 }
     StingerRemoved { slot: u8 }
     StingerPreloadChanged { slot: u8, state: StingerPreloadState }
-    StingerFallbackApplied { slot: u8, fallback: MissingMediaFallback }
+    StingerFallbackApplied { mix: u8, slot: u8, fallback: MissingMediaFallback }
     StingerSceneSwapped { mix: u8, slot: u8 }
     StingerTailStarted { mix: u8, slot: u8 }
     StingerCompleted { mix: u8, slot: u8 }
@@ -559,6 +561,7 @@ pub enum SwitcherCommand {
     SetOutputOnly { mix: u8 }
     EnablePreview { mix: u8, preview: MixSource }
     SetMixOverlay { mix: u8, channel: u8, source: Option<MixSource>, duration_frames: u32 }
+    ApplyMixEffect { targets: Vec<u8>, effect: MixEffect }
     TakeOverlay { channel: u8, source: freemix.types.InputId }
     RequestOverlayTake { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }

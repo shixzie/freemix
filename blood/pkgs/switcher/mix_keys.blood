@@ -1,5 +1,63 @@
 namespace freemix.switcher
 
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MixEffect {
+    Overlay { channel: u8, source: Option<MixSource>, duration_frames: u32 }
+    Stinger { slot: u8, duration_frames: u32 }
+}
+
+// `step` owns the private draft. No target, event or slot change can escape
+// a refusal on a later bank. All targets start on the same clock boundary.
+priv fn apply_mix_effect(mut state: SwitcherState, targets: [u8], effect: MixEffect) -> Result<Vec<SwitcherEvent>, Refusal> {
+    if targets.is_empty() || targets.len() > MIX_BANK_CAPACITY { return .Err(.InvalidMixTargets) }
+    let events: Vec<SwitcherEvent> = []
+    for i in 0..targets.len() {
+        let mix = targets[i]
+        for j in 0..i { if targets[j] == mix { return .Err(.InvalidMixTargets) } }
+        let index = require_mix_index(state, mix)?
+        let emitted = match effect {
+            .Overlay { channel, source, duration_frames } => {
+                if mix == 1 {
+                    let ev = main_key(mut state, channel, source, duration_frames)?
+                    events.push(move ev)
+                    continue
+                }
+                apply_command(mut state, .SetMixOverlay { mix, channel, source, duration_frames })?
+            }
+            .Stinger { slot, duration_frames } => {
+                require_mix_idle(state, index)?
+                let .Some(to) = state.mixes[index].preview else { return .Err(.PreviewUnavailable { mix }) }
+                start_transition(mut state, index, .Stinger { slot }, duration_frames, to)?
+            }
+        }
+        for ev in move emitted { events.push(move ev) }
+    }
+    .Ok(move events)
+}
+
+// Use the requested duration without overwriting Main's stored transition,
+// queue, look or output inclusion.
+priv fn main_key(mut state: SwitcherState, channel: u8, source: Option<MixSource>, frames: u32) -> Result<SwitcherEvent, Refusal> {
+    let i = require_channel_index(state, channel)?
+    if frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES {
+        return .Err(.InvalidOverlayTransitionDuration { duration_frames: frames, maximum: MAX_OVERLAY_TRANSITION_DURATION_FRAMES })
+    }
+    if source is .Some(.Mix(_)) { return .Err(.MainOverlayRequiresInput) }
+    if source is .Some(.Input(input)) { require_input(state, input)? }
+    let ch = state.overlays[i].clone()
+    let old: Option<MixOverlay> = if ch.source is .Some(id) && ch.shows(id) {
+        .Some(MixOverlay { source: .Input(id), opacity: ch.opacity })
+    } else { .None }
+    if mix_key(old, source, frames) is .Some(next) && next.source is .Input(input) {
+        ch.take(input)
+        ch.opacity = next.opacity
+        ch.automatic = next.fade
+    } else { ch.off() }
+    state.overlays[i] = move ch
+    if source is .Some(.Input(id)) { .Ok(.OverlayTaken { channel, source: id }) }
+    else { .Ok(.OverlayTurnedOff { channel }) }
+}
+
 /// One secondary downstream key. A running fade keeps its source in the
 /// routing graph until the last frame, including during a reversal.
 @derive(Copy, Eq, Hash, Show)

@@ -1,5 +1,62 @@
 namespace freemix.switcher
 
+test "secondary keys: group effects roll back on the last target and preserve Main's channel configuration" {
+    let state = with_secondary_mixes()
+    let _ = state.overlays[2].enqueue(input(3))
+    state.overlays[2].configure_transition(.Fly, 9)
+    let take: MixEffect = .Overlay { channel: 3, source: .Some(.Input(input(2))), duration_frames: 2 }
+    for targets in [[1u8, 2, 2].to_vec(), [1u8, 4].to_vec(), [0u8].to_vec(), Vec.new<u8>()] {
+        let attempt = step(state, .ApplyMixEffect { targets: targets.clone(), effect: take })
+        assert !attempt.accepted() && attempt.state == state
+    }
+    let bad = step(state, .ApplyMixEffect { targets: [3, 2], effect: .Overlay {
+        channel: 3, source: .Some(.Mix(2)), duration_frames: 0 } })
+    assert !bad.accepted() && bad.state == state
+    let good = step(state, .ApplyMixEffect { targets: [2, 1], effect: take })
+    assert good.accepted() && clean(good.state)
+    let visible = step(good.state, .Tick)
+    assert visible.state.mixes[1].keys[2] is .Some(k) && k.opacity == 127
+    assert visible.state.overlays[2].opacity == 127 && visible.state.overlays[2].transition == .Fly
+    assert visible.state.overlays[2].duration_frames == 9 && visible.state.overlays[2].queue.len() == 1
+    assert input_usage_of(visible.state, input(2)) == .Some(.Overlay(3))
+    let off = step(visible.state, .ApplyMixEffect { targets: [1, 2],
+        effect: .Overlay { channel: 3, source: .None, duration_frames: 1 } })
+    let done = step(off.state, .Tick)
+    assert clean(done.state) && !done.state.overlays[2].active && done.state.mixes[1].keys[2].is_none()
+    assert input_usage_of(done.state, input(2)) == .Some(.Preview)
+}
+
+test "secondary keys: Stinger readiness, cut point, synchronized swap and fallback apply to the entire target set" {
+    let state = with_secondary_mixes()
+    let fire: SwitcherCommand = .ApplyMixEffect { targets: [2, 1], effect: .Stinger { slot: 1, duration_frames: 4 } }
+    assert refused_with(step(state, fire), .UnconfiguredStinger { slot: 1 })
+    let slot = StingerDescriptor { media_input: input(3), preload: true, cut_point_frames: 2,
+        audio_policy: .Muted, missing_media_fallback: .Cut }
+    let configured = step(state, .ConfigureStinger { slot: 1, descriptor: slot })
+    let cut = step(configured.state, fire)
+    assert cut.accepted() && clean(cut.state)
+    assert cut.state.mixes[0].program == .Input(input(2)) && cut.state.mixes[1].program == .Input(input(4))
+    let .Applied { events } = cut.result else { assert false; return }
+    assert events.len() == 4 && events[0] is .StingerFallbackApplied { mix: 2, .. } && events[2] is .StingerFallbackApplied { mix: 1, .. }
+    let armed = step(configured.state, .PreloadStinger { slot: 1, media_available: true })
+    for effect in [
+        SwitcherCommand.ApplyMixEffect { targets: [1, 2], effect: .Stinger { slot: 1, duration_frames: 1 } },
+        .ApplyMixEffect { targets: [1, 3], effect: .Stinger { slot: 1, duration_frames: 4 } },
+    ] {
+        let bad = step(armed.state, effect)
+        assert !bad.accepted() && bad.state == armed.state
+    }
+    let live = step(armed.state, fire)
+    assert live.accepted() && clean(live.state)
+    for i in 1..=4 {
+        live = step(live.state, .Tick)
+        assert clean(live.state)
+        assert live.state.mixes[0].program == .Input(input(if i < 2 { 1 } else { 2 }))
+        assert live.state.mixes[1].program == .Input(input(if i < 2 { 3 } else { 4 }))
+        assert live.state.mixes[0].is_idle() == (i == 4) && live.state.mixes[1].is_idle() == (i == 4)
+    }
+}
+
 test "secondary keys: each bank fades independently, reverses from the displayed opacity and releases its source" {
     let initial = with_secondary_mixes()
     let extra = step(initial, .AddInput { input: input(5) })
