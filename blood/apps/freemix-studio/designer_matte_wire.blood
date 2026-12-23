@@ -1,0 +1,50 @@
+namespace freemix_studio_main
+
+// Joins the matte controls to the layer designer and the wire. Edits go
+// through the designer's queue, which checks the revision and the replaced
+// value again when it sends them.
+
+priv fn matte_from_wire(matte: Option<freemix.protocol.WireLayerMatte>) -> MatteValue {
+    let .Some(w) = matte else { return MatteValue {} }
+    MatteValue { points: w.points.map { p => (p.x, p.y) }, invert: w.invert, feather: w.feather }
+}
+
+priv fn matte_to_wire(value: MatteValue) -> Option<freemix.protocol.WireLayerMatte> {
+    if value.points.is_empty() { return .None }
+    .Some(freemix.protocol.WireLayerMatte { points: value.points.map { p => freemix.protocol.WireLayerMattePoint { x: p.0, y: p.1 } },
+        invert: value.invert, feather: value.feather })
+}
+
+/// The scene on screen. `locked` is why nothing in it can be edited, or "".
+priv fn designer_matte_layers(s: DesignerState, locked: str) -> MatteContext {
+    let layers: Vec<MatteLayer> = []
+    let (width, height): (u32, u32) = if s.layout is .Some(layout) { (layout.width, layout.height) } else { (0, 0) }
+    for l in s.layers {
+        let source = match l.source { .Input { input } => "input:${input.value}", .Scene { scene } => "scene:${scene.value}" }
+        let (w, h) = if l.crop is .Some(crop) { (crop.width, crop.height) } else { (width, height) }
+        layers.push(MatteLayer { id: l.id.value, identity: "${source} ${l.name}", saved: matte_from_wire(l.matte), width: w, height: h })
+    }
+    MatteContext { scene: s.scene, ready: s.loaded && !s.stale, locked: locked.clone(), waiting: !designer_settled(s), chosen: designer_chosen(s), layers }
+}
+
+priv fn designer_matte_context(s: DesignerState, data: DesignerData) -> MatteContext {
+    designer_matte_layers(s, designer_refusal(s, data))
+}
+
+/// Queues a save. `designer_next` returns it as a guarded `Submit`.
+priv fn designer_matte_send(mut s: DesignerState, save: MatteSave) {
+    let edit = designer_edit_of(s, save.layer, .Matte { matte: matte_to_wire(save.value) })
+    if save.scene != s.scene || (try edit.validate()).is_err() {
+        designer_say(mut s, "Check the matte settings.")
+        return
+    }
+    s.confirm = 0
+    designer_say(mut s, "")
+    designer_queue(mut s, [edit].to_vec(), [])
+}
+
+/// While the matte section shows, the designer's Save and Reload menu keys
+/// mean the matte's.
+priv fn designer_matte_tag(tag: i64) -> i64 {
+    match tag { DS_APPLY => MT_SAVE, DS_RELOAD => MT_RELOAD, DS_KEEP => MT_KEEP, _ => tag }
+}

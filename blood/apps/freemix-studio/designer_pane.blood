@@ -29,6 +29,7 @@ priv struct DesignerPane {
     detail: TextLine
     sections: Picker<u64>
     sheets: Vec<DesignerSheet>
+    matte: MattePane
     unsaved: TextLine
     hint: TextLine
     buttons: Vec<(i64, Ref)>
@@ -145,6 +146,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
         for view in sheet.views { OutputKit.hide(view, true) }
         sheets.push(move sheet)
     }
+    let matte = build_matte_pane(root, picks)
     let hint = text_line(root, 20.0, 598.0, 640.0)
     for row in buttons {
         let help = match row.0 {
@@ -162,7 +164,7 @@ priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
         if row.0 == DS_ZOOM_IN { OutputKit.speak(row.1, words("Zoom in")) }
         if row.0 == DS_ZOOM_FIT { OutputKit.speak(row.1, words("Zoom to fit")) }
     }
-    DesignerPane { root, canvas, summary, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, unsaved, hint,
+    DesignerPane { root, canvas, summary, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, matte: move matte, unsaved, hint,
         buttons: move buttons }
 }
 
@@ -219,6 +221,8 @@ priv fn designer_collect(mut p: DesignerPane, mut s: DesignerState) needs { Outp
         if section == .Effects && p.layer != 0 && p.layer == designer_chosen(s) { designer_effect_defaults(designer_shown(s, section), mut values) }
         designer_typed(mut s, section, p.layer, values)
     }
+    let mattes = designer_matte_layers(s, s.lock)
+    collect_matte(mut p.matte, mut s.mattes, mattes)
     if selected(p.sections) is .Some(at) && DESIGNER_SECTIONS[at] != s.section {
         s.section = DESIGNER_SECTIONS[at]
         s.confirm = 0
@@ -277,7 +281,7 @@ priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: Designe
         let id = layer.id.value
         p.rows.push(id)
         let chosen = ids.contains(id)
-        let draft = s.drafts.any { d => d.scene == s.scene && d.layer == id }
+        let draft = s.drafts.any { d => d.scene == s.scene && d.layer == id } || matte_unsaved(s.mattes, s.scene, id)
         let state = "${if layer.enabled { "" } else { ", hidden" }}${if draft { ", unsaved settings" } else { "" }}"
         let title = "${if chosen { "▸ " } else { "" }}${first + j + 1}"
         let spoken = "Select ${layer.name}, ${designer_source_text(data, layer.source)}${state}${if chosen { ", selected" } else { "" }}"
@@ -307,11 +311,15 @@ priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: Designer
     paint_designer_list(mut p, s, data)
     tool_line(mut p.detail, if s.loaded { s.canvas.describe() } else { s.lock })
     paint_designer_fields(mut p, s, data, editable)
+    let matte = s.section == .Matte
+    paint_matte(mut p.matte, s.mattes, designer_matte_context(s, data), matte)
     let draft = designer_draft_at(s, s.section, designer_chosen(s))
     let clash = draft is .Some(i) && s.drafts[i].conflict
     let hidden = designer_layer(s) is .Some(layer) && !layer.enabled
     for row in p.buttons {
         let tag = row.0
+        // The matte has its own three in the same places.
+        if tag == DS_APPLY || tag == DS_RELOAD || tag == DS_KEEP { OutputKit.hide(row.1, matte) }
         let on = match tag {
             DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN | DS_KEYS => s.loaded,
             DS_KEEP => editable && clash,
@@ -356,13 +364,19 @@ priv fn designer_frame(mut p: DesignerPane, mut s: DesignerState, data: Designer
     next
 }
 
-/// Handles the tag of a pressed control or menu item from DS_FIRST to DS_LAST.
+/// Handles the tag of a pressed control or menu item: DS_FIRST to DS_LAST and
+/// MT_FIRST to MT_LAST. While the matte shows, Save and Reload mean the matte.
 priv fn designer_button(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, tag: i64, now: u64) needs { OutputKit } {
     designer_collect(mut p, mut s)
     if tag == DS_KEYS {
         p.focus = s.loaded && !p.focus
         // Start from a layer, so that the arrows have something to move.
         if p.focus && s.canvas.selected().is_empty() { let _ = designer_input(mut s, .Key(.SelectNext)) }
+        return
+    }
+    if tag >= MT_FIRST {
+        // The buttons still show the last layer that was painted.
+        if p.matte.visible && p.matte.scene == s.scene && p.matte.layer == designer_chosen(s) { designer_press(mut s, data, tag, now) }
         return
     }
     if tag >= DS_ROW {
@@ -416,4 +430,18 @@ priv fn designer_event(mut p: DesignerPane, mut s: DesignerState, win: Ref, app:
 priv fn designer_release(mut p: DesignerPane, mut s: DesignerState) {
     p.held = false
     designer_let_go(mut s)
+}
+
+/// Throws away all unsent work, the text in the fields included. Also call it
+/// before this pane is used with another state.
+priv fn discard_designer(mut p: DesignerPane, mut s: DesignerState) {
+    designer_discard(mut s)
+    // Without a layer, the next pass repaints the fields and does not read them.
+    p.layer = 0
+    p.section = .None
+    p.painted = []
+    p.matte.layer = 0
+    p.matte.painted = MatteForm {}
+    p.focus = false
+    p.held = false
 }

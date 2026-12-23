@@ -493,3 +493,15 @@ test "studio designer: saved, reloaded and dragged values are not typed again" {
     assert designer_shown(s, .Look)[1] == "50.2" && designer_draft_at(s, .Look, 1).is_none()
     assert designer_draft_at(s, .Position, 1).is_some() && dz_why(s, data, DS_APPLY).contains("already saved")
 }
+
+test "studio designer: every section is listed once with its own title" {
+    let titles: Vec<str> = []
+    for section in DESIGNER_SECTIONS {
+        let title = designer_section_title(section)
+        assert !titles.contains(title)
+        titles.push(title)
+        // Only the matte keeps its controls elsewhere.
+        assert designer_slots(section).is_empty() == (section == .Matte)
+    }
+    assert titles.len() == 8 && designer_layered(.Matte)
+}

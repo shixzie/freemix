@@ -5,9 +5,9 @@ namespace freemix_studio_main
 // edits between them. No refusal repeats what was typed.
 
 @derive(Copy, Eq, Show)
-priv enum DesignerSection { Position, Look, Crop, Key, Effects, Add, Snap }
+priv enum DesignerSection { Position, Look, Crop, Key, Matte, Effects, Add, Snap }
 
-priv const DESIGNER_SECTIONS: [DesignerSection; 7] = [.Position, .Look, .Crop, .Key, .Effects, .Add, .Snap]
+priv const DESIGNER_SECTIONS: [DesignerSection; 8] = [.Position, .Look, .Crop, .Key, .Matte, .Effects, .Add, .Snap]
 
 @derive(Copy, Eq, Show)
 priv enum DesignerKind { Text, Check, Pick }
@@ -45,6 +45,8 @@ priv fn designer_slots(section: DesignerSection) -> Vec<DesignerSlot> {
             designer_slot("Despill", "Remove reflected backing color. / Quitar reflejos del fondo.", .Pick), designer_slot("Strength", DESIGNER_LEVEL),
             designer_slot("Light wrap", "0 to 255. Needs a wrap width. / Requiere anchura."),
             designer_slot("Wrap width", "0 to 8 pixels. Needs light wrap. / De 0 a 8.")].to_vec(),
+        // Its points come and go, so it has controls and drafts of its own.
+        .Matte => [],
         .Effects => {
             let out: Vec<DesignerSlot> = []
             for i in 1..=freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
@@ -66,7 +68,7 @@ priv fn designer_slots(section: DesignerSection) -> Vec<DesignerSlot> {
 
 priv fn designer_section_title(section: DesignerSection) -> str {
     match section {
-        .Position => "Position", .Look => "Appearance", .Crop => "Crop and Mask", .Key => "Key", .Effects => "Effects", .Add => "Add Layer",
+        .Position => "Position", .Look => "Appearance", .Crop => "Crop and Mask", .Key => "Key", .Matte => "Garbage Matte", .Effects => "Effects", .Add => "Add Layer",
         .Snap => "Snapping",
     }
 }

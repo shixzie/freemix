@@ -1,0 +1,192 @@
+namespace freemix_studio_main
+
+priv fn mt_value() -> MatteValue { MatteValue { points: [(100, 200), (900, 200), (505, 1000)], feather: 4 } }
+
+priv fn mt_context() -> MatteContext {
+    MatteContext { scene: 7, ready: true, chosen: 3, layers: [MatteLayer { id: 3, identity: "input:1 Host", saved: mt_value() },
+        MatteLayer { id: 4, identity: "input:2 Bug", saved: MatteValue {} }] }
+}
+
+priv fn mt_type(mut m: MatteState, c: MatteContext, form: MatteForm) { matte_typed(mut m, c, c.scene, c.chosen, form) }
+
+priv fn mt_why(m: MatteState, c: MatteContext) -> str { match matte_plan(m, c) { .Ok(_) => "", .Err(why) => why } }
+
+// Layer 3 with its feather typed as 9.
+priv fn mt_feathered(mut m: MatteState, c: MatteContext) {
+    let form = matte_shown(m, c, 3)
+    form.feather = "9"
+    mt_type(mut m, c, form)
+}
+
+test "designer matte: percent text keeps every thousandth" {
+    for i in 0u16..=1000 {
+        let value = MatteValue { points: [(i, 0), (0, 1000 - i), (1000, 1000)], invert: i % 2 == 0, feather: (i % 65).to_u8() }
+        if !matte_flat(value.points) { assert matte_read(matte_form(value)) == .Ok(value) }
+    }
+    assert matte_form(mt_value()).points[2] == ("50.5", "100") && matte_read(MatteForm { feather: "x" }) == .Ok(MatteValue {})
+}
+
+test "designer matte: bad outlines and feathers are refused without repeating them" {
+    let good = matte_form(mt_value())
+    for bad in ["", "-1", "100.1", "5.55", "1e2", "secret", "\n"] {
+        let form = good.clone()
+        form.points[1].1 = bad.clone()
+        assert matte_read(form) is .Err(why) && why.contains("Point 2") && !why.contains("secret")
+    }
+    for bad in ["", "65", "-1", "1.5"] { assert matte_read(MatteForm { feather: bad.clone(), ..good.clone() }).is_err() }
+    let line: Vec<(str, str)> = [("0", "0"), ("50", "50"), ("50", "50"), ("100", "100")]
+    assert matte_read(MatteForm { points: line.clone() }) is .Err(why) && why.contains("one line")
+    assert matte_read(MatteForm { points: [("0", "0"), ("9", "0")] }).is_err()
+    for _ in 0..5 { line.push(("0", "9")) }
+    assert matte_read(MatteForm { points: line }) is .Err(many) && many.contains("3 to 8")
+}
+
+test "designer matte: a rectangle grows to 8 points, shrinks to 3 and clears only on save" {
+    let c = mt_context()
+    c.chosen = 4
+    let m = MatteState {}
+    assert mt_why(m, c).contains("already saved") && !matte_enabled(m, c, MT_CLEAR) && !matte_enabled(m, c, MT_ADD)
+    assert matte_press(mut m, c, MT_RECTANGLE).is_none()
+    assert matte_plan(m, c) == .Ok(MatteSave { scene: 7, layer: 4, value: MatteValue { points: [(100, 100), (900, 100), (900, 900), (100, 900)] } })
+    // After the last point comes the first one again.
+    let _ = matte_press(mut m, c, MT_ADD + 3)
+    assert matte_shown(m, c, 4).points[4] == ("10", "50")
+    for _ in 0..3 { let _ = matte_press(mut m, c, MT_ADD) }
+    let full = matte_shown(m, c, 4)
+    assert full.points.len() == 8 && full.points[1] == ("20", "10") && !matte_enabled(m, c, MT_ADD) && matte_plan(m, c).is_ok()
+    for _ in 0..9 { let _ = matte_press(mut m, c, MT_DROP + 1) }
+    assert matte_shown(m, c, 4).points.len() == 3 && !matte_enabled(m, c, MT_DROP)
+    c.chosen = 3
+    assert matte_press(mut m, c, MT_CLEAR).is_none() && matte_hint(m, c).contains("removes")
+    assert matte_press(mut m, c, MT_SAVE) == .Some(MatteSave { scene: 7, layer: 3, value: MatteValue {} })
+    // The other layer's draft is untouched.
+    assert m.drafts.len() == 2 && matte_unsaved(m, 7, 4)
+    let _ = matte_press(mut m, c, MT_RELOAD)
+    assert matte_shown(m, c, 3) == matte_form(mt_value()) && !matte_unsaved(m, 7, 3)
+}
+
+test "designer matte: a point next to a wrong value is not guessed" {
+    let c = mt_context()
+    let m = MatteState {}
+    let form = matte_shown(m, c, 3)
+    form.points[1].0 = "x"
+    mt_type(mut m, c, form)
+    let _ = matte_press(mut m, c, MT_ADD)
+    assert m.note.contains("point 2") && matte_shown(m, c, 3) == form
+}
+
+test "designer matte: locks, loading, no selection and a pending edit stop every save" {
+    let c = mt_context()
+    let m = MatteState {}
+    mt_feathered(mut m, c)
+    assert matte_plan(m, c).is_ok()
+    for block in 0..5 {
+        let shut = mt_context()
+        if block == 0 { shut.locked = "Read-only: viewer" }
+        if block == 1 { shut.ready = false }
+        if block == 2 { shut.chosen = 0 }
+        if block == 3 { shut.waiting = true }
+        if block == 4 { shut.layers.clear() }
+        assert matte_plan(m, shut).is_err() && !matte_enabled(m, shut, MT_SAVE) && matte_press(mut m, shut, MT_SAVE).is_none() && !m.note.is_empty()
+        if block != 3 {
+            for tag in MT_FIRST.to_u64()..=MT_LAST.to_u64() { assert !matte_enabled(m, shut, tag.to_i64()) }
+        }
+        matte_sync(mut m, MatteContext { ready: false, ..shut })
+        assert matte_shown(m, c, 3).feather == "9"
+    }
+}
+
+test "designer matte: untouched settings follow another operator, and shared ones conflict" {
+    let c = mt_context()
+    let m = MatteState {}
+    mt_feathered(mut m, c)
+    c.layers[0].saved.invert = true
+    c.layers[0].saved.points[0] = (1, 2)
+    // Not merged yet, so it cannot be sent.
+    assert mt_why(m, c).contains("just changed")
+    matte_sync(mut m, c)
+    assert matte_plan(m, c) is .Ok(save) && save.value == MatteValue { points: [(1, 2), (900, 200), (505, 1000)], invert: true, feather: 9 }
+    c.layers[0].saved.feather = 20
+    matte_sync(mut m, c)
+    assert mt_why(m, c).contains("Another operator") && matte_shown(m, c, 3).feather == "9"
+    let _ = matte_press(mut m, c, MT_KEEP)
+    assert matte_plan(m, c) is .Ok(kept) && kept.value.feather == 9
+    // Cleared by someone else: neither side wins silently.
+    c.layers[0].saved = MatteValue {}
+    matte_sync(mut m, c)
+    assert mt_why(m, c).contains("Another operator") && matte_shown(m, c, 3).points.len() == 3
+    let _ = matte_press(mut m, c, MT_RELOAD)
+    assert matte_shown(m, c, 3).points.is_empty() && m.drafts.is_empty()
+}
+
+test "designer matte: this window's own save settles, and later typing is not a conflict" {
+    let c = mt_context()
+    let m = MatteState {}
+    mt_feathered(mut m, c)
+    let .Some(first) = matte_press(mut m, c, MT_SAVE) else { return assert false }
+    let form = matte_shown(m, c, 3)
+    form.feather = "10"
+    mt_type(mut m, c, form)
+    c.layers[0].saved = first.value.clone()
+    matte_sync(mut m, c)
+    assert matte_plan(m, c) is .Ok(next) && next.value.feather == 10
+    let .Some(second) = matte_press(mut m, c, MT_SAVE) else { return assert false }
+    c.layers[0].saved = second.value.clone()
+    matte_sync(mut m, c)
+    assert m.drafts.is_empty()
+}
+
+test "designer matte: a draft never reaches a new layer with an old number, or another scene" {
+    let c = mt_context()
+    let m = MatteState {}
+    mt_feathered(mut m, c)
+    let other = mt_context()
+    other.scene = 9
+    matte_sync(mut m, other)
+    assert m.drafts.len() == 1 && matte_shown(m, other, 3).feather == "4" && matte_plan(m, other).is_err()
+    let form = matte_shown(m, c, 3)
+    form.feather = "33"
+    matte_typed(mut m, other, 7, 3, form)
+    assert matte_shown(m, c, 3).feather == "9"
+    c.layers[0].identity = "input:8 Host"
+    assert matte_plan(m, c).is_err()
+    matte_sync(mut m, c)
+    assert m.drafts.is_empty() && m.note.contains("removed") && matte_shown(m, c, 3).feather == "4"
+}
+
+test "designer matte: only changed fields count as typing, for the layer they show" {
+    let c = mt_context()
+    let m = MatteState {}
+    let painted = matte_form(mt_value())
+    let read = painted.clone()
+    read.points[2].0 = "40"
+    // The server moved another setting since the last paint.
+    let shown = painted.clone()
+    shown.feather = "7"
+    let out = matte_retyped(shown, painted, read)
+    assert out.points[2] == ("40", "100") && out.feather == "7"
+    // The selection has already moved on.
+    c.chosen = 4
+    matte_typed(mut m, c, 7, 3, out)
+    assert matte_unsaved(m, 7, 3) && !matte_unsaved(m, 7, 4)
+    // Points moved since the paint: their old fields say nothing.
+    shown.points.push(("0", "0"))
+    assert matte_retyped(shown, painted, read).points == shown.points
+}
+
+test "designer matte: the preview keeps the picture's shape and shows what is kept" {
+    assert matte_fit(1920, 1080, 220, 124) == (220, 123) && matte_fit(100, 1000, 220, 124) == (12, 124)
+    assert matte_fit(8192, 1, 220, 124) == (220, 1) && matte_fit(0, 0, 220, 124) == (124, 124)
+    let form = MatteForm { points: [("25", "25"), ("75", "25"), ("75", "75"), ("25", "75")] }
+    let .Some(plain) = matte_pixels(form, 80, 40) else { return assert false }
+    let middle = (20 * 80 + 40) * 4
+    assert plain.len() == 80 * 40 * 4 && plain[middle] == 190 && plain[0] == 34
+    // The first point's square.
+    let corner = (10 * 80 + 20) * 4
+    assert plain[corner] == 255 && plain[corner + 2] == 0
+    form.invert = true
+    let .Some(inverted) = matte_pixels(form, 80, 40) else { return assert false }
+    assert inverted[middle] == 34 && inverted[0] == 190
+    form.points[0].0 = "no"
+    assert matte_pixels(form, 80, 40).is_none()
+}

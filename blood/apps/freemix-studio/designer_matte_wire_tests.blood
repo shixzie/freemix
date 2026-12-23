@@ -1,0 +1,130 @@
+namespace freemix_studio_main
+
+test "designer matte: saves go through the designer's guarded queue and stop on a rival change" {
+    let l = dz_layer(3)
+    let data = dz_data([l].to_vec(), 9)?
+    let s = dz_open(data)?
+    assert s.canvas.select([3])
+    let m = MatteState {}
+    let _ = matte_press(mut m, designer_matte_context(s, data), MT_RECTANGLE)
+    let .Some(save) = matte_press(mut m, designer_matte_context(s, data), MT_SAVE) else { return assert false }
+    assert matte_from_wire(matte_to_wire(save.value)) == save.value && matte_to_wire(MatteValue {}).is_none()
+    let rival = dz_open(data)?
+    designer_matte_send(mut s, save)
+    assert designer_matte_context(s, data).waiting
+    let sent = dz_drain(mut s, mut data)?
+    assert sent.len() == 1 && sent[0].token() == "scene_layer_matte_set"
+    matte_sync(mut m, designer_matte_context(s, data))
+    assert m.drafts.is_empty() && matte_from_wire(s.layers[0].matte) == save.value
+    // The same edit queued before another operator's matte arrived is dropped.
+    designer_matte_send(mut rival, save)
+    let theirs = data.clone()
+    theirs.view.revision = 20
+    if theirs.layout is .Some(held) { held.revision = 20; theirs.layout = .Some(held.clone()) }
+    designer_sync(mut rival, theirs, 1)
+    assert designer_next(mut rival, theirs, 5_000_000).is_none() && rival.pending.is_empty()
+    data.view.locked_inputs = [4]
+    assert !matte_refusal(designer_matte_context(s, data)).is_empty()
+}
+
+// Layer 3 selected in the matte section, with an unsaved rectangle.
+priv fn mt_drafted(data: DesignerData) -> DesignerState fails { freemix.desktop.CanvasError } {
+    let s = dz_open(data)?
+    let _ = s.canvas.select([3])
+    s.section = .Matte
+    designer_press(mut s, data, MT_RECTANGLE, 1)
+    s
+}
+
+// The same scene numbers, served for another project or by another run.
+priv fn mt_served(data: DesignerData, server: freemix.protocol.ServerIdentity) -> DesignerData {
+    let next = data.clone()
+    if next.layout is .Some(held) { next.layout = .Some(freemix.protocol.SceneLayoutView { server: server.clone(), ..held.clone() }) }
+    next
+}
+
+test "designer matte: the designer's own Save, Reload and unsaved count include the matte" {
+    let data = dz_data([dz_layer(3), dz_layer(4)].to_vec(), 9)?
+    let s = mt_drafted(data)?
+    assert designer_unsaved(s) == "Unsaved: 1 layer"
+    // Another setting of the same layer is still one layer.
+    dz_type(mut s, .Look, 1, "50")
+    assert designer_unsaved(s) == "Unsaved: 1 layer"
+    // Matte tags do nothing while other settings show.
+    designer_press(mut s, data, MT_SAVE, 2)
+    assert s.pending.is_empty()
+    s.section = .Matte
+    designer_press(mut s, data, DS_RELOAD, 2)
+    assert s.mattes.drafts.is_empty() && s.drafts.len() == 1
+    designer_press(mut s, data, MT_RECTANGLE, 2)
+    let _ = s.canvas.select([4])
+    designer_press(mut s, data, MT_RECTANGLE, 2)
+    assert designer_unsaved(s) == "Unsaved: 2 layers"
+    designer_press(mut s, data, DS_APPLY, 3)
+    let sent = dz_drain(mut s, mut data)?
+    assert sent.len() == 1 && sent[0].token() == "scene_layer_matte_set" && sent[0].layer() == .Some(freemix.protocol.WireSceneLayerId { value: 4 })
+    assert designer_unsaved(s) == "Unsaved: 1 layer" && s.mattes.drafts.len() == 1 && s.mattes.drafts[0].layer == 3
+}
+
+test "designer matte: discarding or another project drops every draft, a restart or scene change keeps them" {
+    let data = dz_data([dz_layer(3)].to_vec(), 9)?
+    let s = mt_drafted(data)?
+    dz_type(mut s, .Look, 1, "50")
+    s.adding = ["Bug", ""].to_vec()
+    // The same project after a daemon restart.
+    let restarted = mt_served(data, dz_server(2))
+    designer_sync(mut s, restarted, 1)
+    assert s.loaded && s.mattes.drafts.len() == 1 && s.drafts.len() == 1
+    assert designer_choose_scene(mut s, 9) && designer_unsaved(s) == ""
+    designer_sync(mut s, restarted, 1)
+    assert designer_choose_scene(mut s, 7)
+    designer_sync(mut s, restarted, 1)
+    assert designer_unsaved(s) == "Unsaved: 1 layer"
+    // Another project with the same scene, layer, source and name, seen
+    // with or without an offline gap.
+    for gap in [false, true] {
+        let old = mt_drafted(data)?
+        dz_type(mut old, .Look, 1, "50")
+        old.adding = ["Bug", ""].to_vec()
+        if gap {
+            let away = data.clone()
+            away.view.online = false
+            designer_sync(mut old, away, 1)
+            assert old.mattes.drafts.len() == 1
+        }
+        let other = dz_server(1)
+        other.project_id = "43"
+        let swapped = mt_served(data, other)
+        designer_sync(mut old, swapped, 1)
+        assert old.loaded && old.mattes.drafts.is_empty() && old.drafts.is_empty() && old.adding == ["", ""].to_vec()
+        assert designer_unsaved(old) == "" && old.note.contains("Another project")
+        assert designer_next(mut old, swapped, 5_000).is_none()
+    }
+    // Queued but unsent work goes too.
+    s.section = .Matte
+    let _ = s.canvas.select([3])
+    designer_press(mut s, restarted, DS_APPLY, 2)
+    assert s.pending.len() == 1
+    designer_discard(mut s)
+    assert s.pending.is_empty() && s.mattes.drafts.is_empty() && s.drafts.is_empty() && s.note.is_empty()
+    designer_sync(mut s, restarted, 1)
+    assert s.loaded && designer_unsaved(s) == "" && designer_next(mut s, restarted, 9_000).is_none()
+}
+
+test "designer matte: an open project without the old scene starts at its first one" {
+    let data = dz_data([dz_layer(3)].to_vec(), 9)?
+    let s = mt_drafted(data)?
+    let other = dz_server(1)
+    other.project_id = "43"
+    let swapped = mt_served(data, other)
+    swapped.scenes = [freemix.protocol.SceneSummary { scene: dz_scene(20), name: "New", layers: 0, inputs: [] }].to_vec()
+    designer_sync(mut s, swapped, 1)
+    assert s.scene == 20 && !s.loaded && s.mattes.drafts.is_empty()
+}
+
+test "designer matte: a removed layer takes its draft along and says so" {
+    let data = dz_data([dz_layer(3), dz_layer(4)].to_vec(), 9)?
+    let s = mt_drafted(data)?
+    designer_sync(mut s, dz_data([dz_layer(4)].to_vec(), 10)?, 1)
+    assert s.mattes.drafts.is_empty() && designer_unsaved(s) == "" && s.note == MATTE_REMOVED
+}

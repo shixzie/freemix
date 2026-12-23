@@ -1,0 +1,188 @@
+namespace freemix_studio_main
+
+// Matte controls in the settings area of the layer designer, from 392 to 596
+// points below the top. Save, Reload and Keep mine take the exact places of
+// the designer's own three, which hide while these show. `DesignerPane` owns this pane.
+
+priv const MT_PICTURE_W: u64 = 220
+priv const MT_PICTURE_H: u64 = 124
+
+priv struct MatteRow { label: TextLine, x: Ref, y: Ref, add: Ref, drop: Ref }
+
+priv struct MattePane {
+    rows: Vec<MatteRow>
+    captions: Vec<Ref>
+    invert: Ref
+    feather: Ref
+    buttons: Vec<(i64, Ref)>
+    picture: Ref
+    hint: TextLine
+    visible: bool = false
+    // Which layer the fields hold, and what they read right after painting.
+    scene: u64 = 0
+    layer: u32 = 0
+    painted: MatteForm = MatteForm {}
+    drawn: Option<(MatteForm, u32, u32)> = .None
+}
+
+/// Builds the controls hidden. `root` is the designer page's own root.
+priv fn build_matte_pane(root: Ref, picks: Ref) -> MattePane needs { OutputKit } {
+    let buttons: Vec<(i64, Ref)> = []
+    buttons.push((MT_SAVE, push_button(root, picks, "Save", MT_SAVE, spot(176.0, 392.0, 100.0, 28.0))))
+    buttons.push((MT_RELOAD, push_button(root, picks, "Reload", MT_RELOAD, spot(274.0, 392.0, 84.0, 28.0))))
+    buttons.push((MT_KEEP, push_button(root, picks, "Keep mine", MT_KEEP, spot(356.0, 392.0, 104.0, 28.0))))
+    let captions: Vec<Ref> = []
+    let rows: Vec<MatteRow> = []
+    for i in 0..MATTE_MAX {
+        let left = if i < 4 { 20.0 } else { 226.0 }
+        let top = 442.0 + (i % 4).to_f64() * 27.0
+        if i % 4 == 0 {
+            let across = text_line(root, left + 20.0, 422.0, 54.0)
+            put(mut across, "X %")
+            let down = text_line(root, left + 77.0, 422.0, 54.0)
+            put(mut down, "Y %")
+            // The fields carry these names themselves.
+            for line in [across.view, down.view] {
+                OutputKit.spoken(line, false)
+                captions.push(line)
+            }
+        }
+        let label = text_line(root, left, top + 2.0, 16.0)
+        put(mut label, "${i + 1}")
+        let x = input_field(root, "Point ${i + 1} X percent", "0 is the left edge, 100 the right. / 0 izquierda, 100 derecha.", left + 18.0, top, 54.0)
+        let y = input_field(root, "Point ${i + 1} Y percent", "0 is the top edge, 100 the bottom. / 0 arriba, 100 abajo.", left + 75.0, top, 54.0)
+        let add = push_button(root, picks, "+", MT_ADD + i.to_i64(), spot(left + 129.0, top - 3.0, 38.0, 28.0))
+        let drop = push_button(root, picks, "−", MT_DROP + i.to_i64(), spot(left + 163.0, top - 3.0, 38.0, 28.0))
+        OutputKit.speak(add, words("Add a point after point ${i + 1}"))
+        OutputKit.tip(add, words("Add a point after this one. / Añadir un punto después."))
+        OutputKit.speak(drop, words("Remove point ${i + 1}"))
+        OutputKit.tip(drop, words("Remove this point. / Quitar este punto."))
+        rows.push(MatteRow { label, x, y, add, drop })
+    }
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()),
+        spot(440.0, 424.0, MT_PICTURE_W.to_f64(), MT_PICTURE_H.to_f64())))
+    // Fits the picture without changing its shape.
+    OutputKit.scale(picture, 3)
+    OutputKit.speak(picture, words("Matte preview: light parts are kept, without feather"))
+    OutputKit.add(root, picture)
+    let invert = check_box(root, picks, "Keep outside", spot(18.0, 552.0, 116.0, 22.0))
+    OutputKit.set_tag(invert, MT_INVERT)
+    OutputKit.tip(invert, words("Remove the inside instead. / Quitar el interior."))
+    let caption = text_line(root, 142.0, 554.0, 76.0)
+    put(mut caption, "Feather px")
+    OutputKit.spoken(caption.view, false)
+    captions.push(caption.view)
+    let feather = input_field(root, "Matte feather in pixels", "0 to 64. Not shown in the preview. / De 0 a 64.", 220.0, 552.0, 50.0)
+    buttons.push((MT_RECTANGLE, push_button(root, picks, "Rectangle", MT_RECTANGLE, spot(280.0, 549.0, 104.0, 28.0))))
+    buttons.push((MT_CLEAR, push_button(root, picks, "Clear matte", MT_CLEAR, spot(382.0, 549.0, 112.0, 28.0))))
+    let hint = text_line(root, 20.0, 579.0, 640.0)
+    for row in buttons {
+        OutputKit.tip(row.1, words(match row.0 {
+            MT_SAVE => "Send this matte to the show. / Enviar al proyecto.", MT_RELOAD => "Discard what you changed here. / Descartar los cambios.",
+            MT_KEEP => "Keep your matte over another operator's. / Conservar la tuya.",
+            MT_RECTANGLE => "Replace the points with a rectangle. Save applies it. / Empezar con un rectángulo.",
+            _ => "Take the matte away. Save applies it. / Quitar la máscara al guardar.",
+        }))
+        if row.0 == MT_SAVE { OutputKit.speak(row.1, words("Save matte")) }
+        if row.0 == MT_RELOAD { OutputKit.speak(row.1, words("Reload matte")) }
+    }
+    let p = MattePane { rows: move rows, captions: move captions, invert, feather, buttons: move buttons, picture, hint, visible: true }
+    show_matte(mut p, false)
+    p
+}
+
+priv fn show_matte(mut p: MattePane, visible: bool) needs { OutputKit } {
+    if p.visible == visible { return }
+    p.visible = visible
+    for view in p.captions { OutputKit.hide(view, !visible) }
+    for view in [p.invert, p.feather, p.picture, p.hint.view] { OutputKit.hide(view, !visible) }
+    for row in p.buttons { OutputKit.hide(row.1, !visible) }
+    show_matte_rows(p, if visible { p.painted.points.len() } else { 0 })
+}
+
+priv fn show_matte_rows(p: MattePane, count: u64) needs { OutputKit } {
+    for i in 0..p.rows.len() {
+        for view in [p.rows[i].label.view, p.rows[i].x, p.rows[i].y, p.rows[i].add, p.rows[i].drop] { OutputKit.hide(view, i >= count) }
+    }
+}
+
+priv fn read_matte_fields(p: MattePane, count: u64) -> MatteForm needs { OutputKit } {
+    let points: Vec<(str, str)> = []
+    for i in 0..count { points.push((exact_text(p.rows[i].x), exact_text(p.rows[i].y))) }
+    MatteForm { points: move points, invert: OutputKit.state(p.invert) == 1, feather: exact_text(p.feather) }
+}
+
+/// Only what differs from the last paint was typed.
+priv fn matte_retyped(shown: MatteForm, painted: MatteForm, read: MatteForm) -> MatteForm {
+    let out = shown.clone()
+    // After points were added or removed the fields hold the old order.
+    if out.points.len() == painted.points.len() {
+        for i in 0..std.num.min(read.points.len(), out.points.len()) {
+            if read.points[i].0 != painted.points[i].0 { out.points[i].0 = read.points[i].0.clone() }
+            if read.points[i].1 != painted.points[i].1 { out.points[i].1 = read.points[i].1.clone() }
+        }
+    }
+    if read.invert != painted.invert { out.invert = read.invert }
+    if read.feather != painted.feather { out.feather = read.feather.clone() }
+    out
+}
+
+// Takes what was typed since the last paint, for the layer it was typed for.
+priv fn collect_matte(mut p: MattePane, mut m: MatteState, c: MatteContext) needs { OutputKit } {
+    if !p.visible || p.layer == 0 || p.scene != c.scene { return }
+    let read = read_matte_fields(p, p.painted.points.len())
+    if read == p.painted { return }
+    let form = matte_retyped(matte_shown(m, c, p.layer), p.painted, read)
+    p.painted = move read
+    matte_typed(mut m, c, p.scene, p.layer, form)
+}
+
+priv fn paint_matte_picture(mut p: MattePane, form: MatteForm, layer: Option<MatteLayer>) needs { OutputKit } {
+    let (width, height): (u32, u32) = if layer is .Some(l) { (l.width, l.height) } else { (0, 0) }
+    let next = (form.clone(), width, height)
+    if p.drawn == .Some(next.clone()) { return }
+    p.drawn = .Some(next)
+    let fit = matte_fit(width, height, MT_PICTURE_W, MT_PICTURE_H)
+    if layer.is_some() && matte_pixels(form, fit.0, fit.1) is .Some(pixels) {
+        if (try image.bmp_encode(image.Image { w: fit.0.to_u32(), h: fit.1.to_u32(), pixels })) is .Ok(bitmap) {
+            let data = OutputKit.data(OutputKit.data_class(), bitmap, bitmap.len())
+            if OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data) is .Some(made) {
+                OutputKit.set_image(p.picture, .Some(made))
+                OutputKit.release(made)
+                return
+            }
+        }
+    }
+    OutputKit.set_image(p.picture, .None)
+}
+
+/// Repaints from the drafts. Collect what was typed before calling this.
+priv fn paint_matte(mut p: MattePane, m: MatteState, c: MatteContext, visible: bool) needs { OutputKit } {
+    show_matte(mut p, visible)
+    if !visible {
+        p.layer = 0
+        return
+    }
+    let form = matte_shown(m, c, c.chosen)
+    let count = std.num.min(form.points.len(), MATTE_MAX)
+    let open = matte_refusal(c).is_empty()
+    for i in 0..count {
+        put_field(p.rows[i].x, form.points[i].0)
+        put_field(p.rows[i].y, form.points[i].1)
+        OutputKit.enable(p.rows[i].x, open)
+        OutputKit.enable(p.rows[i].y, open)
+        OutputKit.enable(p.rows[i].add, matte_enabled(m, c, MT_ADD + i.to_i64()))
+        OutputKit.enable(p.rows[i].drop, matte_enabled(m, c, MT_DROP + i.to_i64()))
+    }
+    show_matte_rows(p, count)
+    put_field(p.feather, form.feather)
+    OutputKit.set_state(p.invert, if form.invert { 1 } else { 0 })
+    OutputKit.enable(p.feather, open && count > 0)
+    OutputKit.enable(p.invert, matte_enabled(m, c, MT_INVERT))
+    for row in p.buttons { OutputKit.enable(row.1, matte_enabled(m, c, row.0)) }
+    p.scene = c.scene
+    p.layer = c.chosen
+    p.painted = read_matte_fields(p, count)
+    paint_matte_picture(mut p, form, matte_layer(c, c.chosen))
+    tool_line(mut p.hint, matte_hint(m, c))
+}

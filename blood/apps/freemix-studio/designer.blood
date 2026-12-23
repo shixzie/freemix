@@ -84,6 +84,7 @@ priv struct DesignerState {
     layers: Vec<freemix.protocol.WireSceneLayer> = []
     section: DesignerSection = .Position
     drafts: Vec<DesignerDraft> = []
+    mattes: MatteState = MatteState {}
     adding: Vec<str> = ["", ""]
     snapping: Vec<str>
     snap: freemix.desktop.CanvasSnap = freemix.desktop.CanvasSnap {}
@@ -262,19 +263,46 @@ priv fn designer_disconnect(mut s: DesignerState) {
     s.redraw = true
 }
 
+/// Forgets everything typed, dragged or queued. An edit that is already out
+/// cannot be called back. The next layout shows the scene as it is saved.
+priv fn designer_discard(mut s: DesignerState) {
+    let out = s.flight.is_some() || s.history != 0
+    designer_disconnect(mut s)
+    s.loaded = false
+    s.drafts = []
+    s.mattes = MatteState {}
+    s.adding = ["", ""].to_vec()
+    s.snapping = designer_snap_values(s.snap)
+    designer_say(mut s, if out { "The last change was already sent. Check whether it was saved." } else { "" }, out)
+}
+
+// Scene and layer numbers of another project mean something else.
+priv fn designer_new_project(mut s: DesignerState, data: DesignerData) {
+    let lost = !s.drafts.is_empty() || !s.mattes.drafts.is_empty() || s.adding != ["", ""].to_vec()
+    let note = if lost { "Another project was opened. Unsaved layer settings were discarded." } else { "" }
+    designer_discard(mut s)
+    s.layers = []
+    s.layout = .None
+    if designer_summary_of(data, s.scene).is_none() { s.scene = 0 }
+    designer_say(mut s, note)
+}
+
 /// Takes the newest data. Call once per frame, before anything else.
 priv fn designer_sync(mut s: DesignerState, data: DesignerData, now: u64) {
     if !data.view.online {
         if !s.stale { designer_disconnect(mut s) }
         return
     }
+    if data.layout is .Some(held) && s.server != .Some(held.server.clone()) {
+        if s.server is .Some(old) {
+            if old.project_id != held.server.project_id || old.engine_id != held.server.engine_id { designer_new_project(mut s, data) }
+            // Revisions of another server run cannot be compared.
+            else if !s.stale { designer_disconnect(mut s) }
+        }
+        s.server = .Some(held.server.clone())
+    }
     if s.scene == 0 && !data.scenes.is_empty() { s.scene = data.scenes[0].scene.value }
     if data.layout is .Some(held) && held.scene.value == s.scene {
-        // Revisions of another server run cannot be compared.
-        if s.server != .Some(held.server.clone()) {
-            if s.server.is_some() && !s.stale { designer_disconnect(mut s) }
-            s.server = .Some(held.server.clone())
-        }
         if held.layout is .Some(layout) {
             if s.stale || !s.loaded || held.revision > s.revision { designer_install(mut s, layout, held.revision) }
         }
@@ -292,6 +320,10 @@ priv fn designer_sync(mut s: DesignerState, data: DesignerData, now: u64) {
         s.lock = move lock
     }
     if now >= s.confirm { s.confirm = 0 }
+    let known = s.mattes.drafts.len()
+    let mattes = designer_matte_context(s, data)
+    matte_sync(mut s.mattes, mattes)
+    if s.mattes.drafts.len() < known && s.mattes.note == MATTE_REMOVED { designer_say(mut s, MATTE_REMOVED) }
 }
 
 /// Opens another scene. Typed drafts are kept for when it is opened again.
@@ -801,6 +833,14 @@ priv fn designer_answer(mut s: DesignerState, answer: DesignerAnswer) -> bool {
 priv fn designer_press(mut s: DesignerState, data: DesignerData, tag: i64, now: u64) {
     let confirmed = tag == DS_REMOVE && now < s.confirm
     s.confirm = 0
+    let matte = if s.section == .Matte { designer_matte_tag(tag) } else { tag }
+    if matte >= MT_FIRST && matte <= MT_LAST {
+        // Its controls work only while they show.
+        if s.section != .Matte { return }
+        let context = designer_matte_context(s, data)
+        if matte_press(mut s.mattes, context, matte) is .Some(save) { designer_matte_send(mut s, save) }
+        return
+    }
     match tag {
         DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN => {
             if !s.loaded { return }
@@ -914,6 +954,7 @@ priv fn designer_header(s: DesignerState, data: DesignerData) -> str {
 priv fn designer_unsaved(s: DesignerState) -> str {
     let layers: Vec<u32> = []
     for d in s.drafts { if d.scene == s.scene && !layers.contains(d.layer) { layers.push(d.layer) } }
+    for d in s.mattes.drafts { if d.scene == s.scene && !layers.contains(d.layer) { layers.push(d.layer) } }
     match layers.len() { 0 => "", 1 => "Unsaved: 1 layer", n => "Unsaved: ${n} layers" }
 }
 
