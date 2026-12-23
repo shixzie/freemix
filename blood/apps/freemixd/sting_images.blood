@@ -1,0 +1,286 @@
+namespace freemixd_main
+
+// Slideshows and numbered sequences as Stinger clips. Each is loaded whole by a reel of its own,
+// from its first frame, so the input on air is neither read, sought nor paused for it.
+// Slices share the queue and worker of the timed images; bytes share the pool of the movie clips.
+
+/// Reel IDs of clips start here, far above those of the inputs on air.
+priv const STING_REELS: u64 = 4_611_686_018_427_387_904
+
+priv struct StingImageLoad {
+    /// The admitted input this clip was made for, and its settings then.
+    ticket: InputTicket
+    kind: freemix.model.InputKind
+    rate: freemix.types.FrameRate
+    reel_id: u64 = 0
+    /// Here between slices.
+    clip: Option<freemix.live_source.ImageClip> = .None
+    /// A slice is queued or running.
+    out: bool = false
+    reserved: u64 = 0
+    report: StingerBuffer
+}
+
+/// A withdrawn clip a worker may still hold. Its bytes stay reserved until its slice returns.
+@derive(Copy)
+priv struct StingLeaving {
+    reel_id: u64
+    reserved: u64
+}
+
+priv struct StingImages {
+    loads: Vec<StingImageLoad> = []
+    leaving: Vec<StingLeaving> = []
+    next: u64 = 0
+}
+
+/// A finished clip on its way to the picture cache. Answer with `finish_sting_image`.
+priv struct StingDelivery {
+    input: freemix.types.InputId
+    frames: freemix.live_source.ImageClipFrames
+}
+
+/// The slideshow or sequence a slot naming `named` plays, with its saved settings.
+priv fn sting_image_source(show: freemix.engine.ShowState, named: freemix.types.InputId)
+    -> Option<(InputTicket, freemix.model.InputKind)> {
+    let .Some(input) = freemix.live_video.open_source(show, named) else { return .None }
+    let .Some(i) = show.input_index(input) else { return .None }
+    if show.inputs[i].lifecycle.closed || !(show.inputs[i].source is .Bars) { return .None }
+    if show.inputs[i].saved_kind is .Some(k) && is_timed_image(k) { return .Some((input_ticket(show.inputs[i]), k.clone())) }
+    .None
+}
+
+priv fn sting_image_wanted(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
+    for slot in show.switcher.stingers {
+        if slot.descriptor is .Some(d) && d.preload && freemix.live_video.open_source(show, d.media_input) == .Some(input) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the clip still is the one these settings ask for.
+priv fn sting_image_current(load: StingImageLoad, show: freemix.engine.ShowState) -> bool {
+    sting_image_source(show, load.ticket.input) is .Some(found) &&
+        found.0 == load.ticket && found.1 == load.kind && load.rate == show.frame_rate
+}
+
+priv fn sting_image_available(images: StingImages, show: freemix.engine.ShowState,
+    named: freemix.types.InputId) -> bool {
+    let .Some(found) = sting_image_source(show, named) else { return false }
+    images.loads.any { load => load.ticket == found.0 && load.report.state == "ready" && sting_image_current(load, show) }
+}
+
+/// Changes one clip's share of the common pool. A refused growth changes nothing.
+priv fn reserve_sting_image(mut pool: StingerPool, mut held: u64, bytes: u64) -> bool needs { freemix.live_source.Sources } {
+    let total = pool.bytes - held + bytes
+    let refused = bytes > held && total > freemix.live_video.STINGER_PICTURE_LIMIT
+    if refused { return false }
+    if (try freemix.live_source.Sources.reserve_stinger_bytes(total)).is_err() && bytes > held { return false }
+    pool.bytes = total
+    held = bytes
+    true
+}
+
+priv fn fail_sting_image(mut load: StingImageLoad, mut pool: StingerPool, fault: str) needs { freemix.live_source.Sources } {
+    let _ = reserve_sting_image(mut pool, mut load.reserved, 0)
+    load.clip = .None
+    load.report = StingerBuffer { input: load.ticket.input.value, generation: load.report.generation
+        state: "failed", fault: .Some(fault.clone()) }
+}
+
+priv fn retire_sting_image(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache, index: u64)
+    needs { TimedImageQueue, freemix.live_source.Sources } {
+    let .Some(load) = images.loads.try_remove(index) else { return }
+    if load.report.state == "ready" { video.drop_stinger(load.ticket.input) }
+    if load.out {
+        TimedImageQueue.cancel(load.reel_id)
+        images.leaving.push(StingLeaving { reel_id: load.reel_id, reserved: load.reserved })
+    } else { let _ = reserve_sting_image(mut pool, mut load.reserved, 0) }
+}
+
+/// Ends the clip of an input whose ownership ended.
+priv fn release_sting_image(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache,
+    input: freemix.types.InputId) needs { TimedImageQueue, freemix.live_source.Sources } {
+    for i in 0..images.loads.len() {
+        if images.loads[i].ticket.input != input { continue }
+        retire_sting_image(mut images, mut pool, mut video, i)
+        return
+    }
+}
+
+/// Call it when draining. No reply is awaited, so nothing stays reserved.
+priv fn close_sting_images(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache)
+    needs { TimedImageQueue, freemix.live_source.Sources } {
+    while !images.loads.is_empty() { retire_sting_image(mut images, mut pool, mut video, 0) }
+    for item in mut images.leaving { let _ = reserve_sting_image(mut pool, mut item.reserved, 0) }
+    images.leaving = []
+}
+
+/// A new explicit preload tries a failed clip once more, as `retry_stinger` does for movies.
+priv fn retry_sting_image(mut images: StingImages, mut pool: StingerPool, named: u64) {
+    let input = named
+    for alias in pool.aliases {
+        if alias.input.value == named && alias.source is .Some(source) { input = source.value }
+    }
+    for load in mut images.loads {
+        if load.ticket.input.value != input || load.report.state != "failed" { continue }
+        pool.generation = pool.generation.wrapping_add(1)
+        load.report = StingerBuffer { input, generation: pool.generation }
+    }
+}
+
+priv fn sting_image_reports(images: StingImages) -> Vec<StingerBuffer> { images.loads.map { load => load.report.clone() } }
+
+priv fn sting_image_clip(id: u64, load: StingImageLoad, canvas: freemix.live_source.Canvas)
+    -> freemix.live_source.ImageClip fails { freemix.live_source.ImagesFault } {
+    if canvas.rate != load.rate { fail freemix.live_source.ImagesFault.InvalidSpec }
+    let spec = match load.kind {
+        .Slideshow { config } => freemix.live_source.ImagesSpec.slideshow(config, canvas, load.ticket.input.value)?,
+        .Image { config } => freemix.live_source.ImagesSpec.sequence(config, canvas)?,
+        _ => fail freemix.live_source.ImagesFault.InvalidSpec,
+    }
+    freemix.live_source.ImageClip.new(id, spec)?
+}
+
+/// Follows the slots, once a frame and without I/O. Only an input already admitted to `timed`
+/// gets a clip, and only one clip loads at a time.
+priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache,
+    timed: TimedImages, show: freemix.engine.ShowState)
+    needs { TimedImageQueue, freemix.live_source.Sources } {
+    let i = 0u64
+    while i < images.loads.len() {
+        let keep = sting_image_wanted(show, images.loads[i].ticket.input) && sting_image_current(images.loads[i], show)
+        if keep { i += 1 } else { retire_sting_image(mut images, mut pool, mut video, i) }
+    }
+    for slot in show.switcher.stingers {
+        let .Some(desc) = slot.descriptor else { continue }
+        if !desc.preload { continue }
+        let .Some(found) = sting_image_source(show, desc.media_input) else { continue }
+        if (images.loads.any { load => load.ticket == found.0 }) { continue }
+        pool.generation = pool.generation.wrapping_add(1)
+        images.loads.push(StingImageLoad { ticket: found.0, kind: found.1.clone(), rate: show.frame_rate
+            report: StingerBuffer { input: found.0.input.value, generation: pool.generation } })
+    }
+    if !images.leaving.is_empty() || (images.loads.any { load => load.out || load.clip.is_some() }) { return }
+    for load in mut images.loads {
+        if load.report.state != "queued" { continue }
+        let canvas: Option<freemix.live_source.Canvas> = .None
+        for item in timed.inputs { if item.ticket == load.ticket { canvas = .Some(item.canvas) } }
+        let .Some(size) = canvas else { continue }
+        images.next += 1
+        load.reel_id = STING_REELS + images.next
+        match (try sting_image_clip(load.reel_id, load, size)) {
+            .Ok(clip) => {
+                load.clip = .Some(move clip)
+                load.report.state = "loading"
+            }
+            .Err(fault) => fail_sting_image(mut load, mut pool, std.text.show(fault)),
+        }
+        return
+    }
+}
+
+/// The next slice of work, if none is out. Offer it only to a queue with room.
+priv fn next_sting_slice(mut images: StingImages) -> Option<freemix.live_source.ImageClip> {
+    for load in mut images.loads {
+        if load.out { return .None }
+        if load.clip.take() is .Some(clip) {
+            load.out = true
+            return .Some(move clip)
+        }
+    }
+    .None
+}
+
+/// The worker's part.
+priv fn run_sting_slice(root: str, move clip: freemix.live_source.ImageClip) -> freemix.live_source.ImageClip
+    needs { std.sys.Fs } {
+    provide { freemix.live_source.ImageAssets.Bundle(root) } { clip.work() }
+    move clip
+}
+
+/// Whether a reply belongs here and not to an input on air.
+priv fn is_sting_slice(ticket: freemix.live_source.ImageTicket) -> bool { ticket.reel > STING_REELS }
+
+/// Takes a slice back. `clip` is None when it was cancelled before it started. The decoded bytes
+/// are reserved as soon as the exact size is known, which is before the first decode.
+priv fn take_sting_slice(mut images: StingImages, mut pool: StingerPool, ticket: freemix.live_source.ImageTicket,
+    move clip: Option<freemix.live_source.ImageClip>) -> Option<StingDelivery> needs { freemix.live_source.Sources } {
+    for i in 0..images.leaving.len() {
+        if images.leaving[i].reel_id != ticket.reel { continue }
+        if images.leaving.try_remove(i) is .Some(item) { let _ = reserve_sting_image(mut pool, mut item.reserved, 0) }
+        return .None
+    }
+    for load in mut images.loads {
+        if load.reel_id != ticket.reel || !load.out { continue }
+        load.out = false
+        let .Some(work) = clip.take() else {
+            // Nobody has it any more: start over.
+            let _ = reserve_sting_image(mut pool, mut load.reserved, 0)
+            load.report.state = "queued"
+            return .None
+        }
+        match work.state() {
+            .Failed { fault } => {
+                fail_sting_image(mut load, mut pool, std.text.show(fault))
+                return .None
+            }
+            .Sized => {
+                let .Some(size) = work.size() else { return .None }
+                if !reserve_sting_image(mut pool, mut load.reserved, size.bytes + size.scratch) {
+                    fail_sting_image(mut load, mut pool, "Capacity")
+                    return .None
+                }
+                load.report.bytes = load.reserved
+                work.admit()
+            }
+            .Ready => {
+                if work.size() is .Some(size) && work.take() is .Some(frames) {
+                    let _ = reserve_sting_image(mut pool, mut load.reserved, size.bytes)
+                    load.report.bytes = size.bytes
+                    load.report.frames = size.frames
+                    return .Some(StingDelivery { input: load.ticket.input, frames: move frames })
+                }
+                fail_sting_image(mut load, mut pool, "Corrupt")
+                return .None
+            }
+            _ => {}
+        }
+        load.clip = .Some(move work)
+        return .None
+    }
+    .None
+}
+
+/// `installed` is the picture cache's answer to a delivery.
+priv fn finish_sting_image(mut images: StingImages, mut pool: StingerPool, input: freemix.types.InputId, installed: bool)
+    needs { freemix.live_source.Sources } {
+    for load in mut images.loads {
+        if load.ticket.input != input || load.report.state != "loading" { continue }
+        if installed { load.report.state = "ready" } else { fail_sting_image(mut load, mut pool, "Capacity") }
+        return
+    }
+}
+
+/// Installs finished clips and queues the next slice. Call it on every I/O turn right after
+/// `service_timed_images`, which collects the replies and gives inputs on air the first places.
+priv fn service_sting_images(mut clips: StingImages, mut stingers: StingerPool, mut images: TimedImages,
+    mut video: freemix.live_video.Cache) needs { TimedImageQueue, freemix.live_source.Sources } {
+    while images.clip_replies.try_remove(0) is .Some(answer) {
+        let done = take_sting_slice(mut clips, mut stingers, answer.ticket, answer.clip.take())
+        if done is .Some(delivery) {
+            let pictures: Vec<freemix.types.RawVideo> = []
+            let order: Vec<u32> = []
+            std.mem.swap(mut pictures, mut delivery.frames.pictures)
+            std.mem.swap(mut order, mut delivery.frames.order)
+            let installed = video.install_stinger_order(delivery.input, move pictures, move order)
+            finish_sting_image(mut clips, mut stingers, delivery.input, installed)
+        }
+    }
+    if !TimedImageQueue.room() { return }
+    let .Some(clip) = next_sting_slice(mut clips) else { return }
+    let ticket = clip.ticket()
+    let request = TimedImageRequest { root: images.root.clone(), job: clip.placeholder(), clip: .Some(move clip) }
+    if !TimedImageQueue.offer(move request) { let _ = take_sting_slice(mut clips, mut stingers, ticket, .None) }
+}

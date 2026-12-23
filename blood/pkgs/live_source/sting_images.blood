@@ -1,0 +1,208 @@
+namespace freemix.live_source
+
+// One pass of a slideshow or numbered sequence as a complete Stinger clip. It is laid out by a
+// reel of its own, so its timing is that of the input on air while its position never is.
+// A worker does one slice at a time: the listing, one decode, or one composed picture.
+
+/// The longest clip, in output frames. As for a movie.
+pub const MAX_IMAGE_CLIP_FRAMES: u64 = 3600
+
+@derive(Copy, Eq, Show)
+pub enum ImageClipState {
+    Listing
+    /// The exact size is known and nothing is decoded. It waits for `admit`.
+    Sized
+    Loading
+    /// Every picture is held; the files are still to be checked once more.
+    Checking
+    Ready
+    Failed { fault: ImagesFault }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageClipSize {
+    /// Output frames until the clip ends.
+    pub frames: u64
+    /// Distinct pictures held.
+    pub pictures: u64
+    pub bytes: u64
+    /// Decoded data needed besides, until the clip is ready.
+    pub scratch: u64
+}
+
+/// The immutable result. Clip frame `k` shows `pictures[order[k]]`, and any later frame shows
+/// what the last entry of `order` does.
+pub struct ImageClipFrames {
+    pub pictures: Vec<freemix.types.RawVideo> = []
+    pub order: Vec<u32> = []
+}
+
+pub struct ImageClip {
+    id: u64
+    serial: u64 = 1
+    reel: ImageReel
+    /// A `Once` sequence ends on nothing.
+    clear: bool
+    stage: ImageClipState = .Listing
+    frames: u64 = 0
+    /// The first clip frame of each distinct drawn picture.
+    starts: Vec<u64> = []
+    /// Identity of each file that was decoded.
+    originals: Vec<Option<std.sys.Stat>> = []
+    out: ImageClipFrames = ImageClipFrames {}
+}
+
+/// `spec` as the input plays it. A clip plays once: like a movie's, its loop setting is ignored.
+/// Touches no file.
+pub fn ImageClip.new(id: u64, spec: ImagesSpec) -> ImageClip fails { ImagesFault } {
+    let once = spec.clone()
+    once.repeat = false
+    // The picture on screen and the next one. The rest of the limits are fixed too, so the
+    // same settings always give the same pixels, whatever else is loaded.
+    once.limits = ImageLimits { pictures: 2, jobs: 1 }
+    let clear = false
+    if spec.source is .Sequence { seed, rate, gaps, end } {
+        clear = end == .Once
+        once.source = .Sequence { seed: seed.clone(), rate, gaps, end: .Hold }
+    }
+    ImageClip { id, reel: ImageReel.new(id, once)?, clear }
+}
+
+pub fn ImageClip.state(c: ImageClip) -> ImageClipState { c.stage }
+
+/// Names the coming slice. Each slice has a ticket of its own.
+pub fn ImageClip.ticket(c: ImageClip) -> ImageTicket { ImageTicket { reel: c.id, serial: c.serial } }
+
+/// An empty job under the slice's ticket, to hold its place in a queue of image jobs.
+pub fn ImageClip.placeholder(c: ImageClip) -> ImageJob {
+    ImageJob { ticket: c.ticket(), work: .Scan { source: .List { items: [] }, limit: 1 } }
+}
+
+/// None until the source is listed.
+pub fn ImageClip.size(c: ImageClip) -> Option<ImageClipSize> {
+    if c.frames == 0 { return .None }
+    let canvas = c.reel.spec.canvas
+    let pictures = c.starts.len() + (if clears(c) { 1 } else { 0 })
+    .Some(ImageClipSize {
+        frames: c.frames, pictures, bytes: pictures * canvas.width * canvas.height * 4, scratch: c.reel.reserved_bytes()
+    })
+}
+
+/// Lets a Sized clip decode, once its bytes and scratch are reserved.
+pub fn ImageClip.admit(mut c: ImageClip) { if c.stage == .Sized { c.stage = .Loading } }
+
+/// Hands over a Ready clip's pictures, once.
+pub fn ImageClip.take(mut c: ImageClip) -> Option<ImageClipFrames> {
+    if c.stage != .Ready || c.out.order.is_empty() { return .None }
+    let out = ImageClipFrames {}
+    std.mem.swap(mut out, mut c.out)
+    .Some(move out)
+}
+
+/// Does one slice. Run it off the foreground.
+pub fn ImageClip.work(mut c: ImageClip) needs { ImageAssets } {
+    c.serial += 1
+    let result = try {
+        match c.stage {
+            .Listing => list_clip(mut c)?,
+            .Loading => load_clip(mut c)?,
+            .Checking => check_clip(mut c)?,
+            _ => {}
+        }
+    }
+    if result is .Err(fault) {
+        c.stage = .Failed { fault }
+        c.out = ImageClipFrames {}
+        c.reel.cache = []
+    }
+}
+
+/// Past the longest clip nobody could see the clear picture.
+priv fn clears(c: ImageClip) -> bool { c.clear && c.frames < MAX_IMAGE_CLIP_FRAMES }
+
+/// Plans every frame before anything is decoded.
+priv fn list_clip(mut c: ImageClip) needs { ImageAssets } fails { ImagesFault } {
+    if c.reel.catalogue.slides.is_empty() {
+        let .Some(job) = c.reel.plan() else { fail ImagesFault.InvalidSpec }
+        if !c.reel.install(job.run()) || c.reel.catalogue.slides.is_empty() { fail c.reel.fault ?? ImagesFault.Empty }
+    }
+    let .Some(end) = reel_end(c.reel) else { fail ImagesFault.InvalidSpec }
+    if end == 0 { fail ImagesFault.Empty }
+    if end > MAX_IMAGE_CLIP_FRAMES { fail ImagesFault.TooMany }
+    let files = c.reel.catalogue.files.len()
+    let stills: Vec<Option<u32>> = []
+    for _ in 0..files {
+        stills.push(.None)
+        c.originals.push(.None)
+    }
+    for frame in 0..end {
+        c.reel.seek_frame(frame)?
+        let .Some(shot) = c.reel.now else { fail ImagesFault.Corrupt }
+        let index = c.starts.len().to_u32()
+        // A picture that neither moves nor mixes is held once, however often it is shown.
+        if shot.outgoing.is_none() && !c.reel.geometry.premultiplied {
+            if stills[shot.incoming.file] is .Some(known) {
+                c.out.order.push(known)
+                continue
+            }
+            stills[shot.incoming.file] = .Some(index)
+        }
+        c.out.order.push(index)
+        c.starts.push(frame)
+    }
+    c.frames = end
+    if clears(c) { c.out.order.push(c.starts.len().to_u32()) }
+    c.stage = .Sized
+}
+
+/// Remembers what was decoded. A file read twice must have been the same both times.
+priv fn note_originals(mut c: ImageClip) fails { ImagesFault } {
+    for item in c.reel.cache {
+        if c.originals[item.file] is .Some(known) {
+            if known != item.original { fail ImagesFault.Replaced }
+        } else { c.originals[item.file] = .Some(item.original) }
+    }
+}
+
+/// At most one decode and one drawn picture.
+priv fn load_clip(mut c: ImageClip) needs { ImageAssets } fails { ImagesFault } {
+    c.reel.seek_frame(c.starts[c.out.pictures.len()])?
+    let .Some(shot) = c.reel.now else { fail ImagesFault.Corrupt }
+    if !shot_ready(c.reel, shot) {
+        let .Some(job) = c.reel.plan() else { fail ImagesFault.Corrupt }
+        let installed = c.reel.install(job.run())
+        // On air a neighbour stands in for a lost picture. A clip is whole or refused.
+        for tries in c.reel.health { if tries >= DEAD { fail c.reel.fault ?? ImagesFault.Corrupt } }
+        if !installed && c.reel.fault.is_none() { fail ImagesFault.Corrupt }
+        note_originals(mut c)?
+        if !shot_ready(c.reel, shot) { return }
+    }
+    let .Some(picture) = c.reel.render() else { fail ImagesFault.Corrupt }
+    let format = picture.format
+    if picture.data.len() != format.dims.width * format.dims.height * 4 { fail ImagesFault.Corrupt }
+    c.out.pictures.push(move picture)
+    if c.out.pictures.len() < c.starts.len() { return }
+    if clears(c) {
+        let rate = c.reel.spec.canvas.rate
+        c.out.pictures.push(freemix.types.RawVideo {
+            data: Vec.zeroed_u8(format.dims.width * format.dims.height * 4), format
+            pts_ns: rate.pts_ns(c.frames), duration_ns: rate.frame_ns()
+        })
+    }
+    c.reel.cache = []
+    c.stage = .Checking
+}
+
+/// The clip must be one consistent state of its folder: nothing added, lost or replaced
+/// between the listing and now.
+priv fn check_clip(mut c: ImageClip) needs { ImageAssets } fails { ImagesFault } {
+    let .Some(size) = c.size() else { fail ImagesFault.Corrupt }
+    if c.out.pictures.len() != size.pictures || c.out.order.len() != c.frames + (if clears(c) { 1 } else { 0 }) {
+        fail ImagesFault.Corrupt
+    }
+    if scan_images(c.reel.spec.source, c.reel.spec.limits.files)? != c.reel.catalogue { fail ImagesFault.Replaced }
+    for file in 0..c.originals.len() {
+        if c.originals[file] is .Some(original) { ImageAssets.verify(c.reel.catalogue.files[file], original)? }
+    }
+    c.stage = .Ready
+}

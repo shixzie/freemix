@@ -173,25 +173,26 @@ test "stinger ownership: the preload command itself honours closed links and a r
     }
 }
 
-test "stinger ownership: a still can be armed but a sequence or slideshow cannot, directly or by alias" {
+test "stinger ownership: a still, sequence or slideshow is armed exactly when the host has it, directly or by alias" {
     let show = so_show()
     let still = freemix.model.ImageInputConfig { asset_uri: "asset://sting/f_0001.png" }
     let sequence = still.clone()
     sequence.sequence = .Some(freemix.model.ImageSequenceConfig {})
-    let cases: Vec<(freemix.model.InputKind, bool)> = [
-        (.Image { config: still }, true), (.Image { config: sequence }, false),
-        (.Slideshow { config: freemix.model.SlideshowConfig {} }, false),
+    let kinds: Vec<freemix.model.InputKind> = [
+        .Image { config: still }, .Image { config: sequence }, .Slideshow { config: freemix.model.SlideshowConfig {} },
     ]
     let row = show.input_index(so_id(5)) ?? 0
     show.inputs[row].source = .Bars
     show.inputs[row].playback = .None
-    for (kind, can) in cases {
+    for kind in kinds {
         show.inputs[row].saved_kind = .Some(kind.clone())
         for id in [5u64, 7] { assert !show.stinger_generated(so_id(id)) }
-        let next = show.clone()
-        for slot in [1u8, 2] { next = ok(next, .PreloadStinger { slot, media_available: true }).show }
-        assert so_states(next) == (if can { "RRRR-" } else { "MMRR-" })
-        assert ok(next, so_fire(1, [1])).show.switcher.mixes[0].is_idle() == !can
+        for can in [false, true] {
+            let next = show.clone()
+            for slot in [1u8, 2] { next = ok(next, .PreloadStinger { slot, media_available: can }).show }
+            assert so_states(next) == (if can { "RRRR-" } else { "MMRR-" })
+            assert ok(next, so_fire(1, [1])).show.switcher.mixes[0].is_idle() == !can
+        }
     }
     show.inputs[row].saved_kind = .None
     assert show.stinger_generated(so_id(5)) && show.stinger_generated(so_id(7)) && !show.stinger_generated(so_id(9))

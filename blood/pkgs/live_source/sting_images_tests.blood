@@ -1,0 +1,163 @@
+namespace freemix.live_source
+
+// Only std.sys.MemFs and pure values: no host file, process, clock or device.
+
+/// Works a clip to its end, granting whatever size it asks for. The answer is the slices used.
+priv fn finish_clip(mut c: ImageClip) -> u64 needs { ImageAssets } {
+    for n in 0..500u64 {
+        match c.state() {
+            .Ready | .Failed { .. } => return n,
+            .Sized => c.admit(),
+            _ => c.work(),
+        }
+    }
+    500
+}
+
+priv fn clip_pixel(f: ImageClipFrames, frame: u64) -> u32 {
+    let at = std.num.min<u64>(frame, f.order.len() - 1)
+    std.bytes.load_u32_le(f.pictures[f.order[at].to_u64()].data, 0)
+}
+
+/// Every clip frame must equal what an input with the same settings draws at that frame.
+priv fn assert_matches(spec: ImagesSpec, frames: u64, pictures: u64) needs { ImageAssets, std.test.Asserts } fails { ImagesFault } {
+    let c = ImageClip.new(1, spec)?
+    let _ = finish_clip(mut c)
+    assert c.state() == .Ready
+    let .Some(size) = c.size() else { fail ImagesFault.Empty }
+    assert size.frames == frames && size.pictures == pictures && size.bytes == pictures * 16
+    let .Some(f) = c.take() else { fail ImagesFault.Empty }
+    assert f.pictures.len() == pictures && c.take().is_none()
+    let air = ImageReel.new(2, spec)?
+    let _ = drain_jobs(mut air)
+    for frame in 0..frames {
+        air.seek_frame(frame)?
+        let _ = drain_jobs(mut air)
+        let .Some(want) = air.render() else { fail ImagesFault.Empty }
+        assert f.pictures[f.order[frame].to_u64()].data == want.data
+    }
+}
+
+test "image stinger: a sequence clip has the saved rate, gaps and end, frame for frame" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("f_01.png", RED)?
+            put_png("f_02.png", GREEN)?
+            put_png("f_05.png", BLUE)?
+            put_png("f_10.jpg.txt", BLUE)?
+            // Held gaps take their time but no memory.
+            assert_matches(sequence_of(25, .HoldPrevious, .Loop), 5, 3)?
+            assert_matches(sequence_of(25, .Skip, .Hold), 3, 3)?
+            // Ten a second at 25, and fifty a second stepping over the second file.
+            assert_matches(sequence_of(10, .Skip, .Loop), 8, 3)?
+            assert_matches(sequence_of(50, .Skip, .Hold), 2, 2)?
+            let once = ImageClip.new(1, sequence_of(25, .HoldPrevious, .Once))?
+            let _ = finish_clip(mut once)
+            assert once.size() is .Some(size) && size.frames == 5 && size.pictures == 4
+            let .Some(f) = once.take() else { fail ImagesFault.Empty }
+            for (frame, want) in [(0u64, RED), (1, GREEN), (3, GREEN), (4, BLUE), (5, 0u32), (900, 0), (0, RED)] {
+                assert clip_pixel(f, frame) == want
+            }
+            let strict = ImageClip.new(1, sequence_of(25, .Reject, .Loop))?
+            assert finish_clip(mut strict) == 1 && strict.state() == .Failed { fault: .Gap { first: 3, last: 4 } }
+        }
+    }
+}
+
+test "image stinger: a slideshow clip keeps natural order, shuffles, fades and moves for one pass" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("s10.png", BLUE)?
+            put_png("s2.png", GREEN)?
+            put_png("s1.png", RED)?
+            let spec = folder_spec(3, 2)
+            spec.repeat = false
+            // Three held pictures and two mixes for each of two fades.
+            assert_matches(spec, 13, 7)?
+            spec.order = .Random { seed: 9 }
+            assert_matches(spec, 13, 7)?
+            spec.transition = .Cut
+            assert_matches(spec, 9, 3)?
+            spec.transition = .Slide
+            spec.source = listed(["s2", "s1", "s2", "s10"])
+            spec.order = .Ordered
+            // The slide shown twice is held once.
+            assert_matches(spec, 18, 9)?
+            spec.motions = [ImageMotion { from: ImageFocus {}, to: ImageFocus { x: 2500, y: 2500, size: 5000 } }]
+            assert_matches(spec, 18, 18)?
+            // A repeating show ends after its pass, on its last slide.
+            let looping = ImageClip.new(1, folder_spec(3, 2))?
+            let _ = finish_clip(mut looping)
+            assert looping.size() is .Some(size) && size.frames == 13
+            let .Some(f) = looping.take() else { fail ImagesFault.Empty }
+            assert clip_pixel(f, 0) == RED && clip_pixel(f, 5) == GREEN && clip_pixel(f, 12) == BLUE && clip_pixel(f, 3000) == BLUE
+        }
+    }
+}
+
+test "image stinger: the exact size is known before a decode and a clip too long is refused" {
+    provide { std.sys.MemFs } {
+        provide { ImageAssets.Bundle("show") } {
+            put_png("a.png", RED)?
+            put_png("b.png", GREEN)?
+            let c = ImageClip.new(7, folder_spec(1799, 2))?
+            assert c.size().is_none() && c.ticket().reel == 7 && c.placeholder().ticket == c.ticket()
+            let first = c.ticket()
+            c.work()
+            assert c.state() == .Sized && c.ticket() != first
+            assert c.size() == .Some(ImageClipSize { frames: 3600, pictures: 4, bytes: 64, scratch: 48 })
+            // Without its reservation it does nothing.
+            c.work()
+            assert c.state() == .Sized && c.out.pictures.is_empty() && c.reel.cache.is_empty()
+            let long = ImageClip.new(1, folder_spec(1800, 1))?
+            assert finish_clip(mut long) == 1 && long.state() == .Failed { fault: .TooMany }
+            // One frame a second: the pass lasts exactly as long as a clip may, or one second more.
+            for i in 1..=144u64 { put_png("n_${i}.png", RED)? }
+            let spec = sequence_of(1, .Reject, .Once)
+            spec.source = .Sequence { seed: "asset://pics/n_1.png", rate: freemix.types.FrameRate { num: 1, den: 1 }, gaps: .Reject, end: .Once }
+            let full = ImageClip.new(1, spec)?
+            full.work()
+            assert full.size() is .Some(size) && size.frames == 3600 && size.pictures == 144
+            put_png("n_145.png", RED)?
+            let over = ImageClip.new(1, spec)?
+            over.work()
+            assert over.state() == .Failed { fault: .TooMany }
+        }
+    }
+}
+
+test "image stinger: a lost, damaged, added or replaced file refuses the whole clip" {
+    for change in 0..5u64 {
+        provide { std.sys.MemFs } {
+            provide { ImageAssets.Bundle("show") } {
+                put_png("f_01.png", RED)?
+                put_png("f_02.png", GREEN)?
+                put_png("f_03.png", BLUE)?
+                let c = ImageClip.new(1, sequence_of(25, .HoldPrevious, .Loop))?
+                c.work()
+                c.admit()
+                c.work()
+                assert c.state() == .Loading && c.out.pictures.len() == 1
+                match change {
+                    0 => std.sys.Fs.write("show/assets/pics/f_02.png", [1u8, 2, 3])?,
+                    1 => std.sys.Fs.remove("show/assets/pics/f_03.png")?,
+                    2 => put_png("f_04.png", RED)?,
+                    // Already decoded; the clip would mix two versions.
+                    3 => std.sys.Fs.write("show/assets/pics/f_01.png", [1u8, 2, 3])?,
+                    _ => {},
+                }
+                let _ = finish_clip(mut c)
+                if change == 4 {
+                    assert c.state() == .Ready
+                    // Once ready it no longer depends on its files.
+                    std.sys.Fs.remove("show/assets/pics/f_01.png")?
+                    let .Some(f) = c.take() else { fail ImagesFault.Empty }
+                    assert clip_pixel(f, 0) == RED && clip_pixel(f, 2) == BLUE && clip_pixel(f, 1) == GREEN
+                } else { assert c.state() is .Failed { .. } && c.take().is_none() && c.reel.cache.is_empty() }
+            }
+        }
+    }
+    let offline = ImageClip.new(1, folder_spec(5, 0))?
+    provide { ImageAssets.Offline } { offline.work() }
+    assert offline.state() == .Failed { fault: .Offline }
+}

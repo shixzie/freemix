@@ -26,6 +26,8 @@ pub struct TimedImages {
     /// Whose turn it is to have a job planned.
     turn: u64 = 0
     last_frame: Option<u64> = .None
+    /// Slices of Stinger clips that came back, for `service_sting_images`.
+    clip_replies: Vec<TimedImageReply> = []
 }
 
 priv fn is_timed_image(kind: freemix.model.InputKind) -> bool {
@@ -140,6 +142,10 @@ priv fn close_timed_images(mut timed: TimedImages) needs { TimedImageQueue } {
 }
 
 priv fn take_timed_reply(mut timed: TimedImages, move answer: TimedImageReply) needs { std.sys.Fs } {
+    if is_sting_slice(answer.ticket) {
+        timed.clip_replies.push(move answer)
+        return
+    }
     let root = timed.root.clone()
     for item in mut timed.inputs {
         if item.reel_id != answer.ticket.reel { continue }

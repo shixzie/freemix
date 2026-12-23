@@ -55,6 +55,7 @@ pub struct MediaState {
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}
     stingers: StingerPool = StingerPool {}
+    sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}
     destinations: Vec<Destination> = []
     gpu_composites: u64 = 0

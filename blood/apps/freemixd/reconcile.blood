@@ -35,6 +35,7 @@ priv fn retire_input(mut live: MediaState, ticket: InputTicket)
         if live.stingers.loads[k].input == id { retire_clip(mut live.stingers, mut live.video, k) }
         else { k += 1 }
     }
+    release_sting_image(mut live.sting_images, mut live.stingers, mut live.video, id)
     retire_camera_binding(mut live.cameras, id)
     release_title_assets(mut live, ticket)
     clear_picture(mut live.frames, id.value)

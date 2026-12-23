@@ -60,6 +60,7 @@ priv fn settle_cached_stingers(mut core: freemix.control.ControlCore, live: Medi
 
 priv fn stinger_available(live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     named: freemix.types.InputId) -> bool {
+    if live.native && sting_image_available(live.sting_images, show, named) { return true }
     let .Some(input) = freemix.live_video.open_source(show, named) else { return false }
     let .Some(i) = show.input_index(input) else { return false }
     if show.inputs[i].lifecycle.closed { return false }

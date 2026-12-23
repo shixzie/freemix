@@ -44,9 +44,9 @@ priv fn revoke_stingers(mut show: ShowState, input: freemix.types.InputId, mut e
     .Ok(())
 }
 
-/// A slideshow or numbered sequence (IN-009, IN-010). It shows whatever slide
-/// its own clock has reached, so it is no still and has no clip to start.
-priv fn is_timed_images(row: ShowInput) -> bool {
+/// A slideshow or numbered sequence (IN-009, IN-010). On air it shows whatever
+/// slide its own clock has reached. A Stinger needs a separate clip of it.
+pub fn is_timed_images(row: ShowInput) -> bool {
     row.saved_kind is .Some(.Slideshow { .. }) ||
         (row.saved_kind is .Some(.Image { config }) && config.sequence.is_some())
 }
@@ -62,15 +62,13 @@ pub fn ShowState.stinger_generated(show: ShowState, input: freemix.types.InputId
 }
 
 /// Records what the host found for a slot. A clip behind a closed or broken
-/// chain is never available, whatever the host still has in memory. Nor are
-/// timed images, until they can start from their first frame with the take.
+/// chain is never available, whatever the host still has in memory. For timed
+/// images the host answers for a clip from their first frame, not a picture.
 pub fn arm_stinger(mut show: ShowState, slot: u8, media_available: bool, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     let available = media_available
     if show.switcher.stinger_slot(slot) is .Some(state) && state.descriptor is .Some(desc) {
-        let playable = show.stinger_source(desc.media_input) is .Some(source) &&
-            show.input_index(source) is .Some(i) && !is_timed_images(show.inputs[i])
-        available = available && playable
+        available = available && show.stinger_source(desc.media_input).is_some()
     }
     apply_switcher(mut show, .PreloadStinger { slot, media_available: available }, mut events)
 }

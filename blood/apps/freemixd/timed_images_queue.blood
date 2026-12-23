@@ -7,12 +7,16 @@ priv const MAX_TIMED_JOBS: u64 = 2
 pub struct TimedImageRequest {
     root: str
     job: freemix.live_source.ImageJob
+    /// A Stinger clip to work on instead. `job` then only carries its ticket.
+    clip: Option<freemix.live_source.ImageClip> = .None
 }
 
 pub struct TimedImageReply {
     ticket: freemix.live_source.ImageTicket
     /// None when the job was cancelled before it started.
     reply: Option<freemix.live_source.ImageReply> = .None
+    /// The clip after one slice. None when it was cancelled before it started.
+    clip: Option<freemix.live_source.ImageClip> = .None
 }
 
 /// One foreground producer and at least one worker. A place stays taken until its reply is
@@ -102,13 +106,21 @@ pub layer TimedImageQueue.Live: TimedImageQueue {
     }
 }
 
+/// Does one job, or one slice of a clip, unless it was cancelled.
+priv fn answer_timed_image(move request: TimedImageRequest) -> TimedImageReply needs { TimedImageQueue, std.sys.Fs } {
+    let answer = TimedImageReply { ticket: request.job.ticket }
+    if !TimedImageQueue.current(answer.ticket) { return move answer }
+    if request.clip.take() is .Some(clip) {
+        answer.clip = .Some(run_sting_slice(request.root, move clip))
+    } else {
+        provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
+    }
+    move answer
+}
+
 /// Lists, reads and decodes until `TimedImageQueue.close`. Up to MAX_TIMED_JOBS of these may run.
 priv fn timed_image_worker() needs { TimedImageQueue, std.sys.Fs } {
     while TimedImageQueue.next() is .Some(request) {
-        let answer = TimedImageReply { ticket: request.job.ticket }
-        if TimedImageQueue.current(answer.ticket) {
-            provide { freemix.live_source.ImageAssets.Bundle(request.root) } { answer.reply = .Some(request.job.run()) }
-        }
-        if !TimedImageQueue.finish(move answer) { break }
+        if !TimedImageQueue.finish(answer_timed_image(move request)) { break }
     }
 }

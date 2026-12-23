@@ -1,0 +1,260 @@
+namespace freemixd_main
+
+// Memory-backed files, a counting reader and inert queues only. Slices run in line.
+
+priv fn sting_slot(mut show: freemix.engine.ShowState, slot: u64, input: freemix.types.InputId) {
+    show.switcher.stingers[slot].descriptor = .Some(freemix.switcher.StingerDescriptor {
+        media_input: input, cut_point_frames: 1, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .Cut })
+}
+
+priv fn install_clip(mut video: freemix.live_video.Cache, d: StingDelivery) -> bool {
+    video.install_stinger_order(d.input, d.frames.pictures.clone(), d.frames.order.clone())
+}
+
+/// Everything the daemon does for clips between ticks. The answer is the number of slices.
+priv fn settle_sting(mut images: StingImages, mut pool: StingerPool, mut video: freemix.live_video.Cache, timed: TimedImages,
+    show: freemix.engine.ShowState, mut reds: Vec<u8>) -> u64
+    needs { TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+    for n in 0..200u64 {
+        reconcile_sting_images(mut images, mut pool, mut video, timed, show)
+        let .Some(clip) = next_sting_slice(mut images) else { return n }
+        let ticket = clip.ticket()
+        let done = run_sting_slice(timed.root, move clip)
+        if take_sting_slice(mut images, mut pool, ticket, .Some(move done)) is .Some(delivery) {
+            for index in delivery.frames.order { reds.push(delivery.frames.pictures[index.to_u64()].data[0]) }
+            finish_sting_image(mut images, mut pool, delivery.input, install_clip(mut video, delivery))
+        }
+    }
+    200
+}
+
+test "image stinger: clips start at frame zero and leave the input on air where it is" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        put_timed("f_4.png", 40, 0)?
+        let p = timed_project([timed_show("asset://pics"), timed_sequence(.Once)])?
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        let show = freemix.engine.from_project(p)?
+        let a = p.inputs[0].id
+        let b = p.inputs[1].id
+        add_alias(mut show, 30, b.value)
+        for (slot, input) in [(0u64, a), (1, b), (2, aid(30))] { sting_slot(mut show, slot, input) }
+        let timed = mount_timed(show, p, 2)?
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        for _ in 0..3 { timed_turn(mut timed, mut show, mut frames) }
+        let before = timed.inputs.map { item => item.reel.status() }
+        let images = StingImages {}
+        let pool = StingerPool {}
+        let video = freemix.live_video.Cache.new()
+        reconcile_sting_images(mut images, mut pool, mut video, timed, show)
+        for id in [a, b, aid(30)] { assert !sting_image_available(images, show, id) }
+        let reds: Vec<u8> = []
+        let _ = settle_sting(mut images, mut pool, mut video, timed, show, mut reds)
+        // Two frames a slide; then the sequence with its held gap and its clear end.
+        assert reds == [10u8, 10, 20, 20, 40, 40, 10, 20, 20, 40, 0].to_vec()
+        for id in [a, b, aid(30)] { assert sting_image_available(images, show, id) }
+        // The slot and its alias share one clip, held as distinct pictures only.
+        let reports = sting_image_reports(images)
+        assert reports.len() == 2 && reports[0].frames == 6 && reports[0].bytes == 48 && reports[1].frames == 4
+        assert reports[1].bytes == 64 && pool.bytes == 112 && !std.json.encode(reports).contains("pics")
+        for i in 0..2u64 { assert timed.inputs[i].reel.status() == before[i] }
+        assert ReaderLog.opened() == 0
+        close_sting_images(mut images, mut pool, mut video)
+        assert pool.bytes == 0 && images.loads.is_empty()
+    }
+}
+
+test "image stinger: new settings, a reopened row and an emptied slot each withdraw the clip at once" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        let p = timed_project([timed_sequence(.Loop)])?
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        sting_slot(mut show, 0, id)
+        let timed = mount_timed(show, p, 1)?
+        let images = StingImages {}
+        let pool = StingerPool {}
+        let video = freemix.live_video.Cache.new()
+        let reds: Vec<u8> = []
+        let _ = settle_sting(mut images, mut pool, mut video, timed, show, mut reds)
+        assert sting_image_available(images, show, id) && pool.bytes == 32
+        // Before any tick has seen the edit.
+        let edited = show.clone()
+        edited.inputs[0].saved_kind = .Some(timed_sequence(.Hold))
+        assert !sting_image_available(images, edited, id)
+        // A new owner is not loaded before it is admitted.
+        show.inputs[0].generation += 1
+        assert !sting_image_available(images, show, id)
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) == 0
+        assert images.loads[0].report.state == "queued" && pool.bytes == 0
+        register_timed_image(mut timed, p.inputs[0], input_ticket(show.inputs[0]), TIMED_CANVAS)?
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) > 0
+        assert sting_image_available(images, show, id) && images.loads[0].report.generation == 2
+        show.switcher.stingers[0].descriptor = .None
+        reconcile_sting_images(mut images, mut pool, mut video, timed, show)
+        assert images.loads.is_empty() && pool.bytes == 0 && !sting_image_available(images, show, id)
+    }
+}
+
+test "image stinger: a withdrawn slice keeps its bytes until it returns and reaches no newer clip" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        let p = timed_project([timed_sequence(.Loop)])?
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        let show = freemix.engine.from_project(p)?
+        sting_slot(mut show, 0, p.inputs[0].id)
+        let timed = mount_timed(show, p, 1)?
+        let images = StingImages {}
+        let pool = StingerPool {}
+        let video = freemix.live_video.Cache.new()
+        reconcile_sting_images(mut images, mut pool, mut video, timed, show)
+        let .Some(listing) = next_sting_slice(mut images) else { fail MediaError { message: "no slice" } }
+        assert next_sting_slice(mut images).is_none()
+        let ticket = listing.ticket()
+        assert is_sting_slice(ticket) && !(timed.inputs.any { item => item.reel_id == ticket.reel })
+        assert take_sting_slice(mut images, mut pool, ticket, .Some(run_sting_slice("show", move listing))).is_none()
+        // Two pictures and room for three more while they load, before any is decoded.
+        assert pool.bytes == 80
+        let .Some(decoding) = next_sting_slice(mut images) else { fail MediaError { message: "no slice" } }
+        let old = decoding.ticket()
+        release_sting_image(mut images, mut pool, mut video, p.inputs[0].id)
+        reconcile_sting_images(mut images, mut pool, mut video, timed, show)
+        assert images.loads.len() == 1 && pool.bytes == 80 && next_sting_slice(mut images).is_none()
+        assert take_sting_slice(mut images, mut pool, old, .Some(run_sting_slice("show", move decoding))).is_none()
+        assert pool.bytes == 0 && images.leaving.is_empty() && images.loads[0].report.state == "queued"
+        let reds: Vec<u8> = []
+        let _ = settle_sting(mut images, mut pool, mut video, timed, show, mut reds)
+        assert reds == [10u8, 20].to_vec() && images.loads[0].report.state == "ready"
+    }
+}
+
+test "image stinger: a clip beyond the shared pool or with a lost file fails until asked for again" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        let p = timed_project([timed_sequence(.Loop)])?
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        sting_slot(mut show, 0, id)
+        let timed = mount_timed(show, p, 1)?
+        let images = StingImages {}
+        let video = freemix.live_video.Cache.new()
+        let reds: Vec<u8> = []
+        // Movie clips have left one byte too few.
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 79
+        let pool = StingerPool { bytes: others }
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) == 1
+        assert images.loads[0].report.fault == .Some("Capacity") && pool.bytes == others && reds.is_empty()
+        // Nothing is tried again on its own.
+        pool.bytes = 0
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) == 0
+        std.sys.Fs.write("show/assets/pics/f_2.png", [1u8, 2, 3])?
+        retry_sting_image(mut images, mut pool, id.value)
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) > 1
+        let report = images.loads[0].report.clone()
+        assert report.state == "failed" && report.fault.is_some() && report.bytes == 0 && pool.bytes == 0
+        put_timed("f_2.png", 20, 0)?
+        retry_sting_image(mut images, mut pool, id.value)
+        assert settle_sting(mut images, mut pool, mut video, timed, show, mut reds) > 1
+        assert sting_image_available(images, show, id) && images.loads[0].report.generation == report.generation + 1
+        // A refused installation gives everything back.
+        images.loads[0].report.state = "loading"
+        finish_sting_image(mut images, mut pool, id, false)
+        assert images.loads[0].report.state == "failed" && pool.bytes == 0
+    }
+}
+
+/// One daemon turn at a time through the shared queue, with the worker in line. The answer is
+/// whether everything settled.
+priv fn turn_sting(mut clips: StingImages, mut stingers: StingerPool, mut images: TimedImages, mut video: freemix.live_video.Cache,
+    show: freemix.engine.ShowState) -> bool needs { TimedImageQueue, freemix.live_source.Sources, std.sys.Fs } {
+    for _ in 0..300 {
+        reconcile_sting_images(mut clips, mut stingers, mut video, images, show)
+        // A successor waits for the withdrawn clip, so it starts one turn later.
+        let late = !clips.leaving.is_empty()
+        service_timed_images(mut images)
+        service_sting_images(mut clips, mut stingers, mut images, mut video)
+        let busy = !clips.leaving.is_empty() || (clips.loads.any { load => load.out })
+        for item in images.inputs { if item.reel.outstanding() > 0 { busy = true } }
+        if !busy {
+            if late { continue }
+            return true
+        }
+        let .Some(request) = TimedImageQueue.next() else { return false }
+        if !TimedImageQueue.finish(answer_timed_image(move request)) { return false }
+    }
+    false
+}
+
+test "image stinger: clips and inputs on air share the queue, and a take draws the clip from its start" {
+    provide { std.sys.MemFs, TimedImageQueue.Live, CountedReader } {
+        put_timed("f_1.png", 10, 0)?
+        put_timed("f_2.png", 20, 0)?
+        put_timed("f_4.png", 40, 0)?
+        let p = timed_project([timed_sequence(.Once), timed_show("asset://pics")])?
+        p.settings.frame_rate = freemix.types.FPS_25
+        p.settings.video.rate = p.settings.frame_rate
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        sting_slot(mut show, 0, id)
+        let images = mount_timed(show, p, 2)?
+        let clips = StingImages {}
+        let stingers = StingerPool {}
+        let video = freemix.live_video.Cache.new()
+        let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(p.inputs[2].id), .Input(p.inputs[3].id), 8, 7)
+        show.switcher.mixes[0].transition = .Some(run)
+        show.inputs[2].source = .Color { r: 200, g: 0, b: 0, a: 255 }
+        show.inputs[3].source = .Color { r: 90, g: 0, b: 0, a: 255 }
+        // The input's own picture is there, but no clip: refuse rather than show it.
+        let frames = [freemix.render.SourceFrame { input: id.value, frame: timed_blank(TIMED_CANVAS) }].to_vec()
+        assert (try freemix.live_video.render(mut video, show, p, frames, .Program, 2, 2)).is_err()
+        assert turn_sting(mut clips, mut stingers, mut images, mut video, show)
+        assert sting_image_available(clips, show, id) && images.clip_replies.is_empty() && TimedImageQueue.room()
+        for item in images.inputs { assert item.reel.status().preloaded && item.reel.status().frame == 0 }
+        // Frame 3 holds the gap. After the clear end only the bus shows; the cut is at 7.
+        for (at, red) in [(0u32, 10u8), (1, 20), (2, 20), (3, 40), (4, 200), (6, 200), (7, 90), (0, 10)] {
+            run.elapsed_frames = at
+            show.switcher.mixes[0].transition = .Some(run)
+            for size in [2u64, 4] {
+                assert freemix.live_video.render(mut video, show, p, frames, .Program, size, size)?.data[0] == red
+            }
+        }
+        for item in images.inputs { assert item.reel.status().frame == 0 }
+        // Withdrawn with a slice in the queue: the worker skips it and its bytes come back.
+        show.switcher.stingers[0].descriptor = .None
+        reconcile_sting_images(mut clips, mut stingers, mut video, images, show)
+        assert (try freemix.live_video.render(mut video, show, p, frames, .Program, 2, 2)).is_err()
+        sting_slot(mut show, 1, id)
+        reconcile_sting_images(mut clips, mut stingers, mut video, images, show)
+        service_sting_images(mut clips, mut stingers, mut images, mut video)
+        assert clips.loads[0].out
+        release_sting_image(mut clips, mut stingers, mut video, id)
+        let .Some(request) = TimedImageQueue.next() else { fail MediaError { message: "no slice" } }
+        let skipped = answer_timed_image(move request)
+        assert skipped.clip.is_none() && skipped.reply.is_none() && TimedImageQueue.finish(move skipped)
+        assert turn_sting(mut clips, mut stingers, mut images, mut video, show)
+        assert clips.leaving.is_empty() && stingers.bytes == 64 && sting_image_available(clips, show, id)
+    }
+}
+
+test "image stinger: the picture cache refuses an order beyond its pictures and keeps the old clip" {
+    let video = freemix.live_video.Cache.new()
+    let one = [timed_blank(TIMED_CANVAS)].to_vec()
+    assert video.install_stinger_order(aid(1), one.clone(), [0u32, 0, 0].to_vec())
+    let long: Vec<u32> = []
+    for _ in 0..3601 { long.push(0) }
+    let bad: Vec<Vec<u32>> = [Vec.new(), [0u32, 1].to_vec(), move long]
+    for order in bad { assert !video.install_stinger_order(aid(1), one.clone(), order.clone()) }
+    assert !video.install_stinger_order(aid(1), [], [0u32].to_vec())
+}

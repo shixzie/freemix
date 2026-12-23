@@ -7,6 +7,20 @@ priv struct StingerPictures {
     input: freemix.types.InputId
     frames: Vec<freemix.types.RawVideo>
     bytes: u64
+    /// The picture of each ordinal. Empty when every ordinal has its own.
+    order: Vec<u32> = []
+}
+
+/// The picture at `ordinal`; the last one stays after the end.
+priv fn StingerPictures.index(clip: StingerPictures, ordinal: u32) -> u64 {
+    if clip.order.is_empty() { return std.num.min(ordinal.to_u64(), clip.frames.len() - 1) }
+    clip.order[std.num.min(ordinal.to_u64(), clip.order.len() - 1)].to_u64()
+}
+
+/// Whether a Stinger reads this input from its own complete clip only.
+/// What the ordinary reader or slide clock shows is never a substitute.
+priv fn plays_clip(row: freemix.engine.ShowInput) -> bool {
+    row.source is .Media { .. } || (row.source is .Bars && freemix.engine.is_timed_images(row))
 }
 
 pub const STINGER_PICTURE_LIMIT: u64 = 512 * 1024 * 1024
@@ -22,6 +36,20 @@ pub fn Cache.drop_stinger(mut cache: Cache, input: freemix.types.InputId) {
 
 pub fn Cache.install_stinger(mut cache: Cache, input: freemix.types.InputId,
     move frames: Vec<freemix.types.RawVideo>) -> bool {
+    store_stinger(mut cache, input, move frames, [])
+}
+
+/// As `install_stinger`, for a clip that shows some pictures more than once:
+/// ordinal `k` is `frames[order[k]]`. Each picture is stored and counted once.
+pub fn Cache.install_stinger_order(mut cache: Cache, input: freemix.types.InputId,
+    move frames: Vec<freemix.types.RawVideo>, move order: Vec<u32>) -> bool {
+    if order.is_empty() || order.len() > 3600 { return false }
+    for index in order { if index.to_u64() >= frames.len() { return false } }
+    store_stinger(mut cache, input, move frames, move order)
+}
+
+priv fn store_stinger(mut cache: Cache, input: freemix.types.InputId,
+    move frames: Vec<freemix.types.RawVideo>, move order: Vec<u32>) -> bool {
     if input.value == 0 || frames.is_empty() || frames.len() > 3600 { return false }
     let format = frames[0].format
     let size = format.dims
@@ -36,7 +64,7 @@ pub fn Cache.install_stinger(mut cache: Cache, input: freemix.types.InputId,
     if count >= 8 || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
     for f in frames { if f.format != format || f.data.len() != one { return false } }
     cache.drop_stinger(input)
-    cache.stingers.push(StingerPictures { input, frames: move frames, bytes })
+    cache.stingers.push(StingerPictures { input, frames: move frames, bytes, order: move order })
     true
 }
 
@@ -93,10 +121,10 @@ priv fn paint_stinger(mut base: freemix.types.RawVideo, media: freemix.types.Raw
 priv fn paint_cached_stinger(cache: Cache, c: Canvas, show: freemix.engine.ShowState,
     input: freemix.types.InputId, ordinal: u32, mut base: freemix.types.RawVideo) -> bool fails { VideoError } {
     let .Some(i) = show.input_index(input) else { return false }
-    if !(show.inputs[i].source is .Media { .. }) || (show.grading.inputs.any { g => g.input == input }) { return false }
+    if !plays_clip(show.inputs[i]) || (show.grading.inputs.any { g => g.input == input }) { return false }
     for clip in cache.stingers {
         if clip.input != input { continue }
-        let index = std.num.min(ordinal.to_u64(), clip.frames.len() - 1)
+        let index = clip.index(ordinal)
         let d = clip.frames[index].format.dims
         if d.width != c.width || d.height != c.height { return false }
         paint_stinger(mut base, clip.frames[index])?
@@ -133,13 +161,12 @@ priv fn stinger_frame(mut cache: Cache, c: Canvas, show: freemix.engine.ShowStat
         if c.shared { return move frame }
         return grade_source(mut cache, show, input, move frame)?
     }
-    if show.inputs[i].source is .Media { .. } {
+    if plays_clip(show.inputs[i]) {
         visit(mut cache, depth)?
         let picture: Option<freemix.types.RawVideo> = .None
         for clip in cache.stingers {
             if clip.input != input { continue }
-            let index = std.num.min(ordinal.to_u64(), clip.frames.len() - 1)
-            picture = .Some(scaled(c, clip.frames[index])?)
+            picture = .Some(scaled(c, clip.frames[clip.index(ordinal)])?)
             break
         }
         // Never substitute the ordinary (possibly paused or sought) reader.

@@ -29,10 +29,12 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
     for item in live.images.inputs { inputs.push(item.status.clone()) }
     alias_statuses(live.roster.aliases, mut inputs)
+    let buffers = live.stingers.loads.map { item => item.report.clone() }
+    for report in sting_image_reports(live.sting_images) { buffers.push(report.clone()) }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
         inputs: move inputs,
-        stinger_buffers: live.stingers.loads.map { item => item.report.clone() },
+        stinger_buffers: move buffers,
         destinations: live.destinations.map { slot => slot.status.clone() },
         title_diagnostics: diagnostics,
         audio_error: live.meters.error.clone(),
@@ -365,6 +367,7 @@ priv fn gather_sources(mut live: MediaState, show: freemix.engine.ShowState, pro
     if live.native {
         tick_timed_images(mut live.images, show, mut live.frames)
         reconcile_stingers(mut live, show)
+        reconcile_sting_images(mut live.sting_images, mut live.stingers, mut live.video, live.images, show)
     }
     stinger_changes(live, show, project, mut delivered)
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
@@ -447,6 +450,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             close_timed_images(mut live.images)
             let ok = live.meters.error is .None
             if !stop_helpers(mut live.cameras) { ok = false }
+            close_sting_images(mut live.sting_images, mut live.stingers, mut live.video)
             close_stingers(mut live.stingers, mut live.video)
             for feed in mut live.feeds {
                 close_feed(mut feed)
@@ -454,6 +458,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             return service_outputs(mut live, true) && ok
         }
         service_timed_images(mut live.images)
+        service_sting_images(mut live.sting_images, mut live.stingers, mut live.images, mut live.video)
         poll_helpers(mut live.cameras)
         if !live.feeds.is_empty() {
             freemix.live_source.Sources.poll(2)

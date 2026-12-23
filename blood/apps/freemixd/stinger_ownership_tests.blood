@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-test "stinger ownership: the daemon arms a still by its picture, never a sequence or slideshow in the same slot" {
+test "stinger ownership: a still can use its live picture but a sequence or slideshow needs a separate clip" {
     let p = default_demo_project()?
     let show = freemix.engine.from_project(p)?
     let source = show.inputs[2].id
@@ -45,5 +45,6 @@ test "stinger ownership: the daemon arms a still by its picture, never a sequenc
     // Even a stale answer from the host cannot arm a slot past a closed link.
     show.inputs[row_at(show, 30)].lifecycle.closed = true
     for slot in [1u8, 2] { settle_stinger(mut show, slot, true) }
-    for i in [0u64, 1] { assert show.switcher.stingers[i].preload_state == .Missing }
+    assert show.switcher.stingers[0].preload_state == .Missing
+    assert show.switcher.stingers[1].preload_state == .Ready
 }

@@ -20,6 +20,7 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
                 media.with { mut live =>
                     if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
                         retry_stinger(mut live.stingers, media_input.value)
+                        retry_sting_image(mut live.sting_images, mut live.stingers, media_input.value)
                     }
                     settle_cached_stingers(mut core, live)
                 }
