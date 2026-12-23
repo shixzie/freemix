@@ -190,14 +190,16 @@ pub fn apply_batch(
 /// Runtime tick on authority state: updates runtime-derived ShowState state via
 /// CommandState.runtime_update WITHOUT advancing the durable revision or
 /// event sequence, and returns the tick's events/diagnostics/script work.
+/// With `local_cues` false the host must submit each due list's `Advance`.
 pub fn tick_authority(
     mut state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     runtime: EngineRuntime,
     frame: u64,
     now_ms: u64,
     local_playlist: bool = true,
+    local_cues: bool = true,
 ) -> TickResult {
-    let result = tick_frame(state.state_view(), runtime, frame, now_ms, local_playlist)
+    let result = tick_frame(state.state_view(), runtime, frame, now_ms, local_playlist, local_cues)
     let next_show = result.show.clone()
     state.runtime_update { mut current => current = next_show.clone() }
     result

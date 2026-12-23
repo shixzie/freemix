@@ -404,6 +404,7 @@ priv fn cue_run_go(mut run: CueRun, list: u64, cue: Option<u64>) -> Result<(), f
     let firing = match (try row.stack.go(row.state, cue, run.frame)) { .Ok(f) => f, .Err(why) => return .Err(cue_stack_refusal(why)) }
     row.state = firing.state.clone()
     row.targets = targets
+    row.fault_issue = .None
     if row.state.armed.is_none() { row.armed_targets = .None }
     let held_armed = row.held is .Some(h) && h.armed is .Some(a) && firing.fired.contains(a.cue)
     cue_drop_held(mut row, true, held_armed)
@@ -442,6 +443,7 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
         .Ok(firing) => {
             let next = row.clone()
             next.state = firing.state.clone()
+            if next.state.fault.is_none() { next.fault_issue = .None }
             if armed { next.targets = row.armed_targets }
             if next.state.armed.is_none() { next.armed_targets = .None }
             run.show.cues[index] = next
@@ -454,6 +456,7 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
     // Leave the step due when other lists used up the frame.
     if stop.over_budget && before > 0 { return .Err(stop.why) }
     row.state = row.stack.fail(row.state, due.1, stop.cue, stop.step)
+    row.fault_issue = .Some(if stop.why.fields.is_empty() { "refused" } else { stop.why.fields[0].code.clone() })
     if armed { row.armed_targets = .None }
     let plan = cue_state_plan(original, index, row, run.frame)
     if stop.over_budget { plan.events.push(.CueBudgetExhausted { list: row.list }) }
@@ -485,6 +488,7 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
             return .Ok(cue_plan_of(run, list, used))
         },
         .Advance => return plan_cue_advance(run, index),
+        .Confirm => return plan_cue_confirm(show, list, frame),
         .Standby { cue } => match (try row.stack.standby(row.state, cue)) {
             .Ok(state) => row.state = state,
             .Err(why) => return .Err(cue_stack_refusal(why)),
@@ -501,6 +505,7 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
             row.targets = .None
             row.armed_targets = .None
             row.held = .None
+            row.fault_issue = .None
         },
         .Arm { cue, due_frame } => {
             let .Some(day) = freemix.model.cue_day_frames(show.frame_rate) else {
@@ -519,6 +524,44 @@ pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
         },
     }
     .Ok(cue_state_plan(show, index, row, frame))
+}
+
+/// Applies a planned operation to the reducer's draft. A GO gets a full
+/// budget of its own; timers share what earlier plans left of the frame.
+priv fn apply_cue_plan(mut show: ShowState, list: u64, operation: CueOperation, frame: u64,
+    selected: Option<freemix.types.InputId>, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let spent = show.action_budget_used
+    let on_frame = if show.cue_budget_frame == frame { show.cue_budget_used } else { 0 }
+    let used = if operation is .Advance { std.num.max(spent, on_frame) } else { spent }
+    let plan = plan_cue(show, list, operation, frame, selected, used)?
+    show = plan.show.clone()
+    show.action_budget_used = spent + plan.actions
+    if plan.actions > 0 {
+        show.cue_budget_frame = frame
+        show.cue_budget_used = on_frame + plan.actions
+    }
+    for event in plan.events { events.push(event.clone()) }
+    .Ok(())
+}
+
+/// The saved list that names `input` outright. Removing the input would
+/// leave a project that cannot be opened again.
+priv fn cue_naming_input(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues { for action in cue.actions { if action.input() == .Some(input) { return .Some(row.list) } } }
+    }
+    .None
+}
+
+priv fn cue_naming_stream(show: ShowState, id: u64) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions { if action is .Stream { target, .. } && target == id { return .Some(row.list) } }
+        }
+    }
+    .None
 }
 
 priv fn cue_fresh_row(row: ShowCueList, rate: freemix.types.FrameRate) -> ShowCueList {

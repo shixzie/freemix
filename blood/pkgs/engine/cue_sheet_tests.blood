@@ -170,8 +170,9 @@ test "cue sheet: unsupported, dangling and looping lists stay closed with a reas
     }
     let nested = cs_go(show, 6)?
     assert nested.show.current_program() == .Some(cs_in(2)) && nested.commands == [.Cut]
-    // The plain reducer cannot run saved actions either.
-    assert !step(show, .CueControl { list: 6, operation: .Go { cue: .Some(2) }, frame: 1 }).accepted()
+    // The reducer runs the same plan.
+    let direct = step(show, .CueControl { list: 6, operation: .Go { cue: .None }, frame: 10 })
+    assert direct.accepted() && direct.show.switcher == nested.show.switcher && direct.events == nested.events
     let .Ok(saved) = saved_cue_sheets(show, 1) else { assert false; return }
     assert saved.lists == lists
 }
@@ -304,4 +305,146 @@ test "cue sheet: lists set by command save only when nothing would change" {
     let preview: Vec<freemix.automation.StackCue> = [freemix.automation.StackCue.new(1, "P", [.Action(.Preview { input: cs_in(3) })], false)]
     let other = step(ShowState.demo(), .SetCueList { list: 4, cues: preview }).show
     assert saved_cue_sheets(other, 0) == .Err(CueSaveIssue { list: 4, cue: 1, step: 0 })
+}
+
+/// The issue token of a refused command, or "" when it was accepted.
+priv fn cs_refused(out: StepOutcome) -> str {
+    if out.rejection is .Some(why) && !why.fields.is_empty() { why.fields[0].code.clone() } else { "" }
+}
+
+priv fn cs_mutes(count: u64, input: u64) -> Vec<freemix.model.CueAction> {
+    let out: Vec<freemix.model.CueAction> = []
+    for _ in 0..count { out.push(.AudioMute { input: cs_fix(input), muted: true }) }
+    out
+}
+
+priv fn cs_shortcut(show: ShowState, action: freemix.model.ShortcutAction) -> ShowState {
+    step(show, .SetShortcut { shortcut: freemix.model.Shortcut { id: 1, name: "Key", action: action.clone() } }).show
+}
+
+test "cue sheet: a refused command leaves the show, history and events alone" {
+    let base = cs_one([.AudioMute { input: cs_fix(3), muted: true }, .Take { input: cs_fix(4) }])
+    let edited = step(step(base, .RenameInput { input: cs_in(1), name: "Wide" }).show, .Undo { expected_edit: .None }).show
+    assert edited.history.redo.len() == 1
+    let go: EngineCommand = .CueControl { list: 1, operation: .Go { cue: .None }, frame: 1 }
+    let ran = step(edited, go)
+    // A GO is not an edit: it adds no undo step and keeps redo.
+    assert ran.accepted() && ran.show.history == edited.history && ran.show.current_program() == .Some(cs_in(4))
+    edited.inputs[3].lifecycle.closed = true
+    let refused = step(edited, go)
+    assert cs_refused(refused) == "input_closed" && refused.show == edited && refused.events.is_empty()
+    let key = cs_shortcut(edited, .Cue { list: 1, operation: .Go { cue: .None } })
+    let pressed = step(key, .FireShortcut { shortcut: 1, frame: 1 })
+    assert cs_refused(pressed) == "input_closed" && pressed.show == key && pressed.events.is_empty()
+}
+
+test "cue sheet: padlocks stop edits of saved lists but not an operator's GO" {
+    let show = cs_one([.Take { input: cs_fix(3) }])
+    show.project_locked = true
+    show.inputs[2].locked = true
+    let cues: Vec<freemix.automation.StackCue> = []
+    let replace: EngineCommand = .SetCueList { list: 1, cues }
+    assert cs_refused(step(show, replace)) == "project_locked"
+    let ran = step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 1 })
+    assert ran.accepted() && ran.show.project_locked && ran.show.inputs[2].locked && ran.show.history == show.history
+    show.project_locked = false
+    show.inputs[2].locked = false
+    // A saved list cannot be swapped for its own placeholders.
+    let kept = step(show, replace)
+    assert cs_refused(kept) == "saved_cue_list" && kept.show == show
+    assert cs_refused(step(show, .RemoveInput { input: cs_in(3) })) == "cue_reference"
+    assert step(show, .RemoveInput { input: cs_in(4) }).accepted()
+    let streams = step(ShowState.demo(), .AddStream { target: 7, name: "Web" }).show
+    streams.cues = restore_cue_sheets(streams, [cs_list(1, [cs_cue(1, [.Stream { target: 7, on: false }])])], [])
+    assert cs_refused(step(streams, .RemoveStream { target: 7 })) == "cue_reference"
+}
+
+test "cue sheet: shortcuts fire saved lists and pass on the console's selection" {
+    let show = cs_one([.Take { input: .Selected }, .Wait { frames: 2 }, .Overlay { channel: 1, input: .Selected }])
+    let actions: Vec<freemix.model.ShortcutAction> = [
+        .Cue { list: 1, operation: .Go { cue: .None } }, .Actions { actions: [.Cue { list: 1, cue: 1 }] },
+    ]
+    for action in actions {
+        let key = cs_shortcut(show, action)
+        assert cs_refused(step(key, .FireShortcut { shortcut: 1, frame: 1 })) == "unbound"
+        assert cs_refused(step(key, .FireShortcut { shortcut: 1, frame: 1, selected: .Some(cs_in(88)) })) == "unknown_input"
+        let ran = step(key, .FireShortcut { shortcut: 1, frame: 1, selected: .Some(cs_in(4)) })
+        assert ran.accepted() && ran.show.current_program() == .Some(cs_in(4)) && ran.events.contains(.ShortcutFired { shortcut: 1 })
+        let end = step(ran.show, .CueControl { list: 1, operation: .Advance, frame: 3 })
+        assert end.show.overlay_channel_of(cs_in(4)) == .Some(1)
+    }
+    // Nothing stands in for a missing selection.
+    let direct = cs_shortcut(ShowState.demo(), .Actions { actions: [.Take { input: .Selected }] })
+    assert cs_refused(step(direct, .FireShortcut { shortcut: 1, frame: 1 })) == "unbound_target"
+    assert step(direct, .FireShortcut { shortcut: 1, frame: 1, selected: .Some(cs_in(3)) }).show.current_program() == .Some(cs_in(3))
+}
+
+test "cue sheet: timers of one frame share its budget and a GO keeps its own" {
+    let lists: Vec<freemix.model.CueList> = [
+        cs_list(1, [cs_cue(1, cs_mutes(16, 1), true), cs_cue(2, cs_mutes(4, 1))]), cs_list(2, [cs_cue(1, cs_mutes(16, 2))]),
+        cs_list(3, [cs_cue(1, cs_mutes(16, 3), true), cs_cue(2, cs_mutes(16, 3))]),
+    ]
+    let show = cs_show(lists)
+    for list in [1u64, 2] { show = step(show, .CueControl { list, operation: .Arm { cue: .None, due_frame: 5 }, frame: 1 }).show }
+    let first = step(show, .CueControl { list: 1, operation: .Advance, frame: 5 })
+    assert first.accepted() && first.show.inputs[0].strip.muted && first.show.cue_budget_used == 20
+    let second = step(first.show, .CueControl { list: 2, operation: .Advance, frame: 5 })
+    assert cs_refused(second) == "cue_budget" && second.show == first.show && due_cue_lists(second.show, 5) == [2]
+    let go = step(first.show, .CueControl { list: 3, operation: .Go { cue: .None }, frame: 5 })
+    assert go.accepted() && go.show.cue_budget_used == 52
+    let later = step(go.show, .CueControl { list: 2, operation: .Advance, frame: 6 })
+    assert later.accepted() && later.show.inputs[1].strip.muted && later.show.cue_budget_used == 16
+    // Two GOs of one shortcut share that command's budget, all or nothing.
+    let key = cs_shortcut(cs_show(lists), .Actions { actions: [.Cue { list: 3, cue: 1 }, .Cue { list: 2, cue: 1 }] })
+    let pressed = step(key, .FireShortcut { shortcut: 1, frame: 9 })
+    assert cs_refused(pressed) == "cue_budget" && pressed.show == key
+}
+
+test "cue sheet: a due step that cannot run is accepted once with its reason" {
+    let show = step(cs_one([.Wait { frames: 2 }, .Take { input: cs_fix(4) }]), .CueControl { list: 1, operation: .Go { cue: .None }, frame: 1 }).show
+    show.inputs[3].lifecycle.closed = true
+    let out = step(show, .CueControl { list: 1, operation: .Advance, frame: 3 })
+    assert out.accepted() && out.show.cues[0].fault_issue == .Some("input_closed") && out.events == [.CueStateChanged { list: 1 }]
+    assert out.show.switcher == show.switcher && due_cue_lists(out.show, 99).is_empty()
+    let again = step(out.show, .CueControl { list: 1, operation: .Go { cue: .Some(1) }, frame: 4 })
+    assert again.show.cues[0].fault_issue.is_none() && again.show.cues[0].state.fault.is_none()
+}
+
+test "cue sheet: confirm is a command, and the authority tick can leave cues alone" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 9 }, .Cut])])]
+    let cursor = freemix.model.CueCursor { list: 1, frame: 100, live: .Some(1), played: [1],
+        waiting: .Some(freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 104 }) }
+    let show = cs_show(lists, [cursor])
+    assert cs_refused(step(show, .CueControl { list: 1, operation: .Advance, frame: 500 })) == "nothing_due"
+    let on = step(show, .CueControl { list: 1, operation: .Confirm, frame: 7 })
+    assert on.accepted() && next_cue_frame(on.show) == .Some(11) && on.events == [.CueStateChanged { list: 1 }]
+    assert cs_refused(step(on.show, .CueControl { list: 1, operation: .Confirm, frame: 7 })) == "nothing_held"
+    for local in [false, true] {
+        let state = new_authority(on.show.clone(), freemix.command.StateEpoch.new(1))
+        let _ = tick_authority(mut state, EngineRuntime.new(), 11, 363, true, local)
+        assert authority_show(state).current_program() == .Some(cs_in(if local { 2 } else { 1 })) && authority_revision(state) == 0
+    }
+}
+
+test "cue sheet: lists set by command keep their old rules" {
+    let steps: Vec<freemix.automation.CueStep> = [.Action(.CueGo { cue: freemix.types.CueId { value: 1 } })]
+    let show = step(ShowState.demo(), .SetCueList { list: 1, cues: [freemix.automation.StackCue.new(1, "Loop", steps, false)] }).show
+    let loop_go = step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+    assert loop_go.accepted() && loop_go.show.action_budget_used == 32 && loop_go.events.contains(.CueBudgetExhausted { list: 1 })
+    assert loop_go.show.cue_budget_used == 0
+    assert cs_refused(step(show, .CueControl { list: 1, operation: .Confirm, frame: 0 })) == "nothing_held"
+    let timed: Vec<freemix.automation.CueStep> = [.Wait(3), .Action(.Program { input: cs_in(3) })]
+    let edit = step(show, .SetCueList { list: 1, cues: [freemix.automation.StackCue.new(1, "Timed", timed, false)] })
+    assert edit.accepted() && edit.show.history.undo.len() == show.history.undo.len() + 1
+    let waiting = step(edit.show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 }).show
+    assert tick_frame(waiting, EngineRuntime.new(), 3, 99).show.current_program() == .Some(cs_in(3))
+    assert step(waiting, .CueControl { list: 1, operation: .Advance, frame: 3 }).show.current_program() == .Some(cs_in(3))
+    // Once held, only a confirm brings the timer back.
+    hold_cue_timers(mut waiting, 1)
+    let on = step(waiting, .CueControl { list: 1, operation: .Confirm, frame: 10 }).show
+    assert next_cue_frame(on) == .Some(12)
+    // A command-set cue that fires a saved list goes through its plan.
+    let mixed = cs_show([cs_list(1, [cs_cue(1, [.Take { input: cs_fix(4) }])])])
+    mixed = step(mixed, .SetCueList { list: 2, cues: [freemix.automation.StackCue.new(1, "Fire", steps, false)] }).show
+    assert step(mixed, .CueControl { list: 2, operation: .Go { cue: .None }, frame: 1 }).show.current_program() == .Some(cs_in(4))
 }

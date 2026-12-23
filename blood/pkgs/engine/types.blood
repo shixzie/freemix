@@ -360,6 +360,8 @@ pub struct ShowCueList {
     /// Inputs bound by the last GO, and by the armed GO.
     pub targets: Option<freemix.model.TargetBindings> = .None
     pub armed_targets: Option<freemix.model.TargetBindings> = .None
+    /// Issue token of the refusal behind `state.fault`.
+    pub fault_issue: Option<str> = .None
 }
 
 /// A user script definition.
@@ -560,6 +562,8 @@ pub enum CueOperation {
     Reset
     Arm { cue: Option<u64>, due_frame: u64 }
     Advance
+    /// Starts the timers an earlier run left in `ShowCueList.held`.
+    Confirm
 }
 
 /// One pure engine command. Every durable state transition is a function of
@@ -695,10 +699,11 @@ pub enum EngineCommand {
 
     // --- cues, shortcuts, scripts ---
     SetCueList { list: u64, cues: Vec<freemix.automation.StackCue> }
-    CueControl { list: u64, operation: CueOperation, frame: u64 }
+    /// `selected` is the input selected on the console that sends this.
+    CueControl { list: u64, operation: CueOperation, frame: u64, selected: Option<freemix.types.InputId> = .None }
     SetShortcut { shortcut: freemix.model.Shortcut }
     RemoveShortcut { shortcut: u64 }
-    FireShortcut { shortcut: u64, frame: u64 }
+    FireShortcut { shortcut: u64, frame: u64, selected: Option<freemix.types.InputId> = .None }
     SetScript { script: u64, name: str, source: str }
     RemoveScript { script: u64 }
     RunScript { script: u64, frame: u64 }
@@ -866,6 +871,10 @@ pub struct ShowState {
     pub next_lut_id: u64
     pub next_edit: u64
     pub action_budget_used: u64
+    /// Planned cue actions already run on `cue_budget_frame`. Each command
+    /// starts `action_budget_used` again, so timers count here.
+    pub cue_budget_frame: u64 = 0
+    pub cue_budget_used: u64 = 0
 }
 
 /// A project output exists independently of the four switcher routes.

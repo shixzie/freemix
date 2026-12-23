@@ -606,6 +606,9 @@ fn apply_command_body(
             .Ok(.None)
         }
         .RemoveStream { target } => {
+            if cue_naming_stream(show, target) is .Some(list) {
+                return .Err(reject_conflict("target", "cue_reference", "stream target is used by cue list ${list}"))
+            }
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveStream { target }, mut events)?
             clear_deferred_stream(mut show, target)
             .Ok(.None)
@@ -739,6 +742,9 @@ fn apply_command_body(
             let index = require_input_index(show, input)?
             if input_referenced(show, input) {
                 return .Err(reject_conflict("input", "input_referenced", "remove this input from its scene, alias, shortcut or grade first"))
+            }
+            if cue_naming_input(show, input) is .Some(list) {
+                return .Err(reject_conflict("input", "cue_reference", "input is used by cue list ${list}"))
             }
             for entry in show.playlist.entries {
                 if entry.input == input {
@@ -1275,6 +1281,11 @@ fn apply_command_body(
             let initial = stack.initial_state()
             match show.cue_list_index(list) {
                 .Some(i) => {
+                    // The stack of a saved list holds placeholders, so this
+                    // command and its undo would lose the real actions.
+                    if show.cues[i].saved.is_some() {
+                        return .Err(reject_conflict("list", "saved_cue_list", "cue list ${list} is saved with the project and cannot be replaced by this command"))
+                    }
                     show.cues[i] = ShowCueList { list, stack, state: initial }
                 }
                 .None => {
@@ -1284,8 +1295,8 @@ fn apply_command_body(
             events.push(EngineEvent.CueListSet { list })
             .Ok(.None)
         }
-        .CueControl { list, operation, frame } => {
-            apply_cue_control(mut show, list, operation, frame, mut events)?
+        .CueControl { list, operation, frame, selected } => {
+            apply_cue_control(mut show, list, operation, frame, selected, mut events)?
             .Ok(.None)
         }
         .SetShortcut { shortcut } => {
@@ -1311,8 +1322,8 @@ fn apply_command_body(
             events.push(EngineEvent.ShortcutSet { shortcut })
             .Ok(.None)
         }
-        .FireShortcut { shortcut, frame } => {
-            apply_shortcut_fire(mut show, shortcut, frame, mut events)?
+        .FireShortcut { shortcut, frame, selected } => {
+            apply_shortcut_fire(mut show, shortcut, frame, selected, mut events)?
             .Ok(.Some(frame))
         }
         .SetScript { script, name, source } => {
@@ -2043,11 +2054,12 @@ fn apply_clock_operation(
 // Cues.
 // ---------------------------------------------------------------------------
 
-fn resolve_input_target(show: ShowState, target: freemix.model.InputTarget) -> Result<freemix.types.InputId, freemix.command.Rejection> {
+/// `selected` is the caller's own selection; nothing stands in for it.
+fn resolve_input_target(show: ShowState, target: freemix.model.InputTarget, selected: Option<freemix.types.InputId>) -> Result<freemix.types.InputId, freemix.command.Rejection> {
     let bindings = freemix.model.TargetBindings {
         preview: preview_input(show)
         program: program_input(show)
-        selected: show.current_preview()
+        selected
     }
     match freemix.model.InputTarget.resolve(target, bindings) {
         .Some(input) => .Ok(input),
@@ -2059,27 +2071,28 @@ pub fn cue_action_to_command(
     show: ShowState,
     action: freemix.model.CueAction,
     frame: u64,
+    selected: Option<freemix.types.InputId> = .None,
 ) -> Result<EngineCommand, freemix.command.Rejection> {
     match action {
         .Take { input } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.TakeInput { input: id })
         }
         .Cut => .Ok(.Cut),
         .Fade { input, duration_frames } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.TakeWithTransition { input: id, kind: .Fade, duration_frames })
         }
         .TitleOn { input } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.TitleTake { input: id, channel: show.free_overlay_channel() })
         }
         .TitleOff { input } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.TitleOffAir { input: id })
         }
         .TitleText { input, field, text } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.SetTitleField {
                 input: id
                 field: freemix.titles.FieldId.new(field)
@@ -2087,7 +2100,7 @@ pub fn cue_action_to_command(
             })
         }
         .TitleNumber { input, field, update } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             match update {
                 .Set { value } => .Ok(.SetTitleField {
                     input: id
@@ -2103,7 +2116,7 @@ pub fn cue_action_to_command(
             }
         }
         .Media { input, operation } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             match operation {
                 .Play => .Ok(.MediaControl { input: id, operation: .Play }),
                 .Pause => .Ok(.MediaControl { input: id, operation: .Pause }),
@@ -2125,15 +2138,15 @@ pub fn cue_action_to_command(
             .Ok(.StreamStop { target })
         },
         .Overlay { channel, input } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.TakeOverlay { channel: channel.to_u8(), source: id })
         }
         .AudioMute { input, muted } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.SetStripMute { input: id, muted })
         }
         .AudioGain { input, gain_millidb } => {
-            let id = resolve_input_target(show, input)?
+            let id = resolve_input_target(show, input, selected)?
             .Ok(.SetStripGain { input: id, gain_millidb })
         }
         .Wait { .. } | .Delay { .. } => .Err(reject_unavailable(
@@ -2142,7 +2155,7 @@ pub fn cue_action_to_command(
             "wait/delay are cue timing steps, not actions",
         )),
         .Script { script } => .Ok(.RunScript { script, frame }),
-        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame }),
+        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame, selected }),
     }
 }
 
@@ -2295,11 +2308,15 @@ fn apply_cue_control(
     list: u64,
     operation: CueOperation,
     frame: u64,
+    selected: Option<freemix.types.InputId>,
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     let index = match show.cue_list_index(list) {
         .Some(i) => i,
         .None => return .Err(reject_not_found("list", "unknown_cue_list", "cue list ${list} does not exist"))
+    }
+    if show.cues[index].saved.is_some() || show.cues[index].held.is_some() || operation is .Confirm {
+        return apply_cue_plan(mut show, list, operation, frame, selected, mut events)
     }
     let stack = show.cues[index].stack.clone()
     let state = show.cues[index].state.clone()
@@ -2359,6 +2376,7 @@ fn apply_cue_control(
             show.cues[index].state = next
             events.push(EngineEvent.CueStateChanged { list })
         }
+        .Confirm => return .Err(reject_conflict("list", "nothing_held", "this cue list has no timer to confirm")),
         .Advance => {
             let next = try {
                 stack.advance(state, frame)?
@@ -2392,6 +2410,7 @@ fn apply_shortcut_fire(
     mut show: ShowState,
     shortcut: u64,
     frame: u64,
+    selected: Option<freemix.types.InputId>,
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     let index = match show.shortcut_index(shortcut) {
@@ -2406,7 +2425,7 @@ fn apply_shortcut_fire(
         .Actions { actions } => {
             let commands: Vec<EngineCommand> = []
             for action in actions {
-                match cue_action_to_command(show, action.clone(), frame) {
+                match cue_action_to_command(show, action.clone(), frame, selected) {
                     .Ok(command) => commands.push(command),
                     .Err(rejection) => return .Err(rejection),
                 }
@@ -2423,7 +2442,7 @@ fn apply_shortcut_fire(
                 .Skip => .Skip,
                 .Reset => .Reset,
             }
-            let command = EngineCommand.CueControl { list, operation: mapped, frame }
+            let command = EngineCommand.CueControl { list, operation: mapped, frame, selected }
             let _ = reduce_command(mut show, command, mut events, false)?
         }
         .Script { script } => {
