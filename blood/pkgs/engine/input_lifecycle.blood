@@ -143,6 +143,12 @@ priv fn check_layer_air(show: ShowState) -> Result<(), freemix.command.Rejection
 }
 
 priv fn drop_transport(mut show: ShowState, input: freemix.types.InputId, mut events: Vec<EngineEvent>) {
+    // A bundle-backed scene is owned by the input's current reader. The
+    // saved fields survive, but a reopen must validate the design and all
+    // its dependencies again. In-memory titles have no such backing store.
+    if show.input_index(input) is .Some(i) && show.inputs[i].saved_kind is .Some(.Title { .. }) {
+        if show.title_index(input) is .Some(k) { let _ = show.titles.try_remove(k) }
+    }
     if show.media_index(input) is .Some(i) {
         let _ = show.media.try_remove(i)
         events.push(.MediaStateChanged { input, state: "closed" })

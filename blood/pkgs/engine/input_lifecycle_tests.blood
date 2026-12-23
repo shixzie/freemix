@@ -4,6 +4,27 @@ priv fn close_row(input: freemix.types.InputId) -> EngineCommand {
     .SetInputLifecycle { edit: .SetClosed { input, closed: true } }
 }
 
+test "title ownership: closed and copied bundle titles retain their fields but need a fresh runtime" {
+    let input = input6()
+    let show = ok(ShowState.demo(), .AddTitle { input, name: "Score", template: score_template() }).show
+    let saved = freemix.model.InputKind.Title { title: freemix.model.TitleInput {
+        template_uri: "asset://score.fmtitle", field_revision: 5,
+        fields: [freemix.model.TitleFieldEntry { value: .Number { value: 21 }, revision: 4 }],
+    } }
+    show.inputs[4].saved_kind = .Some(saved.clone())
+    let copy = ok(show, .Catalogue { edit: .Duplicate { source: input, input: input5(), name: .Some("Next") } }).show
+    assert copy.title_index(input).is_some() && copy.title_index(input5()).is_none()
+    assert copy.inputs[5].saved_kind == .Some(saved.clone())
+    let closed = ok(copy, close_row(input)).show
+    assert closed.titles.is_empty() && closed.inputs[4].saved_kind == .Some(saved.clone())
+    let back = ok(closed, .Undo { expected_edit: .None }).show
+    assert back.titles.is_empty() && !back.inputs[4].lifecycle.closed
+    assert back.inputs[4].generation > closed.inputs[4].generation
+    assert back.inputs[4].saved_kind == .Some(saved.clone())
+    show.inputs[4].saved_kind = .None
+    assert ok(show, close_row(input)).show.titles == show.titles
+}
+
 test "virtual alias: only a running alias on an open path keeps its paused movie clock moving" {
     let show = movie()
     show.media[0].provider_clock = false

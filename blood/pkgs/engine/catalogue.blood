@@ -162,7 +162,9 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
         copy.row.saved_strip = .Some(move saved)
     }
     if show.media_list_index(source) is .Some(k) { copy.list = .Some(show.media_lists[k].list.clone()) }
-    if show.title_index(source) is .Some(k) {
+    // A copy of a saved template needs its own validated asset lease. Its
+    // durable field values and revisions are already present in saved_kind.
+    if !(copy.row.saved_kind is .Some(.Title { .. })) && show.title_index(source) is .Some(k) {
         let scene = show.titles[k].runtime.scene.clone()
         scene.id = freemix.titles.TitleId.new(input.value)
         copy.title = .Some(ShowTitle { input, runtime: freemix.titles.TitleRuntime.from_scene(scene),
