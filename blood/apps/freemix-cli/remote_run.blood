@@ -46,6 +46,8 @@ pub struct RemoteUpdate {
     pub live_lan: Option<freemix.protocol.LiveLanStatus> = .None
     pub recorders: Vec<freemix.protocol.RecorderStatusSample> = []
     pub streams: Vec<freemix.protocol.StreamStatusSample> = []
+    pub replay: Option<RemoteReplayStatus> = .None
+    pub reels: Option<RemoteReelStatus> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -99,7 +101,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Status { .. } | .Watch { .. } | .ReplayStatus | .ReelStatus => .Viewer,
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
-        .LiveLanSet { .. } | .History { .. } => .Graphics,
+        .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
         .Replay { op: .Return { .. } } => .Operator,
         .Replay { .. } => .Replay,
         .Reel { edit } => match edit {
@@ -161,12 +163,12 @@ priv fn remote_session(call: RemoteInvocation) -> str needs {
             if call.json { "${std.json.encode(status)}\n" } else { remote_status_text(status) }
         }
         .Watch { seconds } => {
-            remote_watch(fd, mut w, seconds, call.json)?
+            remote_watch(fd, mut w, snapshot, seconds, call.json)?
             ""
         }
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
-        .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
+        .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,
         _ => remote_change(fd, mut w, call, snapshot, pin, until)?,
     }
 }
@@ -268,8 +270,10 @@ priv fn remote_kinds(batch: freemix.protocol.DurableEventBatch) -> Vec<str> {
     out
 }
 
-priv fn remote_update(frame: freemix.client.InboundFrame) -> Option<RemoteUpdate> {
+priv fn remote_update(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, frame: freemix.client.InboundFrame) -> Option<RemoteUpdate> {
     match frame {
+        .Server(.ReplayStatus(s)) => .Some(RemoteUpdate { kind: "replay", replay: .Some(deck_replay_view(snapshot, s)) }),
+        .Server(.ReelStatus(s)) => .Some(RemoteUpdate { kind: "reels", reels: .Some(deck_reel_view(w, snapshot, s)) }),
         .Server(.LiveLanStatus(s)) => .Some(RemoteUpdate { kind: "live_lan", live_lan: .Some(s.clone()) }),
         .Server(.RecorderStatus(s)) => .Some(RemoteUpdate { kind: "recorders", recorders: s.samples.clone() }),
         .Server(.StreamStatus(s)) => .Some(RemoteUpdate { kind: "streams", streams: s.samples.clone() }),
@@ -280,23 +284,27 @@ priv fn remote_update(frame: freemix.client.InboundFrame) -> Option<RemoteUpdate
     }
 }
 
-priv fn remote_update_text(update: RemoteUpdate) -> str {
+priv fn remote_update_text(update: RemoteUpdate, inputs: Vec<freemix.protocol.InputStatus>) -> str {
     let out: str = ""
     if update.revision is .Some(n) { out.push("revision ${n} changed=${std.text.join(update.changed, ",")}\n") }
     if update.live_lan is .Some(s) { out.push("live-lan ${remote_live_lan_text(s)}\n") }
     for s in update.recorders { out.push("recorder id=${s.recorder.value} ${remote_recorder_text(s)}\n") }
     for s in update.streams { out.push("stream id=${s.target.value} ${remote_stream_text(s)}\n") }
+    if update.replay is .Some(s) { out.push(deck_replay_brief(s, inputs)) }
+    if update.reels is .Some(s) { out.push(deck_reel_brief(s)) }
     out
 }
 
 /// Prints each report as it arrives, so it works in a pipe.
-priv fn remote_watch(fd: std.os.Fd, mut w: RemoteWire, seconds: u64, json: bool)
+priv fn remote_watch(fd: std.os.Fd, mut w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, seconds: u64, json: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { CliFailure } {
+    let view = snapshot.clone()
     let end = remote_now() + seconds * 1000
     while remote_next(fd, mut w, end)? is .Some(frame) {
         if frame is .Server(.Error(_)) { fail CliFailure.domain("the daemon ended the control session") }
-        let .Some(update) = remote_update(frame) else { continue }
-        let bytes = std.bytes.of_str(if json { "${std.json.encode(update)}\n" } else { remote_update_text(update) })
+        if frame is .Server(.DurableEventBatch(batch)) { view.revision = batch.cursor.revision }
+        let .Some(update) = remote_update(w, view, frame) else { continue }
+        let bytes = std.bytes.of_str(if json { "${std.json.encode(update)}\n" } else { remote_update_text(update, view.inputs) })
         std.sys.Stdio.write_out(bytes.view_of()) catch { _ => fail CliFailure.domain("cannot write to standard output") }
         if remote_now() >= end { return }
     }
@@ -371,6 +379,17 @@ priv fn remote_reached(reports: RemoteReports, action: RemoteAction) -> Option<R
     .None
 }
 
+/// The same for LiveLAN, which `on` says should be running.
+priv fn remote_lan_reached(reports: RemoteReports, on: bool) -> Option<Result<(), str>> {
+    let .Some(s) = reports.live_lan else { return .None }
+    match s.state {
+        .Off if !on => .Some(.Ok(())),
+        .Live if on => .Some(.Ok(())),
+        .Failed | .Unavailable if on => .Some(.Err(s.state.token())),
+        _ => .None,
+    }
+}
+
 priv fn remote_change(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, snapshot: freemix.protocol.SnapshotMessage,
     pin: Option<str>, until: u64,
@@ -388,26 +407,45 @@ priv fn remote_change(
     let failures: u64 = 0
     let applied = "applied at revision ${revision}"
     let end = if call.wait { remote_now() + call.timeout_ms } else { std.num.min<u64>(until, remote_now() + 500) }
+    let lan: Option<bool> = .None
+    if payload is .LiveLanSet { settings } { lan = .Some(settings.enabled) }
+    let was_on = snapshot.live_lan.enabled
+    // The first report may still describe the settings before this change.
+    let matches: u64 = if lan == .Some(true) && was_on { 2 } else { 1 }
+    // The daemon stops reporting LiveLAN once it is off, so if it was off
+    // already, silence for longer than a report takes means it still is.
+    let quiet = call.wait && lan == .Some(false) && !was_on
+    let silent_at = remote_now() + REMOTE_SAMPLE_MS
     while !confirmed {
         // The change is durable already; losing the connection now only
         // means it could not be observed.
-        let next = remote_next(fd, mut w, end) catch {
+        let limit = if quiet { std.num.min<u64>(end, silent_at) } else { end }
+        let next = remote_next(fd, mut w, limit) catch {
             _ => {
                 if call.wait { fail CliFailure { code: 3, message: "${applied}, but the connection was lost before the output confirmed it" } }
                 break
             }
         }
-        let .Some(frame) = next else { break }
+        let .Some(frame) = next else {
+            confirmed = quiet && silent_at <= end
+            break
+        }
         if frame is .Server(.DurableEventBatch(batch)) && batch.cursor.revision == revision {
             changed = remote_kinds(batch)
             if !call.wait { break }
         }
         let report = frame is .Server(.RecorderStatus(_)) && call.action is .Record { .. }
             || frame is .Server(.StreamStatus(_)) && call.action is .Stream { .. }
+            || frame is .Server(.LiveLanStatus(_)) && lan is .Some(_)
         if !call.wait || !report { continue }
         reports.accept(frame)
-        match remote_reached(reports, call.action) {
-            .Some(.Ok(_)) => confirmed = true,
+        silent_at = remote_now() + REMOTE_SAMPLE_MS
+        let reached = match lan { .Some(on) => remote_lan_reached(reports, on), .None => remote_reached(reports, call.action) }
+        match reached {
+            .Some(.Ok(_)) => {
+                matches -= 1
+                confirmed = matches == 0
+            }
             // One report may still describe the previous run.
             .Some(.Err(reason)) => {
                 failures += 1

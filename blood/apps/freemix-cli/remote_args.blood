@@ -30,6 +30,7 @@ pub enum RemoteAction {
     Stream { target: u64, active: bool }
     History { redo: bool, edit: Option<u64> }
     ReplayStatus
+    ReplaySet { edit: RemoteReplayEdit }
     Replay { op: freemix.protocol.ReplayOperation }
     ReelStatus
     Reel { edit: RemoteReelEdit }
@@ -154,7 +155,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
         at += 1
         match option {
             "--json" => out.json = true,
-            "--wait" if switches => out.wait = true,
+            "--wait" if switches || settings => out.wait = true,
             "--on" | "--off" if settings => {
                 if edit.enabled is .Some(_) { fail remote_usage("use --on or --off once") }
                 edit.enabled = .Some(option == "--on")
@@ -203,7 +204,7 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> status\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> watch [--seconds N]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan status\n")
-    out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan set [--on|--off] [--source program|output:ID] [--max-viewers 1-32] [--pin-env|--clear-pin]\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> live-lan set [--on|--off] [--source program|output:ID] [--max-viewers 1-32] [--pin-env|--clear-pin] [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> undo|redo [--edit ID]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> record status|start|stop [1|2] [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
@@ -213,7 +214,9 @@ pub fn remote_help() -> str {
     out.push("  --pin-env sets the viewer PIN (4-12 digits) from ${REMOTE_PIN_ENV}. Without --pin-env\n")
     out.push("  or --clear-pin the saved PIN is kept. Undo and redo act on the latest project edit,\n")
     out.push("  whatever it was, and can restore an earlier PIN.\n")
-    out.push("  --wait returns once the output reports it is running or stopped.\n")
+    out.push("  --wait returns once the output reports it is running or stopped, within --timeout-ms;\n")
+    out.push("  LiveLAN needs a few seconds to start, so allow it more, such as --timeout-ms 20000.\n")
+    out.push("  Watch also reports replay players, storage and reel exports when replay is enabled.\n")
     out.push("  Exit codes: 0 done, 1 not applied, 2 usage, 3 outcome unknown or not confirmed.\n")
     out.push(remote_deck_help())
     out

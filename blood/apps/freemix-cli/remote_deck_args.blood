@@ -21,7 +21,18 @@ pub enum RemoteReelEdit {
     Forget { job: u64 }
 }
 
+/// Unset fields keep the project's current value. No sources disarms recording.
+@derive(Eq, Show)
+pub struct RemoteReplayEdit {
+    pub sources: Option<Vec<freemix.protocol.WireInputId>> = .None
+    pub retention_seconds: Option<u32> = .None
+    pub transition: Option<freemix.protocol.ReplayTransition> = .None
+    pub auto_return: Option<u32> = .None
+    pub no_auto_return: bool = false
+}
+
 priv struct DeckOptions {
+    edit: RemoteReplayEdit = RemoteReplayEdit {}
     json: bool = false
     wait: bool = false
     timeout_ms: Option<u64> = .None
@@ -54,6 +65,29 @@ priv fn deck_speed(text: str) -> freemix.protocol.ReplaySpeed fails { CliUsageEr
         "75" => .ThreeQuarters,
         "100" => .Full,
         _ => fail remote_usage("speed must be 25, 50, 75 or 100"),
+    }
+}
+
+priv fn deck_sources(text: str) -> Vec<freemix.protocol.WireInputId> fails { CliUsageError } {
+    let out: Vec<freemix.protocol.WireInputId> = []
+    for part in text.split(",") {
+        let id = freemix.protocol.WireInputId { value: remote_number(part, "--sources input ID", 1, MAX_ID)? }
+        if out.contains(id) { fail remote_usage("--sources names an input twice") }
+        out.push(id)
+    }
+    if out.len() > freemix.protocol.MAX_REPLAY_RECORD_SOURCES {
+        fail remote_usage("--sources takes at most ${freemix.protocol.MAX_REPLAY_RECORD_SOURCES} inputs")
+    }
+    out
+}
+
+/// `cut` or `fade:FRAMES`
+priv fn deck_transition(text: str) -> freemix.protocol.ReplayTransition fails { CliUsageError } {
+    if text == "cut" { return freemix.protocol.ReplayTransition.cut() }
+    if !text.starts_with("fade:") { fail remote_usage("--transition must be cut or fade:FRAMES") }
+    let most = freemix.protocol.MAX_REPLAY_TRANSITION_FRAMES.to_u64()
+    freemix.protocol.ReplayTransition {
+        kind: .Fade, duration_frames: remote_number(text[5..text.len()].clone(), "fade frames", 1, most)?.to_u32(),
     }
 }
 
@@ -153,6 +187,11 @@ priv fn deck_replay(verb: str, words: Vec<str>, options: DeckOptions) -> RemoteA
         "status" => {
             deck_end(words, 0)?
             return .ReplayStatus
+        }
+        "set" => {
+            deck_end(words, 0)?
+            if options.edit == (RemoteReplayEdit {}) { fail remote_usage("replay set needs at least one change") }
+            return .ReplaySet { edit: options.edit.clone() }
         }
         "mark-in" => {
             count = 0
@@ -298,7 +337,31 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
             o.wait = true
             continue
         }
+        if word == "--disarm" {
+            if o.edit.sources is .Some(_) { fail remote_usage("use --sources or --disarm once") }
+            o.edit.sources = .Some([])
+            continue
+        }
         match word {
+            "--sources" => {
+                if o.edit.sources is .Some(_) { fail remote_usage("use --sources or --disarm once") }
+                o.edit.sources = .Some(deck_sources(remote_value(args, at - 1, word)?)?)
+            }
+            "--retention" => {
+                let low = freemix.protocol.MIN_REPLAY_RETENTION_SECONDS.to_u64()
+                let high = freemix.protocol.MAX_REPLAY_RETENTION_SECONDS.to_u64()
+                o.edit.retention_seconds = .Some(remote_number(remote_value(args, at - 1, word)?, word, low, high)?.to_u32())
+            }
+            "--transition" => o.edit.transition = .Some(deck_transition(remote_value(args, at - 1, word)?)?),
+            "--auto-return" => {
+                let text = remote_value(args, at - 1, word)?
+                o.edit.no_auto_return = text == "off"
+                o.edit.auto_return = .None
+                if text != "off" {
+                    let most = freemix.protocol.MAX_REPLAY_AUTO_RETURN_FRAMES.to_u64()
+                    o.edit.auto_return = .Some(remote_number(text, "--auto-return frames (or off)", 0, most)?.to_u32())
+                }
+            }
             "--timeout-ms" => o.timeout_ms = .Some(remote_number(remote_value(args, at - 1, word)?, word, 100, 60_000)?),
             "--expect-revision" => o.expect = .Some(remote_number(remote_value(args, at - 1, word)?, word, 0, MAX_ID)?),
             "--seconds" => o.seconds = .Some(remote_number(remote_value(args, at - 1, word)?, word, 1, 86_400)?),
@@ -318,6 +381,7 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
     if o.angle is .Some(_) && !(replay && verb == "cue") { fail deck_misplaced("--angle") }
     if o.speed is .Some(_) && !(replay && verb == "play") { fail deck_misplaced("--speed") }
     if o.job is .Some(_) && !export { fail deck_misplaced("--job") }
+    if o.edit != (RemoteReplayEdit {}) && !(replay && verb == "set") { fail remote_usage("replay settings apply only to replay set") }
     let action = if replay { deck_replay(verb, words, o)? } else { deck_reel(verb, words, o)? }
     if o.expect is .Some(_) && action is .ReplayStatus | .ReelStatus { fail deck_misplaced("--expect-revision") }
     RemoteInvocation {
@@ -330,6 +394,7 @@ priv fn parse_deck(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { Cl
 priv fn remote_deck_help() -> str {
     let out: str = "\nReplay and reels of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
     out.push("  R replay status\n")
+    out.push("  R replay set [--sources ID,ID...|--disarm] [--retention 10-3600] [--transition cut|fade:FRAMES] [--auto-return FRAMES|off]\n")
     out.push("  R replay mark-in | mark-out | capture [--name NAME] | capture-last 5|10|20\n")
     out.push("  R replay rename <EVENT> <NAME> | delete <EVENT>\n")
     out.push("  R replay cue <INPUT> <EVENT> [--angle INPUT] | angle <INPUT> <ANGLE>\n")
@@ -344,11 +409,17 @@ priv fn remote_deck_help() -> str {
     out.push("  R reel export <REEL> </exports/FILE.mp4|.mkv> [--job N] [--wait [--seconds N]]\n")
     out.push("  R reel cancel <JOB> [--wait [--seconds N]] | forget <JOB>\n")
     out.push("  CLIP is EVENT:ANGLE[,speed=25|50|75|100][,trim-in=F][,trim-out=F][,dissolve=F][,reverse], in frames.\n\n")
-    out.push("  Status needs viewer access, reel create, replace and delete need graphics or admin, the\n")
-    out.push("  rest needs replay or operator. INPUT is a Replay input; ANGLE is a recorded input.\n")
+    out.push("  Status needs viewer access; replay set and reel create, replace and delete need graphics\n")
+    out.push("  or admin; replay return needs operator; the rest needs replay or operator.\n")
+    out.push("  INPUT is a Replay input; ANGLE is a recorded input.\n")
+    out.push("  replay set keeps what is not named and applies only if the show did not change meanwhile.\n")
+    out.push("  --sources picks what is recorded, among the inputs the daemon was started to allow. --disarm\n")
+    out.push("  records nothing. --transition takes a Replay input to Program; --auto-return mixes back\n")
+    out.push("  over FRAMES (0 cuts) when it ends.\n")
     out.push("  --wait follows an export to its end (default 600 seconds). Forgetting a job keeps its file.\n")
     out.push("  A command is sent once and never repeated; after exit code 3, check status first.\n\n")
     out.push("Examples:\n")
+    out.push("  freemix-cli remote 127.0.0.1:9000 replay set --sources 1,2 --transition fade:15 --auto-return 15\n")
     out.push("  freemix-cli remote 127.0.0.1:9000 replay capture-last 10\n")
     out.push("  freemix-cli remote 127.0.0.1:9000 replay cue 5 1 --angle 2\n")
     out.push("  freemix-cli remote 127.0.0.1:9000 replay play 5 --speed 50\n")

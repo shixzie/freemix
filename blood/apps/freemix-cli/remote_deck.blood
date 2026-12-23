@@ -14,6 +14,8 @@ pub struct RemoteReplayStatus {
     pub feed: str
     pub sources: Vec<freemix.protocol.WireInputId>
     pub retention_seconds: u32
+    pub transition: freemix.protocol.ReplayTransition
+    pub auto_return: Option<u32>
     pub live_frame: Option<u64>
     pub mark_in: Option<u64>
     pub mark_out: Option<u64>
@@ -98,8 +100,8 @@ priv fn deck_export_name(path: str) -> str {
     "withheld"
 }
 
-/// Asks for one status, `.None` if none came by `until`. The daemon keeps only its
-/// latest status per session, so its regular report may take the place of the answer.
+/// Asks for one status, `.None` if no answer came by `until`. Edits build on the
+/// answer, so the regular reports, which may be older than this session, never replace it.
 priv fn deck_ask(fd: std.os.Fd, mut w: RemoteWire, reels: bool, until: u64) -> Option<freemix.protocol.ServerMessage>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let id = remote_id()?
@@ -110,9 +112,9 @@ priv fn deck_ask(fd: std.os.Fd, mut w: RemoteWire, reels: bool, until: u64) -> O
     remote_write(fd, w, line)?
     while remote_next(fd, mut w, until)? is .Some(frame) {
         match frame {
-            .Server(.ReplayStatus(s)) if !reels && (s.request_id is .None || s.request_id == .Some(id.clone())) =>
+            .Server(.ReplayStatus(s)) if !reels && s.request_id == .Some(id.clone()) =>
                 return .Some(.ReplayStatus(s.clone())),
-            .Server(.ReelStatus(s)) if reels && (s.request_id is .None || s.request_id == .Some(id.clone())) =>
+            .Server(.ReelStatus(s)) if reels && s.request_id == .Some(id.clone()) =>
                 return .Some(.ReelStatus(s.clone())),
             .Server(.Error(e)) if e.request_id == .Some(id.clone()) =>
                 fail CliFailure.domain("the daemon has no replay status (${remote_text(w, e.error.code)}); is replay running?"),
@@ -144,29 +146,41 @@ priv fn deck_export_row(w: RemoteWire, x: freemix.protocol.ReelExportStatus) -> 
     }
 }
 
+/// Leaves out the store's label and directory.
+priv fn deck_replay_view(snapshot: freemix.protocol.SnapshotMessage, s: freemix.protocol.ReplayStatusMessage) -> RemoteReplayStatus {
+    RemoteReplayStatus {
+        show: snapshot.show_name.clone(), revision: snapshot.revision, feed: s.feed.token(),
+        sources: s.settings.sources.clone(), retention_seconds: s.settings.retention_seconds,
+        transition: s.settings.transition, auto_return: s.settings.auto_return,
+        live_frame: s.live_frame, mark_in: s.mark_in, mark_out: s.mark_out, recorded: s.recorded.clone(),
+        events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage,
+    }
+}
+
+/// Leaves out music files, and any path in an error or export.
+priv fn deck_reel_view(w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, s: freemix.protocol.ReelStatusMessage) -> RemoteReelStatus {
+    let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [] }
+    for r in s.reels {
+        status.reels.push(RemoteReelRow {
+            reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
+            total_frames: r.total_frames, error: deck_detail(w, r.error),
+        })
+    }
+    for x in s.exports { status.exports.push(deck_export_row(w, x)) }
+    status
+}
+
 /// Runs `replay status` or `reel status`.
 priv fn deck_status(
     fd: std.os.Fd, mut w: RemoteWire, snapshot: freemix.protocol.SnapshotMessage, reels: bool, json: bool, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     match deck_ask(fd, mut w, reels, until)? {
         .Some(.ReplayStatus(s)) => {
-            let status = RemoteReplayStatus {
-                show: snapshot.show_name.clone(), revision: snapshot.revision, feed: s.feed.token(),
-                sources: s.settings.sources.clone(), retention_seconds: s.settings.retention_seconds,
-                live_frame: s.live_frame, mark_in: s.mark_in, mark_out: s.mark_out, recorded: s.recorded.clone(),
-                events: s.events.clone(), lists: s.lists.clone(), players: s.players.clone(), storage: s.storage,
-            }
+            let status = deck_replay_view(snapshot, s)
             if json { "${std.json.encode(status)}\n" } else { deck_replay_text(status, snapshot.inputs) }
         }
         .Some(.ReelStatus(s)) => {
-            let status = RemoteReelStatus { show: snapshot.show_name.clone(), revision: snapshot.revision, reels: [], exports: [] }
-            for r in s.reels {
-                status.reels.push(RemoteReelRow {
-                    reel: r.id, name: r.spec.name.clone(), clips: r.spec.clips.clone(), music: r.spec.music is .Some(_),
-                    total_frames: r.total_frames, error: deck_detail(w, r.error),
-                })
-            }
-            for x in s.exports { status.exports.push(deck_export_row(w, x)) }
+            let status = deck_reel_view(w, snapshot, s)
             if json { "${std.json.encode(status)}\n" } else { deck_reel_text(status) }
         }
         _ => fail CliFailure.domain("the daemon did not report its replay status in time"),
@@ -190,17 +204,17 @@ priv fn deck_input_name(inputs: Vec<freemix.protocol.InputStatus>, id: freemix.p
     "?"
 }
 
-pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.InputStatus>) -> str {
-    let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} feed=${s.feed} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)} retention_seconds=${s.retention_seconds}\n"
-    if s.storage is .Some(disk) {
-        out.push("storage level=${disk.level.token()} free_bytes=${disk.free_bytes} remaining_seconds=${deck_number(disk.remaining_seconds)}")
-        if disk.smart is .Some(smart) { out.push(" drive=${smart.health.token()}") }
-        out.push("\n")
-    }
-    for r in s.recorded {
-        out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}\n")
-    }
-    for p in s.players {
+priv fn deck_storage_text(storage: Option<freemix.protocol.ReplayStorageStatus>) -> str {
+    let .Some(disk) = storage else { return "" }
+    let out: str = "storage level=${disk.level.token()} free_bytes=${disk.free_bytes} remaining_seconds=${deck_number(disk.remaining_seconds)}"
+    if disk.smart is .Some(smart) { out.push(" drive=${smart.health.token()}") }
+    out.push("\n")
+    out
+}
+
+priv fn deck_players_text(players: Vec<freemix.protocol.ReplayPlayerStatus>, inputs: Vec<freemix.protocol.InputStatus>) -> str {
+    let out: str = ""
+    for p in players {
         let state: str = if p.live { "live" } else if p.playing { "playing" } else { "paused" }
         let event: Option<u64> = .None
         if p.event is .Some(id) { event = .Some(id.to_u64()) }
@@ -217,6 +231,27 @@ pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.Inpu
         }
         out.push("\n")
     }
+    out
+}
+
+/// One `watch` report: what moves, without the event library.
+priv fn deck_replay_brief(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.InputStatus>) -> str {
+    let out: str = "replay sources=${deck_ids(s.sources)} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)} events=${s.events.len()}\n"
+    out.push(deck_storage_text(s.storage))
+    out.push(deck_players_text(s.players, inputs))
+    out
+}
+
+pub fn deck_replay_text(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.InputStatus>) -> str {
+    let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} feed=${s.feed} live_frame=${deck_number(s.live_frame)} mark_in=${deck_number(s.mark_in)} mark_out=${deck_number(s.mark_out)}\n"
+    let entry: str = match s.transition.kind { .Cut => "cut", .Fade => "fade:${s.transition.duration_frames}" }
+    let back: str = match s.auto_return { .Some(n) => "${n}", .None => "off" }
+    out.push("settings sources=${deck_ids(s.sources)} retention_seconds=${s.retention_seconds} transition=${entry} auto_return=${back}\n")
+    out.push(deck_storage_text(s.storage))
+    for r in s.recorded {
+        out.push("source input=${r.input.value} name=\"${deck_input_name(inputs, r.input)}\" bytes=${r.bytes} first_frame=${deck_number(r.first_frame)} last_frame=${deck_number(r.last_frame)}\n")
+    }
+    out.push(deck_players_text(s.players, inputs))
     for e in s.events {
         out.push("event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}\n")
     }
@@ -238,6 +273,22 @@ priv fn deck_clip_text(c: freemix.protocol.ReelClip) -> str {
     out
 }
 
+priv fn deck_exports_text(exports: Vec<RemoteExportRow>) -> str {
+    let out: str = ""
+    for x in exports {
+        out.push("export job=${x.job} reel=${x.reel} state=${x.state} frames=${x.completed_frames}/${deck_number(x.total_frames)} file=\"${x.destination}\"")
+        if x.bytes is .Some(n) { out.push(" bytes=${n}") }
+        if x.failure is .Some(f) { out.push(" failure=\"${f}\"") }
+        out.push("\n")
+    }
+    out
+}
+
+/// One `watch` report: the exports, without the clips.
+priv fn deck_reel_brief(s: RemoteReelStatus) -> str {
+    "reels count=${s.reels.len()} exports=${s.exports.len()}\n${deck_exports_text(s.exports)}"
+}
+
 /// Clips are printed the way `reel create` takes them.
 pub fn deck_reel_text(s: RemoteReelStatus) -> str {
     let out: str = "show=\"${remote_clean(s.show)}\" revision=${s.revision} reels=${s.reels.len()} exports=${s.exports.len()}\n"
@@ -249,12 +300,7 @@ pub fn deck_reel_text(s: RemoteReelStatus) -> str {
         if r.error is .Some(e) { out.push(" error=\"${e}\"") }
         out.push("\n")
     }
-    for x in s.exports {
-        out.push("export job=${x.job} reel=${x.reel} state=${x.state} frames=${x.completed_frames}/${deck_number(x.total_frames)} file=\"${x.destination}\"")
-        if x.bytes is .Some(n) { out.push(" bytes=${n}") }
-        if x.failure is .Some(f) { out.push(" failure=\"${f}\"") }
-        out.push("\n")
-    }
+    out.push(deck_exports_text(s.exports))
     out
 }
 
@@ -327,6 +373,18 @@ priv fn deck_reel_operation(
     }
 }
 
+/// The current settings with `edit` applied. The daemon never tells its storage
+/// directory, and keeps it when a change leaves it out.
+priv fn deck_settings(old: freemix.protocol.ReplaySettings, edit: RemoteReplayEdit) -> freemix.protocol.ReplaySettings {
+    freemix.protocol.ReplaySettings {
+        sources: edit.sources.clone() ?? old.sources.clone(),
+        retention_seconds: edit.retention_seconds ?? old.retention_seconds,
+        storage_root: .None,
+        auto_return: if edit.no_auto_return { .None } else if edit.auto_return is .Some(n) { .Some(n) } else { old.auto_return },
+        transition: edit.transition ?? old.transition,
+    }
+}
+
 /// Follows an accepted export, or its cancellation, until the job ends.
 priv fn deck_follow(fd: std.os.Fd, mut w: RemoteWire, job: u64, cancel: bool, applied: str, seconds: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
@@ -376,6 +434,17 @@ priv fn deck_change(
     let expected = call.expect_revision
     let cancel = false
     let payload: freemix.protocol.CommandPayload = match call.action {
+        .ReplaySet { edit } => {
+            deck_known(snapshot, edit.sources.clone() ?? [])?
+            let .Some(.ReplayStatus(status)) = deck_ask(fd, mut w, false, until)? else {
+                fail CliFailure.domain("the daemon did not report its replay settings in time; nothing was changed")
+            }
+            let operation: freemix.protocol.ReplayOperation = .Configure { settings: deck_settings(status.settings, edit) }
+            receipt.command = operation.token()
+            // The settings were read after the snapshot, so any change since then is refused.
+            expected = .Some(snapshot.revision)
+            .Replay { operation }
+        }
         .Replay { op } => {
             deck_known(snapshot, deck_replay_inputs(op))?
             receipt.command = op.token()

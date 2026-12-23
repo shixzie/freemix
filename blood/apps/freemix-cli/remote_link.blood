@@ -145,6 +145,20 @@ priv fn remote_id() -> str needs { std.sys.Random } fails { CliFailure } {
     out.to_str() ?? "cli"
 }
 
+/// Whether a refusal leaves open that the command took effect. The replay worker
+/// owns its own store, and the daemon answers this way when it lost the worker's
+/// result. The daemon also refuses finally when replay is off, which changed nothing.
+priv fn remote_outcome_unknown(payload: freemix.protocol.CommandPayload, code: str, retryable: bool, message: str) -> bool {
+    if retryable || code != "unavailable" { return false }
+    let worker = match payload {
+        // These two are project changes and never reach the worker.
+        .Replay { operation: .Configure { .. } | .Return { .. } } => false,
+        .Replay { .. } | .Reel { .. } => true,
+        _ => false,
+    }
+    worker && message != "replay is not enabled"
+}
+
 /// Submits one command and returns the revision that applied it.
 priv fn remote_submit(
     fd: std.os.Fd, mut w: RemoteWire, payload: freemix.protocol.CommandPayload,
@@ -163,7 +177,10 @@ priv fn remote_submit(
                 w.sent = false
                 return revision
             }
-            .CommandResult(.Rejected { id: got, code, message, current_revision, reason, .. }) if got == id => {
+            .CommandResult(.Rejected { id: got, code, message, current_revision, retryable, reason, .. }) if got == id => {
+                if remote_outcome_unknown(payload, code, retryable, message) {
+                    fail remote_fault(w, "the daemon lost track of the command (${remote_text(w, message)})")
+                }
                 w.sent = false
                 if reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) || code == "revision_conflict" {
                     fail CliFailure.domain("the show changed first (now revision ${current_revision}); nothing was applied, check status and retry")

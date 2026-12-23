@@ -32,6 +32,7 @@ test "remote args: endpoints, commands and options" {
         enabled: .Some(true), source: .Some(.Output(freemix.protocol.WireOutputId { value: 2 })),
         max_viewers: .Some(3), clear_pin: true,
     } }
+    assert remote_parsed("127.0.0.1:9 live-lan set --off --wait")?.wait
     for bad in ["192.168.1.2:9 status", "example.com:9 status", "127.0.0.1 status", "127.0.0.1:9", "127.0.0.1:9 nope",
         "127.0.0.1:9 live-lan set", "127.0.0.1:9 live-lan set --on --off", "127.0.0.1:9 live-lan set --pin-env --clear-pin",
         "127.0.0.1:9 live-lan set --max-viewers 33", "127.0.0.1:9 live-lan set --source output:0",
@@ -102,11 +103,25 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
         scope {
             let server = fork {
                 let due: u64 = 0
+                let lan_was = false
                 while !stop.load(.Acquire) {
                     let now = std.sys.Clock.now() / 1_000_000
                     let _ = freemix.session_io.SessionIo.poll_once(now)
                     if now >= due {
                         due = now + 100
+                        // Like the daemon: nothing more after the report that it is off.
+                        // One viewer stands for a daemon without a LiveLAN listener.
+                        let (lan, few) = match (try freemix.ingress.Authority.snapshot()) {
+                            .Ok(s) => (s.live_lan.enabled, s.live_lan.max_viewers == 1),
+                            .Err(_) => (false, false),
+                        }
+                        if lan || lan_was {
+                            freemix.session_io.SessionIo.publish_status(.LiveLanStatus(freemix.protocol.LiveLanStatus {
+                                state: if !lan { .Off } else if few { .Unavailable } else { .Live },
+                                url: if lan && !few { "http://localhost:7401/" } else { "" }, viewers: 0, egress_kbps: 0,
+                            }), now)
+                        }
+                        lan_was = lan
                         let on = match (try freemix.ingress.Authority.snapshot()) {
                             .Ok(s) => s.recordings.len() > 0 && s.recordings[0].desired_active,
                             .Err(_) => false,
@@ -161,6 +176,16 @@ test "remote control over the real socket: roles, PIN, history, outputs and watc
             assert slow.exit_code == 3 && slow.stderr.contains("applied at revision")
             assert remote_as(OPERATOR, port, "record stop --wait")?.exit_code == 0
             assert remote_as(OPERATOR, port, "stream start 99")?.stderr.contains("no stream target 99")
+
+            // Starting, changing while live, stopping, and an edit while off.
+            for line in ["--on --max-viewers 7", "--max-viewers 8", "--off", "--clear-pin"] {
+                let lan = remote_as(EDITOR, port, "live-lan set ${line} --wait")?
+                assert lan.exit_code == 0 && lan.stdout.contains(" confirmed")
+            }
+            let hurried = remote_as(EDITOR, port, "live-lan set --clear-pin --wait --timeout-ms 300")?
+            assert hurried.exit_code == 3 && hurried.stderr.contains("did not confirm")
+            let missing = remote_as(EDITOR, port, "live-lan set --on --max-viewers 1 --wait")?
+            assert missing.exit_code == 3 && missing.stderr.contains("output failed: unavailable")
 
             assert remote_as(VIEWER, port, "watch --seconds 1 --json")?.exit_code == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"kind\":\"recorders\"")
