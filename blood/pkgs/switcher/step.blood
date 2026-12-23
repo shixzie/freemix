@@ -345,7 +345,22 @@ fn candidate_output_reaches(
     false
 }
 
-fn validate_logical_outputs(state: SwitcherState, slots: Vec<Option<LogicalOutputConfig>>) -> Result<(), Refusal> {
+priv fn validate_output_channels(state: SwitcherState, policy: OverlayPolicy) -> Result<(), Refusal> {
+    if policy is .Channels(channels) {
+        let seen = 0u64
+        for channel in channels {
+            let bit = 1u64 << require_channel_index(state, channel)?
+            if (seen & bit) != 0 { return .Err(.InvalidChannel { channel }) }
+            seen = seen | bit
+        }
+    }
+    .Ok(())
+}
+
+/// Check the complete routing graph at once on restore: a grid in slot 1
+/// may legally refer to slot 4. Edits use exactly the same validator.
+pub fn validate_logical_outputs(state: SwitcherState, slots: Vec<Option<LogicalOutputConfig>>) -> Result<(), Refusal> {
+    if slots.len() != LOGICAL_OUTPUT_COUNT { return .Err(.InvalidOutputSlot { slot: 0 }) }
     for i in 0..slots.len() {
         let slot = (i + 1).to_u8()
         match slots[i].clone() {
@@ -364,6 +379,7 @@ fn validate_logical_outputs(state: SwitcherState, slots: Vec<Option<LogicalOutpu
                         .None => {},
                     }
                 }
+                validate_output_channels(state, config.overlays)?
                 let cfg = config.clone()
                 match cfg.source {
                     .Program | .Preview => {},
@@ -1041,6 +1057,7 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
         }
         .SetLogicalOutputOverlays { slot, overlays } => {
             let index = require_output_slot(slot)?
+            validate_output_channels(state, overlays)?
             let config = match state.logical_outputs[index].clone() {
                 .Some(c) => c,
                 .None => return .Err(Refusal.OutputDisabled { slot }),

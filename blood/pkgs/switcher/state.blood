@@ -474,7 +474,7 @@ pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Opt
     .None
 }
 
-fn config_source_uses_input(source: OutputSource, input: freemix.types.InputId) -> bool {
+pub fn config_source_uses_input(source: OutputSource, input: freemix.types.InputId) -> bool {
     let src = source.clone()
     match src {
         .Input(id) => id == input,

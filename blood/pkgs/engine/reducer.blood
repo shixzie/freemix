@@ -143,6 +143,7 @@ pub fn apply_switcher(
     command: freemix.switcher.SwitcherCommand,
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
+    check_output_edit(show, command)?
     let outcome = freemix.switcher.step(show.switcher.clone(), command)
     match outcome.result {
         .Applied { events: emitted } => {

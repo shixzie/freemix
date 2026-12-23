@@ -100,6 +100,30 @@ test "project round-trip preserves generator alpha, audio, rate and source requi
     assert next.inputs[1] == saved.inputs[1]
 }
 
+test "logical outputs round trip forward cell references, sparse slots, overlay subsets and bus IDs" {
+    let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
+    p.scenes = [freemix.model.Scene {}]
+    let first = freemix.types.OutputId { value: 99 }
+    p.outputs = [freemix.model.Output { id: first, name: "Rehearsal" }, freemix.model.Output {}]
+    p.logical_outputs = [
+        freemix.model.LogicalOutputConfig {
+            slot: freemix.model.LogicalOutputSlot(1), output: first,
+            source: .MultiView { cells: [.Output { slot: freemix.model.LogicalOutputSlot(4) },
+                .Mix { number: freemix.model.MixBankIndex(1) }, .Input { input: p.inputs[3].id }, .Preview, .Program] },
+            audio: .Bus { bus: p.audio_buses[0].id }, overlays: .Channels { channels: [8, 3] },
+        },
+        freemix.model.LogicalOutputConfig {
+            slot: freemix.model.LogicalOutputSlot(4), source: .Input { input: p.inputs[1].id },
+            audio: .FollowVideo, overlays: .Routed,
+        },
+    ]
+    let show = freemix.engine.from_project(p)?
+    assert show.switcher.logical_output(2).is_none()
+    assert project_from_show(p, pt_step(show, .Cut)).logical_outputs == p.logical_outputs
+    p.logical_outputs[1].source = .Mix { number: freemix.model.MixBankIndex(3) }
+    assert (try freemix.engine.from_project(p)).is_err()
+}
+
 test "stream requests survive checkpoints independently of credentials, startup policy and publisher grants" {
     let p = project_from_show(freemix.model.Project {}, freemix.engine.ShowState.demo())
     p.scenes = [freemix.model.Scene {}]

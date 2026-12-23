@@ -1,0 +1,94 @@
+namespace freemix.engine
+
+/// A project stores a sparse list with refined slot and mix numbers. The
+/// switcher keeps four positions so that dependencies survive a slot clear.
+priv fn loaded_cell(cell: freemix.model.LogicalMultiViewCell) -> freemix.switcher.MultiViewCell {
+    match cell {
+        .Program => .Program,
+        .Preview => .Preview,
+        .Input { input } => .Input(input),
+        .Mix { number } => .Mix(number.to_u8()),
+        .Output { slot } => .Output(slot.to_u8()),
+    }
+}
+
+priv fn loaded_logical_output(route: freemix.model.LogicalOutputConfig) -> freemix.switcher.LogicalOutputConfig {
+    freemix.switcher.LogicalOutputConfig {
+        output: route.output,
+        source: match route.source {
+            .Program => .Program,
+            .Preview => .Preview,
+            .Input { input } => .Input(input),
+            .Mix { number } => .Mix(number.to_u8()),
+            .MultiView { cells } => .MultiView(cells.map { cell => loaded_cell(cell) }),
+        },
+        overlays: match route.overlays {
+            .All => .All, .Clean => .Clean, .Routed => .Routed,
+            .Channels { channels } => .Channels(channels.map { ch => ch.to_u8() }),
+        },
+        audio: match route.audio {
+            .Master => .Master, .FollowVideo => .FollowVideo, .Bus { bus } => .Bus(bus),
+        },
+    }
+}
+
+priv fn saved_cell(cell: freemix.switcher.MultiViewCell) -> Option<freemix.model.LogicalMultiViewCell> {
+    match cell {
+        .Program => .Some(.Program),
+        .Preview => .Some(.Preview),
+        .Input(input) => .Some(.Input { input }),
+        .Mix(n) => .Some(.Mix { number: freemix.model.check_mix_bank_index(n.to_u64())? }),
+        .Output(n) => .Some(.Output { slot: freemix.model.check_logical_output_slot(n.to_u64())? }),
+    }
+}
+
+/// Only validated switcher state can be projected. Never publish a partial
+/// grid or silently turn a bad destination into a different signal.
+pub fn saved_logical_outputs(show: ShowState) -> Option<Vec<freemix.model.LogicalOutputConfig>> {
+    let rows: Vec<freemix.model.LogicalOutputConfig> = []
+    for i in 0..show.switcher.logical_outputs.len() {
+        let .Some(route) = show.switcher.logical_outputs[i] else { continue }
+        let source: freemix.model.LogicalOutputSource = match route.source {
+            .Program => .Program,
+            .Preview => .Preview,
+            .Input(input) => .Input { input },
+            .Mix(n) => .Mix { number: freemix.model.check_mix_bank_index(n.to_u64())? },
+            .MultiView(grid) => {
+                let cells: Vec<freemix.model.LogicalMultiViewCell> = []
+                for cell in grid { cells.push(saved_cell(cell)?) }
+                .MultiView { cells }
+            },
+        }
+        rows.push(freemix.model.LogicalOutputConfig {
+            slot: freemix.model.check_logical_output_slot(i + 1)?, output: route.output, source,
+            overlays: match route.overlays {
+                .All => .All, .Clean => .Clean, .Routed => .Routed,
+                .Channels(channels) => .Channels { channels: channels.map { ch => ch.to_u64() } },
+            },
+            audio: match route.audio {
+                .Master => .Master, .FollowVideo => .FollowVideo, .Bus(bus) => .Bus { bus },
+            },
+        })
+    }
+    .Some(move rows)
+}
+
+/// The switcher owns input/mix membership and the dependency graph. Project
+/// output IDs and audio buses belong to the show.
+priv fn check_output_edit(show: ShowState, command: freemix.switcher.SwitcherCommand)
+    -> Result<(), freemix.command.Rejection> {
+    let audio = match command {
+        .ConfigureLogicalOutput { config, .. } => {
+            if !show.output_ids.contains(config.output) {
+                return .Err(reject_invalid("output", "unknown_output", "choose an existing project output"))
+            }
+            config.audio
+        },
+        .SetLogicalOutputAudio { audio, .. } => audio,
+        _ => return .Ok(()),
+    }
+    if audio is .Bus(bus) && show.bus_index(bus).is_none() {
+        return .Err(reject_invalid("audio", "unknown_bus", "choose an existing audio bus"))
+    }
+    .Ok(())
+}
