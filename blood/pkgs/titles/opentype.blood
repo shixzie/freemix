@@ -1,0 +1,213 @@
+namespace freemix.titles
+
+// What GSUB, GPOS, and GDEF offer beyond the pair and mark tables `TitleFont`
+// keeps. Nothing here is trusted: reads past the file give zero, lists are
+// capped, and rules that point outside their table are skipped and reported.
+
+/// Four letters as an OpenType tag.
+fn layout_tag(name: str) -> u64 {
+    let out: u64 = 0
+    for c: u32 in name.chars() { out = out * 256 + c.to_u64() }
+    out
+}
+
+/// One cursive attachment subtable.
+@derive(Copy)
+struct CursiveSubtable {
+    at: u64
+    /// The last glyph of a joined run stays on the baseline, not the first.
+    from_last: bool
+}
+
+/// Where one face keeps its layout rules. Offsets are 0 when absent.
+struct LayoutFace {
+    gsub: u64
+    gsub_end: u64
+    glyph_count: u64
+    /// GDEF glyph classes, mark attachment classes, and mark sets.
+    classes: u64
+    attach: u64
+    sets: u64
+    mark_ligature: Vec<LayoutSubtable>
+    /// Mark placement from the above-base and below-base features of Indic.
+    script_marks: Vec<LayoutSubtable>
+    cursive: Vec<CursiveSubtable>
+}
+
+/// One GSUB lookup chosen by a feature.
+@derive(Copy)
+struct PlanLookup {
+    index: u64
+    at: u64
+    kind: u64
+    flag: u64
+    /// Index of the only marks it sees, when the flag asks for a set.
+    filter: u64
+    count: u64
+    /// Runs from the end of the text, one glyph for one.
+    reverse: bool
+    /// Applies to glyphs that share a bit with it.
+    mask: u64
+    /// Matches only inside one syllable, and not across a zero-width joiner.
+    local: bool
+}
+
+const MAX_LAYOUT_SCRIPTS: u64 = 256
+const MAX_STAGE_LOOKUPS: u64 = 256
+/// Lookups that the features of one script may name in all, repeats included.
+const MAX_PLAN_REFERENCES: u64 = 2_048
+
+/// Counts down the lookup references one script may still follow.
+struct PlanBudget { left: u64 }
+
+/// Subtables a mark or a pair may have to be looked up in.
+fn LayoutFace.tables(face: LayoutFace) -> u64 {
+    face.mark_ligature.len() + face.script_marks.len() + face.cursive.len()
+}
+
+const CLASS_BASE: u64 = 1
+const CLASS_LIGATURE: u64 = 2
+const CLASS_MARK: u64 = 3
+
+/// Finds the rules of the face whose table directory is at `start`.
+fn LayoutFace.read(data: [u8], start: u64, glyph_count: u64) -> LayoutFace {
+    let out = LayoutFace {
+        gsub: 0, gsub_end: 0, glyph_count, classes: 0, attach: 0, sets: 0,
+        mark_ligature: gpos_subtables(data, start, layout_tag("mark"), 5),
+        script_marks: gpos_subtables(data, start, layout_tag("abvm"), 4),
+        cursive: [],
+    }
+    for found in gpos_subtables(data, start, layout_tag("blwm"), 4) { out.script_marks.push(found) }
+    for found in gpos_subtables(data, start, layout_tag("abvm"), 5) { out.mark_ligature.push(found) }
+    for found in gpos_subtables(data, start, layout_tag("blwm"), 5) { out.mark_ligature.push(found) }
+    if font_table(data, start, layout_tag("GPOS")) is .Some(gpos) {
+        let lookups = gpos.0 + be16(data, gpos.0 + 8)
+        for found in gpos_subtables(data, start, layout_tag("curs"), 3) {
+            let lookup = lookups + be16(data, lookups + 2 + found.lookup * 2)
+            out.cursive.push(CursiveSubtable { at: found.at, from_last: be16(data, lookup + 2) % 2 == 1 })
+        }
+    }
+    if font_table(data, start, layout_tag("GSUB")) is .Some(gsub) {
+        if gsub.1 >= 10 && be16(data, gsub.0) == 1 {
+            out.gsub = gsub.0
+            out.gsub_end = gsub.0 + gsub.1
+        }
+    }
+    if font_table(data, start, layout_tag("GDEF")) is .Some(gdef) {
+        let at = gdef.0
+        if gdef.1 >= 12 && be16(data, at) == 1 {
+            let classes = be16(data, at + 4)
+            let attach = be16(data, at + 10)
+            let sets = if be16(data, at + 2) >= 2 && gdef.1 >= 14 { be16(data, at + 12) } else { 0 }
+            if classes != 0 && classes < gdef.1 { out.classes = at + classes }
+            if attach != 0 && attach < gdef.1 { out.attach = at + attach }
+            if sets != 0 && sets < gdef.1 { out.sets = at + sets }
+        }
+    }
+    out
+}
+
+/// GDEF class of a glyph. A face without classes goes by the character.
+fn LayoutFace.class_of(face: LayoutFace, data: [u8], glyph: u64, mark: bool) -> u64 {
+    if face.classes != 0 { return glyph_class(data, face.classes, glyph) }
+    if mark { CLASS_MARK } else { CLASS_BASE }
+}
+
+/// Whether a lookup looks straight past a glyph.
+fn LayoutFace.skips(face: LayoutFace, data: [u8], glyph: u64, class: u64, lookup: PlanLookup) -> bool {
+    if class == CLASS_BASE { return (lookup.flag & 2) != 0 }
+    if class == CLASS_LIGATURE { return (lookup.flag & 4) != 0 }
+    if class != CLASS_MARK { return false }
+    if (lookup.flag & 8) != 0 { return true }
+    if (lookup.flag & 16) != 0 {
+        if face.sets == 0 || lookup.filter >= be16(data, face.sets + 2) { return true }
+        let set = face.sets + be32(data, face.sets + 4 + lookup.filter * 4)
+        return coverage_index(data, set, glyph) is .None
+    }
+    let wanted = lookup.flag / 256
+    wanted != 0 && (face.attach == 0 || glyph_class(data, face.attach, glyph) != wanted)
+}
+
+/// Default language system of the first of `tags` that the face lists, and that
+/// tag's position. Offset 0 means none.
+fn LayoutFace.language(face: LayoutFace, data: [u8], tags: [u64]) -> (u64, u64) {
+    let offset = be16(data, face.gsub + 4)
+    if face.gsub == 0 || offset == 0 { return (0u64, 0u64) }
+    let scripts = face.gsub + offset
+    for k in 0..tags.len() {
+        for i in 0..std.num.min(be16(data, scripts), MAX_LAYOUT_SCRIPTS) {
+            let record = scripts + 2 + i * 6
+            if be32(data, record) != tags[k] { continue }
+            let script = scripts + be16(data, record + 4)
+            let standard = be16(data, script)
+            if standard != 0 && script + standard + 6 <= face.gsub_end { return (script + standard, k) }
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Lookup `index` of GSUB, or `None` when the list does not hold it.
+fn LayoutFace.lookup(face: LayoutFace, data: [u8], index: u64) -> Option<PlanLookup> {
+    let list = face.gsub + be16(data, face.gsub + 8)
+    if face.gsub == 0 || index >= be16(data, list) { return .None }
+    let at = list + be16(data, list + 2 + index * 2)
+    let count = be16(data, at + 4)
+    if at == list || at + 6 + count * 2 > face.gsub_end { return .None }
+    let flag = be16(data, at + 2)
+    let kind = be16(data, at)
+    let actual = kind
+    if kind == 7 && count > 0 { actual = be16(data, at + be16(data, at + 6) + 2) }
+    .Some(PlanLookup {
+        index, at, kind, flag, filter: if (flag & 16) != 0 { be16(data, at + 6 + count * 2) } else { 0 },
+        count: std.num.min(count, MAX_LAYOUT_SUBTABLES), reverse: actual == 8, mask: 0, local: false,
+    })
+}
+
+/// Adds feature number `index` to a stage. False when it names a bad lookup.
+fn LayoutFace.add_feature(
+    face: LayoutFace, data: [u8], index: u64, mask: u64, local: bool, mut stage: Vec<PlanLookup>,
+    mut budget: PlanBudget,
+) -> bool {
+    let features = face.gsub + be16(data, face.gsub + 6)
+    if index >= be16(data, features) { return false }
+    let feature = features + be16(data, features + 2 + index * 6 + 4)
+    let sound = true
+    for i in 0..std.num.min(be16(data, feature + 2), MAX_FEATURE_LOOKUPS) {
+        if budget.left == 0 { return false }
+        budget.left -= 1
+        let number = be16(data, feature + 4 + i * 2)
+        let known = false
+        for k in 0..stage.len() {
+            if stage[k].index != number { continue }
+            let old = stage[k]
+            stage[k] = PlanLookup { mask: old.mask | mask, local: old.local && local, ..old }
+            known = true
+        }
+        if known { continue }
+        let .Some(found) = face.lookup(data, number) else {
+            sound = false
+            continue
+        }
+        if stage.len() < MAX_STAGE_LOOKUPS { stage.push(PlanLookup { mask, local, ..found }) } else { sound = false }
+    }
+    sound
+}
+
+/// Adds every feature called `tag` that a language system lists.
+fn LayoutFace.add_tag(
+    face: LayoutFace, data: [u8], language: u64, tag: u64, mask: u64, local: bool, mut stage: Vec<PlanLookup>,
+    mut budget: PlanBudget,
+) -> bool {
+    let features = face.gsub + be16(data, face.gsub + 6)
+    let sound = true
+    for i in 0..std.num.min(be16(data, language + 4), MAX_LAYOUT_FEATURES) {
+        let index = be16(data, language + 6 + i * 2)
+        if index >= be16(data, features) {
+            sound = false
+            continue
+        }
+        if be32(data, features + 2 + index * 6) != tag { continue }
+        if !face.add_feature(data, index, mask, local, mut stage, mut budget) { sound = false }
+    }
+    sound
+}

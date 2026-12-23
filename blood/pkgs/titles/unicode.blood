@@ -75,15 +75,18 @@ fn normalize_cluster(base: u32, marks: [u32]) -> (u32, Vec<u32>) {
     let ordered: Vec<u32> = []
     for i in 0..peeled.len() { ordered.push(peeled[peeled.len() - 1 - i]) }
     for mark in marks { ordered.push(mark) }
-    for i in 1..std.num.max(ordered.len(), 1) {
-        let mark = ordered[i]
-        let class = order_class(mark)
-        let at = i
-        while at > 0 && class != 0 && order_class(ordered[at - 1]) > class {
-            ordered[at] = ordered[at - 1]
-            at -= 1
+    if ordered.len() > 1 {
+        // Marks sort by class between the ones that never move, and equal
+        // classes keep their order. The key makes long runs cheap to sort.
+        let ranked: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(ordered.len())
+        let section: u64 = 0
+        for i in 0..ordered.len() {
+            let class = order_class(ordered[i])
+            if class == 0 { section += 1 }
+            ranked.push(((section * 256 + class.to_u64()) * 65_536 + i, ordered[i]))
         }
-        ordered[at] = mark
+        ranked.sort_by_key { r => r.0 }
+        for i in 0..ranked.len() { ordered[i] = ranked[i].1 }
     }
     let rest: Vec<u32> = []
     let last: u32 = 0

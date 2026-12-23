@@ -1,0 +1,217 @@
+namespace freemix.titles
+
+// Uses the in-memory faces of `layout_tests` and the rules of `shape_tests`.
+
+priv fn drawn_warnings(assets: TitleAssets, text: str) -> Vec<TextShapeIssue> fails { InstantiateError, RenderError } {
+    let out: Vec<TextShapeIssue> = []
+    for w in draw(assets, text)?.shape_warnings {
+        assert w.element == ElementId.new(1)
+        out.push(w.issue)
+    }
+    out
+}
+
+/// Every glyph 1 becomes sixty-four.
+priv fn growing_rule() -> Vec<u8> {
+    let many = words([1, 138, 1, 8, 64])
+    for _ in 0..64 { put16(mut many, 1) }
+    for word in [1u64, 1, 1] { put16(mut many, word) }
+    many
+}
+
+priv fn repeated(part: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count { out.push_str(part) }
+    out.to_str() catch { _ => "" }
+}
+
+test "shape warnings: a frame names the element and what may read wrongly" {
+    let bare = rule_face([0x915u32, 0x93F, 0x94D], 0, [])?
+    let frame = draw(bare, "\u{915}\u{93f}")?
+    // Nothing is missing, so the established diagnostics stay empty.
+    assert frame.diagnostics.is_empty()
+    let expected = TitleShapeWarning { element: ElementId.new(1), issue: .UnshapedScript { scalar: 0x915 } }
+    assert frame.shape_warnings == [expected].to_vec()
+    assert std.json.decode<TitleShapeWarning>(std.json.encode(expected))? == expected
+    let wild = rule_face([97u32, 98], 0, [rules_of("latn", [("liga", 1u64, 0u64, swap_rule([(1, 999)]))])].to_vec())?
+    assert drawn_warnings(wild, "ab")? == [TextShapeIssue.DamagedRules].to_vec() && drawn_warnings(wild, "b")?.is_empty()
+    let growing = rule_face([97u32], 0, [rules_of("latn", [("ccmp", 2u64, 0u64, growing_rule())])].to_vec())?
+    assert drawn_warnings(growing, repeated("a", 200))? == [TextShapeIssue.TooComplex].to_vec()
+    assert drawn_warnings(growing, "a")?.is_empty() && render_scene_with(
+        image_scene(Bounds.new(0, 0, 8, 8), .Stretch, TitleAnimation.empty())?, growing, RenderOptions.hold(0),
+    )?.shape_warnings.is_empty()
+    // A frame built without warnings, as older callers build it, has none.
+    assert TitleFrame { video: frame.video.clone(), diagnostics: [] }.shape_warnings.is_empty()
+}
+
+test "shape warnings: turned text and styled runs report, and an unused ellipsis does not" {
+    let bare = rule_face([97u32, 0x915, 0x93F], 0, [])?
+    let field = FieldDefinition.new(FieldId.new(1), "Text", FieldValue.Text("\u{915}"))
+    let style = TextStyle.new("Test", 20, COLOR_WHITE)
+    let element = Element.new_text(ElementId.new(1), "Text", Bounds.new(0, 0, 64, 32), FieldId.new(1), style)
+    let turned = asset_scene(64, 32, [field].to_vec(), element, rotation(90_000))?
+    assert render_scene_with(turned, bare, RenderOptions.hold(0))?.shape_warnings.len() == 1
+    // The ellipsis alone has the unshaped letter.
+    let marked = TextStyle { ellipsis: "\u{915}", max_lines: 1, ..TextStyle.new("Test", 20, COLOR_WHITE) }
+    let options = RenderOptions.hold(0)
+    let fits = render_scene_with(text_scene("aa", marked, Bounds.new(0, 0, 64, 32))?, bare, options)?
+    assert fits.shape_warnings.is_empty()
+    let cut = render_scene_with(text_scene("aaaaaaaaaa", marked, Bounds.new(0, 0, 64, 32))?, bare, options)?
+    assert cut.shape_warnings.len() == 1 && cut.shape_warnings[0].issue == TextShapeIssue.UnshapedScript { scalar: 0x915 }
+}
+
+test "shape warnings: many unshaped letters never hide the other reports" {
+    let s = Shaper.new(1)
+    for i in 0..500 { s.report(TextShapeIssue.UnshapedScript { scalar: 0x980 + i.to_u32() }) }
+    assert s.issues.len() == MAX_SHAPE_ISSUES
+    assert !s.spend(2) && s.steps == 0
+    s.report(TextShapeIssue.TooComplex)
+    s.report(TextShapeIssue.DamagedRules)
+    assert s.issues.len() == MAX_SHAPE_ISSUES + 2
+    let notes = FrameNotes { diagnostics: [], shaping: [] }
+    for i in 0..1_100 {
+        for _ in 0..2 { notes.warn(ElementId.new(i + 1), .TooComplex) }
+    }
+    assert notes.shaping.len() == MAX_TITLE_DIAGNOSTICS
+}
+
+test "shape warnings: the preview estimate counts substitution and fitting and stops at its limit" {
+    let options = RenderOptions.hold(0)
+    let box = Bounds.new(0, 0, 64, 32)
+    let style = TextStyle.new("Test", 20, COLOR_WHITE)
+    let looped = words([3, 1, 1, 12, 0, 0, 1, 1, 1])
+    let plain = rule_face([97u32], 0, [])?
+    let ruled = rule_face([97u32], 0, [rules_of("latn", [("calt", 5u64, 0u64, looped)])].to_vec())?
+    let scene = text_scene("aaaa", style, box)?
+    let shaped = shape_text(ruled, [0u64], "aaaa", style.ellipsis)
+    assert shaped.work > 0 && shape_text(plain, [0u64], "aaaa", style.ellipsis).work == 0
+    let base = plain.draw_work(scene, options, 10_000_000)?
+    assert ruled.draw_work(scene, options, 10_000_000)? == base + shaped.work * SHAPE_STEP_WORK
+    let fitted = text_scene("aaaa", TextStyle { auto_fit_min_px: 10, ..style.clone() }, box)?
+    assert plain.draw_work(fitted, options, 10_000_000)? == base + 10 * shaped.glyphs.len() * 4
+    // Rules that would pass the limit are cut off there, not run to the end.
+    let growing = rule_face([97u32], 0, [rules_of("latn", [("ccmp", 2u64, 0u64, growing_rule())])].to_vec())?
+    let long = text_scene(repeated("a", 1_000), style, box)?
+    assert growing.draw_work(long, options, 20_000)? == 20_001
+    let cut = shape_text_within(growing, [0u64], repeated("a", 1_000), "", 2_000)
+    assert cut.work <= 2_000 && cut.issues == [TextShapeIssue.TooComplex].to_vec() && cut.glyphs.len() == 1_000
+}
+
+/// Canonical ordering one mark at a time, as the standard describes it.
+priv fn slow_order(marks: [u32]) -> Vec<u32> {
+    let out = marks.to_vec()
+    for i in 1..std.num.max(out.len(), 1) {
+        let at = i
+        while at > 0 && order_class(out[at]) != 0 && order_class(out[at - 1]) > order_class(out[at]) {
+            let held = out[at]
+            out[at] = out[at - 1]
+            out[at - 1] = held
+            at -= 1
+        }
+    }
+    out
+}
+
+test "shape warnings: long mark runs keep canonical order and stay cheap" {
+    // Classes 230, 220, 1, 0 and 7; none composes with q.
+    let pool = [0x305u32, 0x332, 0x334, 0x488, 0x93C]
+    let state: u64 = 5
+    for round in 0..200 {
+        let marks: Vec<u32> = []
+        for _ in 0..round % 24 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            marks.push(pool[state / 65_536 % 5])
+        }
+        assert normalize_cluster(113, marks) == (113u32, slow_order(marks))
+    }
+    // One letter with every other character a mark on it.
+    let marks = repeated("\u{301}", 4_095)
+    let text = "x${marks}"
+    let joined = rule_face([120u32, 0x301], 0, [rules_of("latn", [("ccmp", 4u64, 0u64, join_rule([2, 2], 2))])].to_vec())?
+    let halved = shape_text(joined, [0u64], text, "")
+    assert halved.glyphs.len() == 2_049 && halved.issues.is_empty() && halved.work < MAX_SHAPE_STEPS
+    let erase = words([1, 10, 1, 8, 0, 1, 1, 2])
+    let erased = rule_face([120u32, 0x301], 0, [rules_of("latn", [("ccmp", 2u64, 0u64, erase)])].to_vec())?
+    assert shaped_glyphs(erased, text) == [1u64].to_vec()
+    assert draw(joined, text)?.shape_warnings.is_empty()
+    // Marks that climb over each other without end leave the picture safely.
+    let climb = words([1, 12, 18, 1, 24, 36, 1, 1, 2, 1, 1, 2, 1, 0, 6, 1, 0, 32_768, 1, 4, 1, 0, 32_767])
+    let tower = rule_face([120u32, 0x301], 0, [(TAG_GPOS, gpos_of([(TAG_MKMK, 6, climb)]))].to_vec())?
+    let tall = shape_text(tower, [0u64], text, "")
+    assert tall.glyphs[4_095].dy == 4_094 * 65_535 && tall.work > 0
+    assert draw(tower, text)?.diagnostics.is_empty()
+}
+
+test "shape warnings: a very long cursive line slopes without a quadratic cost" {
+    let curs = words([1, 26, 2, 14, 20, 14, 20, 1, 600, 0, 1, 0, 10, 1, 2, 1, 2])
+    let table = gpos_of([(layout_tag("curs"), 3, curs)])
+    table[31] = 1u8
+    let assets = rule_face([0x628u32, 0x62A], 0, [(TAG_GPOS, table)].to_vec())?
+    let shaped = shape_text(assets, [0u64], repeated("بت", 2_000), "")
+    assert shaped.glyphs.len() == 4_000 && shaped.issues.contains(TextShapeIssue.UnshapedScript { scalar: 0x628 })
+    assert shaped.glyphs[0].dy == 0 - 39_990 && shaped.glyphs[3_999].dy == 0 && shaped.work < MAX_SHAPE_STEPS
+    // With fewer steps the slope stops, and the letters stay.
+    let short = shape_text_within(assets, [0u64], repeated("بت", 2_000), "", 1_000)
+    assert short.glyphs.len() == 4_000 && short.issues.contains(TextShapeIssue.TooComplex) && short.work == 1_000
+}
+
+test "shape warnings: features that repeat without end are cut short and reported" {
+    let table = words([1, 0, 10, 1_052, 1_192, 1])
+    put32(mut table, layout_tag("latn"))
+    for word in [8u64, 4, 0, 0, 65_535, 512] { put16(mut table, word) }
+    for _ in 0..512 { put16(mut table, 0) }
+    put16(mut table, 1)
+    put32(mut table, layout_tag("liga"))
+    for word in [8u64, 0, 64] { put16(mut table, word) }
+    for _ in 0..64 { put16(mut table, 0) }
+    for word in [1u64, 4, 1, 0, 1, 8] { put16(mut table, word) }
+    for byte in swap_rule([(1, 2)]) { table.push(byte) }
+    let assets = rule_face([97u32, 98], 0, [(layout_tag("GSUB"), table)].to_vec())?
+    let plan = ShapePlan.read(assets.fonts[0].face.data, assets.fonts[0].face.layout, 0, layout_tag("latn"))
+    assert plan.damaged && plan.budget.left == 0 && plan.cost() < 4_096
+    // The rule it did reach still applies.
+    let shaped = shape_text(assets, [0u64], "ab", "")
+    assert shaped.glyphs[0].glyph == 2 && shaped.issues == [TextShapeIssue.DamagedRules].to_vec()
+}
+
+test "shape warnings: damaged faces are estimated, copied, and drawn without traps" {
+    let chars = [97u32, 0x301, 0x628, 0x64E, 0x915, 0x930, 0x93F, 0x94D]
+    let anchors = words([1, 12, 18, 1, 24, 36, 1, 1, 4, 1, 1, 3, 1, 0, 6, 1, 50, 0, 1, 4, 1, 300, 600])
+    let gpos = (TAG_GPOS, gpos_of([(TAG_MARK, 4, anchors.clone()), (TAG_MKMK, 6, anchors), (TAG_KERN, 2, pair_classes())]))
+    let options = RenderOptions.hold(0)
+    let state: u64 = 97
+    let drawn: u64 = 0
+    for script in ["latn", "arab", "dev2"] {
+        let rules = rules_of(script, [
+            ("ccmp", 2u64, 0u64, words([1, 14, 1, 8, 2, 1, 1, 1, 1, 1])), ("liga", 4u64, 8u64, join_rule([1, 1], 9)),
+            ("fina", 1u64, 0u64, swap_rule([(3, 10)])), ("rphf", 4u64, 0u64, join_rule([6, 8], 9)),
+            ("half", 4u64, 0u64, join_rule([5, 8], 10)), ("calt", 5u64, 0u64, words([3, 1, 1, 12, 0, 0, 1, 1, 1])),
+        ])
+        let size = rules.1.len() + gpos.1.len()
+        let blocks: Vec<Block> = Vec.filled(10, block(600, 0, 500, 500))
+        let good = block_font(blocks, map_of(chars), [rules, gpos.clone()].to_vec())
+        for _ in 0..100 {
+            let bytes = good.clone()
+            for _ in 0..4 {
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                let at = bytes.len() - 1 - state / 256 % size
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                bytes[at] = if state / 256 % 2 == 0 { 255u8 } else { (state / 1_024 % 256).to_u8() }
+            }
+            let damaged = TitleAssets.empty()
+            damaged.add_font("Test", .Regular, move bytes)?
+            let run = repeated("\u{301}", 30)
+            let text = "aa\u{301}\u{301} ببَ \u{930}\u{94d}\u{915}\u{93f}${run}"
+            let scene = text_scene(text, TextStyle.new("Test", 20, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?
+            let work = damaged.draw_work(scene, options, 2_000_000)?
+            if work > 2_000_000 { continue }
+            let copy = damaged.snapshot_for(scene, options, 1_000_000, 65_536)?
+            let whole = render_scene_with(scene, damaged, options)?
+            let small = render_scene_with(scene, copy, options)?
+            assert whole.video.data == small.video.data && whole.diagnostics == small.diagnostics
+            assert whole.shape_warnings == small.shape_warnings
+            drawn += 1
+        }
+    }
+    assert drawn > 200
+}

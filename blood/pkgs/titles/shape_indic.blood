@@ -1,0 +1,172 @@
+namespace freemix.titles
+
+// Syllables of Devanagari, Gujarati, and Tamil: which consonant is the main
+// one, and where the reph and the vowels written before it go. Glyph forms come
+// from the face's own rules, which run between the two reorderings.
+
+const MAX_SYLLABLE_CLUSTERS: u64 = 16
+
+/// What a character does in a syllable. The blocks share one arrangement.
+fn syllable_role(ch: u32) -> u8 {
+    if script_of(ch) != 0 && !is_syllabic(script_of(ch)) { return ROLE_NONE }
+    let tamil = ch >= 0xB80 && ch < 0xC00
+    if ch < 0x900 || (ch >= 0x980 && ch < 0xA80) || (ch >= 0xB00 && ch < 0xB80) || ch >= 0xC00 { return ROLE_NONE }
+    let at = ch % 128
+    if (at >= 0x15 && at <= 0x39) || (at >= 0x58 && at <= 0x5F) { return ROLE_CONSONANT }
+    if (ch >= 0x978 && ch <= 0x97F && ch != 0x97D) || ch == 0xAF9 { return ROLE_CONSONANT }
+    if at == 0x4D { return ROLE_VIRAMA }
+    if tamil && at >= 0x46 && at <= 0x48 { return ROLE_PRE_VOWEL }
+    if !tamil && (at == 0x3F || ch == 0x94E) { return ROLE_PRE_VOWEL }
+    if at == 0x3A || at == 0x3B || (at >= 0x3E && at <= 0x4F) || (at >= 0x55 && at <= 0x57) || at == 0x62 || at == 0x63 { return ROLE_VOWEL }
+    if at <= 0x03 || (at >= 0x51 && at <= 0x54) || (ch >= 0xAFA && ch <= 0xAFF) { return ROLE_MODIFIER }
+    ROLE_NONE
+}
+
+/// Whether two clusters belong to one syllable: a virama ends the first.
+fn syllable_continues(before: TextCluster, after: TextCluster) -> bool {
+    if before.marks.is_empty() || syllable_role(before.base) != ROLE_CONSONANT || syllable_role(after.base) != ROLE_CONSONANT { return false }
+    syllable_role(before.marks[before.marks.len() - 1]) == ROLE_VIRAMA && before.base / 128 == after.base / 128
+}
+
+/// Vowel signs written on both sides of a consonant, as their two halves.
+fn split_vowels(cluster: TextCluster) -> TextCluster {
+    let out = cluster.clone()
+    out.marks = []
+    for mark in cluster.marks {
+        if canonical_step(mark) is .Some(step) {
+            if syllable_role(step.0) == ROLE_PRE_VOWEL && step.1 != 0 {
+                out.marks.push(step.0)
+                out.marks.push(step.1)
+                continue
+            }
+        }
+        out.marks.push(mark)
+    }
+    out
+}
+
+/// End of the group of items that starts at `from`.
+fn group_end(items: [ShapeItem], from: u64) -> u64 {
+    let end = from
+    while end < items.len() && items[end].group == items[from].group { end += 1 }
+    end
+}
+
+/// Whether a stage turns two glyphs into one. The trial spends the run's steps.
+fn SubstRun.pair_joins(
+    mut r: SubstRun, data: [u8], face: LayoutFace, stage: [PlanLookup], first: ShapeItem, second: ShapeItem,
+) -> bool {
+    if stage.is_empty() { return false }
+    let allowed = std.num.min(r.steps, 4_096)
+    let trial = SubstRun { items: [], steps: allowed, room: 0, next_ligature: 1, damaged: false, exhausted: false }
+    let mask = MASK_ALL | MASK_REPH | MASK_BELOW
+    trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..first })
+    trial.items.push(ShapeItem { mask, group: 0, joiner: 0, ..second })
+    trial.apply(data, face, stage)
+    let _ = r.spend(allowed - trial.steps)
+    trial.items.len() == 1
+}
+
+/// Marks the parts of each syllable and moves its leading vowel to the front,
+/// before any form is chosen.
+fn SubstRun.open_syllables(mut r: SubstRun, data: [u8], face: LayoutFace, plan: ShapePlan) {
+    let out: Vec<ShapeItem> = []
+    let at: u64 = 0
+    while at < r.items.len() {
+        let end = group_end(r.items, at)
+        let start = at
+        // Ra and a virama before another consonant become a reph.
+        let leads = end - at > 2 && r.items[at].ch % 128 == 0x30 && r.items[at].role == ROLE_CONSONANT
+            && r.items[at + 1].role == ROLE_VIRAMA && r.items[at + 2].role == ROLE_CONSONANT && r.items[at + 2].joiner == 0
+        if leads {
+            let ra = r.items[at]
+            let virama = r.items[at + 1]
+            leads = r.pair_joins(data, face, plan.reph, ra, virama)
+        }
+        if leads {
+            r.items[at].mask = r.items[at].mask | MASK_REPH
+            r.items[at + 1].mask = r.items[at + 1].mask | MASK_REPH
+            r.items[at].role = ROLE_REPH
+            start = at + 2
+        }
+        let main: Option<u64> = .None
+        for i in start..end {
+            if r.items[i].role == ROLE_CONSONANT { main = .Some(i) }
+        }
+        if main is .Some(found) {
+            // A final ra that hangs below leaves the consonant before it main.
+            let hangs = found >= start + 2 && r.items[found].ch % 128 == 0x30 && r.items[found - 1].role == ROLE_VIRAMA
+            if hangs {
+                let virama = r.items[found - 1]
+                let ra = r.items[found]
+                hangs = r.pair_joins(data, face, plan.below, virama, ra)
+            }
+            if hangs {
+                let i = found - 1
+                while i > start && r.items[i].role != ROLE_CONSONANT { i -= 1 }
+                if r.items[i].role == ROLE_CONSONANT {
+                    r.items[found - 1].mask = r.items[found - 1].mask | MASK_BELOW
+                    r.items[found].mask = r.items[found].mask | MASK_BELOW
+                    main = .Some(i)
+                }
+            }
+        }
+        if main is .Some(found) {
+            r.items[found].main = true
+            for i in start..found { r.items[i].mask = r.items[i].mask | MASK_HALF }
+        }
+        for i in at..start { out.push(r.items[i]) }
+        if main is .Some(_) {
+            for i in start..end { if r.items[i].role == ROLE_PRE_VOWEL { out.push(r.items[i]) } }
+            for i in start..end { if r.items[i].role != ROLE_PRE_VOWEL { out.push(r.items[i]) } }
+        } else {
+            for i in start..end { out.push(r.items[i]) }
+        }
+        at = end
+    }
+    r.items = move out
+}
+
+/// Settles where the leading vowel and the reph go, once it is known which
+/// viramas are still visible.
+fn SubstRun.close_syllables(mut r: SubstRun, script: u64) {
+    let out: Vec<ShapeItem> = []
+    let tamil = script == layout_tag("taml")
+    let at: u64 = 0
+    while at < r.items.len() {
+        let end = group_end(r.items, at)
+        let reph = r.items[at].role == ROLE_REPH && r.items[at].parts > 1
+        let start = if reph { at + 1 } else { at }
+        let body = start
+        while body < end && r.items[body].role == ROLE_PRE_VOWEL { body += 1 }
+        let main: Option<u64> = .None
+        for i in body..end {
+            if r.items[i].main && main is .None { main = .Some(i) }
+        }
+        // The vowel goes after the last visible virama before the main consonant.
+        let vowel = body
+        if main is .Some(found) {
+            if tamil { vowel = found } else {
+                for i in body..found { if r.items[i].role == ROLE_VIRAMA { vowel = i + 1 } }
+            }
+        }
+        // A reph goes after the first one, or else ends the syllable, before
+        // signs such as anusvara.
+        let last = end
+        if reph {
+            while last > body && r.items[last - 1].role == ROLE_MODIFIER { last -= 1 }
+            if main is .Some(found) {
+                let i = body
+                while i < found && r.items[i].role != ROLE_VIRAMA { i += 1 }
+                if i < found { last = i + 1 }
+            }
+        }
+        for i in body..=end {
+            if reph && i == last { out.push(r.items[at]) }
+            if i == vowel { for k in start..body { out.push(r.items[k]) } }
+            if i < end { out.push(r.items[i]) }
+        }
+        at = end
+    }
+    r.items = move out
+}

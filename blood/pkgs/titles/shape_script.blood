@@ -1,0 +1,247 @@
+namespace freemix.titles
+
+// Which script a character belongs to, how its letters join, and the stages of
+// GSUB features each script runs.
+
+/// `first, last, OpenType tag` for the scripts told apart here, sorted. All
+/// other characters, such as digits and punctuation, take the script beside them.
+const SCRIPT_RUNS: [u32; 141] = [
+    0x41, 0x5A, 0x6C61746E, // latn
+    0x61, 0x7A, 0x6C61746E, // latn
+    0xC0, 0x24F, 0x6C61746E, // latn
+    0x370, 0x3FF, 0x6772656B, // grek
+    0x400, 0x52F, 0x6379726C, // cyrl
+    0x531, 0x58F, 0x61726D6E, // armn
+    0x591, 0x5F4, 0x68656272, // hebr
+    0x600, 0x6FF, 0x61726162, // arab
+    0x700, 0x74F, 0x73797263, // syrc
+    0x750, 0x77F, 0x61726162, // arab
+    0x780, 0x7BF, 0x74686161, // thaa
+    0x7C0, 0x7FF, 0x6E6B6F20, // nko
+    0x840, 0x85F, 0x6D616E64, // mand
+    0x860, 0x86F, 0x73797263, // syrc
+    0x870, 0x8FF, 0x61726162, // arab
+    0x900, 0x963, 0x64657661, // deva
+    0x966, 0x97F, 0x64657661, // deva
+    0x980, 0x9FF, 0x62656E67, // beng
+    0xA00, 0xA7F, 0x67757275, // guru
+    0xA80, 0xAFF, 0x67756A72, // gujr
+    0xB00, 0xB7F, 0x6F727961, // orya
+    0xB80, 0xBFF, 0x74616D6C, // taml
+    0xC00, 0xC7F, 0x74656C75, // telu
+    0xC80, 0xCFF, 0x6B6E6461, // knda
+    0xD00, 0xD7F, 0x6D6C796D, // mlym
+    0xD80, 0xDFF, 0x73696E68, // sinh
+    0xE00, 0xE7F, 0x74686169, // thai
+    0xE80, 0xEFF, 0x6C616F20, // lao
+    0xF00, 0xFFF, 0x74696274, // tibt
+    0x1000, 0x109F, 0x6D796D72, // mymr
+    0x10A0, 0x10FF, 0x67656F72, // geor
+    0x1100, 0x11FF, 0x68616E67, // hang
+    0x1200, 0x139F, 0x65746869, // ethi
+    0x1780, 0x17FF, 0x6B686D72, // khmr
+    0x1E00, 0x1EFF, 0x6C61746E, // latn
+    0x1F00, 0x1FFF, 0x6772656B, // grek
+    0x3041, 0x309F, 0x6B616E61, // kana
+    0x30A0, 0x30FF, 0x6B616E61, // kana
+    0x3400, 0x4DBF, 0x68616E69, // hani
+    0x4E00, 0x9FFF, 0x68616E69, // hani
+    0xAC00, 0xD7A3, 0x68616E67, // hang
+    0xF900, 0xFAFF, 0x68616E69, // hani
+    0xFB1D, 0xFB4F, 0x68656272, // hebr
+    0xFB50, 0xFDFF, 0x61726162, // arab
+    0xFE70, 0xFEFC, 0x61726162, // arab
+    0x1E900, 0x1E95F, 0x61646C6D, // adlm
+    0x20000, 0x3FFFF, 0x68616E69, // hani
+]
+
+/// `first, last, type` from Joining_Type in the Unicode Character Database
+/// 13.0.0, sorted: 1 joins the letter before it, 2 joins both ways, and 3
+/// extends a join without changing form. Everything else breaks a join.
+const JOINING_RUNS: [u32; 249] = [
+    0x620, 0x620, 2, 0x622, 0x625, 1, 0x626, 0x626, 2, 0x627, 0x627, 1, 0x628, 0x628, 2,
+    0x629, 0x629, 1, 0x62A, 0x62E, 2, 0x62F, 0x632, 1, 0x633, 0x63F, 2, 0x640, 0x640, 3,
+    0x641, 0x647, 2, 0x648, 0x648, 1, 0x649, 0x64A, 2, 0x66E, 0x66F, 2, 0x671, 0x673, 1,
+    0x675, 0x677, 1, 0x678, 0x687, 2, 0x688, 0x699, 1, 0x69A, 0x6BF, 2, 0x6C0, 0x6C0, 1,
+    0x6C1, 0x6C2, 2, 0x6C3, 0x6CB, 1, 0x6CC, 0x6CC, 2, 0x6CD, 0x6CD, 1, 0x6CE, 0x6CE, 2,
+    0x6CF, 0x6CF, 1, 0x6D0, 0x6D1, 2, 0x6D2, 0x6D3, 1, 0x6D5, 0x6D5, 1, 0x6EE, 0x6EF, 1,
+    0x6FA, 0x6FC, 2, 0x6FF, 0x6FF, 2, 0x710, 0x710, 1, 0x712, 0x714, 2, 0x715, 0x719, 1,
+    0x71A, 0x71D, 2, 0x71E, 0x71E, 1, 0x71F, 0x727, 2, 0x728, 0x728, 1, 0x729, 0x729, 2,
+    0x72A, 0x72A, 1, 0x72B, 0x72B, 2, 0x72C, 0x72C, 1, 0x72D, 0x72E, 2, 0x72F, 0x72F, 1,
+    0x74D, 0x74D, 1, 0x74E, 0x758, 2, 0x759, 0x75B, 1, 0x75C, 0x76A, 2, 0x76B, 0x76C, 1,
+    0x76D, 0x770, 2, 0x771, 0x771, 1, 0x772, 0x772, 2, 0x773, 0x774, 1, 0x775, 0x777, 2,
+    0x778, 0x779, 1, 0x77A, 0x77F, 2, 0x7CA, 0x7EA, 2, 0x7FA, 0x7FA, 3, 0x840, 0x840, 1,
+    0x841, 0x845, 2, 0x846, 0x847, 1, 0x848, 0x848, 2, 0x849, 0x849, 1, 0x84A, 0x853, 2,
+    0x854, 0x854, 1, 0x855, 0x855, 2, 0x856, 0x858, 1, 0x860, 0x860, 2, 0x862, 0x865, 2,
+    0x867, 0x867, 1, 0x868, 0x868, 2, 0x869, 0x86A, 1, 0x8A0, 0x8A9, 2, 0x8AA, 0x8AC, 1,
+    0x8AE, 0x8AE, 1, 0x8AF, 0x8B0, 2, 0x8B1, 0x8B2, 1, 0x8B3, 0x8B4, 2, 0x8B6, 0x8B8, 2,
+    0x8B9, 0x8B9, 1, 0x8BA, 0x8C7, 2, 0x1E900, 0x1E943, 2,
+]
+
+fn run_value(runs: [u32], ch: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = runs.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if runs[mid * 3 + 1] < ch { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 3 < runs.len() && runs[lo * 3] <= ch { runs[lo * 3 + 2] } else { 0 }
+}
+
+/// OpenType tag of a character's script, or 0 when it has none of its own.
+fn script_of(ch: u32) -> u64 { run_value(SCRIPT_RUNS, ch).to_u64() }
+
+const MASK_ALL: u64 = 1
+const MASK_ISOLATED: u64 = 2
+const MASK_FINAL: u64 = 4
+const MASK_MEDIAL: u64 = 8
+const MASK_INITIAL: u64 = 16
+const MASK_REPH: u64 = 32
+const MASK_HALF: u64 = 64
+const MASK_BELOW: u64 = 128
+
+/// Notes on every letter which joined form its neighbours ask for. Marks sit
+/// inside clusters, so they never come between two letters.
+fn set_joins(mut clusters: Vec<TextCluster>) {
+    let before: Option<u64> = .None
+    for i in 0..clusters.len() {
+        let ch = clusters[i].base
+        // Direction marks are transparent; a non-joiner is not.
+        if ch == 0x200E || ch == 0x200F || ch == 0x61C { continue }
+        let kind = if ch == 0x200D { 3u32 } else { run_value(JOINING_RUNS, ch) }
+        if kind == 0 {
+            before = .None
+            continue
+        }
+        let joined = false
+        if before is .Some(at) {
+            joined = true
+            if clusters[at].join == MASK_ISOLATED { clusters[at].join = MASK_INITIAL }
+            else if clusters[at].join == MASK_FINAL { clusters[at].join = MASK_MEDIAL }
+        }
+        if kind != 3 { clusters[i].join = if joined { MASK_FINAL } else { MASK_ISOLATED } }
+        before = if kind == 1 { .None } else { .Some(i) }
+    }
+}
+
+/// The GSUB lookups one face runs for one script, stage by stage.
+struct ShapePlan {
+    face: u64
+    script: u64
+    /// The face forms joined letters itself.
+    joining: bool
+    /// Syllables are reordered around the stages.
+    syllables: bool
+    /// Stages before the final reordering, and after it.
+    early: Vec<Vec<PlanLookup>>
+    late: Vec<Vec<PlanLookup>>
+    /// Rules that make a reph, or a below-base ra; also among the stages.
+    reph: Vec<PlanLookup>
+    below: Vec<PlanLookup>
+    damaged: bool
+    budget: PlanBudget
+    /// Feature records read.
+    scanned: u64
+}
+
+/// Scripts whose syllables `shape_indic.blood` reorders.
+fn is_syllabic(script: u64) -> bool {
+    script == layout_tag("deva") || script == layout_tag("gujr") || script == layout_tag("taml")
+}
+
+/// Scripts that read wrongly unless a face supplies their shaping rules.
+fn needs_shaping(script: u64) -> bool {
+    if is_syllabic(script) || is_unsupported(script) { return true }
+    for name in ["arab", "syrc", "nko ", "mand", "adlm"] {
+        if script == layout_tag(name) { return true }
+    }
+    false
+}
+
+/// Scripts that need reordering this shaper does not do.
+fn is_unsupported(script: u64) -> bool {
+    for name in ["beng", "guru", "orya", "telu", "knda", "mlym", "sinh", "tibt", "mymr", "khmr"] {
+        if script == layout_tag(name) { return true }
+    }
+    false
+}
+
+fn ShapePlan.is_empty(plan: ShapePlan) -> bool { plan.early.is_empty() && plan.late.is_empty() }
+
+fn ShapePlan.stage(
+    mut plan: ShapePlan, data: [u8], face: LayoutFace, language: u64, names: [str], mask: u64, local: bool, late: bool,
+) -> u64 {
+    let stage: Vec<PlanLookup> = []
+    for name in names {
+        if !face.add_tag(data, language, layout_tag(name), mask, local, mut stage, mut plan.budget) { plan.damaged = true }
+    }
+    plan.scanned += names.len() * std.num.min(be16(data, language + 4), MAX_LAYOUT_FEATURES)
+    let count = stage.len()
+    stage.sort_by_key { x => x.index }
+    if count > 0 {
+        if late { plan.late.push(move stage) } else { plan.early.push(move stage) }
+    }
+    count
+}
+
+/// Rule lookups that reading the plan was worth.
+fn ShapePlan.cost(plan: ShapePlan) -> u64 { plan.scanned / 8 + MAX_PLAN_REFERENCES - plan.budget.left }
+
+fn ShapePlan.read(data: [u8], face: LayoutFace, number: u64, script: u64) -> ShapePlan {
+    let plan = ShapePlan {
+        face: number, script, joining: false, syllables: false, early: [], late: [], reph: [], below: [], damaged: false,
+        budget: PlanBudget { left: MAX_PLAN_REFERENCES }, scanned: 0,
+    }
+    if face.gsub == 0 { return plan }
+    let tags: Vec<u64> = []
+    if script == layout_tag("deva") { tags.push(layout_tag("dev2")) }
+    if script == layout_tag("gujr") { tags.push(layout_tag("gjr2")) }
+    if script == layout_tag("taml") { tags.push(layout_tag("tml2")) }
+    if script != 0 { tags.push(script) }
+    let own = tags.len()
+    for name in ["DFLT", "dflt", "latn"] { tags.push(layout_tag(name)) }
+    let (language, which) = face.language(data, tags)
+    if language == 0 { return plan }
+    let required = be16(data, language + 2)
+    if required != 65_535 {
+        let stage: Vec<PlanLookup> = []
+        if !face.add_feature(data, required, MASK_ALL, false, mut stage, mut plan.budget) { plan.damaged = true }
+        stage.sort_by_key { x => x.index }
+        if stage.len() > 0 { plan.early.push(move stage) }
+    }
+    if is_syllabic(script) && which < own {
+        plan.syllables = true
+        let _ = plan.stage(data, face, language, ["locl", "ccmp"], MASK_ALL, false, false)
+        let _ = plan.stage(data, face, language, ["nukt"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["akhn"], MASK_ALL, true, false)
+        if plan.stage(data, face, language, ["rphf"], MASK_REPH, true, false) > 0 {
+            plan.reph = plan.early[plan.early.len() - 1].clone()
+        }
+        let _ = plan.stage(data, face, language, ["rkrf"], MASK_ALL, true, false)
+        if plan.stage(data, face, language, ["blwf"], MASK_BELOW, true, false) > 0 {
+            plan.below = plan.early[plan.early.len() - 1].clone()
+        }
+        let _ = plan.stage(data, face, language, ["half"], MASK_HALF, true, false)
+        let _ = plan.stage(data, face, language, ["vatu"], MASK_ALL, true, false)
+        let _ = plan.stage(data, face, language, ["cjct"], MASK_ALL, true, false)
+        let names = ["pres", "abvs", "blws", "psts", "haln", "calt", "clig", "rlig", "rclt"]
+        let _ = plan.stage(data, face, language, names, MASK_ALL, true, true)
+        return plan
+    }
+    if !needs_shaping(script) || is_unsupported(script) || is_syllabic(script) {
+        let names = ["ccmp", "locl", "rlig", "rclt", "calt", "liga", "clig"]
+        let _ = plan.stage(data, face, language, names, MASK_ALL, false, false)
+        return plan
+    }
+    let _ = plan.stage(data, face, language, ["ccmp", "locl"], MASK_ALL, false, false)
+    let forms: u64 = 0
+    forms += plan.stage(data, face, language, ["isol"], MASK_ISOLATED, false, false)
+    forms += plan.stage(data, face, language, ["fina"], MASK_FINAL, false, false)
+    forms += plan.stage(data, face, language, ["medi"], MASK_MEDIAL, false, false)
+    forms += plan.stage(data, face, language, ["init"], MASK_INITIAL, false, false)
+    plan.joining = forms > 0
+    let _ = plan.stage(data, face, language, ["rlig"], MASK_ALL, false, false)
+    let _ = plan.stage(data, face, language, ["rclt", "calt"], MASK_ALL, false, false)
+    let _ = plan.stage(data, face, language, ["liga", "clig"], MASK_ALL, false, false)
+    plan
+}

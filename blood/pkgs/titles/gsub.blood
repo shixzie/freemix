@@ -1,0 +1,521 @@
+namespace freemix.titles
+
+// Glyph substitution: every GSUB lookup type, over one run of glyphs that share
+// a face, a script, and a direction.
+
+const ZWNJ_BEFORE: u8 = 1
+const ZWJ_BEFORE: u8 = 2
+
+const ROLE_NONE: u8 = 0
+const ROLE_CONSONANT: u8 = 1
+const ROLE_VIRAMA: u8 = 2
+const ROLE_PRE_VOWEL: u8 = 3
+const ROLE_VOWEL: u8 = 4
+const ROLE_MODIFIER: u8 = 5
+const ROLE_REPH: u8 = 6
+
+/// A glyph while its run is being shaped.
+@derive(Copy)
+struct ShapeItem {
+    glyph: u64
+    ch: u32
+    /// First cluster of the group that moves and wraps as one.
+    group: u64
+    /// Draws over its base and takes no advance.
+    mark: bool
+    class: u64
+    mask: u64
+    /// The ligature it is, or whose part `part` it belongs to; 0 is none.
+    ligature: u64
+    part: u64
+    parts: u64
+    /// The invisible joiner before it, if any.
+    joiner: u8
+    role: u8
+    /// The consonant an Indic syllable is built around.
+    main: bool
+}
+
+/// A run and what remains of the limits it shares with the rest of its text.
+struct SubstRun {
+    items: Vec<ShapeItem>
+    /// Rules that may still be tried, and glyphs that may still be added.
+    steps: u64
+    room: u64
+    next_ligature: u64
+    /// A rule was malformed and was skipped.
+    damaged: bool
+    /// A limit was reached; the glyphs so far stand.
+    exhausted: bool
+}
+
+/// How the values of a rule name glyphs.
+@derive(Copy)
+struct ContextRule {
+    /// 0 glyph indices, 1 classes, 2 coverage tables.
+    mode: u64
+    /// Class tables, or what coverage offsets count from.
+    back_table: u64
+    input_table: u64
+    ahead_table: u64
+    back: u64
+    back_at: u64
+    /// Glyphs matched, and the values of all but the first.
+    count: u64
+    input_at: u64
+    ahead: u64
+    ahead_at: u64
+    actions: u64
+    actions_at: u64
+}
+
+const MAX_RULE_GLYPHS: u64 = 64
+const MAX_LOOKUP_DEPTH: u64 = 6
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn value_matches(data: [u8], mode: u64, table: u64, value: u64, glyph: u64) -> bool {
+    if mode == 0 { return glyph == value }
+    if mode == 1 { return glyph_class(data, table, glyph) == value }
+    coverage_index(data, table + value, glyph) is .Some(_)
+}
+
+fn SubstRun.spend(mut r: SubstRun, steps: u64) -> bool {
+    if r.steps < steps {
+        r.steps = 0
+        r.exhausted = true
+        return false
+    }
+    r.steps -= steps
+    true
+}
+
+fn SubstRun.remove(mut r: SubstRun, at: u64) {
+    let last = r.items.len() - 1
+    // A joiner still separates what is left of the glyphs around it.
+    if at < last && r.items[at + 1].joiner == 0 { r.items[at + 1].joiner = r.items[at].joiner }
+    for i in at..last { r.items[i] = r.items[i + 1] }
+    r.items.truncate(last)
+}
+
+fn SubstRun.insert(mut r: SubstRun, at: u64, item: ShapeItem) {
+    r.items.push(item)
+    let i = r.items.len() - 1
+    while i > at {
+        r.items[i] = r.items[i - 1]
+        i -= 1
+    }
+    r.items[at] = item
+}
+
+/// A replacement glyph the face can draw.
+fn SubstRun.usable(mut r: SubstRun, face: LayoutFace, glyph: u64) -> bool {
+    if glyph != 0 && glyph < face.glyph_count { return true }
+    r.damaged = true
+    false
+}
+
+fn SubstRun.replace(mut r: SubstRun, data: [u8], face: LayoutFace, i: u64, glyph: u64) -> bool {
+    if !r.usable(face, glyph) { return false }
+    let old = r.items[i]
+    let class = if face.classes != 0 { glyph_class(data, face.classes, glyph) } else { old.class }
+    r.items[i] = ShapeItem { glyph, class, ..old }
+    true
+}
+
+/// Runs a stage's lookups in order over the whole run.
+fn SubstRun.apply(mut r: SubstRun, data: [u8], face: LayoutFace, stage: [PlanLookup]) {
+    for n in 0..stage.len() {
+        let lookup = stage[n]
+        let i: u64 = if lookup.reverse { r.items.len() } else { 0 }
+        while (lookup.reverse && i > 0) || (!lookup.reverse && i < r.items.len()) {
+            if !r.spend(1) { return }
+            if lookup.reverse { i -= 1 }
+            let item = r.items[i]
+            let before = r.items.len()
+            let next = i + 1
+            if (item.mask & lookup.mask) != 0 && !face.skips(data, item.glyph, item.class, lookup) {
+                if r.substitute(data, face, lookup, i, 0) is .Some(end) {
+                    // Going on from the same place is safe only once shorter.
+                    next = if r.items.len() < before { end } else { std.num.max(end, i + 1) }
+                }
+                if r.exhausted { return }
+            }
+            if !lookup.reverse { i = next }
+        }
+    }
+}
+
+/// Tries a lookup's subtables at one glyph. Gives where to go on from.
+fn SubstRun.substitute(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, i: u64, depth: u64,
+) -> Option<u64> {
+    if depth > MAX_LOOKUP_DEPTH {
+        r.damaged = true
+        return .None
+    }
+    for k in 0..lookup.count {
+        if !r.spend(1) { return .None }
+        let at = lookup.at + be16(data, lookup.at + 6 + k * 2)
+        let kind = lookup.kind
+        if kind == 7 {
+            let wide = be32(data, at + 4)
+            kind = be16(data, at + 2)
+            at += wide
+        }
+        if at + 6 > face.gsub_end || kind == 0 || kind > 8 || kind == 7 {
+            r.damaged = true
+            continue
+        }
+        let done: Option<u64> = if kind == 1 { r.single(data, face, at, i) }
+            else if kind == 2 { r.multiple(data, face, at, i) }
+            else if kind == 3 { r.alternate(data, face, at, i) }
+            else if kind == 4 { r.ligature(data, face, lookup, at, i) }
+            else if kind == 8 { r.reverse_chain(data, face, lookup, at, i) }
+            else { r.context(data, face, lookup, at, i, kind == 6, depth) }
+        if done is .Some(_) || r.exhausted { return done }
+    }
+    .None
+}
+
+fn SubstRun.single(mut r: SubstRun, data: [u8], face: LayoutFace, at: u64, i: u64) -> Option<u64> {
+    let glyph = r.items[i].glyph
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), glyph) else { return .None }
+    let format = be16(data, at)
+    let next: u64 = 0
+    if format == 1 { next = (glyph + be16(data, at + 4)) % 65_536 }
+    if format == 2 && index < be16(data, at + 4) { next = be16(data, at + 6 + index * 2) }
+    if r.replace(data, face, i, next) { .Some(i + 1) } else { .None }
+}
+
+/// The list a covered glyph selects, with its length, if it lies in the table.
+fn SubstRun.listed(mut r: SubstRun, data: [u8], face: LayoutFace, at: u64, i: u64) -> Option<(u64, u64)> {
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), r.items[i].glyph) else { return .None }
+    if be16(data, at) == 1 && index < be16(data, at + 4) {
+        let list = at + be16(data, at + 6 + index * 2)
+        let count = be16(data, list)
+        if list != at && list + 2 + count * 2 <= face.gsub_end { return .Some((list, count)) }
+    }
+    r.damaged = true
+    .None
+}
+
+fn SubstRun.multiple(mut r: SubstRun, data: [u8], face: LayoutFace, at: u64, i: u64) -> Option<u64> {
+    let .Some(list) = r.listed(data, face, at, i) else { return .None }
+    let count = list.1
+    if count == 0 {
+        if !r.spend(1 + r.items.len() / 16) { return .None }
+        r.remove(i)
+        return .Some(i)
+    }
+    if count - 1 > r.room || !r.spend(1 + (count - 1) * (1 + r.items.len() / 16)) {
+        r.exhausted = true
+        return .None
+    }
+    for k in 0..count {
+        if !r.usable(face, be16(data, list.0 + 2 + k * 2)) { return .None }
+    }
+    r.room -= count - 1
+    let first = r.items[i]
+    let _ = r.replace(data, face, i, be16(data, list.0 + 2))
+    let k: u64 = 1
+    while k < count {
+        let glyph = be16(data, list.0 + 2 + k * 2)
+        let class = face.class_of(data, glyph, first.mark)
+        r.insert(i + k, ShapeItem {
+            glyph, class, mark: first.mark || class == CLASS_MARK, ligature: 0, part: 0, parts: 1, joiner: 0, main: false, ..first
+        })
+        k += 1
+    }
+    .Some(i + count)
+}
+
+/// Default features take the first alternate.
+fn SubstRun.alternate(mut r: SubstRun, data: [u8], face: LayoutFace, at: u64, i: u64) -> Option<u64> {
+    let .Some(list) = r.listed(data, face, at, i) else { return .None }
+    if list.1 == 0 { return .None }
+    if r.replace(data, face, i, be16(data, list.0 + 2)) { .Some(i + 1) } else { .None }
+}
+
+/// The next glyph at or after `from` that a lookup sees and may match. With
+/// `strict`, joiners between two parts of a ligature keep them apart.
+fn SubstRun.seek(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, from: u64, first: u64, input: bool, strict: bool,
+) -> Option<u64> {
+    let j = from
+    while j < r.items.len() {
+        if !r.spend(1) { return .None }
+        let item = r.items[j]
+        if strict && (item.joiner == ZWNJ_BEFORE || (item.joiner == ZWJ_BEFORE && lookup.local)) { return .None }
+        if !face.skips(data, item.glyph, item.class, lookup) {
+            if input && (item.mask & lookup.mask) == 0 { return .None }
+            if input && lookup.local && item.group != r.items[first].group { return .None }
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+fn SubstRun.ligature(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64,
+) -> Option<u64> {
+    let .Some(set) = r.listed(data, face, at, i) else { return .None }
+    let positions: Vec<u64> = []
+    for k in 0..set.1 {
+        if !r.spend(1) { return .None }
+        let rule = set.0 + be16(data, set.0 + 2 + k * 2)
+        let glyph = be16(data, rule)
+        let count = be16(data, rule + 2)
+        if count == 0 || count > MAX_RULE_GLYPHS || rule + 2 + count * 2 > face.gsub_end {
+            r.damaged = true
+            continue
+        }
+        positions.clear()
+        positions.push(i)
+        while positions.len() < count {
+            let last = positions[positions.len() - 1]
+            let .Some(j) = r.seek(data, face, lookup, last + 1, i, true, true) else { break }
+            if r.items[j].glyph != be16(data, rule + 2 + positions.len() * 2) { break }
+            positions.push(j)
+        }
+        if r.exhausted { return .None }
+        if positions.len() < count || !r.usable(face, glyph) { continue }
+        if !r.spend(count * (1 + r.items.len() / 16)) { return .None }
+        r.join(data, face, positions, glyph)
+        return .Some(positions[count - 1] + 2 - count)
+    }
+    .None
+}
+
+/// Merges matched glyphs into the first, and remembers which part of the
+/// ligature every mark between and after them belongs to.
+fn SubstRun.join(mut r: SubstRun, data: [u8], face: LayoutFace, positions: [u64], glyph: u64) {
+    let first = positions[0]
+    let last = positions[positions.len() - 1]
+    let old = r.items[first]
+    let marks = true
+    let main = false
+    for p in positions {
+        if !r.items[p].mark { marks = false }
+        if r.items[p].main { main = true }
+    }
+    let id = old.ligature
+    let parts = old.parts
+    if !marks {
+        id = r.next_ligature
+        r.next_ligature += 1
+        let was = old.ligature
+        let size = old.parts
+        for n in 1..positions.len() {
+            for j in positions[n - 1] + 1..positions[n] {
+                let part = r.items[j].part
+                let inner = if was != 0 && r.items[j].ligature == was && part != 0 { std.num.min(part, size) } else { size }
+                r.items[j].ligature = id
+                r.items[j].part = parts - size + inner
+            }
+            was = r.items[positions[n]].ligature
+            size = r.items[positions[n]].parts
+            parts += size
+        }
+        let j = last + 1
+        while was != 0 && j < r.items.len() && r.items[j].mark && r.items[j].ligature == was && r.items[j].part != 0 {
+            let part = std.num.min(r.items[j].part, size)
+            r.items[j].ligature = id
+            r.items[j].part = parts - size + part
+            j += 1
+        }
+    }
+    // What the last glyph's group still holds now moves with the ligature.
+    let tail = r.items[last].group
+    let end = last + 1
+    while end < r.items.len() && r.items[end].group == tail { end += 1 }
+    for j in first..end { r.items[j].group = old.group }
+    let class = if face.classes != 0 { glyph_class(data, face.classes, glyph) } else if marks { CLASS_MARK } else { CLASS_LIGATURE }
+    r.items[first] = ShapeItem {
+        glyph, class, main, parts, ligature: id, mark: marks,
+        role: if old.role == ROLE_VIRAMA { ROLE_NONE } else { old.role }, ..old
+    }
+    let n = positions.len() - 1
+    while n > 0 {
+        r.items[positions[n]].joiner = 0
+        r.remove(positions[n])
+        n -= 1
+    }
+}
+
+fn read_rule(data: [u8], at: u64, chained: bool, listed: u64, base: ContextRule) -> ContextRule {
+    // `listed` is 1 when a rule names its first glyph too, and 0 when it does not.
+    if !chained {
+        let count = be16(data, at)
+        let input_at = at + 4
+        let values = less(count + listed, 1)
+        return ContextRule {
+            count, input_at: input_at + listed * 2, actions: be16(data, at + 2), actions_at: input_at + values * 2, ..base
+        }
+    }
+    let back = be16(data, at)
+    let input = at + 2 + back * 2
+    let count = be16(data, input)
+    let ahead = input + 2 + less(count + listed, 1) * 2
+    let ahead_count = be16(data, ahead)
+    let actions = ahead + 2 + ahead_count * 2
+    ContextRule {
+        back, back_at: at + 2, count, input_at: input + 2 + listed * 2, ahead: ahead_count, ahead_at: ahead + 2,
+        actions: be16(data, actions), actions_at: actions + 2, ..base
+    }
+}
+
+fn SubstRun.context(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64, chained: bool, depth: u64,
+) -> Option<u64> {
+    let format = be16(data, at)
+    let glyph = r.items[i].glyph
+    let base = ContextRule {
+        mode: 2, back_table: at, input_table: at, ahead_table: at, back: 0, back_at: 0, count: 0, input_at: 0,
+        ahead: 0, ahead_at: 0, actions: 0, actions_at: 0,
+    }
+    if format == 3 {
+        let rule = read_rule(data, at + 2, chained, 1, base)
+        if rule.count == 0 {
+            r.damaged = true
+            return .None
+        }
+        if coverage_index(data, at + be16(data, rule.input_at - 2), glyph) is .None { return .None }
+        return r.follow(data, face, lookup, rule, i, depth)
+    }
+    if format != 1 && format != 2 {
+        r.damaged = true
+        return .None
+    }
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), glyph) else { return .None }
+    let sets = at + 4
+    let row = index
+    let shared = ContextRule { mode: 0, ..base }
+    if format == 2 {
+        shared.mode = 1
+        if chained {
+            shared.back_table = at + be16(data, at + 4)
+            shared.input_table = at + be16(data, at + 6)
+            shared.ahead_table = at + be16(data, at + 8)
+            sets = at + 10
+        } else {
+            shared.input_table = at + be16(data, at + 4)
+            sets = at + 6
+        }
+        row = glyph_class(data, shared.input_table, glyph)
+    }
+    if row >= be16(data, sets) { return .None }
+    let offset = be16(data, sets + 2 + row * 2)
+    if offset == 0 { return .None }
+    let set = at + offset
+    for k in 0..be16(data, set) {
+        if !r.spend(1) { return .None }
+        let rule = read_rule(data, set + be16(data, set + 2 + k * 2), chained, 0, shared)
+        let done = r.follow(data, face, lookup, rule, i, depth)
+        if done is .Some(_) || r.exhausted { return done }
+    }
+    .None
+}
+
+/// Whether the glyphs before `i` match, nearest first.
+fn SubstRun.behind(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, rule: ContextRule, i: u64) -> bool {
+    let j = i
+    for k in 0..rule.back {
+        let found = false
+        while j > 0 && !found {
+            if !r.spend(1) { return false }
+            j -= 1
+            found = !face.skips(data, r.items[j].glyph, r.items[j].class, lookup)
+        }
+        if !found { return false }
+        if !value_matches(data, rule.mode, rule.back_table, be16(data, rule.back_at + k * 2), r.items[j].glyph) { return false }
+    }
+    true
+}
+
+/// Whether the glyphs from `from` match.
+fn SubstRun.beyond(mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, rule: ContextRule, from: u64) -> bool {
+    let next = from
+    for k in 0..rule.ahead {
+        let .Some(j) = r.seek(data, face, lookup, next, from, false, false) else { return false }
+        if !value_matches(data, rule.mode, rule.ahead_table, be16(data, rule.ahead_at + k * 2), r.items[j].glyph) { return false }
+        next = j + 1
+    }
+    true
+}
+
+/// Matches one contextual rule whose first glyph is known to fit, and runs its
+/// nested lookups.
+fn SubstRun.follow(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, rule: ContextRule, i: u64, depth: u64,
+) -> Option<u64> {
+    if rule.count == 0 || rule.count > MAX_RULE_GLYPHS || rule.back > MAX_RULE_GLYPHS || rule.ahead > MAX_RULE_GLYPHS
+        || rule.actions_at + rule.actions * 4 > face.gsub_end {
+        r.damaged = true
+        return .None
+    }
+    let positions: Vec<u64> = [i].to_vec()
+    while positions.len() < rule.count {
+        let n = positions.len()
+        let .Some(j) = r.seek(data, face, lookup, positions[n - 1] + 1, i, true, false) else { return .None }
+        let value = be16(data, rule.input_at + (n - 1) * 2)
+        if !value_matches(data, rule.mode, rule.input_table, value, r.items[j].glyph) { return .None }
+        positions.push(j)
+    }
+    let end = positions[positions.len() - 1] + 1
+    if !r.beyond(data, face, lookup, rule, end) || !r.behind(data, face, lookup, rule, i) { return .None }
+    for n in 0..std.num.min(rule.actions, MAX_RULE_GLYPHS) {
+        if !r.spend(1) { return .Some(end) }
+        let which = be16(data, rule.actions_at + n * 4)
+        let .Some(found) = face.lookup(data, be16(data, rule.actions_at + n * 4 + 2)) else {
+            r.damaged = true
+            continue
+        }
+        if which >= positions.len() || found.reverse { continue }
+        let at = positions[which]
+        if at >= r.items.len() { continue }
+        let had = r.items.len()
+        let _ = r.substitute(data, face, PlanLookup { mask: lookup.mask, local: lookup.local, ..found }, at, depth + 1)
+        let now = r.items.len()
+        if now != had {
+            // Later positions follow the glyphs they named.
+            let added = less(now, had)
+            let gone = less(had, now)
+            let moved: Vec<u64> = []
+            for p in 0..=which { moved.push(positions[p]) }
+            for x in 0..added { moved.push(at + 1 + x) }
+            let p = which + 1 + gone
+            while p < positions.len() {
+                moved.push(less(positions[p] + added, gone))
+                p += 1
+            }
+            positions = move moved
+            end = std.num.max(less(end + added, gone), at)
+        }
+        if r.exhausted { return .Some(end) }
+    }
+    .Some(end)
+}
+
+fn SubstRun.reverse_chain(
+    mut r: SubstRun, data: [u8], face: LayoutFace, lookup: PlanLookup, at: u64, i: u64,
+) -> Option<u64> {
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), r.items[i].glyph) else { return .None }
+    let back = be16(data, at + 4)
+    let ahead_at = at + 6 + back * 2
+    let ahead = be16(data, ahead_at)
+    let glyphs = ahead_at + 2 + ahead * 2
+    let count = be16(data, glyphs)
+    if be16(data, at) != 1 || back > MAX_RULE_GLYPHS || ahead > MAX_RULE_GLYPHS || index >= count
+        || glyphs + 2 + count * 2 > face.gsub_end {
+        r.damaged = true
+        return .None
+    }
+    let rule = ContextRule {
+        mode: 2, back_table: at, input_table: at, ahead_table: at, back, back_at: at + 6, count: 1, input_at: 0,
+        ahead, ahead_at: ahead_at + 2, actions: 0, actions_at: 0,
+    }
+    if !r.beyond(data, face, lookup, rule, i + 1) || !r.behind(data, face, lookup, rule, i) { return .None }
+    if r.replace(data, face, i, be16(data, glyphs + 2 + index * 2)) { .Some(i + 1) } else { .None }
+}

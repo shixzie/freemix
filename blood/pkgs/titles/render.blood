@@ -417,7 +417,7 @@ fn draw_text_in_rect(
     canvas_w: u64,
     canvas_h: u64,
     assets: TitleAssets,
-    mut diagnostics: Vec<TitleDiagnostic>,
+    mut notes: FrameNotes,
     element: ElementId,
     clip: DrawRect,
     text: str,
@@ -434,7 +434,7 @@ fn draw_text_in_rect(
     }
     let font = assets.font_index(style.font_family, style.weight)
     if font is .None && !text.is_empty() {
-        report(mut diagnostics, TitleDiagnostic.FontFallback { element, family: style.font_family.clone() })
+        report(mut notes.diagnostics, TitleDiagnostic.FontFallback { element, family: style.font_family.clone() })
     }
     let faces = assets.face_order(font, style)
     let shaped = shape_text(assets, faces, text, style.ellipsis)
@@ -454,6 +454,8 @@ fn draw_text_in_rect(
             laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
         }
     }
+    let told = if laid.ellipsis_applied { shaped.issues.len() } else { shaped.text_issues }
+    for i in 0..told { notes.warn(element, shaped.issues[i]) }
 
     // Only glyphs that can touch the visible box are rasterized.
     let reach: i64 = 2 * size.to_i64() * std.num.max(metrics.char_width_factor_permille.to_i64(), 1000) / 1000
@@ -479,7 +481,7 @@ fn draw_text_in_rect(
         }
         for glyph in line.glyphs {
             let g = shaped.glyphs[glyph.source]
-            if g.missing != 0 { report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: g.missing }) }
+            if g.missing != 0 { report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: g.missing }) }
             if g.kind != .Ink { continue }
             let sized = pixels_at[glyph.source]
             let y = line_y + sized.dy + baseline - face_baseline(assets, g.face, metrics)
@@ -507,7 +509,7 @@ fn draw_text_in_rect(
             match assets.fonts[glyph.face].face.rasterize(glyph.glyph, metrics) {
                 .Some(drawn) => drawn
                 .None => {
-                    report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
+                    report(mut notes.diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
                     GlyphMask.empty()
                 }
             }
@@ -604,7 +606,7 @@ fn render_rotated(
     canvas_h: u64,
     scene: TitleScene,
     assets: TitleAssets,
-    mut diagnostics: Vec<TitleDiagnostic>,
+    mut notes: FrameNotes,
     element: Element,
     rect: DrawRect,
     options: RenderOptions,
@@ -646,7 +648,7 @@ fn render_rotated(
     let layer_h = (bottom - top).to_u64()
     let layer: Vec<u8> = Vec.filled(layer_w * layer_h * 4, 0u8)
     render_element(
-        mut layer, layer_w, layer_h, scene, assets, mut diagnostics, element,
+        mut layer, layer_w, layer_h, scene, assets, mut notes, element,
         DrawRect { x: rect.x - left, y: rect.y - top, ..rect }, options, pose,
     )?
     let area = SampleArea {
@@ -674,7 +676,7 @@ fn render_element(
     canvas_h: u64,
     scene: TitleScene,
     assets: TitleAssets,
-    mut diagnostics: Vec<TitleDiagnostic>,
+    mut notes: FrameNotes,
     element: Element,
     rect: DrawRect,
     options: RenderOptions,
@@ -705,7 +707,7 @@ fn render_element(
                 .Some(at) => draw_image(
                     mut pixels, canvas_w, canvas_h, rect, assets.images[at].picture, fit, pose.scale, opacity,
                 )
-                .None => report(mut diagnostics, TitleDiagnostic.MissingImage { element: element.id, field, asset })
+                .None => report(mut notes.diagnostics, TitleDiagnostic.MissingImage { element: element.id, field, asset })
             }
             return
         }
@@ -715,7 +717,7 @@ fn render_element(
                 match scene.value_text(field) {
                     .Some(text) => {
                         let _ = draw_text_in_rect(
-                            mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style.clone(),
+                            mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style.clone(),
                             base_color, opacity, .None,
                         )
                         drew_field = true
@@ -756,7 +758,7 @@ fn render_element(
                     // The first run's background already fills the whole box.
                     background = .None
                     let used = draw_text_in_rect(
-                        mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, remaining, run.text,
+                        mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, remaining, run.text,
                         run_style, run_color, opacity, .None,
                     )
                     cursor_y += used.to_i64()
@@ -767,14 +769,14 @@ fn render_element(
         .Clock { spec } => {
             let text = evaluate_clock(spec, options.time_ms)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .None,
+                mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity, .None,
             )
             return
         }
         .ProductionClock { spec } => {
             let text = evaluate_production_clock(spec, options.time_ms)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .None,
+                mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity, .None,
             )
             return
         }
@@ -790,7 +792,7 @@ fn render_element(
             let content_width = std.num.min(measured, 4_294_967_295).to_u32()
             let x = evaluate_ticker_position(spec, options.time_ms, rect.width, content_width)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .Some(x),
+                mut pixels, canvas_w, canvas_h, assets, mut notes, element.id, rect, text, style, base_color, opacity, .Some(x),
             )
             return
         }
@@ -801,6 +803,9 @@ fn render_element(
 pub struct TitleFrame {
     pub video: freemix.types.RawVideo
     pub diagnostics: Vec<TitleDiagnostic>
+    /// Text that was drawn but may read wrongly. Kept apart from `diagnostics`,
+    /// which other packages match variant by variant.
+    pub shape_warnings: Vec<TitleShapeWarning> = []
 }
 
 /// Renders one title frame without supplied assets: text uses the built-in
@@ -821,7 +826,7 @@ pub fn render_scene_with(
     assets: TitleAssets,
     options: RenderOptions,
 ) -> TitleFrame fails { RenderError } {
-    let diagnostics: Vec<TitleDiagnostic> = []
+    let notes = FrameNotes { diagnostics: [], shaping: [] }
     if scene.width == 0 || scene.height == 0 {
         fail RenderError.InvalidCanvas
     }
@@ -864,12 +869,12 @@ pub fn render_scene_with(
                 let angle = std.f64.rem_euclid(pose.rotation_deg, 360.0)
                 if angle == 0.0 {
                     render_element(
-                        mut pixels, canvas_w, canvas_h, scene, assets, mut diagnostics,
+                        mut pixels, canvas_w, canvas_h, scene, assets, mut notes,
                         element, rect, options, pose,
                     )?
                 } else {
                     render_rotated(
-                        mut pixels, canvas_w, canvas_h, scene, assets, mut diagnostics,
+                        mut pixels, canvas_w, canvas_h, scene, assets, mut notes,
                         element, rect, options, pose, angle,
                     )?
                 }
@@ -892,7 +897,7 @@ pub fn render_scene_with(
         pts_ns: pts_ms.to_i64() * 1_000_000,
         duration_ns: 33_333_333,
     }
-    TitleFrame { video, diagnostics }
+    TitleFrame { video, diagnostics: move notes.diagnostics, shape_warnings: move notes.shaping }
 }
 
 pub fn render_scene_at(

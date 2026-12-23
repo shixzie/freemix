@@ -161,6 +161,7 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
 /// The parsed face's own memory: its file and the table lists.
 fn TitleFont.byte_size(font: TitleFont) -> u64 {
     let lists = font.kern_pairs.len() + font.pair_subtables.len() + font.mark_base_subtables.len() + font.mark_mark_subtables.len()
+        + font.layout.tables()
     let dicts = if font.cff is .Some(cff) { cff.privates.len() } else { 0 }
     font.data.len() + lists * 16 + dicts * 128
 }
@@ -273,8 +274,12 @@ fn TitleFont.raster_work(font: TitleFont, glyph: u64, metrics: TextMetrics) -> (
     (once + std.f64.min(crossed, 1_000_000_000_000.0).to_u64() + box, box)
 }
 
-/// An estimate of the work that depends on the assets: source pixels, kerning
-/// and glyph outlines. It stops soon after `limit`, so asking is bounded too.
+/// Pixels one step of shaping is worth. A ticker is shaped twice per frame, so
+/// every text is counted twice.
+const SHAPE_STEP_WORK: u64 = 8
+
+/// An estimate of the work that depends on the assets: source pixels, kerning,
+/// substitution, fitting, and glyph outlines. It stops soon after `limit`, so asking is bounded too.
 /// Add the canvas area an element covers, which the scene alone gives.
 pub fn TitleAssets.draw_work(
     assets: TitleAssets, scene: TitleScene, options: RenderOptions, limit: u64,
@@ -290,7 +295,8 @@ pub fn TitleAssets.draw_work(
     let tables: u64 = 1
     for slot in assets.fonts {
         tables = std.num.max(tables, slot.face.pair_subtables.len() + slot.face.kern_pairs.len()
-            + slot.face.mark_base_subtables.len() + slot.face.mark_mark_subtables.len())
+            + slot.face.mark_base_subtables.len() + slot.face.mark_mark_subtables.len()
+            + slot.face.layout.tables())
     }
     for item in needs.texts {
         let style = item.style
@@ -298,7 +304,19 @@ pub fn TitleAssets.draw_work(
         if work > limit { return work }
         let font = assets.font_index(style.font_family, style.weight)
         let metrics = face_metrics(assets, font, style, style.size_px)
-        let shaped = shape_text(assets, assets.face_order(font, style), item.text, style.ellipsis)
+        // Shaping stops where it alone would pass the limit.
+        let room = (limit - work) / SHAPE_STEP_WORK
+        let shaped = shape_text_within(assets, assets.face_order(font, style), item.text, style.ellipsis, room)
+        if room < shape_steps(item.text.len() + style.ellipsis.len()) && shaped.issues.contains(TextShapeIssue.TooComplex) {
+            return limit.saturating_add(1)
+        }
+        work = work.saturating_add(shaped.work * SHAPE_STEP_WORK)
+        if style.auto_fit_min_px > 0 && style.size_px > style.auto_fit_min_px {
+            // Fitting may lay the text out again at every size between.
+            let sizes = (style.size_px - style.auto_fit_min_px).to_u64()
+            work = work.saturating_add(sizes * shaped.glyphs.len() * 4)
+        }
+        if work > limit { return work }
         let passes: u64 = 2
         if style.outline is .Some(outline) {
             let across = outline.width_px.to_u64() * 2 + 1

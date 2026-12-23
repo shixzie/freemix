@@ -1,0 +1,118 @@
+namespace freemix.titles
+
+// Glyph positions that depend on writing direction or on the parts of a
+// ligature. Pair kerning for left-to-right text is `TitleFont.kerning`.
+
+/// Placement and advance changes that a pair makes to its first glyph.
+fn pair_change(data: [u8], at: u64, first: u64, second: u64) -> Option<(i64, i64)> {
+    let format = be16(data, at + 4)
+    let record: u64 = 0
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), first) else { return .None }
+    let size = value_size(format) + value_size(be16(data, at + 6))
+    if be16(data, at) == 1 {
+        if index >= be16(data, at + 8) { return .None }
+        let set = at + be16(data, at + 10 + index * 2)
+        let lo: u64 = 0
+        let hi = be16(data, set)
+        while lo < hi && record == 0 {
+            let mid = (lo + hi) / 2
+            let here = set + 2 + mid * (2 + size)
+            let have = be16(data, here)
+            if have == second { record = here + 2 } else if have < second { lo = mid + 1 } else { hi = mid }
+        }
+        if record == 0 { return .None }
+    } else if be16(data, at) == 2 {
+        let columns = be16(data, at + 14)
+        let row = glyph_class(data, at + be16(data, at + 8), first)
+        let column = glyph_class(data, at + be16(data, at + 10), second)
+        if row >= be16(data, at + 12) || column >= columns { return .None }
+        record = at + 16 + (row * columns + column) * size
+    } else {
+        return .None
+    }
+    let placed: i64 = if (format & 1) == 0 { 0 } else { be16s(data, record) }
+    .Some((placed, value_advance(data, record, format)))
+}
+
+/// Space added between two right-to-left letters, `first` being read first and
+/// drawn on the right, and space added on the far side of `first`.
+fn TitleFont.kerning_rtl(font: TitleFont, first: u64, second: u64) -> (i64, i64) {
+    // The `kern` table lists glyphs as they are drawn, from left to right.
+    if font.pair_subtables.is_empty() { return (font.kerning(second, first), 0i64) }
+    let gap: i64 = 0
+    let beyond: i64 = 0
+    let done: Option<u64> = .None
+    for subtable in font.pair_subtables {
+        if done == .Some(subtable.lookup) { continue }
+        if pair_change(font.data, subtable.at, first, second) is .Some(change) {
+            // Moving the first glyph opens the gap to the second. Advance that
+            // the move does not use falls to the glyph read before both.
+            gap += change.0
+            beyond += change.1 - change.0
+            done = .Some(subtable.lookup)
+        }
+    }
+    (gap, beyond)
+}
+
+/// Where `mark` sits relative to the origin of a ligature, by the anchors of
+/// its part number `part`; 0 is the last part.
+fn ligature_offset(data: [u8], subtables: [LayoutSubtable], mark: u64, ligature: u64, part: u64) -> Option<(i64, i64)> {
+    for subtable in subtables {
+        let at = subtable.at
+        if be16(data, at) != 1 { continue }
+        let .Some(mark_index) = coverage_index(data, at + be16(data, at + 2), mark) else { continue }
+        let .Some(ligature_index) = coverage_index(data, at + be16(data, at + 4), ligature) else { continue }
+        let classes = be16(data, at + 6)
+        let marks = at + be16(data, at + 8)
+        let ligatures = at + be16(data, at + 10)
+        if mark_index >= be16(data, marks) || ligature_index >= be16(data, ligatures) { continue }
+        let attach = ligatures + be16(data, ligatures + 2 + ligature_index * 2)
+        let parts = be16(data, attach)
+        let class = be16(data, marks + 2 + mark_index * 4)
+        if class >= classes || parts == 0 { continue }
+        let row = if part == 0 || part > parts { parts - 1 } else { part - 1 }
+        let from = be16(data, marks + 4 + mark_index * 4)
+        let to = be16(data, attach + 2 + (row * classes + class) * 2)
+        if from == 0 || to == 0 { continue }
+        return .Some((
+            be16s(data, attach + to + 2) - be16s(data, marks + from + 2),
+            be16s(data, attach + to + 4) - be16s(data, marks + from + 4),
+        ))
+    }
+    .None
+}
+
+/// How two cursive letters meet: the second one's rise over the first, and the
+/// space between them that makes their anchors touch.
+@derive(Copy)
+struct CursiveLink {
+    rise: i64
+    gap: i64
+    from_last: bool
+}
+
+fn cursive_link(
+    data: [u8], subtables: [CursiveSubtable], first: u64, second: u64, advance: (i64, i64), rtl: bool,
+) -> Option<CursiveLink> {
+    for subtable in subtables {
+        let at = subtable.at
+        if be16(data, at) != 1 { continue }
+        let coverage = at + be16(data, at + 2)
+        let .Some(a) = coverage_index(data, coverage, first) else { continue }
+        let .Some(b) = coverage_index(data, coverage, second) else { continue }
+        let count = be16(data, at + 4)
+        if a >= count || b >= count { continue }
+        let leave = be16(data, at + 6 + a * 4 + 2)
+        let enter = be16(data, at + 6 + b * 4)
+        if leave == 0 || enter == 0 { continue }
+        let leave_x = be16s(data, at + leave + 2)
+        let enter_x = be16s(data, at + enter + 2)
+        return .Some(CursiveLink {
+            rise: be16s(data, at + leave + 4) - be16s(data, at + enter + 4),
+            gap: if rtl { enter_x - advance.1 - leave_x } else { leave_x - enter_x - advance.0 },
+            from_last: subtable.from_last,
+        })
+    }
+    .None
+}

@@ -1,0 +1,408 @@
+namespace freemix.titles
+
+// Faces here come from the builders of `layout_tests`: every glyph is a block,
+// and glyphs after the mapped characters are reachable only through rules.
+
+/// A substitution rule: feature tag, lookup type, lookup flag, and subtable.
+/// The tag `zzzz` is never asked for, so only other rules reach its lookup.
+priv fn rules_of(script: str, rules: [(str, u64, u64, Vec<u8>)]) -> (u64, Vec<u8>) {
+    let count = rules.len()
+    let feature_list = 28 + 2 * count
+    let lookup_list = feature_list + 2 + count * 12
+    let out = words([1, 0, 10, feature_list, lookup_list, 1])
+    put32(mut out, layout_tag(script))
+    for word in [8u64, 4, 0, 0, 65_535, count] { put16(mut out, word) }
+    for i in 0..count { put16(mut out, i) }
+    put16(mut out, count)
+    for i in 0..count {
+        put32(mut out, layout_tag(rules[i].0))
+        put16(mut out, 2 + count * 6 + i * 6)
+    }
+    for i in 0..count {
+        for word in [0u64, 1, i] { put16(mut out, word) }
+    }
+    put16(mut out, count)
+    let at = 2 + count * 2
+    for rule in rules {
+        put16(mut out, at)
+        at += 10 + rule.3.len()
+    }
+    for rule in rules {
+        // The word after the offset is the mark set, which most flags ignore.
+        for word in [rule.1, rule.2, 1, 10, 0] { put16(mut out, word) }
+        for byte in rule.3 { out.push(byte) }
+    }
+    (layout_tag("GSUB"), out)
+}
+
+/// Replaces single glyphs; sources must ascend.
+priv fn swap_rule(pairs: [(u64, u64)]) -> Vec<u8> {
+    let out = words([2, 6 + pairs.len() * 2, pairs.len()])
+    for pair in pairs { put16(mut out, pair.1) }
+    put16(mut out, 1)
+    put16(mut out, pairs.len())
+    for pair in pairs { put16(mut out, pair.0) }
+    out
+}
+
+/// Joins one sequence of glyphs into another glyph.
+priv fn join_rule(parts: [u64], glyph: u64) -> Vec<u8> {
+    let out = words([1, 14 + parts.len() * 2, 1, 8, 1, 4, glyph, parts.len()])
+    for i in 1..parts.len() { put16(mut out, parts[i]) }
+    for word in [1u64, 1, parts[0]] { put16(mut out, word) }
+    out
+}
+
+priv fn rule_face(chars: [u32], extra: u64, tables: Vec<(u64, Vec<u8>)>) -> TitleAssets fails { TitleAssetError } {
+    let blocks: Vec<Block> = Vec.filled(chars.len() + extra, block(600, 0, 500, 500))
+    face_assets(block_font(blocks, map_of(chars), tables))?
+}
+
+priv fn shaped_glyphs(assets: TitleAssets, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in shape_text(assets, [0u64], text, "").glyphs { out.push(g.glyph) }
+    out
+}
+
+priv fn issues_of(assets: TitleAssets, text: str) -> Vec<TextShapeIssue> {
+    assets.text_issues(TextStyle.new("Test", 20, COLOR_WHITE), text)
+}
+
+test "text shaping: Latin ligatures form, split at a non-joiner, and keep marks on their letter" {
+    let chars = [97u32, 102, 105, 0x301]
+    let plain = rule_face(chars, 1, [])?
+    assert shaped_glyphs(plain, "fia") == [2u64, 3, 1].to_vec()
+    for script in ["latn", "DFLT"] {
+        for wide in [false, true] {
+            let joined = join_rule([2, 3], 5)
+            let rule = if wide { ("liga", 7u64, 8u64, extension_of(4, joined)) } else { ("liga", 4u64, 8u64, joined) }
+            let assets = rule_face(chars, 1, [rules_of(script, [rule])].to_vec())?
+            assert shaped_glyphs(assets, "fia") == [5u64, 1].to_vec()
+            assert width_of(assets, "fi") == 12 && width_of(plain, "fi") == 24
+            assert shaped_glyphs(assets, "f\u{200c}i") == [2u64, 3].to_vec()
+            assert shaped_glyphs(assets, "f i").len() == 3
+            // The mark between the letters is looked past and stays after them.
+            assert shaped_glyphs(assets, "f\u{301}ia") == [5u64, 4, 1].to_vec()
+            let marked = shape_text(assets, [0u64], "f\u{301}i", "")
+            assert marked.glyphs[1].mark && marked.glyphs[1].joined
+            assert draw(assets, "fi")?.diagnostics.is_empty()
+            assert count_pixels_equal(draw(assets, "fi")?.video, COLOR_WHITE) == 100
+            assert issues_of(assets, "fi").is_empty()
+        }
+    }
+    // A face that lists only another script's rules keeps its plain glyphs.
+    let other = rule_face(chars, 1, [rules_of("cyrl", [("liga", 4u64, 0u64, join_rule([2, 3], 5))])].to_vec())?
+    assert shaped_glyphs(other, "fi") == [2u64, 3].to_vec()
+}
+
+test "text shaping: contextual, chained, reverse, and one-to-many rules" {
+    let chars = [97u32, 98, 99, 100]
+    let nested = swap_rule([(2, 5)])
+    let chain_coverage = words([3, 1, 20, 1, 26, 1, 32, 1, 0, 1, 1, 1, 1, 1, 1, 2, 1, 1, 3])
+    let chain_glyphs = words([1, 28, 1, 8, 1, 4, 1, 1, 1, 1, 3, 1, 0, 1, 1, 1, 2])
+    for rule in [chain_coverage, chain_glyphs] {
+        let assets = rule_face(chars, 2, [rules_of("latn", [("calt", 6u64, 0u64, rule.clone()), ("zzzz", 1u64, 0u64, nested.clone())])].to_vec())?
+        assert shaped_glyphs(assets, "abc") == [1u64, 5, 3].to_vec()
+        assert shaped_glyphs(assets, "bbc") == [2u64, 2, 3].to_vec()
+        assert shaped_glyphs(assets, "ab") == [1u64, 2].to_vec()
+        assert shaped_glyphs(assets, "b") == [2u64].to_vec()
+    }
+    let by_class = words([2, 26, 34, 2, 0, 12, 1, 4, 2, 1, 2, 1, 1, 1, 2, 1, 3, 1, 1, 4, 1, 2, 1, 2])
+    let classes = rule_face(chars, 2, [rules_of("latn", [("calt", 5u64, 0u64, by_class), ("zzzz", 1u64, 0u64, nested.clone())])].to_vec())?
+    assert shaped_glyphs(classes, "abcbdb") == [1u64, 5, 3, 5, 4, 2].to_vec()
+    let by_glyph = words([1, 22, 1, 8, 1, 4, 2, 1, 2, 1, 1, 1, 1, 1])
+    let listed = rule_face(chars, 2, [rules_of("latn", [("calt", 5u64, 0u64, by_glyph), ("zzzz", 1u64, 0u64, nested.clone())])].to_vec())?
+    assert shaped_glyphs(listed, "abcb") == [1u64, 5, 3, 2].to_vec()
+    // Working from the end, each replacement sets up the one before it.
+    let backwards = words([1, 14, 0, 1, 20, 1, 5, 1, 1, 2, 1, 2, 2, 5])
+    let reverse = rule_face(chars, 2, [rules_of("latn", [("calt", 8u64, 0u64, backwards)])].to_vec())?
+    assert shaped_glyphs(reverse, "bbb") == [5u64, 5, 2].to_vec()
+    let split = rule_face(chars, 2, [rules_of("latn", [("ccmp", 2u64, 0u64, words([1, 14, 1, 8, 2, 5, 6, 1, 1, 1]))])].to_vec())?
+    assert shaped_glyphs(split, "ab") == [5u64, 6, 2].to_vec()
+    let parts = shape_text(split, [0u64], "ab", "")
+    assert parts.glyphs[1].joined && !parts.glyphs[2].joined && !parts.glyphs[1].mark
+    let erased = rule_face(chars, 2, [rules_of("latn", [("ccmp", 2u64, 0u64, words([1, 10, 1, 8, 0, 1, 1, 1]))])].to_vec())?
+    assert shaped_glyphs(erased, "aab") == [2u64].to_vec() && shaped_glyphs(erased, "aa").is_empty()
+}
+
+test "text shaping: glyph classes and mark sets decide what a rule looks past" {
+    let gdef = (layout_tag("GDEF"), words([1, 2, 14, 0, 0, 0, 22, 1, 3, 1, 3, 1, 1, 0, 8, 1, 1, 3]))
+    let chars = [102u32, 105, 0x301]
+    // Glyph 3 is a mark and the only member of mark set 0.
+    for flag in [0u64, 8, 16] {
+        let rules = rules_of("latn", [("liga", 4u64, flag, join_rule([1, 2], 4))])
+        let assets = rule_face(chars, 1, [rules, gdef.clone()].to_vec())?
+        let found = shaped_glyphs(assets, "f\u{301}i")
+        let expected: Vec<u64> = if flag == 8 { [4u64, 3].to_vec() } else { [1u64, 3, 2].to_vec() }
+        assert found == expected
+        assert shaped_glyphs(assets, "fi") == [4u64].to_vec()
+    }
+}
+
+priv fn arabic_rules() -> (u64, Vec<u8>) {
+    rules_of("arab", [
+        ("init", 1u64, 0u64, swap_rule([(2, 5), (3, 8)])),
+        ("medi", 1u64, 0u64, swap_rule([(2, 6), (3, 11)])),
+        ("fina", 1u64, 0u64, swap_rule([(1, 9), (2, 7)])),
+        ("rlig", 4u64, 8u64, join_rule([8, 9], 10)),
+    ])
+}
+
+test "text shaping: Arabic letters take the face's joined forms and required ligatures" {
+    // alef, beh, lam, fatha; then beh.init, beh.medi, beh.fina, lam.init,
+    // alef.fina, lam-alef, and lam.medi.
+    let chars = [0x627u32, 0x628, 0x644, 0x64E]
+    let assets = rule_face(chars, 7, [arabic_rules()].to_vec())?
+    assert shaped_glyphs(assets, "ببب") == [5u64, 6, 7].to_vec()
+    assert shaped_glyphs(assets, "ب ب")[0] == 2
+    assert shaped_glyphs(assets, "ب\u{200c}ب") == [2u64, 2].to_vec()
+    assert shaped_glyphs(assets, "ب\u{200d}") == [5u64].to_vec()
+    assert shaped_glyphs(assets, "بَبَ") == [5u64, 4, 7, 4].to_vec()
+    assert shaped_glyphs(assets, "لا") == [10u64].to_vec()
+    assert shaped_glyphs(assets, "بلا") == [5u64, 11, 9].to_vec()
+    // Alef does not join the letter after it.
+    assert shaped_glyphs(assets, "باب") == [5u64, 9, 2].to_vec()
+    assert issues_of(assets, "ببب").is_empty()
+    let frame = draw(assets, "لا")?
+    assert frame.diagnostics.is_empty() && count_pixels_equal(frame.video, COLOR_WHITE) == 100
+    // The bare face draws every letter, and says that they do not join.
+    let bare = rule_face(chars, 0, [])?
+    assert shaped_glyphs(bare, "بب") == [2u64, 2].to_vec()
+    assert issues_of(bare, "بب") == [TextShapeIssue.UnshapedScript { scalar: 0x628 }].to_vec()
+    assert issues_of(bare, "ب").is_empty() && draw(bare, "بب")?.diagnostics.is_empty()
+}
+
+test "text shaping: a face's own lam-alef rule wins over the presentation form" {
+    let chars = [0x627u32, 0x628, 0x644, 0x64E, 0xFEFB]
+    let old = rule_face(chars, 7, [])?
+    assert shaped_glyphs(old, "لا") == [5u64].to_vec()
+    let rules = rules_of("arab", [
+        ("init", 1u64, 0u64, swap_rule([(3, 8)])),
+        ("fina", 1u64, 0u64, swap_rule([(1, 9)])),
+        ("rlig", 4u64, 8u64, join_rule([8, 9], 10)),
+    ])
+    assert shaped_glyphs(rule_face(chars, 7, [rules].to_vec())?, "لا") == [10u64].to_vec()
+}
+
+test "text shaping: marks on a ligature go to the anchors of their own letter" {
+    let anchors = words([
+        1, 12, 18, 1, 24, 36, 1, 1, 4, 1, 1, 10, 1, 0, 6, 1, 50, 0, 1, 4, 2, 6, 12, 1, 400, 700, 1, 100, 700,
+    ])
+    let chars = [0x627u32, 0x628, 0x644, 0x64E]
+    let placed = rule_face(chars, 7, [arabic_rules(), (TAG_GPOS, gpos_of([(TAG_MARK, 5, anchors)]))].to_vec())?
+    let shaped = shape_text(placed, [0u64], "لَاَ", "").glyphs
+    assert shaped.len() == 3 && shaped[0].glyph == 10
+    assert shaped[1].dx == 350 && shaped[1].dy == 700 && shaped[2].dx == 50 && shaped[2].dy == 700
+    // Without anchors each mark is centred over its half, the first at right.
+    let centred = shape_text(rule_face(chars, 7, [arabic_rules()].to_vec())?, [0u64], "لَاَ", "").glyphs
+    assert centred.len() == 3 && centred[1].dx == 125 && centred[2].dx == 0 - 125
+}
+
+test "text shaping: right-to-left pairs kern from GPOS and kern tables" {
+    let chars = [0x5D0u32, 0x5D1]
+    let both = words([1, 20, 5, 0, 1, 12, 1, 2, 65_336, 65_336, 1, 1, 1])
+    let assets = rule_face(chars, 0, [(TAG_GPOS, gpos_of([(TAG_KERN, 2, both)]))].to_vec())?
+    // GPOS pairs are in reading order, whichever way the text runs.
+    assert width_of(assets, "אב") == 20 && width_of(assets, "בא") == 24
+    assert visual(assets, "אב") == [(0x5D1u32, 0i64), (0x5D0, 8)].to_vec()
+    // A pair that changes only the advance moves what was read before it.
+    let advance = rule_face(chars, 0, [(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_list())]))].to_vec())?
+    assert visual(advance, "אאב") == [(0x5D1u32, 0i64), (0x5D0, 12), (0x5D0, 20)].to_vec()
+    // The kern table lists them as drawn.
+    let old = rule_face(chars, 0, [(TAG_KERN, old_kern(-200))].to_vec())?
+    assert width_of(old, "בא") == 20 && width_of(old, "אב") == 24
+}
+
+test "text shaping: cursive anchors raise joined letters onto a slope" {
+    let curs = words([1, 26, 2, 0, 14, 20, 0, 1, 0, 100, 1, 500, 0, 1, 2, 1, 2])
+    let table = gpos_of([(layout_tag("curs"), 3, curs)])
+    let chars = [0x628u32, 0x62A]
+    let rising = rule_face(chars, 0, [(TAG_GPOS, table.clone())].to_vec())?
+    let up = shape_text(rising, [0u64], "بت", "")
+    assert up.glyphs[0].dy == 0 && up.glyphs[1].dy == 100 && up.glyphs[1].kern == 0 - 100
+    // The right-to-left flag keeps the last letter on the baseline instead.
+    table[31] = 1u8
+    let falling = rule_face(chars, 0, [(TAG_GPOS, table)].to_vec())?
+    let down = shape_text(falling, [0u64], "بت", "")
+    assert down.glyphs[0].dy == 0 - 100 && down.glyphs[1].dy == 0
+    assert size_glyphs(falling, down.glyphs, TextMetrics.new(20))[0].dy == 2
+    let frame = draw(falling, "بت")?
+    assert frame.diagnostics.is_empty() && count_pixels_equal(frame.video, COLOR_WHITE) == 200
+}
+
+test "text shaping: Devanagari syllables form conjuncts, half letters, and a reph" {
+    // anusvara, ka, ra, ssa, vowel i, virama; then kssa, reph, half ka, and
+    // the ra that hangs below.
+    let chars = [0x902u32, 0x915, 0x930, 0x937, 0x93F, 0x94D]
+    let assets = rule_face(chars, 4, [rules_of("dev2", [
+        ("akhn", 4u64, 0u64, join_rule([2, 6, 4], 7)),
+        ("rphf", 4u64, 0u64, join_rule([3, 6], 8)),
+        ("blwf", 4u64, 0u64, join_rule([6, 3], 10)),
+        ("half", 4u64, 0u64, join_rule([2, 6], 9)),
+    ])].to_vec())?
+    // The short i is written before the consonants it follows.
+    assert shaped_glyphs(assets, "\u{915}\u{93f}") == [5u64, 2].to_vec()
+    assert shaped_glyphs(assets, "\u{915}\u{94d}\u{937}\u{93f}") == [5u64, 7].to_vec()
+    assert shaped_glyphs(assets, "\u{915}\u{94d}\u{915}\u{93f}") == [5u64, 9, 2].to_vec()
+    // A virama that stays visible holds the vowel after it.
+    assert shaped_glyphs(assets, "\u{937}\u{94d}\u{915}\u{93f}") == [4u64, 6, 5, 2].to_vec()
+    assert shaped_glyphs(assets, "\u{930}\u{94d}\u{915}\u{902}") == [2u64, 8, 1].to_vec()
+    assert shaped_glyphs(assets, "\u{930}\u{94d}\u{937}\u{93f}") == [5u64, 4, 8].to_vec()
+    assert shaped_glyphs(assets, "\u{915}\u{94d}\u{930}\u{93f}") == [5u64, 2, 10].to_vec()
+    assert shaped_glyphs(assets, "\u{930}\u{937}\u{93f}") == [3u64, 5, 4].to_vec()
+    // A joiner asks for the half letter, a non-joiner for the virama.
+    assert shaped_glyphs(assets, "\u{915}\u{94d}\u{200d}\u{937}") == [9u64, 4].to_vec()
+    assert shaped_glyphs(assets, "\u{915}\u{94d}\u{200c}\u{937}") == [2u64, 6, 4].to_vec()
+    // A syllable is never split between lines.
+    let shaped = shape_text(assets, [0u64], "\u{915}\u{94d}\u{915}\u{93f}\u{915}", "")
+    assert !shaped.glyphs[0].joined && shaped.glyphs[1].joined && shaped.glyphs[2].joined && !shaped.glyphs[3].joined
+    let laid = layout_shaped(shaped, size_glyphs(assets, shaped.glyphs, TextMetrics.new(20)), TextMetrics.new(20), 36, 0)
+    assert laid.lines.len() == 2 && laid.lines[0].glyphs.len() == 3
+    assert issues_of(assets, "\u{915}\u{93f}").is_empty() && draw(assets, "\u{915}\u{93f}")?.diagnostics.is_empty()
+    // Without the script's rules the characters are drawn in order, and it says so.
+    let bare = rule_face(chars, 0, [])?
+    assert shaped_glyphs(bare, "\u{915}\u{93f}") == [2u64, 5].to_vec()
+    assert issues_of(bare, "\u{915}\u{93f}") == [TextShapeIssue.UnshapedScript { scalar: 0x915 }].to_vec()
+}
+
+test "text shaping: Tamil and Gujarati vowels and Thai marks take their written order" {
+    // ka, aa, e: the vowel o is written around its consonant.
+    let tamil = rule_face([0xB95u32, 0xBBE, 0xBC6, 0xBCA, 0xBCD], 0, [rules_of("tml2", [("psts", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(tamil, "\u{b95}\u{bca}") == [3u64, 1, 2].to_vec()
+    assert shaped_glyphs(tamil, "\u{b95}\u{bcd}\u{b95}\u{bc6}") == [1u64, 5, 3, 1].to_vec()
+    let gujarati = rule_face([0xA95u32, 0xABF], 0, [rules_of("gujr", [("pres", 1u64, 0u64, swap_rule([(1, 1)]))])].to_vec())?
+    assert shaped_glyphs(gujarati, "\u{a95}\u{abf}") == [2u64, 1].to_vec()
+    // The ring of a Thai am goes under the tone mark, not over it.
+    let thai = rule_face([0xE01u32, 0xE32, 0xE33, 0xE48, 0xE4D], 0, [])?
+    assert shaped_glyphs(thai, "\u{e01}\u{e48}\u{e33}") == [1u64, 5, 4, 2].to_vec()
+    assert shaped_glyphs(thai, "\u{e01}\u{e33}") == [1u64, 3].to_vec()
+    let short = rule_face([0xE01u32, 0xE33, 0xE48], 0, [])?
+    assert shaped_glyphs(short, "\u{e01}\u{e48}\u{e33}") == [1u64, 3, 2].to_vec()
+    let bengali = rule_face([0x995u32, 0x9BF], 0, [])?
+    assert shaped_glyphs(bengali, "\u{995}\u{9bf}") == [1u64, 2].to_vec()
+    assert issues_of(bengali, "\u{995}\u{9bf}") == [TextShapeIssue.UnshapedScript { scalar: 0x995 }].to_vec()
+}
+
+test "text shaping: script and joining tables are sorted and agree with presentation forms" {
+    for i in 1..SCRIPT_RUNS.len() / 3 { assert SCRIPT_RUNS[i * 3] > SCRIPT_RUNS[i * 3 - 2] }
+    for i in 1..JOINING_RUNS.len() / 3 { assert JOINING_RUNS[i * 3] > JOINING_RUNS[i * 3 - 2] }
+    for row in 0..ARABIC_FORMS.len() / 5 {
+        let kind = run_value(JOINING_RUNS, ARABIC_FORMS[row * 5])
+        if ARABIC_FORMS[row * 5 + 3] != 0 { assert kind == 2 }
+        if ARABIC_FORMS[row * 5 + 2] != 0 { assert kind != 0 }
+    }
+    assert script_of(0x915) == layout_tag("deva") && script_of(0x964) == 0 && script_of(48) == 0
+    assert script_of(0x628) == layout_tag("arab") && script_of(0x5D0) == layout_tag("hebr")
+}
+
+test "text shaping: a snapshot of the faces draws the same shaped text" {
+    let assets = TitleAssets.empty()
+    let blocks: Vec<Block> = Vec.filled(11, block(600, 0, 500, 500))
+    assets.add_font("Other", .Regular, block_font([block(300, 0, 200, 200)], map_of([0x3A9]), []))?
+    assets.add_font("Test", .Regular, block_font(blocks, map_of([0x627, 0x628, 0x644, 0x64E]), [arabic_rules()].to_vec()))?
+    for text in ["لَا", "ببب", "Ωب"] {
+        let scene = text_scene(text, TextStyle.new("Test", 20, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?
+        let options = RenderOptions.hold(0)
+        let copy = assets.snapshot_for(scene, options, 1_000_000, 65_536)?
+        let whole = render_scene_with(scene, assets, options)?
+        let small = render_scene_with(scene, copy, options)?
+        assert whole.video.data == small.video.data && whole.diagnostics == small.diagnostics
+    }
+}
+
+test "text shaping: malformed and endless rules are skipped, reported, and bounded" {
+    // A replacement past the last glyph keeps the letter.
+    let wild = rule_face([97u32, 98], 0, [rules_of("latn", [("liga", 1u64, 0u64, swap_rule([(1, 999), (2, 1)]))])].to_vec())?
+    assert shaped_glyphs(wild, "ab") == [1u64, 1].to_vec()
+    assert issues_of(wild, "ab") == [TextShapeIssue.DamagedRules].to_vec()
+    // This rule runs itself for ever.
+    let looped = words([3, 1, 1, 12, 0, 0, 1, 1, 1])
+    let endless = rule_face([97u32], 0, [rules_of("latn", [("calt", 5u64, 0u64, looped)])].to_vec())?
+    assert shaped_glyphs(endless, "aaa") == [1u64, 1, 1].to_vec()
+    assert issues_of(endless, "aaa").contains(TextShapeIssue.DamagedRules)
+    // Every letter becomes sixty-four.
+    let many = words([1, 138, 1, 8, 64])
+    for _ in 0..64 { put16(mut many, 1) }
+    for word in [1u64, 1, 1] { put16(mut many, word) }
+    let growing = rule_face([97u32], 0, [rules_of("latn", [("ccmp", 2u64, 0u64, many)])].to_vec())?
+    assert shaped_glyphs(growing, "a").len() == 64
+    let long = std.bytes.Bytes.new()
+    for _ in 0..1_000 { long.push_str("a") }
+    let text = long.to_str()?
+    assert shaped_glyphs(growing, text).len() <= 1_000 + MAX_ADDED_GLYPHS
+    assert issues_of(growing, text) == [TextShapeIssue.TooComplex].to_vec()
+}
+
+test "text shaping: damaged layout tables never trap" {
+    let chars = [97u32, 0x627, 0x628, 0x644, 0x64E, 0x915, 0x930, 0x937, 0x93F, 0x94D]
+    let anchors = words([
+        1, 12, 18, 1, 24, 36, 1, 1, 5, 1, 1, 12, 1, 0, 6, 1, 50, 0, 1, 4, 2, 6, 12, 1, 400, 700, 1, 100, 700,
+    ])
+    let curs = words([1, 26, 2, 0, 14, 20, 0, 1, 0, 100, 1, 500, 0, 1, 2, 3, 4])
+    let gpos = (TAG_GPOS, gpos_of([(TAG_MARK, 5, anchors), (layout_tag("curs"), 3, curs), (TAG_KERN, 2, pair_classes())]))
+    let gdef = (layout_tag("GDEF"), words([1, 2, 14, 0, 0, 0, 22, 1, 5, 1, 3, 1, 1, 0, 8, 1, 1, 5]))
+    let chain = words([3, 1, 20, 1, 26, 1, 32, 1, 0, 4, 1, 1, 3, 1, 1, 3, 1, 1, 3])
+    let state: u64 = 71
+    let parsed: u64 = 0
+    for script in ["arab", "dev2"] {
+        let rules = rules_of(script, [
+            ("init", 1u64, 0u64, swap_rule([(3, 11), (4, 12)])), ("fina", 1u64, 0u64, swap_rule([(2, 13), (3, 14)])),
+            ("rlig", 4u64, 8u64, join_rule([12, 13], 15)), ("calt", 6u64, 16u64, chain.clone()),
+            ("ccmp", 2u64, 0u64, words([1, 14, 1, 8, 2, 1, 1, 1, 1, 1])),
+            ("rphf", 4u64, 0u64, join_rule([7, 10], 11)), ("half", 4u64, 0u64, join_rule([6, 10], 12)),
+        ])
+        let blocks: Vec<Block> = Vec.filled(16, block(600, 0, 500, 500))
+        let tables = [rules, gpos.clone(), gdef.clone()].to_vec()
+        let size: u64 = 0
+        for table in tables { size += table.1.len() }
+        let good = block_font(blocks, map_of(chars), tables)
+        for _ in 0..300 {
+            let bytes = good.clone()
+            for _ in 0..3 {
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                // The layout tables are the last in the file.
+                let at = bytes.len() - 1 - state / 256 % size
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                bytes[at] = if state / 256 % 3 == 0 { 255u8 } else { (state / 1_024 % 256).to_u8() }
+            }
+            let damaged = TitleAssets.empty()
+            if (try damaged.add_font("Test", .Regular, move bytes)).is_err() { continue }
+            parsed += 1
+            let text = "a لَا ببَب \u{930}\u{94d}\u{915}\u{93f}\u{937}\u{94d}\u{200d}\u{915}"
+            let shaped = shape_text(damaged, [0u64], text, "…")
+            assert shaped.glyphs.len() <= 64 + MAX_ADDED_GLYPHS
+            let _ = draw(damaged, text)?
+        }
+    }
+    assert parsed == 600
+}
+
+test "text shaping: rules that change nothing leave every layout as it was" {
+    let chars = [
+        40u32, 41, 46, 49, 50, 65, 86, 101, 0x301, 0x5B8, 0x5D0, 0x5D1, 0x628, 0x64E, 0x915, 0x93F, 0x94D, 0x3002, 0x300C,
+        0x65E5, 0x672C, 0xFE90, 0xFE91,
+    ]
+    let kern = (TAG_GPOS, gpos_of([(TAG_KERN, 2, words([1, 18, 4, 0, 1, 12, 1, 7, 65_336, 1, 1, 6]))]))
+    let still = rules_of("DFLT", [("liga", 1u64, 0u64, swap_rule([(6, 6), (12, 12)]))])
+    let simple = rule_face(chars, 0, [kern.clone()].to_vec())?
+    let ruled = rule_face(chars, 0, [still, kern].to_vec())?
+    let texts = [
+        "AVA (AV) e\u{301}\u{301}V", "\u{301}A", "日本。「日」本AV日", "אָב (AV) 12 בא", "(אב)", "ببَب AV", "क्कि A\u{93f}V", "AЖV…",
+        "A\u{200b}V\u{200c}A\u{200d}\nV\u{a0}A",
+    ]
+    for text in texts {
+        let a = shape_text(simple, [0u64, BUILTIN_FACE], text, "…")
+        let b = shape_text(ruled, [0u64, BUILTIN_FACE], text, "…")
+        assert a.glyphs.len() == b.glyphs.len() && a.text_len == b.text_len
+        for i in 0..a.glyphs.len() {
+            let x = a.glyphs[i]
+            let y = b.glyphs[i]
+            assert x.glyph == y.glyph && x.face == y.face && x.ch == y.ch && x.missing == y.missing && x.level == y.level
+            assert x.advance == y.advance && x.kern == y.kern && x.dx == y.dx && x.dy == y.dy
+            assert x.mark == y.mark && x.joined == y.joined && x.breaks == y.breaks && x.dots == y.dots
+        }
+        let one = draw(simple, text)?
+        let two = draw(ruled, text)?
+        assert one.video.data == two.video.data && one.diagnostics == two.diagnostics
+    }
+}

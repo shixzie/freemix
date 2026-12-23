@@ -26,6 +26,8 @@ pub struct TitleFont {
     pair_subtables: Vec<LayoutSubtable>
     mark_base_subtables: Vec<LayoutSubtable>
     mark_mark_subtables: Vec<LayoutSubtable>
+    /// Where the rules for shaping text are.
+    layout: LayoutFace
     /// Outlines of an OpenType face, which has no `glyf` or `loca`.
     cff: Option<CffFont>
 }
@@ -159,6 +161,7 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         pair_subtables: gpos_subtables(bytes, face, 0x6B65726E, 2),
         mark_base_subtables: gpos_subtables(bytes, face, 0x6D61726B, 4),
         mark_mark_subtables: gpos_subtables(bytes, face, 0x6D6B6D6B, 6),
+        layout: LayoutFace.read(bytes, face, glyph_count),
         cff: move cff,
         data: move bytes,
     }

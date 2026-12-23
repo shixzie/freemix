@@ -213,10 +213,28 @@ pub enum TitleDiagnostic {
     MissingGlyph { element: ElementId, scalar: u32 }
 }
 
+/// Text of an element that may read wrongly although its characters were drawn.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleShapeWarning {
+    pub element: ElementId
+    pub issue: TextShapeIssue
+}
+
+/// What drawing a frame has found so far.
+struct FrameNotes {
+    diagnostics: Vec<TitleDiagnostic>
+    shaping: Vec<TitleShapeWarning>
+}
+
 const MAX_TITLE_DIAGNOSTICS: u64 = 1_024
 
 fn report(mut diagnostics: Vec<TitleDiagnostic>, found: TitleDiagnostic) {
     if diagnostics.len() < MAX_TITLE_DIAGNOSTICS && !diagnostics.contains(found) {
         diagnostics.push(found.clone())
     }
+}
+
+fn FrameNotes.warn(mut notes: FrameNotes, element: ElementId, issue: TextShapeIssue) {
+    let found = TitleShapeWarning { element, issue }
+    if notes.shaping.len() < MAX_TITLE_DIAGNOSTICS && !notes.shaping.contains(found) { notes.shaping.push(found) }
 }
